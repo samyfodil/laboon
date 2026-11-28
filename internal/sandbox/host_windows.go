@@ -155,3 +155,7 @@ func readNonblockKind(f *os.File, buf []byte, k readKind) (int, error) { return 
 
 // readKind is unknown: nothing on Windows asks it.
 func (d *dfile) readKind() readKind { return kindUnknown }
+
+// nofileCeiling is Linux's default nr_open: Windows has no per-process handle
+// limit to derive one from.
+func nofileCeiling() uint64 { return 1 << 20 }

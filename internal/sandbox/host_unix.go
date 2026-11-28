@@ -169,3 +169,13 @@ func hostAccMode(f *os.File) (acc int64, appendMode bool, err error) {
 }
 
 func hostPipe(uint32) (r, w *os.File, err error) { return os.Pipe() }
+
+// nofileCeiling is half the supervisor's own RLIMIT_NOFILE (which the Go
+// runtime raised to its hard limit at start), at most Linux's default nr_open.
+func nofileCeiling() uint64 {
+	var r unix.Rlimit
+	if unix.Getrlimit(unix.RLIMIT_NOFILE, &r) != nil {
+		return 1024
+	}
+	return min(uint64(r.Cur)/2, 1<<20)
+}
