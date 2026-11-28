@@ -821,6 +821,9 @@ func (g *wguest) loadELF(src imageSrc, dynBias uint64) (*wimage, error) {
 	default:
 		return nil, errors.New("not an executable")
 	}
+	if loadWraps(f, bias) {
+		return nil, errSegmentWraps
+	}
 	img := &wimage{entry: bias + f.Entry, phnum: uint64(len(f.Progs)), lo: ^uint64(0), base: bias}
 	for _, p := range f.Progs {
 		switch p.Type {
