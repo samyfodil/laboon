@@ -11,7 +11,7 @@ import (
 // ranges are a real boundary: a name resolving to a public address becomes
 // connectable, but one resolving to private / cloud-metadata does not, unless
 // explicitly opted in (AllowCIDRs). The host's loopback is never connectable,
-// allowlist or not. With no allowlist, everything else stays open.
+// allowlist or not. With no allowlist, every public address stays open.
 func TestEgressBoundary(t *testing.T) {
 	lookup := func(ips ...string) func(string, string) ([]net.IP, dnsmessage.RCode) {
 		return func(_, _ string) ([]net.IP, dnsmessage.RCode) {
@@ -65,5 +65,56 @@ func TestEgressBoundary(t *testing.T) {
 	eo := &egress{}
 	if !eo.connectAllowed(net.ParseIP("8.8.8.8"), 1) {
 		t.Error("with no allowlist, every connection should be permitted")
+	}
+}
+
+// TestEgressInternalLiteral checks that the internal ranges stay closed to a
+// literal address too, not only to a resolved name: with no allowlist, with
+// only a port allowlist, and over IPv4, IPv6 and v4-mapped IPv6. Only a CIDR
+// covering the address opens it.
+func TestEgressInternalLiteral(t *testing.T) {
+	internal := []string{
+		"10.0.0.5", "172.17.0.2", "192.168.1.1", "100.64.0.1", "169.254.169.254",
+		"224.0.0.251", "239.255.255.250", "255.255.255.255",
+		"fd00::1", "fe80::1", "ff02::1",
+		"::ffff:10.0.0.5", "::ffff:169.254.169.254", "::ffff:100.100.100.100",
+		// IPv4 embedded for a translator or tunnel: NAT64, local-use NAT64,
+		// IPv4-compatible, SIIT, 6to4, Teredo server and (inverted) client.
+		"64:ff9b::a9fe:a9fe", "64:ff9b::10.0.0.5", "64:ff9b:1::808:808", "::10.0.0.5",
+		"::ffff:0:192.168.1.1", "2002:a00:5::1", "2001:0:a9fe:a9fe::1", "2001:0:808:808::f5ff:fffa",
+	}
+	_, ten, _ := net.ParseCIDR("10.0.0.0/8")
+	for _, e := range []*egress{{}, {allowPorts: []int{80}}, {allowCIDRs: []*net.IPNet{ten}}} {
+		for _, s := range internal {
+			ip := net.ParseIP(s)
+			want := e.allowCIDRs != nil && ten.Contains(ip)
+			if got := e.connectAllowed(ip, 80); got != want {
+				t.Errorf("connectAllowed(%s) = %v, want %v (ports %v, cidrs %v)", s, got, want, e.allowPorts, e.allowCIDRs)
+			}
+		}
+	}
+	eo := &egress{}
+	for _, s := range []string{"8.8.8.8", "2001:4860:4860::8888", "::ffff:8.8.8.8", "100.128.0.1",
+		"64:ff9b::808:808", "2002:808:808::1", "2001:0:808:808::f7f7:f7f7"} {
+		if !eo.connectAllowed(net.ParseIP(s), 443) {
+			t.Errorf("public %s should be connectable with no allowlist", s)
+		}
+	}
+
+	// The host's own addresses are internal: a service bound to 0.0.0.0 is
+	// reachable through every one of them, not only the loopback.
+	pub := &egress{hostAddrs: []net.IP{net.ParseIP("203.0.113.9")}}
+	if pub.connectAllowed(net.ParseIP("203.0.113.9"), 80) || pub.connectAllowed(net.ParseIP("::ffff:203.0.113.9"), 80) {
+		t.Error("the host's own public address must be refused")
+	}
+	eh := newEgress(Config{})
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		t.Skip(err)
+	}
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && eh.connectAllowed(n.IP, 80) {
+			t.Errorf("the host's own address %s must be refused", n.IP)
+		}
 	}
 }

@@ -25,6 +25,7 @@ type egress struct {
 	allowDomains []string     // empty = all
 	allowCIDRs   []*net.IPNet // networks the guest may dial without resolving
 	allowPorts   []int        // destination ports allowed (empty = all)
+	hostAddrs    []net.IP     // the host's own interface addresses, internal like its loopback
 
 	mu     sync.Mutex
 	pinned map[string]time.Time // resolved IP -> expiry
@@ -46,16 +47,75 @@ func newEgress(cfg Config) *egress {
 		}
 		e.allowCIDRs = append(e.allowCIDRs, n)
 	}
+	// shortcut: the host's addresses are read once per run, an address it gains later is not internal; read per connect if that matters.
+	if addrs, err := net.InterfaceAddrs(); err == nil {
+		for _, a := range addrs {
+			if n, ok := a.(*net.IPNet); ok {
+				e.hostAddrs = append(e.hostAddrs, n.IP)
+			}
+		}
+	}
 	return e
 }
 
-// internalIP reports whether ip is in a range the guest must not reach merely
-// by resolving a name to it: loopback, RFC1918/ULA private, link-local (which
-// includes the cloud metadata address 169.254.169.254), or the unspecified
-// address. Such a target is reachable only when an explicit CIDR permits it,
-// and the loopback never: the guest's is its own.
-func internalIP(ip net.IP) bool {
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+// cgnat is the shared address space (RFC 6598) carrier NAT and VPN overlays
+// such as Tailscale number their peers from.
+var cgnat = &net.IPNet{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMask(10, 32)}
+
+// internal reports whether ip is in a range the guest must not reach without
+// an explicit CIDR: loopback, RFC1918/ULA private, shared (CGNAT), link-local
+// (which includes the cloud metadata address 169.254.169.254), multicast,
+// broadcast, the unspecified address, or one of the host's own addresses. A
+// v4-mapped IPv6 address is judged as its IPv4 address, and so is an IPv6
+// address that carries one for a translator or tunnel to reach (embedded4).
+func (e *egress) internal(ip net.IP) bool {
+	if ip.To4() == nil && len(ip) == net.IPv6len {
+		if ip[0] == 0x00 && ip[1] == 0x64 && ip[2] == 0xff && ip[3] == 0x9b && ip[4] == 0 && ip[5] == 1 {
+			return true // the local-use NAT64 prefix 64:ff9b:1::/48 (RFC 8215) maps addresses of the site's choosing
+		}
+		for _, v4 := range embedded4(ip) {
+			if e.internal(v4) {
+				return true
+			}
+		}
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsMulticast() ||
+		ip.IsUnspecified() || ip.Equal(net.IPv4bcast) || cgnat.Contains(ip) {
+		return true
+	}
+	for _, h := range e.hostAddrs {
+		if h.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// embedded4 returns the IPv4 addresses an IPv6 address hands to a translator
+// or tunnel on the host's path, which then sends to them over IPv4: NAT64's
+// well-known prefix 64:ff9b::/96 (RFC 6052), the deprecated IPv4-compatible
+// ::/96 and SIIT's ::ffff:0:0/96 (RFC 2765), 6to4's 2002::/16 (RFC 3056), and
+// Teredo's 2001::/32 server and client (RFC 4380).
+func embedded4(ip net.IP) []net.IP {
+	zero := func(b []byte) bool {
+		for _, c := range b {
+			if c != 0 {
+				return false
+			}
+		}
+		return true
+	}
+	switch {
+	case ip[0] == 0x00 && ip[1] == 0x64 && ip[2] == 0xff && ip[3] == 0x9b && zero(ip[4:12]),
+		zero(ip[:12]),
+		zero(ip[:8]) && ip[8] == 0xff && ip[9] == 0xff && ip[10] == 0 && ip[11] == 0:
+		return []net.IP{net.IP(ip[12:16])}
+	case ip[0] == 0x20 && ip[1] == 0x02:
+		return []net.IP{net.IP(ip[2:6])}
+	case ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0 && ip[3] == 0:
+		return []net.IP{net.IP(ip[4:8]), net.IPv4(^ip[12], ^ip[13], ^ip[14], ^ip[15])}
+	}
+	return nil
 }
 
 // domainAllowed reports whether name may be resolved. An empty allowlist
@@ -97,9 +157,10 @@ func (e *egress) pin(ip string) {
 // ip:port on the host's network. The loopback (and 0.0.0.0, which Linux routes
 // to localhost) never: it reaches every unauthenticated service on the host,
 // and the guest's loopback is its own, served before the policy is asked. The
-// port allowlist (if any) applies next. For the address: with no domain or
-// CIDR allowlist everything is permitted; otherwise a configured CIDR, or an
-// address previously resolved through our DNS.
+// port allowlist (if any) applies next. An address in a configured CIDR is
+// permitted; otherwise an internal one never is, allowlist or not. For any
+// other address: with no domain or CIDR allowlist it is permitted, with one
+// only if it was previously resolved through our DNS.
 func (e *egress) connectAllowed(ip net.IP, port int) bool {
 	if ip.IsLoopback() || ip.IsUnspecified() {
 		return false
@@ -116,13 +177,16 @@ func (e *egress) connectAllowed(ip net.IP, port int) bool {
 			return false
 		}
 	}
-	if len(e.allowDomains) == 0 && len(e.allowCIDRs) == 0 {
-		return true
-	}
 	for _, n := range e.allowCIDRs {
 		if n.Contains(ip) {
 			return true
 		}
+	}
+	if e.internal(ip) {
+		return false
+	}
+	if len(e.allowDomains) == 0 && len(e.allowCIDRs) == 0 {
+		return true
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -185,7 +249,7 @@ func (e *egress) answer(query []byte, lookup func(network, name string) ([]net.I
 			// it (DNS rebinding / SSRF to the host or cloud metadata): it is only
 			// reachable through an explicit CIDR, the loopback never. The answer
 			// still carries the address, so split-horizon names keep working.
-			if !internalIP(ip) {
+			if !e.internal(ip) {
 				e.pin(ip.String())
 			}
 			rh := dnsmessage.ResourceHeader{Name: q.Name, Class: dnsmessage.ClassINET, TTL: 30}

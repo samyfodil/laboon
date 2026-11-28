@@ -223,9 +223,10 @@ them. [AGENTS.md](AGENTS.md) defines these boundaries.
 
 laboon is confined by default: the guest gets loopback-only networking, no view
 of the host filesystem, and no shared memory — every grant (`WithNet`,
-`WithMount`, `WithMountReadOnly`, …) is explicit. The full set of controls and
-their current limits is in
-[docs/permissions-and-limits.md](docs/permissions-and-limits.md).
+`WithMount`, `WithMountReadOnly`, …) is explicit. `WithNet` reaches public
+addresses only: the host's LAN, its own addresses and cloud metadata need an
+explicit `WithAllowCIDRs`. The full set of controls and their current limits
+is in [docs/permissions-and-limits.md](docs/permissions-and-limits.md).
 
 ### Where it fits
 

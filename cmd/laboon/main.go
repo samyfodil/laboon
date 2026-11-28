@@ -143,7 +143,7 @@ func main() {
 	flag.Var(&envVars, "env", "set a guest environment variable as KEY=VALUE (repeatable), on top of the image's environment")
 	flag.Var(&envVars, "e", "alias for -env")
 	allowDomains := flag.String("allow-domains", "", "with -net: comma-separated egress allowlist; the sandbox resolves only these domains (and subdomains) and lets the guest connect only to the addresses it resolved")
-	allowCIDRs := flag.String("allow-cidrs", "", "with -net: comma-separated CIDR networks the guest may also connect to directly")
+	allowCIDRs := flag.String("allow-cidrs", "", "with -net: comma-separated CIDR networks the guest may also connect to directly; the only way to reach private, link-local or the host's own addresses")
 	allowPorts := flag.String("allow-ports", "", "with -net: comma-separated destination ports the guest may connect to (others refused)")
 	noRewrite := flag.Bool("no-rewrite", false, "skip syscall rewriting (seccomp should kill the guest)")
 	strictRewrite := flag.Bool("strict-rewrite", false, "refuse a program whose syscall rewrite cannot be proved complete (Windows)")

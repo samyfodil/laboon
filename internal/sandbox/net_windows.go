@@ -1051,7 +1051,7 @@ func (g *dguest) connect(fd int64, addr, addrlen uint64) int64 {
 	if s.typ == lxSockDgram {
 		dns := ap.Port() == 53
 		if !dns && !g.egressOK(ap) {
-			return sErr(lxECONNREFUSED)
+			return sErr(lxEPERM)
 		}
 		if dns {
 			if e := n.autobindUDP(s); e != 0 {
@@ -1097,7 +1097,7 @@ func (g *dguest) connect(fd int64, addr, addrlen uint64) int64 {
 	}
 	if !g.egressOK(ap) {
 		n.mu.Unlock()
-		return sErr(lxECONNREFUSED)
+		return sErr(lxEPERM)
 	}
 	s.state, s.soErr = skConnecting, 0
 	s.peer = linuxAddr(ap, s.family)

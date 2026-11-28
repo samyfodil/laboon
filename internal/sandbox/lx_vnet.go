@@ -918,7 +918,7 @@ func (g *dguest) vudpConnect(d *dfile, ip uint32, port uint16) int64 {
 	}
 	dip := net.IPv4(byte(ip>>24), byte(ip>>16), byte(ip>>8), byte(ip))
 	if !n.eg.connectAllowed(dip, int(port)) {
-		return sErr(lxECONNREFUSED)
+		return sErr(lxEPERM)
 	}
 	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, 0)
 	if err != nil {
@@ -1106,7 +1106,7 @@ func (g *dguest) vegress(d *dfile, ip uint32, port uint16) int64 {
 		return sErr(lxENETUNREACH) // not attached to a network (e.g. --network=none), or the run has none
 	}
 	if !n.eg.connectAllowed(dip, int(port)) {
-		return sErr(lxECONNREFUSED) // the egress policy forbids this destination
+		return sErr(lxEPERM) // the egress policy forbids this destination
 	}
 	// Connect the real host socket first, so a failure reaches the guest as the
 	// connect error rather than a half-open relay.

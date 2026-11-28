@@ -149,7 +149,10 @@ func WithPageCache(bytes int64) Option {
 }
 
 // WithNet enables networking: guest sockets are proxied to host sockets.
-// Without it the guest has loopback only, as Linux has with no network.
+// Without it the guest has loopback only, as Linux has with no network. The
+// guest reaches public addresses only: private, CGNAT, link-local (cloud
+// metadata), multicast and the host's own addresses are refused with EPERM
+// unless WithAllowCIDRs covers them.
 func WithNet() Option {
 	return func(o *options) { o.cfg.Net = true }
 }
@@ -239,13 +242,14 @@ func WithAllowDomains(domains ...string) Option {
 }
 
 // WithAllowCIDRs lets the guest (with WithNet) also connect directly to
-// addresses in these networks.
+// addresses in these networks, including internal ones WithNet otherwise
+// refuses, such as 10.0.0.0/8 or the host's own address.
 func WithAllowCIDRs(cidrs ...string) Option {
 	return func(o *options) { o.cfg.AllowCIDRs = append(o.cfg.AllowCIDRs, cidrs...) }
 }
 
 // WithAllowPorts restricts outbound connections (with WithNet) to these
-// destination ports.
+// destination ports. It does not open an internal address.
 func WithAllowPorts(ports ...int) Option {
 	return func(o *options) { o.cfg.AllowPorts = append(o.cfg.AllowPorts, ports...) }
 }

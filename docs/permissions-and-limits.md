@@ -11,6 +11,17 @@ bound access; enabling networking alone does not create a restrictive allowlist.
 Domain rules include subdomains, CIDRs add directly reachable addresses, and
 port rules restrict destination ports.
 
+With or without an allowlist, the guest reaches only public addresses. Private
+(RFC1918, IPv6 ULA), shared (CGNAT `100.64.0.0/10`), link-local (including the
+cloud metadata address `169.254.169.254`), multicast and broadcast addresses,
+and the host's own interface addresses, are refused whether the guest names
+them literally or resolves them, over TCP or UDP, IPv4 or IPv6 (a v4-mapped
+address counts as its IPv4 address). Only `WithAllowCIDRs` (`-allow-cidrs`)
+opens them, for example `-allow-cidrs 10.0.0.0/8` for a LAN service. A port
+allowlist does not. The host's loopback is never reachable. A denied connect or
+send fails with `EPERM`, as a host firewall's does, so it is not mistaken for a
+closed port.
+
 `WithNoNet()` removes loopback too when `WithNet` is absent. The current Windows
 exception is that guest `AF_INET` sockets require `WithNet`, even for loopback.
 

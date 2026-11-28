@@ -888,7 +888,7 @@ func (g *dguest) connect(fd int64, addr, addrlen uint64) int64 {
 		}
 		sa, peer = lsa, normSockaddr(raw)
 	} else if !g.egressOK(sa) {
-		return sErr(lxECONNREFUSED)
+		return sErr(lxEPERM) // a policy denial, as a host firewall's, not a closed port
 	}
 	sk.mu.Lock()
 	sk.dns, sk.peer = false, peer

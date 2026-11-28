@@ -125,15 +125,23 @@ type Config struct {
 	// AllowDomains, if non-empty, restricts egress: the supervisor answers
 	// the guest's DNS itself and resolves only these domains (and their
 	// subdomains), refusing all others, and lets the guest connect only to
-	// addresses it resolved through us. A name that resolves to a private or
-	// link-local/metadata address does not become reachable: those need an
-	// explicit AllowCIDRs. Empty means the supervisor still answers DNS but
-	// permits every domain and connection. The loopback is never the host's:
-	// the guest's is its own, as a network namespace's lo is.
+	// addresses it resolved through us. Empty means the supervisor still
+	// answers DNS but permits every domain and every public address.
+	//
+	// Internal addresses -- private (RFC1918, IPv6 ULA), shared (CGNAT
+	// 100.64.0.0/10), link-local (including the metadata address
+	// 169.254.169.254), multicast, broadcast and the host's own interface
+	// addresses -- are refused, whether named literally or resolved, with or
+	// without an allowlist, unless AllowCIDRs covers them. A v4-mapped IPv6
+	// address counts as its IPv4 address. A refused connect or send fails with
+	// EPERM, as a host firewall's does, not ECONNREFUSED. The loopback is never
+	// the host's: the guest's is its own, as a network namespace's lo is.
 	AllowDomains []string
 	// AllowCIDRs, if non-empty, additionally lets the guest connect to any
 	// address in these networks (CIDR notation), even one it did not resolve
-	// through us. It widens the IP allowlist alongside AllowDomains.
+	// through us, internal addresses included. It widens the IP allowlist
+	// alongside AllowDomains; it is the only way to reach the host's LAN, its
+	// own non-loopback addresses or a metadata service.
 	AllowCIDRs []string
 	// AllowPorts, if non-empty, restricts outbound connections to these
 	// destination ports; any other port is refused. It applies on its own or
