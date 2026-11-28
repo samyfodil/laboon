@@ -15,6 +15,9 @@
 //            whose other thread spins: it reports an EVENT_STOP with SIGSTOP
 //            at once, without a SIGCONT, while the other thread stays
 //            stopped; detached, the process is still stopped until SIGCONT.
+//   stop-many (only when named) a process whose four other threads spin
+//            stops itself, 1000 times: once its stop is reported, no thread
+//            runs.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -211,6 +214,54 @@ static void t_stopped_mt(void) {
 	CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 4, "ended %#x", st);
 }
 
+static volatile unsigned long *many;
+
+static void *many_spinner(void *a) {
+	volatile unsigned long *n = &many[(long)a * 8];
+	for (;;)
+		(*n)++;
+	return 0;
+}
+
+// still reports whether no spinner has moved from snap over many reads.
+static int still(unsigned long *snap) {
+	for (int r = 0; r < 2000; r++)
+		for (int i = 0; i < 4; i++)
+			if (many[i * 8] != snap[i])
+				return 0;
+	return 1;
+}
+
+static void t_stop_many(void) {
+	int ran = 0;
+	for (int k = 0; k < 1000; k++) {
+		// Fresh counters each time: the last child's threads may still be
+		// ending after its exit is reported.
+		many = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+		pid_t c = fork();
+		if (c == 0) {
+			pthread_t t;
+			for (long i = 0; i < 4; i++)
+				pthread_create(&t, 0, many_spinner, (void *)i);
+			for (int i = 0; i < 4; i++)
+				while (many[i * 8] == 0)
+					;
+			raise(SIGSTOP);
+			_exit(4);
+		}
+		int st;
+		unsigned long snap[4];
+		waitpid(c, &st, WUNTRACED);
+		for (int i = 0; i < 4; i++)
+			snap[i] = many[i * 8];
+		ran += !still(snap);
+		kill(c, SIGCONT);
+		waitpid(c, &st, 0);
+		munmap((void *)many, 4096);
+	}
+	CHECK(ran == 0, "of 1000 reported stops, threads still ran after %d", ran);
+}
+
 static void t_fork(void) {
 	int p[2];
 	if (pipe(p) != 0)
@@ -292,6 +343,7 @@ static const struct {
 	{"read", t_read}, {"busy", t_busy}, {"listen", t_listen},
 	{"stopped", t_stopped}, {"fork", t_fork}, {"exec", t_exec},
 	{"stopped-mt", t_stopped_mt, 1},
+	{"stop-many", t_stop_many, 1},
 };
 
 // ptraceseize [case]: every case, or the one named.

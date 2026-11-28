@@ -45,6 +45,16 @@ func init() {
 // threadKicks is true: a kick goes to one host thread (tgkill).
 const threadKicks = true
 
+// osStopped waits until the stub process pid, sent SIGSTOP, has stopped in
+// every thread (or exited), as a stop must be before a waiter sees it: kill
+// returns while the other threads may still run. Every stub is the
+// supervisor's child (CLONE_PARENT), and WNOWAIT leaves the event in place.
+func osStopped(pid int) {
+	var info unix.Siginfo
+	for unix.Waitid(unix.P_PID, pid, &info, unix.WSTOPPED|unix.WEXITED|unix.WNOWAIT, nil) == unix.EINTR {
+	}
+}
+
 // wakeThread reaches a thread running guest code: a host kick to its stub
 // thread, which then takes its signals; and its wake pipe, for a wait in the
 // supervisor.
