@@ -89,6 +89,7 @@ func init() {
 	set(t, 0x84, 0x8f, true, imNone)   // TEST/XCHG/MOV/LEA/MOV seg/POP rm
 	set(t, 0x90, 0x97, false, imNone)  // XCHG r (90 = NOP)
 	set(t, 0x98, 0x9f, false, imNone)  // CBW..LAHF
+	t[0x9a] = 0                        // far CALL ptr: #UD in 64-bit mode, as INTO (ce) is
 	set(t, 0xa0, 0xa3, false, imMoffs) // MOV AL/eAX, moffs
 	set(t, 0xa4, 0xa7, false, imNone)  // MOVS/CMPS
 	t[0xa8] = opEntry(false, im8)      // TEST AL,imm8
@@ -107,7 +108,6 @@ func init() {
 	t[0xcb] = opEntry(false, imNone)   // far RET
 	t[0xcc] = opEntry(false, imNone)   // INT3
 	t[0xcd] = opEntry(false, im8)      // INT imm8
-	t[0xce] = opEntry(false, imNone)   // INTO
 	t[0xcf] = opEntry(false, imNone)   // IRET
 	set(t, 0xd0, 0xd3, true, imNone)   // grp2 rm,1|CL
 	t[0xd7] = opEntry(false, imNone)   // XLAT
@@ -139,6 +139,8 @@ func init() {
 	for _, r := range t0f {
 		set(f, r.lo, r.hi, true, imNone)
 	}
+	f[0x0e] = opEntry(false, imNone)  // FEMMS
+	f[0x0f] = opEntry(true, im8)      // 3DNow!: its opcode byte follows the operand
 	set(f, 0x20, 0x23, true, imNone)  // MOV cr/dr
 	set(f, 0x80, 0x8f, false, im32)   // Jcc rel32
 	f[0x70] = opEntry(true, im8)      // PSHUF imm8
@@ -296,6 +298,9 @@ prefixes:
 	}
 	if fs && !is0F && !is3A && x86fsImplicit(op) {
 		in.fsMem = true
+	}
+	if !is0F && (op == 0xfe && modReg > 1 || op == 0xff && modReg == 7) {
+		return in // undefined grp4/grp5 encodings
 	}
 	in.destAX = x86destAX(op, is0F, is3A, modReg, modRM, modIsReg, opsize16, rexR, rexB)
 
