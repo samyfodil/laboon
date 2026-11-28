@@ -133,6 +133,21 @@ func TestApplyIgnoresForeignPlan(t *testing.T) {
 	}
 }
 
+// A syscall carrying prefixes (rex.B, 41 0f 05) is a site the descent finds;
+// its prefixes become nops so the trap is the 0f 05 pair, where it resumes past.
+func TestPatchPrefixedSyscall(t *testing.T) {
+	code := []byte{0xb8, 0x27, 0, 0, 0, 0x41, 0x0f, 0x05, 0x66, 0x41, 0x0f, 0x05, 0xc3}
+	p := AnalyzeEntries(code, []int{0}, nil)
+	w := New(0x300000, 4096, 0x6f0000001234)
+	w.Apply(p, code, 0x401000)
+	if len(w.Sites) != 2 || w.Sites[0] != 0x401006 || w.Sites[1] != 0x40100a {
+		t.Fatalf("plan %+v, sites %#x", p.Sites, w.Sites)
+	}
+	if want := []byte{0xb8, 0x27, 0, 0, 0, 0x90, 0x0f, 0x0b, 0x90, 0x90, 0x0f, 0x0b, 0xc3}; !bytes.Equal(code, want) || len(w.Stray) != 0 {
+		t.Fatalf("code % x, stray %#x", code, w.Stray)
+	}
+}
+
 func TestAnalyzeEntriesSkipsDataBlob(t *testing.T) {
 	// A function with a syscall, then a data blob (unreachable) full of
 	// 0f 05 pairs. Descent from the entry must find the real syscall and
