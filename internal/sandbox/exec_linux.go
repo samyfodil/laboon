@@ -124,7 +124,11 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	m := dg.mp
 	m.mu.Lock()
 	old := make([][2]uint64, 0, len(m.vm.r))
-	for _, v := range m.vm.r {
+	for _, v := range m.vm.r { // sorted: touching runs of either kind go in one munmap
+		if n := len(old); n > 0 && old[n-1][0]+old[n-1][1] == v.lo {
+			old[n-1][1] += v.hi - v.lo
+			continue
+		}
 		old = append(old, [2]uint64{v.lo, v.hi - v.lo})
 	}
 	dg.memUsed.Add(-m.used)
