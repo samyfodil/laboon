@@ -29,7 +29,13 @@ type egress struct {
 
 	mu     sync.Mutex
 	pinned map[string]time.Time // resolved IP -> expiry
+
+	inflight chan struct{} // a slot per DNS lookup in flight (answerAsync)
 }
+
+// dnsInflight bounds the lookups a run's DNS proxy has in flight at once, so a
+// guest flooding it cannot pile up goroutines and host resolver queries.
+const dnsInflight = 64
 
 // pinTTL bounds how long a resolved address stays connectable after its lookup,
 // so a name that later points elsewhere (its DNS TTL is ~30s) cannot grant
@@ -37,7 +43,7 @@ type egress struct {
 const pinTTL = 2 * time.Minute
 
 func newEgress(cfg Config) *egress {
-	e := &egress{allowDomains: cfg.AllowDomains, allowPorts: cfg.AllowPorts}
+	e := &egress{allowDomains: cfg.AllowDomains, allowPorts: cfg.AllowPorts, inflight: make(chan struct{}, dnsInflight)}
 	for _, c := range cfg.AllowCIDRs {
 		_, n, err := net.ParseCIDR(c)
 		if err != nil {
@@ -269,6 +275,25 @@ func (e *egress) answer(query []byte, lookup func(network, name string) ([]net.I
 		return nil
 	}
 	return out
+}
+
+// answerAsync answers the query datagram q with lookup off the caller's thread
+// and hands the reply to deliver. With dnsInflight lookups already in flight the
+// query is dropped, as a saturated resolver drops a datagram; the guest's
+// resolver retries.
+func (e *egress) answerAsync(q []byte, lookup func(network, name string) ([]net.IP, dnsmessage.RCode), deliver func(reply []byte)) {
+	select {
+	case e.inflight <- struct{}{}:
+	default:
+		return
+	}
+	q = append([]byte(nil), q...) // the guest thread's next send reuses q's buffer
+	go func() {
+		defer func() { <-e.inflight }()
+		if reply := e.answer(q, lookup); reply != nil {
+			deliver(reply)
+		}
+	}()
 }
 
 // serveStream answers DNS over a stream connection: 2-byte length-framed

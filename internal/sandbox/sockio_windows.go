@@ -237,12 +237,7 @@ func (n *dnet) connectUDP(s *dsock, ap netip.AddrPort) lxErrno {
 // policy resolves it off the guest's thread and the reply is queued on s as
 // a datagram from ns.
 func (n *dnet) dnsSend(s *dsock, q, ns []byte) {
-	q = append([]byte(nil), q...) // the thread's next send reuses q's buffer
-	go func() {
-		reply := n.eg.answer(q, hostLookup)
-		if reply == nil {
-			return
-		}
+	n.eg.answerAsync(q, hostLookup, func(reply []byte) {
 		n.mu.Lock()
 		defer n.mu.Unlock()
 		if s.closed || s.rx.n+len(reply) > sockRcvBuf {
@@ -250,7 +245,7 @@ func (n *dnet) dnsSend(s *dsock, q, ns []byte) {
 		}
 		s.rx.push(sockSeg{b: reply, from: ns})
 		n.changed(s)
-	}()
+	})
 }
 
 // netlinkSend answers the guest's netlink requests: each reply datagram is

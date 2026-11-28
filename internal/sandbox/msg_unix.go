@@ -718,14 +718,13 @@ func (g *dguest) dnsSend(d *dfile, iovs [][2]uint64, ns []byte) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
-	q = append([]byte(nil), q...) // the thread's next send reuses q's buffer
-	go func() {
-		if reply := n.eg.answer(q, hostLookup); reply != nil {
-			unix.Sendto(from, reply, 0, dst)
-		}
-	}()
+	n.eg.answerAsync(q, hostLookup, func(reply []byte) { unix.Sendto(from, reply, 0, dst) })
 	return int64(total)
 }
+
+// dnsServers bounds the DNS servers (address and port) one run's guests can
+// query; a resolver configures a handful.
+const dnsServers = 256
 
 // dnsSender returns the loopback UDP socket answers from server ns are sent
 // from, creating it on first use.
@@ -735,6 +734,9 @@ func (n *dnet) dnsSender(family int, ns []byte) (int, lxErrno) {
 	defer n.mu.Unlock()
 	if fd, ok := n.dnsFrom[key]; ok {
 		return fd, 0
+	}
+	if len(n.dnsFrom) >= dnsServers {
+		return -1, lxENOBUFS // each server costs a host socket until the run ends
 	}
 	var bindTo unix.Sockaddr = &unix.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}
 	dw := unix.AF_INET
