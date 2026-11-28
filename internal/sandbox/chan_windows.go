@@ -373,3 +373,6 @@ func (g *dguest) winOffset(b []byte) (uint64, bool) {
 	}
 	return uint64(p - lo), true
 }
+
+// execPinsSlots: an exec here does not await its retired threads' slots.
+const execPinsSlots = false

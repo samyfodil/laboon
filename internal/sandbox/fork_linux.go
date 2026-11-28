@@ -296,12 +296,19 @@ func (g *dguest) cloneThread(r cloneReq, cfg Config) int {
 	child.ppid = g.ppid
 	child.ps = g.ps
 	fs.mu.Lock()
+	if g.cloneRefused() {
+		fs.mu.Unlock()
+		child.release()
+		fs.freeSlot(idx)
+		return fail(lxEINTR)
+	}
 	g.ps.threads++
 	g.ps.ns.register(tid)
 	nsTid := g.ps.ns.localOf(tid) // the new thread's tid in its namespace
 	g.ps.comm[tid] = g.ps.comm[g.pid]
 	fs.procs[tid] = &dproc{ospid: g.ps.ospid, ppid: g.pid, ch: cch, stop: fs.procStop(g.ps), ps: g.ps, g: child, thread: true}
 	event := g.ptraceFork(child, r)
+	g.ps.cloning++
 	fs.mu.Unlock()
 	g.sigClone(child)
 	var b [4]byte
@@ -326,6 +333,10 @@ func (g *dguest) cloneThread(r cloneReq, cfg Config) int {
 	go serveThread(child)
 	// The stub spawns the host thread and reports its tid, which is not used.
 	g.ch.clone(r.stack, tls, (slotsAddr + uint64(idx*slotSize)), bootStackTop(idx))
+	fs.mu.Lock()
+	g.ps.cloning--
+	fs.cond.Broadcast()
+	fs.mu.Unlock()
 	if event != 0 {
 		g.ptraceEvent(event, uint64(tid))
 	}
@@ -334,6 +345,15 @@ func (g *dguest) cloneThread(r cloneReq, cfg Config) int {
 	g.ch.reply(repResult)
 	return tid
 }
+
+// cloneRefused reports whether a new thread or CLONE_VM child of g must not be
+// registered: another thread's exec is retiring g's (execing), or g itself has
+// been told to end (its process is exiting, it was retired, or the run is
+// ending). Its serve loop can still be in clone then, and a child registered
+// after whatever ends the others (takeOverGroup, killAll) would never be ended,
+// holding up the exec or Run. Linux's clone fails once de_thread or an exit
+// has begun. The caller holds mu.
+func (g *dguest) cloneRefused() bool { return g.ps.execing || g.ch.dead() }
 
 // procStop is the stop channel of process ps (nil for pid 1, whose waits end
 // with the run), kept in each of its entries so whatever finds one of them
@@ -436,6 +456,12 @@ func (g *dguest) cloneVMProc(r cloneReq, cfg Config) int {
 	child.mp = g.mp.share()
 
 	fs.mu.Lock()
+	if g.cloneRefused() {
+		fs.mu.Unlock()
+		child.release()
+		fs.freeSlot(idx)
+		return fail(lxEINTR)
+	}
 	ppid, sig := g.ps.tgid, r.exitSignal
 	if r.flags&lxCloneParent != 0 {
 		ppid, sig = g.ps.ppid, g.ps.exitSignal

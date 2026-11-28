@@ -13,6 +13,10 @@ import (
 // hostChan is the channel as the shared code holds it.
 type hostChan = channel
 
+// execPinsSlots: an exec holds its retired threads' slots while it awaits
+// their stub threads (takeOverGroup), which share its address space.
+const execPinsSlots = true
+
 // wake unblocks the supervisor's own wait on this slot.
 func (c *channel) wake() {
 	unix.Syscall6(unix.SYS_FUTEX, uintptr(unsafe.Pointer(&c.page.state)), futexWake, 1, 0, 0, 0)

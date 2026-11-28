@@ -89,6 +89,7 @@ type dfs struct {
 
 	slots    indexPool
 	backed   int                   // slots taken so far: [0, backed) (takeSlot)
+	slotPin  map[int]bool          // slots an exec awaits (takeOverGroup); true once freed, put back at unpinSlot
 	backSlot func(int) bool        // backs a slot's pages of the shared region, nil where they back themselves
 	hops     hopTable              // each stub process's host-op entry (Linux)
 	exited   map[int]chan struct{} // host pid -> closed once that stub process has ended (watchStub)
@@ -491,9 +492,27 @@ func (fs *dfs) releaseSlot(g *dguest) {
 	}
 }
 
+// freeSlot returns slot i to the pool, unless an exec still awaits the thread
+// that ran on it (slotPin): a new thread there would reset the alive word the
+// exec waits on.
 func (fs *dfs) freeSlot(i int) {
 	fs.mu.Lock()
-	fs.slots.put(i)
+	if _, ok := fs.slotPin[i]; ok {
+		fs.slotPin[i] = true
+	} else {
+		fs.slots.put(i)
+	}
+	fs.mu.Unlock()
+}
+
+// unpinSlot ends an exec's hold on slot i (slotPin), freeing it if its user
+// already let it go.
+func (fs *dfs) unpinSlot(i int) {
+	fs.mu.Lock()
+	if fs.slotPin[i] {
+		fs.slots.put(i)
+	}
+	delete(fs.slotPin, i)
 	fs.mu.Unlock()
 }
 
@@ -580,13 +599,24 @@ func (fs *dfs) endServe(tid int, stop chan struct{}, ch *hostChan) {
 // registered (takeOverGroup, which then drops the registration): it is still
 // the thread's, since a slot is freed only once its serve loop has ended.
 func (fs *dfs) retire(tid int, stop chan struct{}, ch *hostChan) {
+	// The thread's signal record is found before its channel ends: the end
+	// lets its serve loop finish and drop the record, and the kick must still
+	// reach a stub thread blocked in a wait of its own (a guest futex), which
+	// nothing else ends.
+	sr := fs.sigs()
+	var t *sigThread
+	if sr != nil {
+		t = sr.thread(tid)
+	}
 	if stop != nil {
 		closeStop(stop)
 	}
 	if ch != nil {
 		ch.end()
 	}
-	fs.wakeServed(tid)
+	if t != nil {
+		sr.wake(t)
+	}
 }
 
 func (fs *dfs) wakeServed(tid int) {

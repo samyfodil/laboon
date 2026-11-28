@@ -170,6 +170,9 @@ func (c *channel) awaitGone() {
 		unix.Syscall6(unix.SYS_FUTEX, uintptr(unsafe.Pointer(&c.page.alive)),
 			futexWait, 1, 0, 0, 0)
 	}
+	// The kernel's clear wakes a single waiter, and a thread retired by an exec
+	// as it exits has two (the exec and its own exit): pass the wake on.
+	unix.Syscall6(unix.SYS_FUTEX, uintptr(unsafe.Pointer(&c.page.alive)), futexWake, 1<<31-1, 0, 0, 0)
 }
 
 // clone asks the stub to spawn a thread (see clone in stub/zig). The stub
