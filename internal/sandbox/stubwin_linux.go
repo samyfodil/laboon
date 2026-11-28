@@ -47,6 +47,11 @@ func chooseStub() []byte {
 // window the outer placed the PIE at. Called once, before any guest loads, so
 // slot addressing and the [stubLo,stubHi) exclusion use the live base.
 func adoptWindow(base uint64) {
+	// Every run in a process reports the same base; writing it again would
+	// race with the runs already reading it.
+	if base == stubLo {
+		return
+	}
 	slotsAddr = base + 0x1000000000
 	stubLo = base
 	stubHi = base + stubWinSize
