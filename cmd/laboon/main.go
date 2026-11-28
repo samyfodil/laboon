@@ -10,6 +10,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"math"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -285,7 +286,7 @@ func fail(err error) {
 
 // parseSize parses a byte size with an optional K/M/G suffix.
 func parseSize(s string) (uint64, error) {
-	mult := uint64(1)
+	in, mult := s, uint64(1)
 	switch s[len(s)-1] {
 	case 'K', 'k':
 		mult, s = 1<<10, s[:len(s)-1]
@@ -297,6 +298,9 @@ func parseSize(s string) (uint64, error) {
 	n, err := strconv.ParseUint(s, 10, 64)
 	if err != nil {
 		return 0, fmt.Errorf("bad -mem size %q", s)
+	}
+	if n > math.MaxUint64/mult {
+		return 0, fmt.Errorf("-mem size %q is past 2^64 bytes", in)
 	}
 	return n * mult, nil
 }
