@@ -62,6 +62,8 @@ type pstate struct {
 	hvf        bool // darwin: this process runs in the HVF (VM) stub, not the native one
 
 	threads int            // live threads, the leader included
+	cloning int            // threads registered whose stub host thread is not yet spawned
+	execing bool           // a thread is retiring the others for an execve
 	comm    map[int]string // per-thread name (PR_SET_NAME, /proc/<tid>/comm)
 	ft      *ftable        // the leader's fd table (pidfd_getfd)
 

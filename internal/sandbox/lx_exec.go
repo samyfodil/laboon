@@ -164,24 +164,41 @@ func (g *dguest) readCStrN(addr uint64, max int) (string, error) {
 // takeOverGroup retires the process's other threads at an exec. A non-leader
 // thread that execs becomes the leader, with the process's pid as its tid, as
 // on Linux; the old leader's serve loop then ends without ending the process.
-// It returns the retired threads' channels: where they share the exec's stub,
-// their host threads must be gone before its address space is cleared. The
+// It returns the retired threads: where they share the exec's stub, their host
+// threads must be gone before its address space is cleared, and their slots
+// stay held (slotPin) until the caller has awaited them (unpinSlot). The
 // thread's robust list goes with its old image, as Linux drops it at exec.
-func (g *dguest) takeOverGroup() []*hostChan {
+func (g *dguest) takeOverGroup() []retiree {
 	g.robust[0].Store(0)
 	g.robust[1].Store(0)
 	type wake struct {
 		tid  int
 		ch   *hostChan
 		stop chan struct{}
+		slot int
 	}
 	var wakes []wake
 	fs := g.dfs
 	fs.mu.Lock()
 	ps := g.ps
+	// As de_thread holds the group still: a clone in flight finishes first (its
+	// parent retired mid-clone would leave a registered child no host thread
+	// ever runs), and none starts until the exec is done with the others.
+	for ps.cloning > 0 {
+		fs.cond.Wait()
+	}
+	ps.execing = true
 	for tid, p := range fs.procs {
 		if p.ps == ps && tid != g.pid {
-			wakes = append(wakes, wake{tid, p.ch, p.stop})
+			w := wake{tid, p.ch, p.stop, -1}
+			if execPinsSlots && p.ch != nil && p.g != nil {
+				if fs.slotPin == nil {
+					fs.slotPin = map[int]bool{}
+				}
+				w.slot = p.g.slot
+				fs.slotPin[w.slot] = false
+			}
+			wakes = append(wakes, w)
 		}
 	}
 	// Linux threads share a process stop channel. Retiring the old image's
@@ -211,15 +228,22 @@ func (g *dguest) takeOverGroup() []*hostChan {
 		fs.tracing.takeOver(g, old)
 	}
 	fs.mu.Unlock()
-	chs := make([]*hostChan, 0, len(wakes))
+	var held []retiree
 	for _, w := range wakes {
 		fs.retire(w.tid, w.stop, w.ch)
 		if w.ch != nil {
-			chs = append(chs, w.ch)
+			held = append(held, retiree{w.ch, w.slot})
 		}
 	}
 	fs.sigTakeOver(old, ps.tgid)
-	return chs
+	return held
+}
+
+// A retiree is a thread an exec retired: its channel, and its slot, which the
+// exec holds (slotPin) until done awaiting it, or -1.
+type retiree struct {
+	ch   *hostChan
+	slot int
 }
 
 // execDirSuffix fails an exec path that ends in "/", "/." or "/..": its last

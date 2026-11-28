@@ -294,3 +294,6 @@ func (g *dguest) atWindow(b []byte) bool {
 
 // ended is false: a macOS stub's end closes the channel's stop (dead).
 func (c *channel) ended() bool { return false }
+
+// execPinsSlots: an exec here does not await its retired threads' slots.
+const execPinsSlots = false

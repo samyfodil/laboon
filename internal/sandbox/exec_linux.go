@@ -109,9 +109,15 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	// As Linux's de_thread, the other threads are gone before the old image
 	// is: one still running would fault in it, and the kernel's update of
 	// its rseq area there would kill the process.
-	for _, ch := range dg.takeOverGroup() {
-		ch.awaitGone()
+	for _, r := range dg.takeOverGroup() {
+		r.ch.awaitGone()
+		if r.slot >= 0 {
+			dg.dfs.unpinSlot(r.slot)
+		}
 	}
+	dg.dfs.mu.Lock()
+	dg.ps.execing = false
+	dg.dfs.mu.Unlock()
 	dg.execDone(t.comm)
 	dg.noteExec(t.gp, t.comm, argv, dg.exePin(&t, pf.loc))
 	dg.mp.detachAll(dg) // exec detaches every SysV segment
