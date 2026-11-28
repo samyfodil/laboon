@@ -306,8 +306,11 @@ prefixes:
 
 	// Immediate.
 	imc := entry & 0x0f
-	if imc == imMoffs {
+	switch {
+	case imc == imMoffs:
 		in.fsMem = fs // moffs is a memory operand with no ModRM
+	case !is0F && (op >= 0xa4 && op <= 0xa7 || op == 0xac || op == 0xad || op == 0x6e || op == 0x6f || op == 0xd7):
+		in.fsMem = fs // MOVS/CMPS/LODS/OUTS/XLAT read DS:rSI or DS:rBX, which %fs overrides
 	}
 	imsz, ok := x86immSize(imc, opsize16, rexW, addr32, modReg)
 	if !ok {
