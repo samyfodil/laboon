@@ -33,12 +33,16 @@ const (
 	rlimInf     = ^uint64(0)
 	rlimitStack = 3
 	rlimitNofil = 7
-	nrOpen      = 1 << 20 // fs.nr_open: the ceiling for RLIMIT_NOFILE
 )
 
 // timerMax is the most POSIX timers a process holds, which RLIMIT_SIGPENDING
 // (resource 11) bounds below it.
 const timerMax = 1 << 20
+
+// nrOpen is the ceiling for a guest's RLIMIT_NOFILE, as fs.nr_open is on
+// Linux: every guest descriptor holds one of the supervisor's, so a guest must
+// not be able to take them all.
+var nrOpen = nofileCeiling()
 
 type rlimit struct{ cur, max uint64 }
 
@@ -55,6 +59,7 @@ func defaultRlimits() [rlimCount]rlimit {
 	r[11] = rlimit{127516, 127516}            // SIGPENDING
 	r[12] = rlimit{819200, 819200}            // MSGQUEUE
 	r[13], r[14] = rlimit{0, 0}, rlimit{0, 0} // NICE, RTPRIO
+	r[rlimitNofil].cur, r[rlimitNofil].max = min(r[rlimitNofil].cur, nrOpen), min(r[rlimitNofil].max, nrOpen)
 	return r
 }
 
@@ -112,7 +117,7 @@ func (g *dguest) prlimit(pid int, res uint64, newAddr, oldAddr uint64) int64 {
 func (t *ftable) setMax(cur uint64) {
 	t.mu.Lock()
 	if cur >= nrOpen {
-		t.max = nrOpen
+		t.max = int(nrOpen)
 	} else {
 		t.max = int(cur)
 	}
