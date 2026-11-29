@@ -32,6 +32,14 @@ var alpine struct {
 	root string
 }
 
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if alpine.root != "" {
+		os.RemoveAll(filepath.Dir(alpine.root))
+	}
+	os.Exit(code)
+}
+
 // alpineRoot is an Alpine 3.20 rootfs, unpacked once per test binary, with
 // the test programs added: m4proc, m6net and m7tty, and the dynamic-linking
 // probes m5dyn and m5dlopen with their libraries built against its musl.
