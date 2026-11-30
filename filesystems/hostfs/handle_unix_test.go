@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/samyfodil/laboon/core"
+	"github.com/samyfodil/laboon/filesystems/bind"
 )
 
 func handleTree(t *testing.T) (string, core.FileSystem) {
@@ -306,6 +307,23 @@ func TestTruncatingOpenSparesImpostor(t *testing.T) {
 	if b, err := os.ReadFile(filepath.Join(root, "f")); err != nil || string(b) != "impostor" {
 		t.Fatalf("O_TRUNC open truncated the impostor: %q, %v", b, err)
 	}
+}
+
+// TestBindHoldsItsRoot checks that a bind keeps the directory it was bound
+// from through a rename outside laboon and the eviction of every unheld
+// handle, as a mount pins its root.
+func TestBindHoldsItsRoot(t *testing.T) {
+	root, f := handleTree(t)
+	n := swapDir(t, root, f)
+	b := bind.Bind(f, n)
+	evictAll(t)
+	if _, err := b.Lookup(b.Root(), "old"); err != nil {
+		t.Fatalf("the bind lost its root: %v", err)
+	}
+	if _, err := b.Lookup(b.Root(), "new"); err == nil {
+		t.Fatal("the bind reached the directory that took its root's name")
+	}
+	runtime.KeepAlive(b)
 }
 
 // TestOwnedDirGenFollowsRename checks that a change made through a directory
