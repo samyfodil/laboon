@@ -75,7 +75,7 @@ type lkey struct {
 }
 
 func (g *dguest) lockKey(d *dfile) (lkey, lxErrno) {
-	if d.f == nil && d.vf == nil && d.ops == nil || d.fx.opath {
+	if !d.held() && d.ops == nil || d.fx.opath {
 		return lkey{}, lxEBADF
 	}
 	if h := d.fsFile(); h != nil { // a filesystem object: its vfs identity, kept across copy-up
@@ -86,6 +86,10 @@ func (g *dguest) lockKey(d *dfile) (lkey, lxErrno) {
 		id := info.ID()
 		return lkey{g.dfs, g.ov.originOf(ikey{id.Dev, id.Ino})}, 0
 	}
+	if d.f == nil && d.sn != nil { // a device the supervisor serves: its guest object
+		id := d.sn.ID()
+		return lkey{g.dfs, g.ov.originOf(ikey{id.Dev, id.Ino})}, 0
+	}
 	if d.ops != nil { // the inode its implementation reports, as every anonymous file shares one
 		st, e := d.ops.stat(g, d)
 		if e != 0 {
@@ -93,7 +97,7 @@ func (g *dguest) lockKey(d *dfile) (lkey, lxErrno) {
 		}
 		return lkey{g.dfs, ikey{st.dev, st.ino}}, 0
 	}
-	// A supervisor-owned object (memfd, device) has no vfs handle; its own
+	// A supervisor-owned object (memfd) has no vfs handle; its own
 	// descriptor's identity keys the lock.
 	fi, err := hostfs.FileStat(d.f)
 	if err != nil {
@@ -165,7 +169,7 @@ func (g *dguest) flock(fd, op int64) int64 {
 	if !ok || d.fx.opath {
 		return sErr(lxEBADF)
 	}
-	if d.f == nil && d.vf == nil && d.ops == nil {
+	if !d.held() && d.ops == nil {
 		return 0 // stub-served stdio
 	}
 	nb := op&lxLockNb != 0
@@ -222,7 +226,7 @@ func (g *dguest) flock(fd, op int64) int64 {
 // fcntlLock serves F_GETLK/F_SETLK/F_SETLKW and their F_OFD_* forms. The arm64
 // struct flock is {s16 type, s16 whence, pad, s64 start, s64 len, s32 pid, pad}.
 func (g *dguest) fcntlLock(d *dfile, cmd int64, addr uint64) int64 {
-	if d.fx.opath || d.f == nil && d.vf == nil && d.ops == nil {
+	if d.fx.opath || !d.held() && d.ops == nil {
 		return sErr(lxEBADF)
 	}
 	b, err := g.readMem(addr, 32)

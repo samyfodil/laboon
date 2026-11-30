@@ -455,8 +455,6 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 	return g.install(loc.FS, loc.Node, nf, gp, flags)
 }
 
-// openVirtualDev opens a mknod'd char device by mapping its device number to
-// the matching host device, the same set the synthetic /dev nodes expose.
 // readOnlyMount reports whether gp resolves into a read-only bind mount, so a
 // write-mode open there is refused with EROFS.
 func (g *dguest) readOnlyMount(gp string) bool {
@@ -464,6 +462,9 @@ func (g *dguest) readOnlyMount(gp string) bool {
 	return err == nil && core.IsReadOnly(loc.FS)
 }
 
+// openVirtualDev opens a mknod'd char device by its number, as the kernel
+// picks a driver: a memory device or a terminal laboon serves, or an attached
+// Device; any other number has no driver (ENXIO).
 func (g *dguest) openVirtualDev(gp string, flags int64) int64 {
 	loc, err := g.vns().Resolve(gp, false)
 	if err != nil {
@@ -473,23 +474,19 @@ func (g *dguest) openVirtualDev(gp string, flags int64) int64 {
 	if err != nil {
 		return sErr(osErrno(err))
 	}
+	if m, ok := memDevOf(a.Rdev); ok {
+		return g.installD(g.openMemDev(m, loc.Node, gp), flags)
+	}
+	if fd, ok := g.openTermDev(a.Rdev, flags); ok {
+		return fd
+	}
 	d := &dfile{gp: gp, stub: -1}
 	d.holdNode(loc.Node)
 	if fd, ok := g.openDeviceBacking(d, a.Rdev, flags); ok {
 		return fd
 	}
-	host, full, ok := hostDevByRdev(a.Rdev)
-	if !ok {
-		d.releaseNode()
-		return sErr(lxENXIO) // a device laboon does not back
-	}
-	f, err := hostDevOpen(host, goOpenFlags(flags)&^(os.O_CREATE|os.O_TRUNC|os.O_EXCL))
-	if err != nil {
-		d.releaseNode()
-		return sErr(osErrno(err))
-	}
-	d.f, d.full = f, full
-	return g.installD(d, flags)
+	d.releaseNode()
+	return sErr(lxENXIO) // a device laboon does not back
 }
 
 // holdNode gives d, whose data plane is another object (a mknod'd device served
@@ -567,26 +564,6 @@ func (d *dfile) releaseNode() {
 		d.hf = nil
 	}
 	d.sn = nil
-}
-
-// hostDevByRdev maps a Linux character-device number to the host device laboon
-// serves it with (full reads as zeros but fails writes with ENOSPC).
-func hostDevByRdev(rdev uint64) (host string, full, ok bool) {
-	switch rdev {
-	case lxMakedev(1, 3):
-		return "/dev/null", false, true
-	case lxMakedev(1, 5):
-		return "/dev/zero", false, true
-	case lxMakedev(1, 7):
-		return "/dev/zero", true, true
-	case lxMakedev(1, 8):
-		return "/dev/random", false, true
-	case lxMakedev(1, 9):
-		return "/dev/urandom", false, true
-	case lxMakedev(5, 0):
-		return "/dev/tty", false, true
-	}
-	return "", false, false
 }
 
 // createFile creates gp (which does not exist) in the upper layer.

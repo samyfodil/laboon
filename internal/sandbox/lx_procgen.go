@@ -834,7 +834,7 @@ func fdinfo(p *dguest, fd int) []byte {
 			}
 		}
 		_, ino = d.guestDevIno()
-	} else if d.vf != nil {
+	} else if d.vf != nil || d.kio() != nil {
 		flags = uint64(d.fx.oflags & (lxOAccmod | lxOAppend))
 		_, ino = d.guestDevIno()
 	}

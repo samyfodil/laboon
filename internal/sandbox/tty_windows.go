@@ -48,38 +48,11 @@ func (d *ttyDev) sideFile(master bool, gp string) (*os.File, lxErrno) {
 	return hostless(gp)
 }
 
-// openTTY opens the guest terminal device gp, told by the device the path
-// resolves to (the pty multiplexor, the controlling terminal, or a pty slave),
-// reporting false when gp is not one of them.
-func (g *dguest) openTTY(gp string, flags int64) (int64, bool) {
-	n, e, ok := g.pseudo(gp)
-	if !ok || e != 0 || n.kind != pDev {
-		return 0, false
-	}
-	switch major, minor := lxMajor(n.rdev), lxMinor(n.rdev); {
-	case major == 5 && minor == 2:
-		return g.openPtmx(flags), true
-	case major == 5 && minor == 0:
-		d := g.term.cttyOf(g.mySid())
-		if d == nil {
-			return sErr(lxENXIO), true
-		}
-		return g.openSlave(d, "/dev/tty", flags|lxONoctty), true
-	case major == 136:
-		d := g.term.dev(int(minor))
-		if d == nil {
-			return sErr(lxENOENT), true
-		}
-		return g.openSlave(d, "/dev/pts/"+strconv.Itoa(int(minor)), flags), true
-	}
-	return 0, false
-}
-
 // ptsDir is a devpts instance: ptmx and the run's terminals.
 func (g *dguest) ptsDir() *pnode {
 	ts := &g.term
 	node := func(i int) *pnode {
-		return &pnode{kind: pDev, perm: 0o620, host: "/dev/pts/" + strconv.Itoa(i), rdev: lxMakedev(136, uint64(i))}
+		return &pnode{kind: pDev, perm: 0o620, rdev: lxMakedev(136, uint64(i))}
 	}
 	return &pnode{
 		kind: pDir, perm: 0o755,

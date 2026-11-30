@@ -715,7 +715,6 @@ type dfile struct {
 	pid      int         // set for a pidfd: the process it refers to
 	px       *pidExit    // a pidfd's process exit
 	sf       *sigFile    // set for a signalfd (f is its readiness pipe)
-	full     bool        // /dev/full: writes fail with ENOSPC
 	null     bool        // the run's null device for discarded stdio (windows: the stub serves it)
 
 	roMount  bool                    // opened through a read-only mount: changing the file through this fd fails with EROFS
@@ -1446,9 +1445,6 @@ func (g *dguest) writeFile(fd int64, bufAddr uint64, n int64) int64 {
 	if d.fx.in != nil || d.tfd != nil || d.pid != 0 {
 		return sErr(lxEINVAL)
 	}
-	if d.full {
-		return sErr(lxENOSPC)
-	}
 	if d.fx.memfd {
 		if e := d.sealCheckWrite(-1, int(n)); e != 0 {
 			return sErr(e)
@@ -1462,7 +1458,7 @@ func (g *dguest) writeFile(fd int64, bufAddr uint64, n int64) int64 {
 func (g *dguest) plainHost(fd int64, d *dfile) bool {
 	_, e := g.file(fd)
 	return e == 0 && d.ev == nil && d.pty == nil &&
-		d.fx.in == nil && d.tfd == nil && d.pid == 0 && !d.full && !d.fx.memfd
+		d.fx.in == nil && d.tfd == nil && d.pid == 0 && !d.fx.memfd
 }
 
 // writeHost writes the n bytes at the guest's iovecs v to d's host file, a
@@ -1646,10 +1642,6 @@ func (g *dguest) plainRead(d *dfile) bool {
 // fillsReads reports whether a read on d returns all it asks for unless it
 // hits end of file, as Linux reads a regular file or a zero-like device.
 func (d *dfile) fillsReads() bool {
-	switch d.gp {
-	case "/dev/zero", "/dev/full", "/dev/urandom", "/dev/random":
-		return true
-	}
 	if d.f == nil || d.pipe != nil || d.tty || d.pty != nil || d.mem != nil {
 		return false
 	}
@@ -1719,6 +1711,9 @@ func (g *dguest) writev(fd int64, iov uint64, cnt int64) int64 {
 		return sErr(e)
 	}
 	if d, ok := g.ft.get(int(fd)); ok && d.ops != nil {
+		if iovTotal(v) == 0 && d.accessOK(true) {
+			return 0 // nothing to write never reaches the file's write
+		}
 		return d.ops.write(g, d, v)
 	}
 	if d, ok := g.ft.get(int(fd)); ok && g.plainHost(fd, d) {
@@ -1788,6 +1783,9 @@ func (g *dguest) lseek(fd, off, whence int64) int64 {
 	d, ok := g.ft.lookup(int(fd))
 	if !ok || d.fx.opath {
 		return sErr(lxEBADF)
+	}
+	if uint64(whence) > 4 { // past SEEK_HOLE, SEEK_MAX
+		return sErr(lxEINVAL)
 	}
 	if d.ops != nil {
 		return d.ops.seek(g, d, off, whence)

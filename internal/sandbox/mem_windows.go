@@ -59,6 +59,12 @@ func (g *wguest) mapFile(dg *dguest, fd uint64) (*dfile, lxErrno) {
 	if d.nonHost() { // a non-host regular file (in-memory, user-defined, network)
 		return d, 0
 	}
+	if _, ok := d.ops.(devOps); ok {
+		if d.isZeroDev() {
+			return d, 0 // anonymous memory
+		}
+		return nil, lxENODEV
+	}
 	if !d.held() {
 		return nil, lxEBADF
 	}
@@ -72,6 +78,9 @@ func (g *wguest) mapFill(dg *dguest, fd, off, n, addr uint64) int64 {
 	d, e := g.mapFile(dg, fd)
 	if e != 0 {
 		return sErr(e)
+	}
+	if d.isZeroDev() {
+		return 0 // the stub's fresh memory is already zero
 	}
 	buf := make([]byte, min(n, 1<<20))
 	for done := uint64(0); done < n; {
@@ -105,6 +114,13 @@ func (g *wguest) mapSection(dg *dguest, fd, off, n, prot uint64) int64 {
 	var key, size uint64
 	var err error
 	dg.ch.page.args[2], dg.ch.page.args[3] = 0, 0
+	if fd != ^uint64(0) {
+		if d, e := g.mapFile(dg, fd); e != 0 {
+			return sErr(e)
+		} else if d.isZeroDev() {
+			fd = ^uint64(0) // a shared mapping of /dev/zero is shared anonymous memory
+		}
+	}
 	if fd == ^uint64(0) {
 		sec, err = windows.CreateFileMapping(windows.InvalidHandle, nil, windows.PAGE_READWRITE, uint32(n>>32), uint32(n), nil)
 		key, size = sectionKeys.Add(1), n

@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"crypto/rand"
 	"hash/fnv"
 	"os"
 	"path"
@@ -57,7 +58,6 @@ type pnode struct {
 	find   func(string) *pnode               // pDir: lookup of unlisted names (/proc/<tid>)
 	look   func(string) *pnode               // pDir: lookup without building the listing (fd/)
 	target string                            // pLink, and the readlink text of a pFdObj
-	host   string                            // pDev host device
 	rdev   uint64                            // pDev Linux device number
 	fd     *dfile                            // pFdObj
 	write  bool                              // pFile: writes accepted (and dropped unless put)
@@ -576,20 +576,22 @@ func (g *dguest) reopen(d *dfile, flags int64) (*dfile, lxErrno) {
 		if d.stub < 3 {
 			h = g.pst.stdio[d.stub]
 		}
-		if h == nil { // exec gave the stub /dev/null
-			f, err := os.OpenFile("/dev/null", goOpenFlags(flags)&^(os.O_CREATE|os.O_TRUNC|os.O_EXCL), 0)
+		if h == nil { // exec gave the stub the null device
+			loc, err := g.vns().Resolve("/dev/null", false)
 			if err != nil {
 				return nil, osErrno(err)
 			}
-			return &dfile{f: f, gp: "/dev/null", stub: -1}, 0
+			return g.openMemDev(devNull, loc.Node, "/dev/null"), 0
 		}
 		if f, e := dupMode(h, acc); e == 0 {
 			return &dfile{f: f, stub: -1}, 0
 		}
-		if st, err := hostfs.FstatOf(h); err == nil && st.Mode()&lxSIFMT == lxSIFCHR {
-			if f, err := os.OpenFile("/dev/tty", goOpenFlags(flags)&^(os.O_CREATE|os.O_TRUNC|os.O_EXCL), 0); err == nil {
-				return &dfile{f: f, stub: -1}, 0
-			}
+		hf := goOpenFlags(flags)
+		if flags&lxONonblock != 0 {
+			hf |= hostfs.HostONonblock
+		}
+		if f, e := reopenMode(h, hf); e == 0 {
+			return &dfile{f: f, stub: -1}, 0
 		}
 		return nil, lxENXIO
 	}
@@ -652,6 +654,20 @@ func (g *dguest) reopen(d *dfile, flags int64) (*dfile, lxErrno) {
 		}
 		return nd, 0
 	}
+	if dv, ok := d.ops.(devOps); ok {
+		// A new description of the same device and guest object, with a
+		// handle of its own on the object, which still reaches it unlinked.
+		nd := &dfile{gp: d.gp, stub: -1, ops: dv, sn: d.sn}
+		if du, ok := d.metaFile().(interface{ Dup() (core.File, error) }); ok {
+			nf, err := du.Dup()
+			if err != nil {
+				return nil, osErrno(err)
+			}
+			nd.hf = nf
+			g.ov.trackFile(nd)
+		}
+		return nd, 0
+	}
 	if d.f == nil || d.ev != nil || d.ep != nil {
 		return d, 0
 	}
@@ -704,8 +720,8 @@ func (g *dguest) reopen(d *dfile, flags int64) (*dfile, lxErrno) {
 	if d.sn != nil {
 		// A special (a device served by a host one): the new description is of
 		// the same guest object, so it keeps its node and a handle of its own on
-		// it, and a /dev/full keeps failing writes.
-		nd.sn, nd.full = d.sn, d.full
+		// it.
+		nd.sn = d.sn
 		if du, ok := d.metaFile().(interface{ Dup() (core.File, error) }); ok {
 			nf, err := du.Dup()
 			if err != nil {
@@ -773,11 +789,15 @@ func (g *dguest) pseudoOpen(gp string, flags int64) (int64, bool) {
 		}
 		d = &dfile{gp: gp, stub: -1, mem: m}
 	case pDev:
-		f, err := hostDevOpen(n.host, goOpenFlags(flags)&^(os.O_CREATE|os.O_TRUNC|os.O_EXCL))
+		m, ok := memDevOf(n.rdev)
+		if !ok {
+			return sErr(lxENXIO), true
+		}
+		loc, err := g.vns().Resolve(gp, false)
 		if err != nil {
 			return sErr(osErrno(err)), true
 		}
-		d = &dfile{f: f, gp: gp, stub: -1, full: n.rdev == lxMakedev(1, 7)}
+		d = g.openMemDev(m, loc.Node, gp)
 	case pFdObj:
 		if d, e = g.reopen(n.fd, flags); e != 0 {
 			return sErr(e), true
@@ -1053,27 +1073,26 @@ func (g *dguest) memStat(fd int64) (os.FileInfo, bool) {
 // ---- /dev --------------------------------------------------------------------
 
 // devNode returns the synthetic node /dev/<name>, nil if the overlay serves it.
-// macOS has no /dev/full; /dev/zero stands in for reads and the description
-// fails writes with ENOSPC (dfile.full).
+// Its device is served by the supervisor (devfs.go), never a host device.
 func devNode(name string) *pnode {
-	dev := func(host string, major, minor uint64) *pnode {
-		return &pnode{kind: pDev, perm: 0o666, host: host, rdev: lxMakedev(major, minor)}
+	dev := func(major, minor uint64) *pnode {
+		return &pnode{kind: pDev, perm: 0o666, rdev: lxMakedev(major, minor)}
 	}
 	switch name {
 	case "null":
-		return dev("/dev/null", 1, 3)
+		return dev(1, 3)
 	case "zero":
-		return dev("/dev/zero", 1, 5)
+		return dev(1, 5)
 	case "full":
-		return dev("/dev/zero", 1, 7)
+		return dev(1, 7)
 	case "random":
-		return dev("/dev/random", 1, 8)
+		return dev(1, 8)
 	case "urandom":
-		return dev("/dev/urandom", 1, 9)
+		return dev(1, 9)
 	case "tty":
-		return dev("/dev/tty", 5, 0)
+		return dev(5, 0)
 	case "ptmx":
-		return dev("/dev/ptmx", 5, 2)
+		return dev(5, 2)
 	case "stdin":
 		return plink("/proc/self/fd/0")
 	case "stdout":
@@ -1377,11 +1396,7 @@ func (g *dguest) auxvOf(t *dguest) []byte {
 
 func randomUUID() string {
 	var b [16]byte
-	f, err := os.Open("/dev/urandom")
-	if err == nil {
-		f.Read(b[:])
-		f.Close()
-	}
+	rand.Read(b[:])
 	b[6] = b[6]&0x0f | 0x40
 	b[8] = b[8]&0x3f | 0x80
 	const hx = "0123456789abcdef"

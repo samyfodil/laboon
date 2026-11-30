@@ -218,6 +218,3 @@ func seekDataHole(fd int, off int64, hole bool) (int64, lxErrno) {
 }
 
 func hostPipe(uint32) (r, w *os.File, err error) { return os.Pipe() }
-
-// hostDevOpen opens the host device behind a synthetic /dev node.
-func hostDevOpen(name string, flag int) (*os.File, error) { return os.OpenFile(name, flag, 0) }

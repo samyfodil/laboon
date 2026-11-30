@@ -8,6 +8,11 @@ import (
 	"time"
 )
 
+// The memory devices, synthetic or mknod'd, are served by the supervisor as
+// Linux's mem and random drivers: reads, writes, seeks, mappings, sendfile and
+// splice, and the errors of what they do not support.
+func TestMemDev(t *testing.T) { runC(t, "memdev.c", "MEMDEV-OK") }
+
 // Root can mknod the standard character devices; they stat as char specials
 // with the right number and open to the host device's behavior.
 func TestMknodDev(t *testing.T) {
