@@ -71,6 +71,7 @@ func BenchmarkResolveStat(b *testing.B) {
 
 	run("absolute", follow, abs, nil)
 	run("relative", fromDir, rel, nil)
+	run("relativeHeld", Walk{From: dloc, FollowLast: true}, rel, nil)
 	run("afterWrite", follow, abs, func() {
 		loc, err := ns.Resolve(dir+"/w", false)
 		if err != nil {

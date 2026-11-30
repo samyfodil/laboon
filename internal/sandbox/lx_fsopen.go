@@ -232,7 +232,12 @@ func (g *dguest) openat2(dirfd int64, pathAddr, howAddr, size uint64) int64 {
 // resolveHow resolves p against dirfd under openat2's RESOLVE_* restrictions.
 // IN_ROOT treats dirfd as the root; BENEATH refuses to leave it; NO_SYMLINKS
 // refuses any symlink and NO_MAGICLINKS a procfs magic link.
-func (g *dguest) resolveHow(dirfd int64, p string, follow bool, resolve uint64) (string, lxErrno) {
+func (g *dguest) resolveHow(dirfd int64, p string, follow bool, resolve uint64) (namespace.Loc, lxErrno) {
+	if resolve&(lxResolveInRoot|lxResolveBeneath) == 0 {
+		if loc, e, ok := g.deadRoot(p); ok {
+			return loc, e
+		}
+	}
 	w := namespace.Walk{
 		Root:       g.rootDir(),
 		InRoot:     resolve&lxResolveInRoot != 0,
@@ -243,16 +248,20 @@ func (g *dguest) resolveHow(dirfd int64, p string, follow bool, resolve uint64) 
 	}
 	if !path.IsAbs(p) {
 		var e lxErrno
-		if w.Start, p, e = g.relStart(dirfd, p); e != 0 {
-			return "", e
+		if w.Start, w.From, p, e = g.relStart(dirfd, p); e != 0 {
+			return namespace.Loc{}, e
 		}
 	} else if w.InRoot || w.Beneath {
 		var e lxErrno
 		if w.Start, e = g.startDir(dirfd); e != 0 {
-			return "", e
+			return namespace.Loc{}, e
 		}
 	}
-	return g.walk(w, p)
+	loc, err := w.Loc(g.vns(), p)
+	if err != nil {
+		return namespace.Loc{}, osErrno(err)
+	}
+	return loc, 0
 }
 
 func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
@@ -278,10 +287,11 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 	excl := creat && flags&lxOExcl != 0
 	slash := strings.HasSuffix(p, "/")
 	follow := (flags&lxONofollow == 0 && !excl) || slash
-	gp, e := g.resolveHow(dirfd, p, follow, how.resolve)
+	wloc, e := g.resolveHow(dirfd, p, follow, how.resolve)
 	if e != 0 {
 		return sErr(e)
 	}
+	gp := wloc.Path
 	if !opath {
 		if fd, ok := g.openTTY(gp, flags); ok {
 			return fd
@@ -296,7 +306,11 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 	if de := g.dacOpen(gp, flags); de != 0 {
 		return sErr(de)
 	}
-	fi, se := g.lstatGuest(gp)
+	var fi os.FileInfo
+	se := lxENOENT
+	if wloc.Node != nil || wloc.Dir == nil {
+		fi, se = g.lstatLoc(wloc)
+	}
 	if se != 0 {
 		if se != lxENOENT || !creat {
 			return sErr(se)
@@ -307,7 +321,7 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 		if flags&lxODirectory != 0 {
 			return sErr(lxEINVAL)
 		}
-		fd := g.createFile(gp, flags, int64(how.mode))
+		fd := g.createFile(wloc, flags, int64(how.mode))
 		if fd == sErr(lxEEXIST) && !excl && !how.raced {
 			// Another process made it since the lookup: O_CREAT without
 			// O_EXCL opens what is there, as on Linux.
@@ -327,17 +341,15 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 	case slash && !isDir:
 		return sErr(lxENOTDIR)
 	}
+	loc, le := g.found(wloc)
+	if le != 0 {
+		return sErr(le)
+	}
 	if opath {
-		var d *dfile
-		if loc, err := g.vns().Resolve(gp, false); err == nil {
-			d = pathDesc(loc, gp)
-		} else {
-			d = &dfile{gp: gp, stub: -1}
-			d.fx.opath = true
-		}
+		d := pathDesc(loc, gp)
 		d.isDir = isDir
 		if isDir {
-			d.dirNode = d.path.Node
+			d.dirNode, d.dirFS = d.path.Node, d.path.FS
 		}
 		d.fx.oflags, d.fx.hasFlags = lxOPath, true
 		return g.installD(d, flags)
@@ -353,18 +365,79 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 		if wr || creat {
 			return sErr(lxEISDIR)
 		}
-		loc, err := g.vns().Resolve(gp, false)
-		if err != nil {
-			return sErr(osErrno(err))
-		}
 		return g.openDirLoc(loc, gp, flags)
 	}
 	if fi.Mode()&os.ModeNamedPipe != 0 {
 		// A FIFO blocks on open until its peer end is open; run that wait as an
 		// interruptible rendezvous rather than an uncancelable host open.
-		return g.openFifo(gp, flags)
+		d, e := g.fifoDesc(loc, gp, flags)
+		if e != 0 {
+			return sErr(e)
+		}
+		return g.installD(d, flags)
 	}
-	return g.openRest(gp, fi, flags, wr)
+	return g.openRest(loc, fi, flags, wr)
+}
+
+// found is the location the walk found: the object itself, or, for a walk
+// that kept no node, the object its path reaches now.
+func (g *dguest) found(wloc namespace.Loc) (namespace.Loc, lxErrno) {
+	if wloc.Node != nil {
+		return wloc, 0
+	}
+	loc, err := g.vns().Resolve(wloc.Path, false)
+	if err != nil {
+		return namespace.Loc{}, osErrno(err)
+	}
+	return loc, 0
+}
+
+// lstatLoc is lstatGuest of the object the walk found.
+func (g *dguest) lstatLoc(wloc namespace.Loc) (os.FileInfo, lxErrno) {
+	gp := wloc.Path
+	if wloc.Node == nil {
+		return g.lstatGuest(gp)
+	}
+	if fi, e, ok := g.ttyLstat(gp); ok {
+		return fi, e
+	}
+	g.ov.mk.await(gp)
+	a, err := wloc.Node.Stat()
+	if err != nil {
+		return nil, osErrno(err)
+	}
+	return core.FileInfo(path.Base(gp), a, wloc.Node.ID()), 0
+}
+
+// lstatFound is lstatLoc, where a missing name its walk looked up in a
+// directory is missing without a second walk.
+func (g *dguest) lstatFound(loc namespace.Loc) (os.FileInfo, lxErrno) {
+	if loc.Node == nil && loc.Dir != nil {
+		return nil, lxENOENT
+	}
+	return g.lstatLoc(loc)
+}
+
+// dirOf is the directory loc's final name is in: the one its walk looked the
+// name up in, else the one its path's directory resolves to.
+func (g *dguest) dirOf(loc namespace.Loc) (namespace.Loc, lxErrno) {
+	if loc.Dir != nil {
+		return namespace.Loc{FS: loc.FS, Node: loc.Dir, Path: path.Dir(loc.Path)}, 0
+	}
+	ploc, err := g.vns().Resolve(path.Dir(loc.Path), true)
+	if err != nil {
+		return namespace.Loc{}, osErrno(err)
+	}
+	return ploc, 0
+}
+
+// emptyDir reports whether the directory loc found has no entries.
+func (g *dguest) emptyDir(loc namespace.Loc) bool {
+	if loc.Node == nil {
+		return g.isEmptyDir(loc.Path)
+	}
+	des, err := loc.FS.ReadDir(loc.Node)
+	return err == nil && len(des) == 0
 }
 
 // openDirLoc opens the directory at loc, reached at gp, for reading.
@@ -395,6 +468,7 @@ func (g *dguest) dirDesc(loc namespace.Loc, gp string) (*dfile, lxErrno) {
 	// canon survives copy-up, so a later write into the directory does not
 	// make it look replaced.
 	d.dirID, d.dirIDok = g.ov.canon(loc.Node.ID()), true
+	d.dirFS, d.dirRel = loc.FS, core.Hold(loc.Node)
 	if mem == nil {
 		d.dh = dirHandle(loc.Node)
 	}
@@ -402,12 +476,13 @@ func (g *dguest) dirDesc(loc namespace.Loc, gp string) (*dfile, lxErrno) {
 }
 
 // openRest opens gp, found as fi, which is no directory or FIFO.
-func (g *dguest) openRest(gp string, fi os.FileInfo, flags int64, wr bool) int64 {
+func (g *dguest) openRest(loc namespace.Loc, fi os.FileInfo, flags int64, wr bool) int64 {
+	gp := loc.Path
 	if fi.Mode()&os.ModeCharDevice != 0 {
 		// A device node the guest made with mknod (a container runtime fills the
 		// container's /dev): the backend holds a placeholder, so open the host
 		// device its number maps to, as the synthetic /dev nodes do.
-		return g.openVirtualDev(gp, flags)
+		return g.openVirtualDev(loc, flags)
 	}
 	if !fi.Mode().IsRegular() {
 		// A socket opens as nothing (sock_no_open), and a block device has no
@@ -418,10 +493,6 @@ func (g *dguest) openRest(gp string, fi os.FileInfo, flags int64, wr bool) int64
 	if wr || flags&lxOTrunc != 0 {
 		// A writable open copies the file up and opens the top copy, in the
 		// backend (ovNode.Open on a write flag copies up first).
-		loc, err := g.vns().Resolve(gp, true)
-		if err != nil {
-			return sErr(osErrno(err))
-		}
 		nf, err := loc.Node.Open(goOpenFlags(flags) &^ (os.O_CREATE | os.O_EXCL))
 		if err != nil {
 			return sErr(osErrno(err))
@@ -450,10 +521,6 @@ func (g *dguest) openRest(gp string, fi os.FileInfo, flags int64, wr bool) int64
 	// A read-only open of a regular file (dirs, fifos, devices and writable opens
 	// are handled above). A host backend returns an *os.File; an in-memory backend
 	// (tmpfs, WithMount) returns a core.File served through the vfs interface.
-	loc, err := g.vns().Resolve(gp, false)
-	if err != nil {
-		return sErr(osErrno(err))
-	}
 	nf, err := loc.Node.Open(goOpenFlags(flags) &^ (os.O_CREATE | os.O_EXCL | os.O_TRUNC))
 	if err != nil {
 		return sErr(osErrno(err))
@@ -479,11 +546,8 @@ func (g *dguest) readOnlyMount(gp string) bool {
 // openVirtualDev opens a mknod'd char device by its number, as the kernel
 // picks a driver: a memory device or a terminal laboon serves, or an attached
 // Device; any other number has no driver (ENXIO).
-func (g *dguest) openVirtualDev(gp string, flags int64) int64 {
-	loc, err := g.vns().Resolve(gp, false)
-	if err != nil {
-		return sErr(osErrno(err))
-	}
+func (g *dguest) openVirtualDev(loc namespace.Loc, flags int64) int64 {
+	gp := loc.Path
 	a, err := loc.Node.Stat()
 	if err != nil {
 		return sErr(osErrno(err))
@@ -581,13 +645,18 @@ func (d *dfile) releaseNode() {
 }
 
 // createFile creates gp (which does not exist) in the upper layer.
-func (g *dguest) createFile(gp string, flags, mode int64) int64 {
+func (g *dguest) createFile(at namespace.Loc, flags, mode int64) int64 {
+	gp := at.Path
 	perm := g.createPerm(mode)
 	// Create the empty file in the backend (copy-up of parents, mode floor and
-	// sub-floor override all there), then open it for the fd.
-	ploc, err := g.vns().Resolve(path.Dir(gp), true)
-	if err != nil {
-		return sErr(osErrno(err))
+	// sub-floor override all there), then open it for the fd: in the
+	// directory the walk looked the name up in, whatever was renamed since.
+	ploc := namespace.Loc{FS: at.FS, Node: at.Dir, Path: path.Dir(gp)}
+	if at.Dir == nil {
+		var err error
+		if ploc, err = g.vns().Resolve(path.Dir(gp), true); err != nil {
+			return sErr(osErrno(err))
+		}
 	}
 	c, err := g.create(ploc, gp, core.CreateSpec{Kind: core.Reg, Mode: perm})
 	if err != nil {
@@ -623,7 +692,7 @@ func (g *dguest) openTmpfile(dir string, flags, mode int64) int64 {
 // laboon's offset, whatever backs it, and one the host can map lends its object
 // for one mapping at a time (core.Mapper).
 func (g *dguest) install(fsys core.FileSystem, node core.Node, nf core.File, gp string, flags int64) int64 {
-	d, e := g.describe(node, nf, gp)
+	d, e := g.describe(fsys, node, nf, gp)
 	if e != 0 {
 		return sErr(e)
 	}
@@ -631,8 +700,8 @@ func (g *dguest) install(fsys core.FileSystem, node core.Node, nf core.File, gp 
 }
 
 // describe is a new description of the regular file nf, opened through node at
-// gp.
-func (g *dguest) describe(node core.Node, nf core.File, gp string) (*dfile, lxErrno) {
+// gp in fsys.
+func (g *dguest) describe(fsys core.FileSystem, node core.Node, nf core.File, gp string) (*dfile, lxErrno) {
 	info, err := nf.Stat()
 	if err != nil {
 		nf.Close()
@@ -642,7 +711,7 @@ func (g *dguest) describe(node core.Node, nf core.File, gp string) (*dfile, lxEr
 		nf.Close()
 		return nil, lxENXIO // the name was given to a special since its lookup
 	}
-	d := &dfile{gp: gp, stub: -1, vf: nf, vn: node, fs: g.dfs}
+	d := &dfile{gp: gp, stub: -1, vf: nf, vn: node, fs: g.dfs, nfs: fsys}
 	if hostBacked(nf) {
 		d.hf = nf
 	}
@@ -685,7 +754,7 @@ func (g *dguest) reopenPath(d *dfile, flags int64) (*dfile, lxErrno) {
 	if err != nil {
 		return nil, osErrno(err)
 	}
-	return g.describe(loc.Node, nf, d.gp)
+	return g.describe(loc.FS, loc.Node, nf, d.gp)
 }
 
 // pathDesc is an O_PATH description of the object at loc, reached at gp: it

@@ -179,21 +179,76 @@ func (fs *DarwinFS) readlinkH(h *hostHandle) (string, error) {
 	if h.fd >= 0 {
 		return "", unix.EINVAL
 	}
-	var s string
-	err := withName(h, func(dir int, name string, _ *HostInfo) error {
+	read := func(rd func([]byte) (int, error)) (string, error) {
 		for n := 256; ; n *= 2 {
 			b := make([]byte, n)
-			m, err := unix.Readlinkat(dir, name, b)
+			m, err := rd(b)
+			if err != nil {
+				return "", err
+			}
+			if m < n {
+				return string(b[:m]), nil
+			}
+		}
+	}
+	var s string
+	err := withObject(h, func(fd int) error {
+		var err error
+		s, err = read(func(b []byte) (int, error) { return freadlink(fd, b) })
+		return err
+	}, func(dir int, name string) error {
+		var err error
+		s, err = read(func(b []byte) (int, error) { return unix.Readlinkat(dir, name, b) })
+		return err
+	})
+	return s, err
+}
+
+// withObject runs op on a descriptor of h's object itself, a non-directory
+// darwin keeps no descriptor of: its pin, or one opened through its checked
+// name (a symlink as itself) and confirmed to be the object, so a later swap
+// of the name cannot redirect op. A fifo, socket or device is never opened
+// for this, as its open acts on it (it can release a waiting opener of a
+// fifo), nor is an object the caller may not open: those go by their name,
+// checked just before (byName).
+func withObject(h *hostHandle, op func(fd int) error, byName func(dir int, name string) error) error {
+	if p := h.pinned(); p != nil {
+		return op(int(p.Fd()))
+	}
+	var tries []int
+	switch h.kind {
+	case core.Reg:
+		tries = []int{unix.O_RDONLY | unix.O_NOFOLLOW, unix.O_EVTONLY | unix.O_NOFOLLOW}
+	case core.Symlink:
+		tries = []int{unix.O_RDONLY | unix.O_SYMLINK, unix.O_EVTONLY | unix.O_SYMLINK}
+	}
+	for _, flags := range tries {
+		fd := -1
+		err := withName(h, func(dir int, name string, _ *HostInfo) error {
+			var err error
+			for {
+				fd, err = unix.Openat(dir, name, flags|unix.O_NONBLOCK|unix.O_CLOEXEC|unix.O_NOCTTY, 0)
+				if err != unix.EINTR {
+					break
+				}
+			}
 			if err != nil {
 				return err
 			}
-			if m < n {
-				s = string(b[:m])
-				return nil
+			if err = sameObject(fd, h.id); err != nil {
+				unix.Close(fd)
 			}
+			return err
+		})
+		if err == nil {
+			defer unix.Close(fd)
+			return op(fd)
 		}
-	})
-	return s, err
+		if err != unix.EACCES && err != unix.EPERM {
+			return err
+		}
+	}
+	return withName(h, func(dir int, name string, _ *HostInfo) error { return byName(dir, name) })
 }
 
 func openAtRetry(d int, name string, flags int) (int, error) {
@@ -278,7 +333,7 @@ func (fs *DarwinFS) chmodH(h *hostHandle, mode uint32) error {
 	if h.fd >= 0 {
 		return unix.Fchmodat(h.fd, ".", mode, 0)
 	}
-	return withName(h, func(dir int, name string, _ *HostInfo) error {
+	return withObject(h, func(fd int) error { return unix.Fchmod(fd, mode) }, func(dir int, name string) error {
 		return unix.Fchmodat(dir, name, mode, unix.AT_SYMLINK_NOFOLLOW)
 	})
 }
@@ -288,7 +343,9 @@ func (fs *DarwinFS) utimesH(h *hostHandle, atime, mtime syscall.Timespec) error 
 	if h.fd >= 0 {
 		return unix.UtimesNanoAt(h.fd, ".", ts, 0)
 	}
-	return withName(h, func(dir int, name string, _ *HostInfo) error {
+	return withObject(h, func(fd int) error {
+		return futimens(fd, &[2]syscall.Timespec{atime, mtime})
+	}, func(dir int, name string) error {
 		return unix.UtimesNanoAt(dir, name, ts, unix.AT_SYMLINK_NOFOLLOW)
 	})
 }

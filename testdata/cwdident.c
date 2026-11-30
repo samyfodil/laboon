@@ -14,6 +14,8 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/shm.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -146,16 +148,40 @@ static void unshared_fds(void) {
 
 // moved_outside checks that the working directory follows a rename made by
 // someone else: it prints "ready" and waits for a line on stdin, while which
-// the caller renames base/o to base/q.
-static void moved_outside(void) {
+// the caller renames base/o to base/q. With fds, directory descriptions of
+// o and o/p opened before follow it too.
+static void moved_outside(int fds) {
 	char buf[PATH_MAX], c;
 	struct stat st;
 	CHECK(mkdir(at("o"), 0755) == 0, "mkdir o");
 	CHECK(mkdir(at("o/p"), 0755) == 0, "mkdir o/p");
 	CHECK(chdir(at("o/p")) == 0, "chdir o/p");
+	int dfd = -1, pfd = -1, gfd = -1, rfd = -1;
+	if (fds) {
+		dfd = open(at("o"), O_RDONLY | O_DIRECTORY);
+		CHECK(dfd >= 0, "open o");
+		pfd = open(at("o/p"), O_RDONLY | O_DIRECTORY);
+		CHECK(pfd >= 0, "open o/p");
+		int g = open(at("o/p/g"), O_CREAT | O_WRONLY, 0644);
+		CHECK(g >= 0, "create o/p/g");
+		close(g);
+		gfd = open(at("o/p/g"), O_PATH);
+		CHECK(gfd >= 0, "open o/p/g O_PATH");
+		rfd = open(at("o/p/g"), O_RDONLY);
+		CHECK(rfd >= 0, "open o/p/g");
+	}
 	printf("ready\n");
 	fflush(stdout);
 	CHECK(read(0, &c, 1) == 1, "read the go-ahead");
+	struct sockaddr_un sa = {.sun_family = AF_UNIX};
+	strcpy(sa.sun_path, "s");
+	int ls = socket(AF_UNIX, SOCK_STREAM, 0);
+	CHECK(ls >= 0 && bind(ls, (struct sockaddr *)&sa, sizeof sa) == 0 && listen(ls, 1) == 0, "bind a socket in a cwd moved outside");
+	CHECK(stat(at("q/p/s"), &st) == 0 && S_ISSOCK(st.st_mode), "socket landed in the cwd moved outside");
+	int cs = socket(AF_UNIX, SOCK_STREAM, 0);
+	CHECK(cs >= 0 && connect(cs, (struct sockaddr *)&sa, sizeof sa) == 0, "connect to a socket in a cwd moved outside");
+	close(cs);
+	close(ls);
 	CHECK(getcwd(buf, sizeof buf) && strcmp(buf, at("q/p")) == 0, "getcwd after an outside rename: %s", buf);
 	int fd = open("f", O_CREAT | O_WRONLY, 0644);
 	CHECK(fd >= 0, "create in a cwd moved outside");
@@ -164,6 +190,32 @@ static void moved_outside(void) {
 	struct stat q;
 	CHECK(stat("..", &st) == 0 && stat(at("q"), &q) == 0 && st.st_ino == q.st_ino, "stat .. of a cwd moved outside");
 	CHECK(chdir("..") == 0 && getcwd(buf, sizeof buf) && strcmp(buf, at("q")) == 0, "chdir .. of a cwd moved outside: %s", buf);
+	if (fds) {
+		char link[64];
+		snprintf(link, sizeof link, "/proc/self/fd/%d", dfd);
+		ssize_t n = readlink(link, buf, sizeof buf - 1);
+		buf[n > 0 ? n : 0] = 0;
+		CHECK(strcmp(buf, at("q")) == 0, "fd link of a directory moved outside: %s", buf);
+		CHECK(fstatat(dfd, "p/f", &st, 0) == 0, "a name below a directory fd moved outside");
+		CHECK(fstatat(dfd, "../q/p/f", &st, 0) == 0, "../ from a directory fd moved outside");
+		struct stat pq;
+		CHECK(fstatat(pfd, "..", &st, 0) == 0 && stat(at("q"), &pq) == 0 && st.st_ino == pq.st_ino, "stat .. of a directory fd moved outside");
+		snprintf(link, sizeof link, "/proc/self/fd/%d", gfd);
+		n = readlink(link, buf, sizeof buf - 1);
+		buf[n > 0 ? n : 0] = 0;
+		CHECK(strcmp(buf, at("q/p/g")) == 0, "O_PATH fd link of a file moved outside: %s", buf);
+		snprintf(link, sizeof link, "/proc/self/fd/%d", rfd);
+		n = readlink(link, buf, sizeof buf - 1);
+		buf[n > 0 ? n : 0] = 0;
+		CHECK(strcmp(buf, at("q/p/g")) == 0, "fd link of a file moved outside: %s", buf);
+		struct stat g1, g2;
+		CHECK(linkat(AT_FDCWD, link, AT_FDCWD, at("q/g2"), AT_SYMLINK_FOLLOW) == 0, "link a file moved outside through its fd");
+		CHECK(stat(at("q/g2"), &g2) == 0 && fstat(rfd, &g1) == 0 && g1.st_ino == g2.st_ino, "the link reaches the open file");
+		close(rfd);
+		close(gfd);
+		close(pfd);
+		close(dfd);
+	}
 	CHECK(chdir(base) == 0, "chdir base");
 }
 
@@ -173,8 +225,8 @@ int main(int argc, char **argv) {
 		perror("mkdir base");
 		return 1;
 	}
-	if (argc > 2 && strcmp(argv[2], "outside") == 0) {
-		moved_outside();
+	if (argc > 2 && strncmp(argv[2], "outside", 7) == 0) {
+		moved_outside(strcmp(argv[2], "outside-fd") == 0);
 		printf("done fails=%d\n", fails);
 		return fails != 0;
 	}

@@ -28,21 +28,6 @@ func (n *dnet) fifo(id core.NodeID) *pipeObj {
 	return po
 }
 
-// openFifo opens the FIFO at gp: a write-only open waits for a reader (ENXIO if
-// non-blocking), a blocking read-only open for a writer. A signal ends either
-// wait. The description keeps a handle on the node for fstat.
-func (g *dguest) openFifo(gp string, flags int64) int64 {
-	loc, err := g.vns().Resolve(gp, false)
-	if err != nil {
-		return sErr(osErrno(err))
-	}
-	d, e := g.fifoDesc(loc, gp, flags)
-	if e != 0 {
-		return sErr(e)
-	}
-	return g.installD(d, flags)
-}
-
 // fifoDesc opens the FIFO at loc, reached at gp: a new description of it once
 // its peer end is open.
 func (g *dguest) fifoDesc(loc namespace.Loc, gp string, flags int64) (*dfile, lxErrno) {
@@ -96,5 +81,5 @@ func (g *dguest) fifoDesc(loc namespace.Loc, gp string, flags int64) (*dfile, lx
 		nf.Close()
 		return nil, e
 	}
-	return &dfile{f: of, hf: nf, sn: loc.Node, gp: gp, stub: -1, pipe: po}, 0
+	return &dfile{f: of, hf: nf, sn: loc.Node, nfs: loc.FS, gp: gp, stub: -1, pipe: po}, 0
 }

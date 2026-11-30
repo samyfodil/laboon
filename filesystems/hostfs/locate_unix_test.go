@@ -46,3 +46,36 @@ func TestLocateFollowsOutsideRename(t *testing.T) {
 		t.Fatalf("Locate of a removed directory = %q", rel)
 	}
 }
+
+// TestLocateLeafFollowsOutsideRename: a held file is found where renames made
+// outside laboon moved it, of its directory and of the file itself, and is
+// lost once it is removed.
+func TestLocateLeafFollowsOutsideRename(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "o", "p"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "o", "p", "f"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fs := Dir(root).(*HostDirFS)
+	n, err := fs.LookupPath(fs.Root(), "o/p/f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.Hold(n)()
+	for _, mv := range [][2]string{{"o", "q"}, {"q/p/f", "q/p/g"}} {
+		if err := os.Rename(filepath.Join(root, mv[0]), filepath.Join(root, mv[1])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rel, ok := fs.Locate(n); !ok || rel != "q/p/g" {
+		t.Fatalf("Locate after outside renames = %q %v", rel, ok)
+	}
+	if err := os.Remove(filepath.Join(root, "q", "p", "g")); err != nil {
+		t.Fatal(err)
+	}
+	if rel, ok := fs.Locate(n); ok {
+		t.Fatalf("Locate of a removed file = %q", rel)
+	}
+}

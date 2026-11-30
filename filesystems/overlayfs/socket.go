@@ -14,13 +14,13 @@ func (f *overlay) BindSocket(dir Node, name string, bind func(addr string) error
 		return nil, ErrSocketUnsupported
 	}
 	d := dir.(*overlayNode)
-	defer f.changed(d.p)
-	topDir, err := f.topDir(d.p)
+	defer f.changing(d)()
+	topDir, err := f.dirTop(d)
 	if err != nil {
 		return nil, err
 	}
 	f.unwhiteout(topDir, name)
-	p := join(d.p, name)
+	p := join(d.path(), name)
 	l := f.makingLock(p)
 	l.Lock()
 	_, err = s.BindSocket(topDir, name, bind)
@@ -28,7 +28,7 @@ func (f *overlay) BindSocket(dir Node, name string, bind func(addr string) error
 	if err != nil {
 		return nil, err
 	}
-	return f.resolve(p)
+	return f.child(d, name)
 }
 
 // ReachSocket reaches a socket in the writable top. One only a read-only layer

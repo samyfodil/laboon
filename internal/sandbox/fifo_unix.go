@@ -32,29 +32,15 @@ func (fs *dfs) fifo(id core.NodeID) *fifoRv {
 	return rv
 }
 
-// openFifo opens the FIFO gp names through its rendezvous. The FIFO is
-// resolved once, so the wait and the open are of that one object, whatever
-// takes its name meanwhile. rv.mu is held throughout: the backend open below
-// is non-blocking (the counts gate it so the peer is present), so nothing
-// blocks here except the explicit interruptible waits, which release the
-// lock. rv.mu is a leaf — taken only here and in drop — so holding it across
-// the backend open and the install cannot invert with another lock.
-// errRestart (a signal or teardown ended a wait) restarts the open or
-// surfaces as EINTR, as a real FIFO open interrupted by a signal does.
-func (g *dguest) openFifo(gp string, flags int64) int64 {
-	loc, err := g.vns().Resolve(gp, false)
-	if err != nil {
-		return sErr(osErrno(err))
-	}
-	d, e := g.fifoDesc(loc, gp, flags)
-	if e != 0 {
-		return sErr(e)
-	}
-	return g.installD(d, flags)
-}
-
 // fifoDesc opens the FIFO at loc, reached at gp: a new description of it once
-// its peer end is open.
+// its peer end is open, through its rendezvous, so the wait and the open are
+// of that one object whatever takes its name meanwhile. rv.mu is held
+// throughout: the backend open below is non-blocking (the counts gate it so
+// the peer is present), so nothing blocks here except the explicit
+// interruptible waits, which release the lock. rv.mu is a leaf, taken only
+// here and in drop, so holding it across the backend open cannot invert with
+// another lock. errRestart (a signal or teardown ended a wait) restarts the
+// open or surfaces as EINTR, as a real FIFO open interrupted by a signal does.
 func (g *dguest) fifoDesc(loc namespace.Loc, gp string, flags int64) (*dfile, lxErrno) {
 	release := core.Hold(loc.Node)
 	defer release()

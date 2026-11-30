@@ -107,10 +107,82 @@ func (f *overlay) Layer(n Node) (FileSystem, Node) {
 // where absent); the owner is the top-most layer that has it.
 type overlayNode struct {
 	fs    *overlay
-	p     string
+	p     atomic.Pointer[string] // where it is now: a rename through the overlay moves a held node's along
 	nodes []Node
 	owner int
 	kind  Kind
+}
+
+func (f *overlay) node(p string, nodes []Node, owner int, kind Kind) *overlayNode {
+	n := &overlayNode{fs: f, nodes: nodes, owner: owner, kind: kind}
+	n.p.Store(&p)
+	return n
+}
+
+func (n *overlayNode) path() string { return *n.p.Load() }
+
+// dirTop is the directory d in the top layer: the object d holds there, or,
+// for a directory no layer above the lowest has yet, its copy made at d's
+// path (which no rename can have moved: a rename copies its tree up first).
+func (f *overlay) dirTop(d *overlayNode) (Node, error) {
+	if t := f.topOf(d); t != nil {
+		return t, nil
+	}
+	return f.topDir(d.path())
+}
+
+// child is the node name reaches in the directory d after a change made it.
+func (f *overlay) child(d *overlayNode, name string) (Node, error) {
+	if f.topOf(d) != nil {
+		return f.Lookup(d, name)
+	}
+	return f.resolve(join(d.path(), name))
+}
+
+// changing records a change to the names in the directories ds before it is
+// made, and returns the call that records it made: a walk that ran while it
+// was under way holds neither version.
+func (f *overlay) changing(ds ...*overlayNode) func() {
+	f.changedIn(ds...)
+	return func() { f.changedIn(ds...) }
+}
+
+// changedIn is changed for the directories ds where they are now.
+func (f *overlay) changedIn(ds ...*overlayNode) {
+	for _, d := range ds {
+		f.changed(d.path())
+	}
+}
+
+// moved follows a rename of from to to (and to to from, for an exchange) in
+// the path of every held node at or below them.
+func (f *overlay) moved(from, to string, exchange bool) {
+	from, to = clean(from), clean(to)
+	f.heldMu.Lock()
+	defer f.heldMu.Unlock()
+	for _, hs := range f.held {
+		for _, h := range hs {
+			p := h.n.path()
+			np, ok := under(p, from, to)
+			if !ok && exchange {
+				np, ok = under(p, to, from)
+			}
+			if ok {
+				h.n.p.Store(&np)
+			}
+		}
+	}
+}
+
+// under maps p from below a to below b.
+func under(p, a, b string) (string, bool) {
+	switch {
+	case p == a:
+		return b, true
+	case strings.HasPrefix(p, a+"/"):
+		return b + p[len(a):], true
+	}
+	return "", false
 }
 
 func (f *overlay) Root() Node {
@@ -118,7 +190,7 @@ func (f *overlay) Root() Node {
 	for i, L := range f.layers {
 		nodes[i] = L.Root()
 	}
-	return &overlayNode{fs: f, p: "", nodes: nodes, owner: len(f.layers) - 1, kind: Dir}
+	return f.node("", nodes, len(f.layers)-1, Dir)
 }
 
 func (f *overlay) Lookup(dir Node, name string) (Node, error) {
@@ -160,11 +232,11 @@ func (f *overlay) Lookup(dir Node, name string) (Node, error) {
 	}
 	if owner < 0 {
 		if doubt != nil {
-			return nil, MaybeNotExist("lookup", path.Join(d.p, name), doubt)
+			return nil, MaybeNotExist("lookup", path.Join(d.path(), name), doubt)
 		}
-		return nil, NotExist("lookup", path.Join(d.p, name))
+		return nil, NotExist("lookup", path.Join(d.path(), name))
 	}
-	return &overlayNode{fs: f, p: path.Join(d.p, name), nodes: nodes, owner: owner, kind: nodes[owner].Kind()}, nil
+	return f.node(path.Join(d.path(), name), nodes, owner, nodes[owner].Kind()), nil
 }
 
 func (f *overlay) ReadDir(dir Node) ([]Dirent, error) {
@@ -251,7 +323,7 @@ func (f *overlay) copyUp(n *overlayNode) (Node, error) {
 	if tn := f.topOf(n); tn != nil {
 		return tn, nil // already in the top
 	}
-	p := n.p
+	p := n.path()
 	if cur, err := f.resolve(p); err != nil || cur.ID() != n.ID() {
 		// The name no longer reaches the object (its lower name was removed or
 		// replaced), and the copy is made at the name: Linux fails it with
@@ -395,14 +467,14 @@ func (f *overlay) unwhiteout(topDir Node, name string) {
 
 func (f *overlay) Create(dir Node, name string, spec CreateSpec) (Node, error) {
 	d := dir.(*overlayNode)
-	defer f.changed(d.p)
-	topDir, err := f.topDir(d.p)
+	defer f.changing(d)()
+	topDir, err := f.dirTop(d)
 	if err != nil {
 		return nil, err
 	}
 	whited := present(f.top(), topDir, WhiteoutPrefix+name)
 	f.unwhiteout(topDir, name)
-	p := join(d.p, name)
+	p := join(d.path(), name)
 	l := f.makingLock(p)
 	l.Lock()
 	var c Node
@@ -421,18 +493,18 @@ func (f *overlay) Create(dir Node, name string, spec CreateSpec) (Node, error) {
 		f.top().Create(c, OpaqueMarker, CreateSpec{Kind: Reg})
 	}
 	l.Unlock()
-	return f.resolve(p) // fresh: dir may hold a stale top node from the copy-up
+	return f.child(d, name)
 }
 
 func (f *overlay) WriteFile(dir Node, name string, spec CreateSpec, data []byte) (Node, error) {
 	d := dir.(*overlayNode)
-	defer f.changed(d.p)
-	topDir, err := f.topDir(d.p)
+	defer f.changing(d)()
+	topDir, err := f.dirTop(d)
 	if err != nil {
 		return nil, err
 	}
 	f.unwhiteout(topDir, name)
-	p := join(d.p, name)
+	p := join(d.path(), name)
 	l := f.makingLock(p)
 	l.Lock()
 	spec.Kind = Reg
@@ -441,7 +513,7 @@ func (f *overlay) WriteFile(dir Node, name string, spec CreateSpec, data []byte)
 		return nil, err
 	}
 	l.Unlock()
-	return f.resolve(p)
+	return f.child(d, name)
 }
 
 func (f *overlay) Link(dir Node, name string, target Node) (Node, error) {
@@ -450,12 +522,12 @@ func (f *overlay) Link(dir Node, name string, target Node) (Node, error) {
 	if !ok || !okd {
 		return nil, ErrCrossDevice // a node from another filesystem (a mount)
 	}
-	defer f.changed(d.p)
+	defer f.changing(d)()
 	tn, err := f.copyUp(t)
 	if err != nil {
 		return nil, err
 	}
-	topDir, err := f.topDir(d.p)
+	topDir, err := f.dirTop(d)
 	if err != nil {
 		return nil, err
 	}
@@ -463,12 +535,12 @@ func (f *overlay) Link(dir Node, name string, target Node) (Node, error) {
 	if _, err := f.top().Link(topDir, name, tn); err != nil {
 		return nil, err
 	}
-	return f.resolve(join(d.p, name))
+	return f.child(d, name)
 }
 
 func (f *overlay) Remove(dir Node, name string, isDir bool) error {
 	d := dir.(*overlayNode)
-	defer f.changed(d.p)
+	defer f.changing(d)()
 	child, err := f.Lookup(dir, name)
 	if err != nil {
 		return err
@@ -476,8 +548,7 @@ func (f *overlay) Remove(dir Node, name string, isDir bool) error {
 	c := child.(*overlayNode)
 	top := len(f.layers) - 1
 	if c.nodes[top] != nil {
-		topDir, _ := layerNode(f.top(), d.p)
-		if topDir != nil {
+		if topDir := f.topOf(d); topDir != nil {
 			if isDir {
 				// The merged dir is empty, but its top copy can still hold whiteout
 				// and opaque markers for lower entries now hidden, so a plain rmdir
@@ -496,7 +567,7 @@ func (f *overlay) Remove(dir Node, name string, isDir bool) error {
 		}
 	}
 	if lowerShows {
-		topDir, err := f.topDir(d.p)
+		topDir, err := f.dirTop(d)
 		if err != nil {
 			return err
 		}
@@ -556,7 +627,8 @@ func (f *overlay) deepCopyUp(n *overlayNode) error {
 }
 
 func (f *overlay) Rename(fromDir Node, from string, toDir Node, to string) error {
-	defer f.changed(fromDir.(*overlayNode).p, toDir.(*overlayNode).p)
+	fd, td := fromDir.(*overlayNode), toDir.(*overlayNode)
+	defer f.changing(fd, td)()
 	src, err := f.Lookup(fromDir, from)
 	if err != nil {
 		return err
@@ -564,11 +636,11 @@ func (f *overlay) Rename(fromDir Node, from string, toDir Node, to string) error
 	if err := f.deepCopyUp(src.(*overlayNode)); err != nil {
 		return err
 	}
-	fTop, err := f.topDir(fromDir.(*overlayNode).p)
+	fTop, err := f.dirTop(fd)
 	if err != nil {
 		return err
 	}
-	tTop, err := f.topDir(toDir.(*overlayNode).p)
+	tTop, err := f.dirTop(td)
 	if err != nil {
 		return err
 	}
@@ -576,6 +648,7 @@ func (f *overlay) Rename(fromDir Node, from string, toDir Node, to string) error
 	if err := f.top().Rename(fTop, from, tTop, to); err != nil {
 		return err
 	}
+	f.moved(join(fd.path(), from), join(td.path(), to), false)
 	// Hide the old name if a lower layer still shows it.
 	for i := 0; i < len(f.layers)-1; i++ {
 		if src.(*overlayNode).nodes[i] != nil {
@@ -591,7 +664,8 @@ func (f *overlay) Rename(fromDir Node, from string, toDir Node, to string) error
 // them; no whiteout is needed, since each path keeps a top entry that shadows
 // its lower.
 func (f *overlay) RenameExchange(fromDir Node, from string, toDir Node, to string) error {
-	defer f.changed(fromDir.(*overlayNode).p, toDir.(*overlayNode).p)
+	fd, td := fromDir.(*overlayNode), toDir.(*overlayNode)
+	defer f.changing(fd, td)()
 	src, err := f.Lookup(fromDir, from)
 	if err != nil {
 		return err
@@ -606,11 +680,11 @@ func (f *overlay) RenameExchange(fromDir Node, from string, toDir Node, to strin
 	if err := f.deepCopyUp(dst.(*overlayNode)); err != nil {
 		return err
 	}
-	fTop, err := f.topDir(fromDir.(*overlayNode).p)
+	fTop, err := f.dirTop(fd)
 	if err != nil {
 		return err
 	}
-	tTop, err := f.topDir(toDir.(*overlayNode).p)
+	tTop, err := f.dirTop(td)
 	if err != nil {
 		return err
 	}
@@ -618,7 +692,11 @@ func (f *overlay) RenameExchange(fromDir Node, from string, toDir Node, to strin
 	if !ok {
 		return &fs.PathError{Op: "renameexchange", Path: from, Err: fs.ErrInvalid}
 	}
-	return xr.RenameExchange(fTop, from, tTop, to)
+	if err := xr.RenameExchange(fTop, from, tTop, to); err != nil {
+		return err
+	}
+	f.moved(join(fd.path(), from), join(td.path(), to), true)
+	return nil
 }
 
 func (f *overlay) resolve(p string) (*overlayNode, error) {
@@ -643,7 +721,7 @@ func (f *overlay) StatFS(n Node) (StatFS, error) {
 	on := n.(*overlayNode)
 	sf, ok := f.layers[on.owner].(StatFSer)
 	if !ok {
-		return StatFS{}, &fs.PathError{Op: "statfs", Path: on.p, Err: fs.ErrInvalid}
+		return StatFS{}, &fs.PathError{Op: "statfs", Path: on.path(), Err: fs.ErrInvalid}
 	}
 	return sf.StatFS(on.nodes[on.owner])
 }
@@ -688,6 +766,18 @@ func (n *overlayNode) Removexattr(name string) error {
 		return ErrXattrUnsupported
 	}
 	return xn.Removexattr(name)
+}
+
+// PathBound is whether a layer reaches n's object only by its path.
+func (n *overlayNode) PathBound() bool {
+	n.fs.heldMu.Lock()
+	defer n.fs.heldMu.Unlock()
+	for _, b := range n.nodes {
+		if b != nil && IsPathBound(b) {
+			return true
+		}
+	}
+	return false
 }
 
 // ID is the node's lowest layer's identity, not the owner's: a copy-up adds a
@@ -808,5 +898,7 @@ type heldNode struct {
 // CloneNode returns an independent copy, so a resolver cache hit never shares a
 // node that copy-up may rewrite in place.
 func (n *overlayNode) CloneNode() Node {
-	return &overlayNode{fs: n.fs, p: n.p, nodes: append([]Node(nil), n.nodes...), owner: n.owner, kind: n.kind}
+	c := &overlayNode{fs: n.fs, nodes: append([]Node(nil), n.nodes...), owner: n.owner, kind: n.kind}
+	c.p.Store(n.p.Load())
+	return c
 }

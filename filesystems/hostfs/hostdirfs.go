@@ -67,6 +67,14 @@ func dirHash(p string) uint32 {
 	return h % 1024
 }
 
+// changing records a change to the names in the directories dirs before it
+// is made, and returns the call that records it made: a walk that ran while
+// it was under way holds neither version.
+func (f *HostDirFS) changing(dirs ...*HostNode) func() {
+	f.changed(dirs...)
+	return func() { f.changed(dirs...) }
+}
+
 // changed records a finished change to the names in each of the directories
 // dirs of an owned tree, filed under each one's current path.
 func (f *HostDirFS) changed(dirs ...*HostNode) {
@@ -409,7 +417,7 @@ func (f *HostDirFS) ReadDir(dir core.Node) ([]core.Dirent, error) {
 }
 
 func (f *HostDirFS) Create(dir core.Node, name string, spec core.CreateSpec) (core.Node, error) {
-	defer f.changed(dir.(*HostNode))
+	defer f.changing(dir.(*HostNode))()
 	p := path.Join(dir.(*HostNode).p, name)
 	hm := uint32(core.HostMode(spec.Mode, spec.Kind == core.Dir)) // keep the host file owner-writable
 	if dn := dir.(*HostNode); dn.ref != nil {
@@ -511,7 +519,7 @@ func (f *HostDirFS) record(id core.NodeID, spec core.CreateSpec) {
 }
 
 func (f *HostDirFS) Link(dir core.Node, name string, target core.Node) (core.Node, error) {
-	defer f.changed(dir.(*HostNode))
+	defer f.changing(dir.(*HostNode))()
 	dn, tn := dir.(*HostNode), target.(*HostNode)
 	p := path.Join(dn.p, name)
 	if dn.ref != nil && tn.ref != nil {
@@ -544,7 +552,7 @@ func (f *HostDirFS) linkH(dir, target *HostNode, name, p string) (core.Node, err
 
 func (f *HostDirFS) Remove(dir core.Node, name string, isDir bool) error {
 	dn := dir.(*HostNode)
-	defer f.changed(dn)
+	defer f.changing(dn)()
 	if dn.ref != nil {
 		d, err := dn.handle()
 		if err != nil {
@@ -577,7 +585,7 @@ func (f *HostDirFS) RenameExchange(fromDir core.Node, from string, toDir core.No
 }
 
 func (f *HostDirFS) rename(fd *HostNode, from string, td *HostNode, to string, exchange bool) error {
-	defer f.changed(fd, td)
+	defer f.changing(fd, td)()
 	if fd.ref == nil || td.ref == nil {
 		return f.h.hRename(f.hp(path.Join(fd.p, from)), f.hp(path.Join(td.p, to)), exchange)
 	}
@@ -600,6 +608,10 @@ func (f *HostDirFS) rename(fd *HostNode, from string, td *HostNode, to string, e
 }
 
 func (n *HostNode) ID() core.NodeID { return n.id }
+
+// PathBound is whether n keeps no handle of its object (a filesystem with no
+// handle host), so its operations go by its path.
+func (n *HostNode) PathBound() bool { return n.ref == nil }
 
 // CloneNode is a copy of n, which nothing changes once made.
 func (n *HostNode) CloneNode() core.Node { c := *n; return &c }

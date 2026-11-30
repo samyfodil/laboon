@@ -98,21 +98,34 @@ func (g *dguest) dacCreate(gp string) lxErrno {
 	return g.dacCheck(path.Dir(gp), mayWrite|mayExec)
 }
 
-// dacUnlink checks that gp may be removed from its directory (write and
-// search on the directory, and the sticky-bit rule).
-func (g *dguest) dacUnlink(gp string) lxErrno {
+// dacCreateIn checks that a name may be created in the directory dir.
+func (g *dguest) dacCreateIn(dir namespace.Loc) lxErrno {
 	c, ok := g.fsCred()
 	if !ok {
 		return 0
 	}
-	dfi, e := g.lstatGuest(path.Dir(gp))
+	fi, e := g.lstatLoc(dir)
+	if e != 0 || g.dacFile(&c, fi, mayWrite|mayExec) {
+		return 0
+	}
+	return lxEACCES
+}
+
+// dacUnlinkIn checks that the object loc found may be removed from the
+// directory dir (write and search on the directory, and the sticky-bit rule).
+func (g *dguest) dacUnlinkIn(dir, loc namespace.Loc) lxErrno {
+	c, ok := g.fsCred()
+	if !ok {
+		return 0
+	}
+	dfi, e := g.lstatLoc(dir)
 	if e != 0 {
 		return 0
 	}
 	if !g.dacFile(&c, dfi, mayWrite|mayExec) {
 		return lxEACCES
 	}
-	fi, e := g.lstatGuest(gp)
+	fi, e := g.lstatFound(loc)
 	if e != 0 {
 		return 0
 	}
@@ -135,7 +148,7 @@ func (g *dguest) create(ploc namespace.Loc, gp string, spec core.CreateSpec) (co
 	fs.mu.Lock()
 	spec.Uid, spec.Gid = g.ps.cred.fsuid, g.ps.cred.fsgid
 	fs.mu.Unlock()
-	if dfi, e := g.lstatGuest(path.Dir(gp)); e == 0 && dfi.Mode()&os.ModeSetgid != 0 {
+	if dfi, e := g.lstatLoc(ploc); e == 0 && dfi.Mode()&os.ModeSetgid != 0 {
 		_, spec.Gid, _ = g.ownerOf(dfi)
 	}
 	g.ov.mk.begin(gp)

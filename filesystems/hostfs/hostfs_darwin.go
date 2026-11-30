@@ -262,19 +262,31 @@ func (fs *DarwinFS) hMksock(p string, perm uint32) error {
 // socket is unique to it rather than p's bare name, which another directory's
 // socket can share.
 func (fs *DarwinFS) hBindSock(p string, bind func(addr string) error) error {
-	return fs.inDir(p, func(d int, name string) error {
-		tmp := ".lcsock-" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatUint(sockSeq.Add(1), 36)
-		if err := bind(tmp); err != nil {
-			return err
+	return fs.inDir(p, func(d int, name string) error { return bindExcl(d, name, bind) })
+}
+
+func bindExcl(d int, name string, bind func(addr string) error) error {
+	tmp := ".lcsock-" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatUint(sockSeq.Add(1), 36)
+	if err := bind(tmp); err != nil {
+		return err
+	}
+	if err := unix.RenameatxNp(d, tmp, d, name, unix.RENAME_EXCL); err != nil {
+		unix.Unlinkat(d, tmp, 0)
+		if err == unix.EEXIST {
+			return unix.EADDRINUSE
 		}
-		if err := unix.RenameatxNp(d, tmp, d, name, unix.RENAME_EXCL); err != nil {
-			unix.Unlinkat(d, tmp, 0)
-			if err == unix.EEXIST {
-				return unix.EADDRINUSE
-			}
-			return err
-		}
-		return nil
+		return err
+	}
+	return nil
+}
+
+func (fs *DarwinFS) bindSockH(d *hostHandle, name string, bind func(addr string) error) error {
+	return inDirFd(d.fd, func() error { return bindExcl(d.fd, name, bind) })
+}
+
+func (fs *DarwinFS) reachSockH(h *hostHandle, op func(addr string) error) error {
+	return withName(h, func(dir int, name string, _ *HostInfo) error {
+		return inDirFd(dir, func() error { return op(name) })
 	})
 }
 

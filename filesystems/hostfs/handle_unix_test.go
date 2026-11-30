@@ -194,6 +194,30 @@ func TestHandlesStayWithinBudget(t *testing.T) {
 	}
 }
 
+// TestUnnamedHandleLeavesTree checks that a looked-up name no node names
+// any more, and whose descriptor is closed or was never kept (a darwin
+// non-directory), leaves its directory's handle tree.
+func TestUnnamedHandleLeavesTree(t *testing.T) {
+	root, f := handleTree(t)
+	mustWrite(t, filepath.Join(root, "f"), "x")
+	n, err := f.Lookup(f.Root(), "f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := n.(*HostNode).ref.h
+	d := h.link.Load().parent
+	evictAll(t)
+	h.nodes.Store(0)
+	prune(h)
+	d.kmu.RLock()
+	_, kept := d.kids["f"]
+	d.kmu.RUnlock()
+	if kept {
+		t.Fatalf("an unnamed idle handle stays in the tree (refs %d)", h.refs.Load())
+	}
+	runtime.KeepAlive(n)
+}
+
 // evictAll closes the descriptor of every handle nothing references, as the
 // budget's sweep does under pressure.
 func evictAll(t *testing.T) {

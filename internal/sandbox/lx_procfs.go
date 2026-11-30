@@ -16,6 +16,7 @@ import (
 
 	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
+	"github.com/samyfodil/laboon/internal/namespace"
 )
 
 // Synthetic /proc, /sys and /dev. The rootfs carries none of them, so the
@@ -1172,19 +1173,26 @@ func (t *dguest) fdNode(d *dfile) *pnode {
 			// the container, once the fifo sits outside the new root. A followed
 			// stat reports the object's own identity (fdLinkStat), so fstat(fd) and
 			// stat(/proc/self/fd/<n>) agree the way a runtime's fifo check expects.
-			del := ""
 			if !t.reaches(name, d.path.Node) {
-				del = " (deleted)"
+				if l, ok := t.vns().Locate(namespace.Loc{FS: d.path.FS, Node: d.path.Node, Path: name}); ok {
+					name = l.Path
+				} else {
+					name += " (deleted)"
+				}
 			}
-			return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: name + del}
+			return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: name}
 		}
 		if !d.held() {
 			return plink(name) // a memfd named by a path: no host object to reopen
 		}
-		if _, e := t.lstatGuest(name); e != lxENOENT {
+		if t.sameObject(d, namespace.Loc{Path: name}) {
 			return plink(name)
 		}
-		// The name is gone but the descriptor still pins the object: reopen it.
+		if l, ok := t.locateOpen(d, name); ok {
+			return plink(l.Path)
+		}
+		// The name is gone, or names another object now, but the descriptor
+		// still pins the object: reopen it.
 		return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: name + " (deleted)"}
 	}
 	return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: t.fdTarget(d)}

@@ -308,21 +308,30 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 		ns.MountShadow("/dev/shm", shm)
 	}
 	fs.ensureBinds(g.cfg.Mounts)
-	for _, m := range fs.binds {
+	fs.dynMu.Lock()
+	binds, dm := fs.binds, fs.dynMounts
+	fs.dynMu.Unlock()
+	for _, m := range binds {
 		ns.MountShadow(m.at, m.mfs) // Config.Mounts host-directory binds
 	}
-	fs.dynMu.Lock()
-	dm := fs.dynMounts
-	fs.dynMu.Unlock()
 	for _, m := range dm {
 		// A guest sees the mount(2) mounts of its own mount namespace, plus the
 		// root namespace's (a CLONE_NEWNS child inherits those). A mount made in
 		// one namespace must not appear in a sibling's -- e.g. one nested
 		// container must not see another's mounts.
-		if m.ns == g.ps.mntns || m.ns == 0 {
-			ns.Mount(m.at, m.mfs)
+		if m.ns != g.ps.mntns && m.ns != 0 {
+			continue
+		}
+		// The mount is on its directory wherever that is now; a directory no
+		// path reaches any more has had its mount detached.
+		if pt, ok := ns.Locate(m.pt); ok {
+			ns.MountOn(pt, m.mfs)
+			if pt.Path != m.at {
+				fs.relocated(m.mfs, pt.Path)
+			}
 		}
 	}
+	ns.OnMountMoved(func() { fs.dynGen.Add(1) })
 	return ns
 }
 
@@ -331,7 +340,10 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 func (fs *dfs) progNS(mounts []Mount) *namespace.Namespace {
 	ns := namespace.NewNamespace(fs.overlay)
 	fs.ensureBinds(mounts)
-	for _, m := range fs.binds {
+	fs.dynMu.Lock()
+	binds := fs.binds
+	fs.dynMu.Unlock()
+	for _, m := range binds {
 		ns.MountShadow(m.at, m.mfs)
 	}
 	return ns
@@ -403,7 +415,9 @@ func (fs *dfs) ensureBinds(mounts []Mount) {
 				continue // the root is Config.RootFS, not a dynamic mount
 			}
 			if m.FS != nil {
+				fs.dynMu.Lock()
 				fs.binds = append(fs.binds, dynMount{at: at, mfs: m.FS})
+				fs.dynMu.Unlock()
 			}
 		}
 	})
@@ -673,17 +687,18 @@ func (g *dguest) rbufOf(n int) []byte {
 type dfile struct {
 	ops     fileOps // what the description does (fileops.go); nil for a kind still on legacyOps
 	f       *os.File
-	dh      core.File  // a directory's handle, held from open when its node is changed in place, so fstat and attribute changes follow the opened directory wherever its name goes
-	hf      core.File  // a host-backed file's vfs handle: fstat goes through it (hf.Stat), f is only the borrowed data-plane descriptor; nil for non-host and non-file fds
-	dinfo   core.Info  // a directory's stat at open, which fstat reports once the directory is gone from its name (dirAt)
-	sn      core.Node  // a special's vfs node (a mknod'd device, whose data plane may be a host device): fstat reports its identity, the overlay's across copy-up, and, with no hf, its attributes
-	vf      core.File  // a non-host regular file's backing (in-memory, user-defined); nil for host and non-regular fds
-	vn      core.Node  // its node, for fstat and SEEK_END
-	fs      *dfs       // set with vf/vn: reaches the per-vnode MAP_SHARED backing (sharedback.go)
-	fpos    int64      // its file offset (laboon owns it; the backing has only ReadAt/WriteAt)
-	fmu     sync.Mutex // serializes fpos across concurrent read/write on a shared description
-	mapf    *os.File   // darwin: an unlinked temp file holding a non-host file's content for the stub to map; nil until first mmap
-	gp      string     // guest path (resolved, rooted), for relative lookups
+	dh      core.File       // a directory's handle, held from open when its node is changed in place, so fstat and attribute changes follow the opened directory wherever its name goes
+	hf      core.File       // a host-backed file's vfs handle: fstat goes through it (hf.Stat), f is only the borrowed data-plane descriptor; nil for non-host and non-file fds
+	dinfo   core.Info       // a directory's stat at open, which fstat reports once the directory is gone from its name (dirAt)
+	sn      core.Node       // a special's vfs node (a mknod'd device, whose data plane may be a host device): fstat reports its identity, the overlay's across copy-up, and, with no hf, its attributes
+	vf      core.File       // a non-host regular file's backing (in-memory, user-defined); nil for host and non-regular fds
+	vn      core.Node       // its node, for fstat and SEEK_END
+	nfs     core.FileSystem // the filesystem vn or sn is in, where Locate finds it
+	fs      *dfs            // set with vf/vn: reaches the per-vnode MAP_SHARED backing (sharedback.go)
+	fpos    int64           // its file offset (laboon owns it; the backing has only ReadAt/WriteAt)
+	fmu     sync.Mutex      // serializes fpos across concurrent read/write on a shared description
+	mapf    *os.File        // darwin: an unlinked temp file holding a non-host file's content for the stub to map; nil until first mmap
+	gp      string          // guest path (resolved, rooted), for relative lookups
 	isDir   bool
 	stub    int         // the stub's host stdio fd this description is, or -1
 	feed    *stdinFeed  // the run's stdin filled by a feed: a read asks it, any other use streams it
@@ -705,16 +720,18 @@ type dfile struct {
 	path     namespace.Loc // O_PATH: the object it names, held until the last reference goes
 	pathRel  func()        // releases path's hold
 	dirNode  core.Node     // a directory's node as its open found it, which fchdir enters
-	tfd      *timerfd      // set for a timerfd (f is its readiness pipe's read end)
-	pty      *ptmx         // set for any end of a supervisor terminal (tty.go)
-	mem      *memFile      // set for a synthetic /proc or /sys file (no host file)
-	pipe     *pipeObj      // set for a pipe end: both ends, for reopening via /proc/<pid>/fd
-	fifo     *fifoRv       // set for a named-pipe end: its open rendezvous, to drop its count on close
-	sk       *dsock        // set for a socket (f is the host socket)
-	pid      int           // set for a pidfd: the process it refers to
-	px       *pidExit      // a pidfd's process exit
-	sf       *sigFile      // set for a signalfd (f is its readiness pipe)
-	null     bool          // the run's null device for discarded stdio (windows: the stub serves it)
+	dirFS    core.FileSystem
+	dirRel   func()   // releases a directory description's hold of dirNode
+	tfd      *timerfd // set for a timerfd (f is its readiness pipe's read end)
+	pty      *ptmx    // set for any end of a supervisor terminal (tty.go)
+	mem      *memFile // set for a synthetic /proc or /sys file (no host file)
+	pipe     *pipeObj // set for a pipe end: both ends, for reopening via /proc/<pid>/fd
+	fifo     *fifoRv  // set for a named-pipe end: its open rendezvous, to drop its count on close
+	sk       *dsock   // set for a socket (f is the host socket)
+	pid      int      // set for a pidfd: the process it refers to
+	px       *pidExit // a pidfd's process exit
+	sf       *sigFile // set for a signalfd (f is its readiness pipe)
+	null     bool     // the run's null device for discarded stdio (windows: the stub serves it)
 
 	devUp atomic.Pointer[core.File] // a device opened in a lower layer: a handle on its copy-up, which replaces hf for its metadata
 }
@@ -1135,6 +1152,9 @@ func (g *dguest) rootDir() string {
 // joined onto the process root), and returns the symlink-free path it names. followLast controls
 // the final component (lstat/readlink/unlink don't follow).
 func (g *dguest) resolve(gp string, followLast bool) (string, lxErrno) {
+	if loc, e, ok := g.deadRoot(gp); ok {
+		return loc.Path, e
+	}
 	w := namespace.Walk{Root: g.rootDir(), Start: "/", FollowLast: followLast}
 	return g.walk(w, strings.TrimLeft(gp, "/"))
 }
@@ -1158,13 +1178,22 @@ func (g *dguest) walkAt(dirfd int64, p string, followLast bool) (string, lxErrno
 // walkLocAt is walkAt with the location the walk found, which has no node
 // when the final name does not exist.
 func (g *dguest) walkLocAt(dirfd int64, p string, followLast bool) (namespace.Loc, lxErrno) {
+	return g.walkLoc(dirfd, p, followLast, false)
+}
+
+// walkLoc is walkLocAt; with parent, the final name is looked up in its
+// directory, which the location reports (Loc.Dir) for the caller to act in.
+func (g *dguest) walkLoc(dirfd int64, p string, followLast, parent bool) (namespace.Loc, lxErrno) {
 	if loc, ok := g.deadCwd(dirfd, p); ok {
 		return loc, 0
 	}
-	w := namespace.Walk{Root: g.rootDir(), FollowLast: followLast}
+	if loc, e, ok := g.deadRoot(p); ok {
+		return loc, e
+	}
+	w := namespace.Walk{Root: g.rootDir(), FollowLast: followLast, Parent: parent}
 	if !path.IsAbs(p) {
 		var e lxErrno
-		if w.Start, p, e = g.relStart(dirfd, p); e != 0 {
+		if w.Start, w.From, p, e = g.relStart(dirfd, p); e != 0 {
 			return namespace.Loc{}, e
 		}
 	}
@@ -1187,26 +1216,41 @@ func (g *dguest) startDir(dirfd int64) (string, lxErrno) {
 	return d.name(), 0
 }
 
-// relStart is where the relative path p from dirfd starts, and what of p is
-// left to walk from there. Below a removed working directory no name
-// resolves, while ".." leaves it for its parent, as on Linux.
-func (g *dguest) relStart(dirfd int64, p string) (string, string, lxErrno) {
+// relStart is where the relative path p from dirfd starts: the path, the
+// held directory when there is one, which the walk begins at whatever was
+// renamed since, and what of p is left to walk from there. Below a removed
+// working directory no name resolves, while ".." leaves it for its parent,
+// as on Linux.
+func (g *dguest) relStart(dirfd int64, p string) (string, namespace.Loc, string, lxErrno) {
 	if int64(int32(dirfd)) != lxAtFdcwd {
-		start, e := g.startDir(dirfd)
-		return start, p, e
+		d, ok := g.ft.get(int(int32(dirfd)))
+		if !ok {
+			return "", namespace.Loc{}, "", lxEBADF
+		}
+		if d.dirNode != nil && d.dirFS != nil {
+			from := namespace.Loc{FS: d.dirFS, Node: d.dirNode, Path: d.name()}
+			if l, ok := g.vns().Locate(from); ok {
+				from.Path = l.Path // wherever anyone moved it
+			}
+			return from.Path, from, p, 0
+		}
+		return d.name(), namespace.Loc{}, p, 0
 	}
 	c, live := g.cwdNow()
+	if c.pin != nil && !c.gone {
+		return c.path(), namespace.Loc{FS: c.loc.FS, Node: c.pin.node, Path: c.path()}, p, 0
+	}
 	if live {
-		return c.path(), p, 0
+		return c.path(), namespace.Loc{}, p, 0
 	}
 	first, rest, _ := strings.Cut(p, "/")
 	if first != ".." {
-		return "", "", lxENOENT
+		return "", namespace.Loc{}, "", lxENOENT
 	}
 	if rest = strings.TrimLeft(rest, "/"); rest == "" {
 		rest = "."
 	}
-	return path.Dir(c.path()), rest, 0
+	return path.Dir(c.path()), namespace.Loc{}, rest, 0
 }
 
 // deadCwd is the working directory itself when p names nothing but it ("."
@@ -1258,6 +1302,17 @@ func (g *dguest) lookup(dirfd int64, pathAddr uint64, followLast bool) (string, 
 
 // lookupLoc is lookup with the location the walk found (walkLocAt).
 func (g *dguest) lookupLoc(dirfd int64, pathAddr uint64, followLast bool) (namespace.Loc, lxErrno) {
+	return g.lookupAt(dirfd, pathAddr, followLast, false)
+}
+
+// lookupParent is lookupLoc for an operation on a name in its directory
+// (unlink, rename, link, the creates): the location's Dir is the directory
+// the walk found the name in.
+func (g *dguest) lookupParent(dirfd int64, pathAddr uint64) (namespace.Loc, lxErrno) {
+	return g.lookupAt(dirfd, pathAddr, false, true)
+}
+
+func (g *dguest) lookupAt(dirfd int64, pathAddr uint64, followLast, parent bool) (namespace.Loc, lxErrno) {
 	p, err := g.readCStr(pathAddr)
 	if err != nil {
 		return namespace.Loc{}, lxEFAULT
@@ -1270,11 +1325,11 @@ func (g *dguest) lookupLoc(dirfd int64, pathAddr uint64, followLast bool) (names
 	}
 	// A trailing slash follows a final symlink and requires a directory.
 	slash := len(p) > 1 && p[len(p)-1] == '/'
-	loc, e := g.walkLocAt(dirfd, p, followLast || slash)
+	loc, e := g.walkLoc(dirfd, p, followLast || slash, parent)
 	if e != 0 || !slash {
 		return loc, e
 	}
-	if fi, e := g.lstatGuest(loc.Path); e == 0 && !fi.IsDir() {
+	if fi, e := g.lstatFound(loc); e == 0 && !fi.IsDir() {
 		return namespace.Loc{}, lxENOTDIR
 	}
 	return loc, 0
