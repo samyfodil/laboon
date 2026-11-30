@@ -220,29 +220,14 @@ func copyFileTo(r *os.Root, src, dst string, mode os.FileMode) error {
 		return err
 	}
 	defer in.Close()
-	r.Remove(dst)
-	out, err := r.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		return err
-	}
-	return out.Close()
+	return copyInto(r, dst, in, mode)
 }
 
-func copyFile(src, dst string, mode os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	os.Remove(dst)
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+// copyInto writes the bytes of in to a new file dst within r, replacing what
+// dst held.
+func copyInto(r *os.Root, dst string, in io.Reader, mode os.FileMode) error {
+	r.Remove(dst)
+	out, err := r.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 	if err != nil {
 		return err
 	}
@@ -295,37 +280,44 @@ func (l *Layer) addOverrides(over map[string]*core.Override) {
 }
 
 func copyTree(src, dst string) error {
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		return err
+	}
+	r, err := os.OpenRoot(dst)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
 	return filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		rel, err := filepath.Rel(src, p)
+		target, err := filepath.Rel(src, p)
 		if err != nil {
 			return err
 		}
-		target := filepath.Join(dst, rel)
 		fi, err := d.Info()
 		if err != nil {
 			return err
 		}
 		switch {
 		case d.IsDir():
-			if err := os.MkdirAll(target, 0o700); err != nil {
+			if err := r.MkdirAll(target, 0o700); err != nil {
 				return err
 			}
-			return os.Chmod(target, fi.Mode()&modeBits)
+			return r.Chmod(target, fi.Mode()&modeBits)
 		case fi.Mode()&os.ModeSymlink != 0:
 			tgt, err := os.Readlink(p)
 			if err != nil {
 				return err
 			}
-			os.Remove(target)
-			return os.Symlink(tgt, target)
+			r.Remove(target)
+			return r.Symlink(tgt, target)
 		case fi.Mode().IsRegular():
-			if err := copyFile(p, target, fi.Mode().Perm()|0o600); err != nil {
+			if err := copyFileTo(r, p, target, fi.Mode().Perm()|0o600); err != nil {
 				return err
 			}
-			return os.Chmod(target, fi.Mode()&modeBits)
+			return r.Chmod(target, fi.Mode()&modeBits)
 		default:
 			return nil // sockets, devices, fifos: skipped
 		}

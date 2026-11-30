@@ -101,6 +101,20 @@ type Layered interface {
 	Layer(n Node) (FileSystem, Node)
 }
 
+// Persister is a FileSystem that holds in memory metadata its durable store
+// lags behind: a writable layer's guest owners, modes and node kinds its host
+// files cannot carry. Persist brings the store up to date, so a kept tree
+// reloads them; a union persists its writable top.
+type Persister interface{ Persist() error }
+
+// Persist persists fs when it holds anything to persist.
+func Persist(fs FileSystem) error {
+	if p, ok := fs.(Persister); ok {
+		return p.Persist()
+	}
+	return nil
+}
+
 // InPlacer is a Node that can tell whether its content may be written where it
 // lies. A union's node held in a layer below its writable top answers false: a
 // write goes to a copy (copy-up), never to that layer's file.

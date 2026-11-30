@@ -2,7 +2,6 @@ package hostfs
 
 import (
 	"io"
-	"os"
 	"path"
 
 	"github.com/samyfodil/laboon/core"
@@ -57,22 +56,20 @@ func walkChanges(l *Layer, dir string, links map[uint64]string, fn func(Change, 
 		ch := Change{Path: p, Attr: a}
 		var content io.Reader
 		if a.Kind == core.Reg {
+			f, err := l.open(p)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
 			// Names that share an inode become a hardlink after the first.
-			if fi, err := os.Lstat(l.host(p)); err == nil {
-				if id, nlink, ok := fileIdent(l.host(p), fi); ok && nlink > 1 {
-					if first, seen := links[id]; seen {
-						ch.LinkTo = first
-					} else {
-						links[id] = p
-					}
+			if id, nlink, ok := fileIdentOf(f); ok && nlink > 1 {
+				if first, seen := links[id]; seen {
+					ch.LinkTo = first
+				} else {
+					links[id] = p
 				}
 			}
 			if ch.LinkTo == "" {
-				f, err := os.Open(l.host(p))
-				if err != nil {
-					return err
-				}
-				defer f.Close()
 				content = f
 			}
 		}

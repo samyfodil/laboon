@@ -42,14 +42,35 @@ func NewDiskFS(root string) *DiskFS {
 func (d *DiskFS) Save() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	b := core.EncodeMeta(d.over)
-	if len(b) == 0 {
-		return nil
-	}
-	return writeMeta(d.root, b)
+	return saveMeta(d.root, core.EncodeMeta(d.over))
 }
 
-func (d *DiskFS) hp(p string) string { return filepath.Join(d.root, filepath.FromSlash(clean(p))) }
+// Persist is Save, so a union over a DiskFS top persists it.
+func (d *DiskFS) Persist() error { return d.Save() }
+
+// at runs op on the path p through an os.Root of the directory, so a symlink
+// in it cannot carry the call outside.
+func (d *DiskFS) at(p string, op func(r *os.Root, name string) error) error {
+	r, err := os.OpenRoot(d.root)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	if p = clean(p); p == "" {
+		p = "."
+	}
+	return op(r, filepath.FromSlash(p))
+}
+
+func (d *DiskFS) lstat(p string) (os.FileInfo, error) {
+	var fi os.FileInfo
+	err := d.at(p, func(r *os.Root, name string) error {
+		var err error
+		fi, err = r.Lstat(name)
+		return err
+	})
+	return fi, err
+}
 
 func (d *DiskFS) ov(p string) *core.Override {
 	p = clean(p)
@@ -77,7 +98,7 @@ type diskNode struct {
 
 func (d *DiskFS) node(p string) (core.Node, error) {
 	p = clean(p)
-	fi, err := os.Lstat(d.hp(p))
+	fi, err := d.lstat(p)
 	if err != nil {
 		return nil, core.NotExist("lookup", p)
 	}
@@ -98,7 +119,12 @@ func (d *DiskFS) Lookup(dir core.Node, name string) (core.Node, error) {
 }
 
 func (d *DiskFS) ReadDir(dir core.Node) ([]core.Dirent, error) {
-	ents, err := os.ReadDir(d.hp(dir.(*diskNode).p))
+	var ents []os.DirEntry
+	err := d.at(dir.(*diskNode).p, func(r *os.Root, name string) error {
+		var err error
+		ents, err = readDirAt(r, name)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -114,23 +140,23 @@ func (d *DiskFS) ReadDir(dir core.Node) ([]core.Dirent, error) {
 
 func (d *DiskFS) Create(dir core.Node, name string, spec core.CreateSpec) (core.Node, error) {
 	p := path.Join(dir.(*diskNode).p, name)
-	hp := d.hp(p)
-	os.MkdirAll(filepath.Dir(hp), 0o755)
-	var err error
-	switch spec.Kind {
-	case core.Dir:
-		err = os.Mkdir(hp, os.FileMode(core.HostMode(spec.Mode, true))&0o7777)
-	case core.Symlink:
-		err = os.Symlink(hostLink(spec.Target), hp)
-	default:
+	err := d.at(p, func(r *os.Root, name string) error {
+		r.MkdirAll(filepath.Dir(name), 0o755)
+		switch spec.Kind {
+		case core.Dir:
+			return r.Mkdir(name, os.FileMode(core.HostMode(spec.Mode, true))&0o7777)
+		case core.Symlink:
+			return r.Symlink(hostLink(spec.Target), name)
+		}
 		// A regular file, or a special node's placeholder (an unprivileged host
 		// cannot mknod one), made the same way so its mode reads back alike;
 		// record keeps the node's kind and device number.
-		var file *os.File
-		if file, err = os.OpenFile(hp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, os.FileMode(core.HostMode(spec.Mode, false))&0o777); file != nil {
+		file, err := r.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, os.FileMode(core.HostMode(spec.Mode, false))&0o777)
+		if file != nil {
 			file.Close()
 		}
-	}
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -140,9 +166,10 @@ func (d *DiskFS) Create(dir core.Node, name string, spec core.CreateSpec) (core.
 
 func (d *DiskFS) WriteFile(dir core.Node, name string, spec core.CreateSpec, data []byte) (core.Node, error) {
 	p := path.Join(dir.(*diskNode).p, name)
-	hp := d.hp(p)
-	os.MkdirAll(filepath.Dir(hp), 0o755)
-	if err := os.WriteFile(hp, data, os.FileMode(core.HostMode(spec.Mode, false))&0o777); err != nil {
+	if err := d.at(p, func(r *os.Root, name string) error {
+		r.MkdirAll(filepath.Dir(name), 0o755)
+		return writeRegular(r, name, data, os.FileMode(core.HostMode(spec.Mode, false))&0o777)
+	}); err != nil {
 		return nil, err
 	}
 	spec.Kind = core.Reg
@@ -174,7 +201,9 @@ func (d *DiskFS) record(p string, spec core.CreateSpec) {
 
 func (d *DiskFS) Link(dir core.Node, name string, target core.Node) (core.Node, error) {
 	p := path.Join(dir.(*diskNode).p, name)
-	if err := os.Link(d.hp(target.(*diskNode).p), d.hp(p)); err != nil {
+	if err := d.at(p, func(r *os.Root, name string) error {
+		return r.Link(filepath.FromSlash(clean(target.(*diskNode).p)), name)
+	}); err != nil {
 		return nil, err
 	}
 	return d.node(p)
@@ -182,7 +211,7 @@ func (d *DiskFS) Link(dir core.Node, name string, target core.Node) (core.Node, 
 
 func (d *DiskFS) Remove(dir core.Node, name string, isDir bool) error {
 	p := path.Join(dir.(*diskNode).p, name)
-	if err := os.Remove(d.hp(p)); err != nil {
+	if err := d.at(p, func(r *os.Root, name string) error { return r.Remove(name) }); err != nil {
 		return err
 	}
 	d.mu.Lock()
@@ -194,7 +223,9 @@ func (d *DiskFS) Remove(dir core.Node, name string, isDir bool) error {
 func (d *DiskFS) Rename(fromDir core.Node, from string, toDir core.Node, to string) error {
 	fp := path.Join(fromDir.(*diskNode).p, from)
 	tp := path.Join(toDir.(*diskNode).p, to)
-	if err := os.Rename(d.hp(fp), d.hp(tp)); err != nil {
+	if err := d.at(tp, func(r *os.Root, name string) error {
+		return r.Rename(filepath.FromSlash(clean(fp)), name)
+	}); err != nil {
 		return err
 	}
 	d.mu.Lock()
@@ -210,7 +241,7 @@ func (n *diskNode) ID() core.NodeID { return n.id }
 func (n *diskNode) Kind() core.Kind { return n.kind }
 
 func (n *diskNode) Stat() (core.Attr, error) {
-	fi, err := os.Lstat(n.fs.hp(n.p))
+	fi, err := n.fs.lstat(n.p)
 	if err != nil {
 		return core.Attr{}, err
 	}
@@ -241,10 +272,11 @@ func (n *diskNode) Stat() (core.Attr, error) {
 }
 
 func (n *diskNode) SetAttr(u core.AttrUpdate) error {
-	hp := n.fs.hp(n.p)
 	if u.Mode != nil {
 		floored := uint32(core.HostMode(*u.Mode, n.kind == core.Dir)) & 0o7777
-		if err := os.Chmod(hp, os.FileMode(floored)); err != nil {
+		if err := n.fs.at(n.p, func(r *os.Root, name string) error {
+			return r.Chmod(name, os.FileMode(floored))
+		}); err != nil {
 			return err
 		}
 		n.fs.mu.Lock()
@@ -272,11 +304,13 @@ func (n *diskNode) SetAttr(u core.AttrUpdate) error {
 		n.fs.mu.Unlock()
 	}
 	if u.Atime != nil || u.Mtime != nil {
-		at, mt, err := statTimes(hp, u)
-		if err != nil {
-			return err
-		}
-		if err := os.Chtimes(hp, at, mt); err != nil {
+		if err := n.fs.at(n.p, func(r *os.Root, name string) error {
+			at, mt, err := statTimes(r, name, u)
+			if err != nil {
+				return err
+			}
+			return r.Chtimes(name, at, mt)
+		}); err != nil {
 			return err
 		}
 	}
@@ -284,22 +318,32 @@ func (n *diskNode) SetAttr(u core.AttrUpdate) error {
 }
 
 func (n *diskNode) Readlink() (string, error) {
-	t, err := os.Readlink(n.fs.hp(n.p))
+	var t string
+	err := n.fs.at(n.p, func(r *os.Root, name string) error {
+		var err error
+		t, err = r.Readlink(name)
+		return err
+	})
 	return guestLink(t), err
 }
 
 func (n *diskNode) Open(flags int) (core.File, error) {
-	f, err := os.OpenFile(n.fs.hp(n.p), flags, 0)
+	var f *os.File
+	err := n.fs.at(n.p, func(r *os.Root, name string) error {
+		var err error
+		f, err = r.OpenFile(name, flags, 0)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
 	return hostFile{File: f}, nil
 }
 
-func statTimes(hp string, u core.AttrUpdate) (time.Time, time.Time, error) {
+func statTimes(r *os.Root, name string, u core.AttrUpdate) (time.Time, time.Time, error) {
 	var at, mt time.Time
 	if u.Atime == nil || u.Mtime == nil {
-		fi, err := os.Lstat(hp)
+		fi, err := r.Lstat(name)
 		if err != nil {
 			return at, mt, err
 		}

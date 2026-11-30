@@ -198,7 +198,7 @@ func (fs *dfs) initProcfs(stubPid int, exe string, argv, env []string, stdio [3]
 		env = []string{} // a nil env is empty, never the supervisor's own
 	}
 	fs.pst.boot = &procInfo{exe: exe, argv: argv, env: env, start: time.Now()}
-	if fs.upperAbs != "" {
+	if fs.upper != nil {
 		fs.provisionShm()
 	}
 }

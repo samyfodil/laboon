@@ -45,3 +45,6 @@ func (f *overlay) ReachSocket(n Node, op func(addr string) error) error {
 	}
 	return s.ReachSocket(o.nodes[o.owner], op)
 }
+
+// Persist persists the writable top, the layer that holds the union's changes.
+func (f *overlay) Persist() error { return Persist(f.top()) }
