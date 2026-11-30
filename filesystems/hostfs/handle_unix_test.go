@@ -191,6 +191,21 @@ func TestHandlesStayWithinBudget(t *testing.T) {
 	}
 }
 
+// evictAll closes the descriptor of every handle nothing references, as the
+// budget's sweep does under pressure.
+func evictAll(t *testing.T) {
+	t.Helper()
+	handles.mu.Lock()
+	saved := handles.max
+	handles.max = 0
+	for n := -1; n != len(handles.all); {
+		n = len(handles.all)
+		handles.evict()
+	}
+	handles.max = saved
+	handles.mu.Unlock()
+}
+
 // TestHeldNodeOutlivesEviction checks that a held node keeps its object
 // through the eviction of every unheld handle.
 func TestHeldNodeOutlivesEviction(t *testing.T) {
@@ -198,12 +213,7 @@ func TestHeldNodeOutlivesEviction(t *testing.T) {
 	n := swapDir(t, root, f)
 	release := core.Hold(n)
 	defer release()
-	mustWrite(t, filepath.Join(root, "x"), "x")
-	for range handleBudget() * 3 {
-		if _, err := f.Lookup(f.Root(), "x"); err != nil {
-			t.Fatal(err)
-		}
-	}
+	evictAll(t)
 	if _, err := f.Lookup(n, "old"); err != nil {
 		t.Fatalf("held node lost its object: %v", err)
 	}
@@ -218,12 +228,7 @@ func TestHeldNodeOutlivesEviction(t *testing.T) {
 func TestEvictedNodeNeverReachesSwappedObject(t *testing.T) {
 	root, f := handleTree(t)
 	n := swapDir(t, root, f)
-	mustWrite(t, filepath.Join(root, "x"), "x")
-	for range handleBudget() * 3 {
-		if _, err := f.Lookup(f.Root(), "x"); err != nil {
-			t.Fatal(err)
-		}
-	}
+	evictAll(t)
 	if _, err := f.Lookup(n, "new"); err == nil {
 		t.Fatal("evicted node reached the swapped-in dir")
 	}
@@ -300,6 +305,38 @@ func TestTruncatingOpenSparesImpostor(t *testing.T) {
 	}
 	if b, err := os.ReadFile(filepath.Join(root, "f")); err != nil || string(b) != "impostor" {
 		t.Fatalf("O_TRUNC open truncated the impostor: %q, %v", b, err)
+	}
+}
+
+// TestOwnedDirGenFollowsRename checks that a change made through a directory
+// node kept across a rename of its parent is filed under the directory's new
+// path, so a resolver's cached walks of that path are dropped.
+func TestOwnedDirGenFollowsRename(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := newOwnedDir(root, true)
+	a, err := d.Create(d.Root(), "a", core.CreateSpec{Kind: core.Dir, Mode: 0o755})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := d.Create(a, "sub", core.CreateSpec{Kind: core.Dir, Mode: 0o755})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Rename(d.Root(), "a", d.Root(), "b"); err != nil {
+		t.Fatal(err)
+	}
+	before := d.DirGen("b/sub")
+	if _, err := d.Create(sub, "f", core.CreateSpec{Kind: core.Reg, Mode: 0o644}); err != nil {
+		t.Fatal(err)
+	}
+	if d.DirGen("b/sub") == before {
+		t.Fatal("a create in b/sub left its version as it was")
+	}
+	if !exists(filepath.Join(root, "b", "sub", "f")) {
+		t.Fatal("create did not land in the renamed directory")
 	}
 }
 

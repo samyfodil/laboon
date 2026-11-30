@@ -18,12 +18,19 @@ func (f *HostDirFS) BindSocket(dir core.Node, name string, bind func(addr string
 	if !ok {
 		return nil, core.ErrSocketUnsupported
 	}
-	defer f.changed(dir.(*HostNode).p)
-	p := path.Join(dir.(*HostNode).p, name)
-	if err := s.hBindSock(f.hp(p), bind); err != nil {
+	dn := dir.(*HostNode)
+	defer f.changed(dn)
+	at, ok := dn.at()
+	if !ok {
+		return nil, core.NotExist("bind", path.Join(dn.p, name))
+	}
+	if err := s.hBindSock(f.hp(path.Join(at, name)), bind); err != nil {
 		return nil, err
 	}
-	return f.node(p)
+	if dn.ref != nil {
+		return f.childNode(dn, name)
+	}
+	return f.node(path.Join(at, name))
 }
 
 func (f *HostDirFS) ReachSocket(n core.Node, op func(addr string) error) error {
@@ -31,5 +38,9 @@ func (f *HostDirFS) ReachSocket(n core.Node, op func(addr string) error) error {
 	if !ok {
 		return core.ErrSocketUnsupported
 	}
-	return s.hReachSock(f.hp(n.(*HostNode).p), op)
+	at, ok := n.(*HostNode).at()
+	if !ok {
+		return core.NotExist("connect", n.(*HostNode).p)
+	}
+	return s.hReachSock(f.hp(at), op)
 }

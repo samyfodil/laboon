@@ -4,21 +4,26 @@ package hostfs
 
 import (
 	"os"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"unsafe"
 
 	"github.com/samyfodil/laboon/core"
 )
 
 // handleHost is a HostFS that reaches objects through descriptors it pins: a
-// lookup is one walk below an already pinned directory that follows no
+// lookup is one name below an already pinned directory that follows no
 // symlink, and every later operation on the object goes through its handle,
 // so a name swapped between a lookup and the operation after it cannot
 // redirect the operation to another object.
 type handleHost interface {
 	rootFd() (int, bool)
-	lookupH(dir *hostHandle, rel string) (*hostHandle, os.FileInfo, error)
+	// openChild pins the object name names in dir: its descriptor, or -1 for
+	// an object the host pins no descriptor of (a darwin non-directory).
+	openChild(dir *hostHandle, name string) (int, os.FileInfo, error)
 	statH(h *hostHandle) (os.FileInfo, error)
 	readlinkH(h *hostHandle) (string, error)
 	openH(h *hostHandle, flags int) (*os.File, error)
@@ -33,23 +38,53 @@ type handleHost interface {
 	idAt(dir *hostHandle, name string) (core.NodeID, bool)
 }
 
-// hostHandle pins one host object for the HostNodes that name it.
-type hostHandle struct {
-	fd int // the object's descriptor, or -1 where it is reached by parent and name
-	id core.NodeID
-	// parent and name are the non-directory's name in its directory's handle,
-	// which this handle holds: the only way to reach an object the host pins
-	// no descriptor of (darwin), and the way to open one without the host's
-	// /proc (Linux).
+// hlink is one name of an object: name in the directory parent.
+type hlink struct {
 	parent *hostHandle
 	name   string
-	refs   atomic.Int32 // holds plus operations in flight; -1 once closed
-	used   atomic.Bool  // reached since the eviction sweep last passed it
-	idx    int          // position in handles.all, under handles.mu
 }
 
-// acquire references h for one use; false once h is closed.
-func (h *hostHandle) acquire() bool {
+// hostHandle is one host object as laboon reached it: a node of the tree of
+// names a HostDirFS has looked up, as a dentry is. Every handle but a root
+// keeps the name it was reached by, which laboon's own renames move, so the
+// object can be reached again by one name in its directory's handle.
+//
+// A handle pins its object by a descriptor while anything uses it. Past the
+// budget, the descriptor of one nothing references (no hold, no operation in
+// flight) may be closed; its next use reopens its name in its directory and
+// accepts only the same object, so a node never acts on another object.
+type hostHandle struct {
+	hh   handleHost
+	fd   int // the object's descriptor while refs >= 0; -1 for an object reached by name
+	id   core.NodeID
+	kind core.Kind
+	link atomic.Pointer[hlink] // nil for a root
+	// gone is set once laboon removed the name, or the name is known to reach
+	// another object: a closed descriptor is then never reopened.
+	gone  atomic.Bool
+	refs  atomic.Int32 // holds plus operations in flight; -1 while the descriptor is closed
+	used  atomic.Bool  // reached since the eviction sweep last passed it
+	nodes atomic.Int32 // the nodes that name it
+	seen  atomic.Uint64 // 1 + the trusted tree's epoch its name was last confirmed in
+	perm  bool         // a backend's root, never closed here
+	mu    sync.Mutex   // orders a reopen against a close
+	idx   int          // position in handles.all, -1 when not there; under handles.mu
+
+	kmu  sync.RWMutex
+	kids map[string]*hostHandle // the looked-up names in a directory, under kmu
+}
+
+// acquire references h for one use, reopening its object when its descriptor
+// was closed; it fails ENOENT once the object cannot be reached again.
+func (h *hostHandle) acquire() error {
+	if h.tryRef() {
+		return nil
+	}
+	return h.reopen()
+}
+
+// tryRef references h if its descriptor is open, without reopening it.
+func (h *hostHandle) tryRef() bool {
 	for {
 		r := h.refs.Load()
 		if r < 0 {
@@ -64,21 +99,307 @@ func (h *hostHandle) acquire() bool {
 
 func (h *hostHandle) unref() { h.refs.Add(-1) }
 
-// permHandle is a handle the backend owns (its root), never closed here.
-func permHandle(fd int) *hostHandle {
-	h := &hostHandle{fd: fd}
-	h.refs.Store(1)
-	return h
+// reopen gives h, whose descriptor was closed, its object's descriptor again
+// through its name, referenced once, or fails ENOENT where the name no longer
+// reaches the object.
+func (h *hostHandle) reopen() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.tryRef() {
+		return nil
+	}
+	l := h.link.Load()
+	if l == nil || h.gone.Load() {
+		return syscall.ENOENT
+	}
+	if err := l.parent.acquire(); err != nil {
+		return err
+	}
+	fd, fi, err := h.hh.openChild(l.parent, l.name)
+	l.parent.unref()
+	if err != nil {
+		return err
+	}
+	if fileID(fi) != h.id {
+		if fd >= 0 {
+			closeHandleFd(fd)
+		}
+		h.gone.Store(true)
+		return syscall.ENOENT
+	}
+	h.install(fd)
+	return nil
 }
 
-// handleTable bounds the descriptors pinned for unheld nodes. A handle that
-// something references (a hold or an operation in flight) is never closed;
-// past the budget, unreferenced handles are closed least recently reached
-// first, and a node that still names one looks its name up fresh.
+// install gives h the descriptor fd, referenced once; h.mu is held and h has
+// none.
+func (h *hostHandle) install(fd int) {
+	h.fd = fd
+	h.used.Store(true)
+	h.refs.Store(1)
+	if fd >= 0 {
+		handles.add(h)
+	}
+}
+
+// adopt gives h the descriptor fd of its own object, just opened for a
+// lookup, if h has none, and references h once; fd is closed when h kept its
+// own.
+func (h *hostHandle) adopt(fd int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.tryRef() {
+		if fd >= 0 {
+			closeHandleFd(fd)
+		}
+		return
+	}
+	h.install(fd)
+}
+
+// named is the name h is reached by, its directory referenced for the use:
+// the way an object with no descriptor of its own (darwin), or one opened
+// without the host's /proc (Linux), is reached.
+func (h *hostHandle) named() (*hostHandle, string, error) {
+	l := h.link.Load()
+	if l == nil || h.gone.Load() {
+		return nil, "", syscall.ENOENT
+	}
+	if err := l.parent.acquire(); err != nil {
+		return nil, "", err
+	}
+	return l.parent, l.name, nil
+}
+
+// path is the names from the root to h as laboon last moved them; false once
+// one of them was removed.
+func (h *hostHandle) path() (string, bool) {
+	var names []string
+	for c := h; ; {
+		l := c.link.Load()
+		if l == nil {
+			break
+		}
+		if c.gone.Load() {
+			return "", false
+		}
+		names = append(names, l.name)
+		c = l.parent
+	}
+	for i, j := 0, len(names)-1; i < j; i, j = i+1, j-1 {
+		names[i], names[j] = names[j], names[i]
+	}
+	return strings.Join(names, "/"), true
+}
+
+// child is the handle of name in the directory d, which the caller has
+// referenced, itself referenced once. epoch, for a tree nothing but laboon
+// changes, counts the times it was told otherwise (OwnedDir.Touch): within
+// one, a name looked up before still reaches what it did. Otherwise a handle
+// is kept only while the name still reaches its object, which its open
+// descriptor keeps from being reused.
+func (d *hostHandle) child(name string, epoch *atomic.Uint64) (*hostHandle, error) {
+	d.kmu.RLock()
+	k := d.kids[name]
+	ok := false
+	switch {
+	case k == nil:
+	case epoch != nil && k.seen.Load() == epoch.Load()+1:
+		ok = k.acquire() == nil
+	case k.tryRef():
+		if id, found := d.hh.idAt(d, name); found && id == k.id {
+			ok = true
+			k.stamp(epoch)
+		} else {
+			k.unref()
+		}
+	}
+	d.kmu.RUnlock()
+	if ok {
+		return k, nil
+	}
+	d.kmu.Lock()
+	defer d.kmu.Unlock()
+	return d.lookupLocked(name, epoch)
+}
+
+func (h *hostHandle) stamp(epoch *atomic.Uint64) {
+	if epoch != nil {
+		h.seen.Store(epoch.Load() + 1)
+	}
+}
+
+// lookupLocked looks name up in d under d.kmu, keeping one handle per name.
+func (d *hostHandle) lookupLocked(name string, epoch *atomic.Uint64) (*hostHandle, error) {
+	fd, fi, err := d.hh.openChild(d, name)
+	if err != nil {
+		if k := d.kids[name]; k != nil {
+			d.dropKidLocked(name, k)
+		}
+		return nil, err
+	}
+	return d.insertLocked(name, fd, fi, epoch), nil
+}
+
+// insertLocked is the handle of name in d, which fd (described by fi) was
+// just opened on, under d.kmu, referenced once: the one d keeps for the name
+// when it is of the same object, else a new one in its place.
+func (d *hostHandle) insertLocked(name string, fd int, fi os.FileInfo, epoch *atomic.Uint64) *hostHandle {
+	k := d.kids[name]
+	id := fileID(fi)
+	if k != nil && k.id == id && !k.gone.Load() {
+		k.adopt(fd)
+		k.stamp(epoch)
+		return k
+	}
+	if k != nil {
+		d.dropKidLocked(name, k)
+	}
+	k = &hostHandle{hh: d.hh, fd: fd, id: id, kind: HostKind(fi), idx: -1}
+	k.link.Store(&hlink{parent: d, name: name})
+	k.refs.Store(1)
+	k.used.Store(true)
+	k.stamp(epoch)
+	if d.kids == nil {
+		d.kids = map[string]*hostHandle{}
+	}
+	d.kids[name] = k
+	if fd >= 0 {
+		handles.add(k)
+	}
+	return k
+}
+
+// deepOpener is a handleHost that pins the object a whole relative path
+// names in one walk that follows no symlink and stays below the directory.
+type deepOpener interface {
+	openDeep(dir *hostHandle, rel string) (int, os.FileInfo, error)
+}
+
+// deepH is walkH for a tree others change too, on a host that walks a whole
+// path in one call: the object rel names is found as of now by that one
+// walk, and kept under the directory laboon looked up for its parent once
+// that directory is checked to hold it. done is false when that directory is
+// not known, or is no longer the one holding it.
+func (f *HostDirFS) deepH(d *hostHandle, rel string) (h *hostHandle, done bool, err error) {
+	do, ok := f.hh.(deepOpener)
+	i := strings.LastIndexByte(rel, '/')
+	if !ok || i < 0 {
+		return nil, false, nil
+	}
+	p := d
+	for dir := rel[:i]; dir != ""; {
+		name := dir
+		if j := strings.IndexByte(dir, '/'); j >= 0 {
+			name, dir = dir[:j], dir[j+1:]
+		} else {
+			dir = ""
+		}
+		p.kmu.RLock()
+		k := p.kids[name]
+		p.kmu.RUnlock()
+		if k == nil {
+			return nil, false, nil
+		}
+		p = k
+	}
+	if !p.tryRef() {
+		return nil, false, nil
+	}
+	defer p.unref()
+	leaf := rel[i+1:]
+	l := makingLockH(p, leaf)
+	l.RLock()
+	defer l.RUnlock()
+	fd, fi, err := do.openDeep(d, rel)
+	if err != nil {
+		return nil, true, err
+	}
+	p.kmu.Lock()
+	defer p.kmu.Unlock()
+	if id, ok := f.hh.idAt(p, leaf); !ok || id != fileID(fi) {
+		closeHandleFd(fd)
+		return nil, false, nil
+	}
+	return p.insertLocked(leaf, fd, fi, nil), true, nil
+}
+
+// dropKidLocked takes k off the name it had in d, which no longer reaches it:
+// its descriptor, if idle, is closed, so a removed object's storage goes as
+// on Linux once nothing uses it, and it is never reopened by that name.
+func (d *hostHandle) dropKidLocked(name string, k *hostHandle) {
+	if d.kids[name] == k {
+		delete(d.kids, name)
+	}
+	k.gone.Store(true)
+	k.closeIdle()
+}
+
+// closeIdle closes h's descriptor if nothing references it.
+func (h *hostHandle) closeIdle() {
+	h.mu.Lock()
+	closed := h.fd >= 0 && !h.perm && h.refs.CompareAndSwap(0, -1)
+	if closed {
+		closeHandleFd(h.fd)
+		h.fd = -1
+	}
+	h.mu.Unlock()
+	if closed {
+		handles.forget(h)
+	}
+}
+
+// moved records that laboon renamed from in the directory fd to to in td
+// (exchanging the two names when exchange is set), both directories' kmu
+// held: the moved handle takes its new name, and one renamed over is gone.
+func moved(fd *hostHandle, from string, td *hostHandle, to string, exchange bool) {
+	m, r := fd.kids[from], td.kids[to]
+	delete(fd.kids, from)
+	delete(td.kids, to)
+	if m != nil {
+		m.link.Store(&hlink{parent: td, name: to})
+		if td.kids == nil {
+			td.kids = map[string]*hostHandle{}
+		}
+		td.kids[to] = m
+	}
+	if r == nil {
+		return
+	}
+	if exchange {
+		r.link.Store(&hlink{parent: fd, name: from})
+		if fd.kids == nil {
+			fd.kids = map[string]*hostHandle{}
+		}
+		fd.kids[from] = r
+		return
+	}
+	r.gone.Store(true)
+	r.closeIdle()
+}
+
+// lockPair write-locks the kmu of a and b, once when they are one handle, in
+// a fixed order so two renames never wait on each other.
+func lockPair(a, b *hostHandle) func() {
+	if a == b {
+		a.kmu.Lock()
+		return a.kmu.Unlock
+	}
+	if uintptr(unsafe.Pointer(a)) > uintptr(unsafe.Pointer(b)) {
+		a, b = b, a
+	}
+	a.kmu.Lock()
+	b.kmu.Lock()
+	return func() { b.kmu.Unlock(); a.kmu.Unlock() }
+}
+
+// handleTable bounds the descriptors pinned for unreferenced handles. A
+// handle that something references (a hold or an operation in flight) is
+// never closed; past the budget, unreferenced ones are closed least recently
+// reached first.
 type handleTable struct {
 	mu   sync.Mutex
-	all  []*hostHandle
-	byID map[core.NodeID][]*hostHandle
+	all  []*hostHandle // the handles holding a descriptor
 	hand int
 	max  int // budget, from the descriptor limit
 	next int // table size that triggers the next sweep
@@ -86,99 +407,76 @@ type handleTable struct {
 
 var handles handleTable
 
-// newHandle tracks the descriptor fd of the object id as a handle referenced
-// once, for the operation that made it.
-func newHandle(fd int, id core.NodeID) *hostHandle {
-	h := &hostHandle{fd: fd, id: id}
-	h.refs.Store(1)
-	h.used.Store(true)
-	handles.add(h)
-	return h
-}
-
-// newNamedHandle is a handle of the object id named name in the directory
-// handle parent, which the caller has referenced, pinned by fd or by nothing
-// (-1); the new handle holds the directory for as long as it lives.
-func newNamedHandle(fd int, parent *hostHandle, name string, id core.NodeID) *hostHandle {
-	parent.refs.Add(1)
-	h := &hostHandle{fd: fd, id: id, parent: parent, name: name}
-	h.refs.Store(1)
-	h.used.Store(true)
-	handles.add(h)
-	return h
-}
-
 func (t *handleTable) add(h *hostHandle) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	if t.max == 0 {
 		t.max = handleBudget()
 		t.next = t.max
-		t.byID = map[core.NodeID][]*hostHandle{}
 	}
 	h.idx = len(t.all)
 	t.all = append(t.all, h)
-	t.byID[h.id] = append(t.byID[h.id], h)
+	var unnamed []*hostHandle
 	if len(t.all) > t.next {
-		t.evict()
+		unnamed = t.evict()
 		t.next = max(t.max, len(t.all)+t.max/4)
+	}
+	t.mu.Unlock()
+	if len(unnamed) > 0 {
+		// The caller may hold a directory's kmu, which prune takes.
+		go pruneAll(unnamed)
+	}
+}
+
+func pruneAll(hs []*hostHandle) {
+	for _, h := range hs {
+		prune(h)
 	}
 }
 
 // evict is a clock sweep closing unreferenced handles until the table is
-// within budget or every handle has been passed twice.
-func (t *handleTable) evict() {
+// within budget or every handle has been passed twice. A handle being
+// reopened or closed elsewhere is passed over. It returns the closed handles
+// no node names, which may leave the tree.
+func (t *handleTable) evict() (unnamed []*hostHandle) {
 	for scanned := 0; len(t.all) > t.max && scanned < 2*len(t.all); scanned++ {
 		if t.hand >= len(t.all) {
 			t.hand = 0
 		}
 		h := t.all[t.hand]
-		if h.used.Swap(false) || !h.refs.CompareAndSwap(0, -1) {
+		if h.used.Swap(false) || !h.mu.TryLock() {
 			t.hand++
 			continue
 		}
-		t.remove(h)
+		if !h.refs.CompareAndSwap(0, -1) {
+			h.mu.Unlock()
+			t.hand++
+			continue
+		}
+		closeHandleFd(h.fd)
+		h.fd = -1
+		t.removeLocked(h)
+		h.mu.Unlock()
+		if h.nodes.Load() == 0 {
+			unnamed = append(unnamed, h)
+		}
 	}
+	return unnamed
 }
 
-// remove closes h, which the caller marked closed, and forgets it.
-func (t *handleTable) remove(h *hostHandle) {
+func (t *handleTable) removeLocked(h *hostHandle) {
+	if h.idx < 0 || h.idx >= len(t.all) || t.all[h.idx] != h {
+		return
+	}
 	last := t.all[len(t.all)-1]
 	t.all[h.idx], last.idx = last, h.idx
 	t.all = t.all[:len(t.all)-1]
-	same := t.byID[h.id]
-	for i, o := range same {
-		if o == h {
-			same[i] = same[len(same)-1]
-			same = same[:len(same)-1]
-			break
-		}
-	}
-	if len(same) == 0 {
-		delete(t.byID, h.id)
-	} else {
-		t.byID[h.id] = same
-	}
-	if h.fd >= 0 {
-		closeHandleFd(h.fd)
-	}
-	if h.parent != nil {
-		h.parent.unref()
-	}
+	h.idx = -1
 }
 
-// unpinned closes the unreferenced handles of the object id, which lost a
-// name: one that has lost its last stays allocated on the host while a
-// descriptor pins it, where Linux frees it once nothing uses it. A handle is
-// matched by identity only while open, when its object cannot be reused.
-func (t *handleTable) unpinned(id core.NodeID) {
+func (t *handleTable) forget(h *hostHandle) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	for _, h := range append([]*hostHandle(nil), t.byID[id]...) {
-		if h.refs.CompareAndSwap(0, -1) {
-			t.remove(h)
-		}
-	}
+	t.removeLocked(h)
+	t.mu.Unlock()
 }
 
 // open reports the number of descriptors the table pins.
@@ -200,38 +498,60 @@ func fileID(fi os.FileInfo) core.NodeID {
 	return core.NodeID{Dev: dev, Ino: ino}
 }
 
-// nodeRef is the handle a HostNode and its clones reach their object by.
-type nodeRef struct{ h atomic.Pointer[hostHandle] }
+// nodeRef is the handle a HostNode and its clones reach their object by. A
+// handle no node names, whose descriptor is closed and that has no looked-up
+// names below it, leaves the tree.
+type nodeRef struct{ h *hostHandle }
 
 func refTo(h *hostHandle) *nodeRef {
-	r := &nodeRef{}
-	r.h.Store(h)
+	r := &nodeRef{h: h}
+	if !h.perm {
+		h.nodes.Add(1)
+		runtime.AddCleanup(r, unnamed, h)
+	}
 	return r
 }
 
-// handle is n's handle, referenced for one operation; the caller unrefs it.
-// A handle closed while nothing held it is replaced by a fresh lookup of n's
-// name. A name that now leads to another object fails: the node is the
-// object its lookup found, and it never acts on another.
-func (n *HostNode) handle() (*hostHandle, error) {
-	for {
-		h := n.ref.h.Load()
-		if h.acquire() {
-			return h, nil
-		}
-		nh, _, err := n.fs.lookupFromRoot(n.p)
-		if err != nil {
-			return nil, err
-		}
-		if nh.id != n.id {
-			nh.unref()
-			return nil, core.NotExist("lookup", n.p)
-		}
-		if n.ref.h.CompareAndSwap(h, nh) {
-			return nh, nil
-		}
-		nh.unref()
+func unnamed(h *hostHandle) {
+	if h.nodes.Add(-1) == 0 {
+		prune(h)
 	}
+}
+
+// prune takes h, and then each directory left empty above it, out of the
+// tree once nothing can reach it again: no node names it, its descriptor is
+// closed and no name below it was looked up.
+func prune(h *hostHandle) {
+	for h != nil && !h.perm {
+		l := h.link.Load()
+		if l == nil {
+			return
+		}
+		d := l.parent
+		d.kmu.Lock()
+		// A rename holding h's names, which waits on d, keeps h where it is.
+		idle := h.kmu.TryRLock()
+		if idle {
+			idle = h.nodes.Load() == 0 && h.refs.Load() < 0 && len(h.kids) == 0
+			h.kmu.RUnlock()
+		}
+		if !idle || d.kids[l.name] != h || h.link.Load() != l {
+			d.kmu.Unlock()
+			return
+		}
+		delete(d.kids, l.name)
+		d.kmu.Unlock()
+		h = d
+	}
+}
+
+// handle is n's handle, referenced for one operation; the caller unrefs it.
+func (n *HostNode) handle() (*hostHandle, error) {
+	h := n.ref.h
+	if err := h.acquire(); err != nil {
+		return nil, core.NotExist("lookup", n.p)
+	}
+	return h, nil
 }
 
 // Hold pins n's object until the release.
@@ -255,25 +575,86 @@ func (f *HostDirFS) rootHandle() (*hostHandle, bool) {
 	if !ok {
 		return nil, false
 	}
-	h := permHandle(fd)
+	h := &hostHandle{hh: f.hh, fd: fd, perm: true, kind: core.Dir, idx: -1}
+	h.refs.Store(1)
+	fi, err := f.hh.statH(h)
+	if err != nil {
+		return nil, false
+	}
+	h.id = fileID(fi)
 	if !f.rootH.CompareAndSwap(nil, h) {
 		h = f.rootH.Load()
 	}
 	return h, true
 }
 
-// lookupFromRoot looks p, plain names from the root, up through the root's
-// handle; the handle it returns is referenced once.
-func (f *HostDirFS) lookupFromRoot(p string) (*hostHandle, os.FileInfo, error) {
-	r, ok := f.rootHandle()
-	if !ok {
-		return nil, nil, core.NotExist("lookup", p)
+// trusted is, for a tree nothing but this filesystem changes, the epoch a
+// name it looked up still reaches what it did within; nil for any other.
+func (f *HostDirFS) trusted() *atomic.Uint64 {
+	if f.gens == nil {
+		return nil
 	}
-	return f.hh.lookupH(r, p)
+	return &f.gens.epoch
 }
 
-func (f *HostDirFS) handleNode(p string, h *hostHandle, fi os.FileInfo) *HostNode {
-	n := f.nodeOf(p, fi)
-	n.ref = refTo(h)
-	return n
+// walkH looks the plain names rel up one at a time below the directory
+// handle d; the handle it returns is referenced once.
+func (f *HostDirFS) walkH(d *hostHandle, rel string) (*hostHandle, error) {
+	if f.trusted() == nil {
+		if h, done, err := f.deepH(d, rel); done {
+			return h, err
+		}
+	}
+	if err := d.acquire(); err != nil {
+		return nil, err
+	}
+	cur := d
+	for rel != "" && rel != "." {
+		name := rel
+		if i := strings.IndexByte(rel, '/'); i >= 0 {
+			name, rel = rel[:i], rel[i+1:]
+		} else {
+			rel = ""
+		}
+		if cur.kind != core.Dir {
+			cur.unref()
+			return nil, syscall.ENOTDIR
+		}
+		l := makingLockH(cur, name)
+		l.RLock()
+		k, err := cur.child(name, f.trusted())
+		l.RUnlock()
+		cur.unref()
+		if err != nil {
+			return nil, err
+		}
+		cur = k
+	}
+	return cur, nil
+}
+
+// makingLockH holds a lookup of name in the directory d back while a create
+// of it runs (HostDirFS.making).
+func makingLockH(d *hostHandle, name string) *sync.RWMutex {
+	h := uint32(2166136261) ^ uint32(uintptr(unsafe.Pointer(d))>>4)
+	for i := 0; i < len(name); i++ {
+		h = (h ^ uint32(name[i])) * 16777619
+	}
+	return &makingH[h%uint32(len(makingH))]
+}
+
+var makingH [256]sync.RWMutex
+
+func (f *HostDirFS) handleNode(p string, h *hostHandle) *HostNode {
+	return &HostNode{fs: f, p: p, kind: h.kind, id: h.id, ref: refTo(h)}
+}
+
+// at is the current path of n below its root, as laboon's own renames moved
+// it: the key its directory's names are versioned by. false once its name
+// was removed.
+func (n *HostNode) at() (string, bool) {
+	if n.ref == nil {
+		return n.p, true
+	}
+	return n.ref.h.path()
 }
