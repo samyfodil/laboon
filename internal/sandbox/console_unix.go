@@ -89,12 +89,23 @@ func hostConsole(tty [3]*os.File) (*console, error) {
 	}
 	c.winch = make(chan os.Signal, 1)
 	signal.Notify(c.winch, unix.SIGWINCH)
-	if tty[0] == nil || !hostForeground(hostFd(tty[0])) {
+	// The keyboard is the terminal's, whichever fd it is open on readably (a
+	// program reading stdin from a pipe still reads keys from /dev/tty). It
+	// is read only while laboon is in the terminal's foreground: from the
+	// background a read would stop it, and its keystrokes are the shell's.
+	inFd := -1
+	for _, f := range tty {
+		if f == nil {
+			continue
+		}
+		if fl, err := unix.FcntlInt(uintptr(hostFd(f)), unix.F_GETFL, 0); err == nil && fl&unix.O_ACCMODE != unix.O_WRONLY {
+			inFd = hostFd(f)
+			break
+		}
+	}
+	if inFd < 0 || !hostForeground(inFd) {
 		return c, nil
 	}
-	// Input is read only while laboon is in the terminal's foreground: from
-	// the background a read would stop it, and its keystrokes are the shell's.
-	inFd := hostFd(tty[0])
 	saved, err := unix.IoctlGetTermios(inFd, ioctlGetTermios)
 	if err != nil {
 		return c, nil
