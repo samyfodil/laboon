@@ -62,7 +62,11 @@ func (fs *dfs) settle() {
 	if pc.budget <= 0 || pc.used.Load() <= pc.budget {
 		return
 	}
-	pc.mu.Lock()
+	// One reclaim at a time, and none waits on another: a reclaim asks the
+	// stubs that map a backing, whose threads may be in a call that ends here.
+	if !pc.mu.TryLock() {
+		return
+	}
 	defer pc.mu.Unlock()
 	need := pc.used.Load() - pc.budget + pc.budget/8
 	if pc.used.Load() <= pc.budget {

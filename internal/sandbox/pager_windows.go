@@ -2,6 +2,12 @@
 
 package sandbox
 
+import (
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
 // ask posts kind with args to the stub mid-call and returns its answer and
 // the args it left, keeping the call's own slot fields.
 func (c *hostChan) ask(kind uint64, args [6]uint64) (uint64, [6]uint64, bool) {
@@ -64,3 +70,19 @@ func (g *dguest) pageInOut(addr, n uint64) {}
 // pagerFault reports no lazy mapping: the stub serves its lazy pages' faults
 // itself, asking lcPager.
 func (g *dguest) pagerFault(addr uint64) (bool, int) { return false, 0 }
+
+// lazyAsk has m's stub, pid, serve a codeLazy request.
+func (fs *dfs) lazyAsk(m *memProc, pid int, body []byte) (uint64, bool) {
+	if m.w == nil {
+		return 0, true
+	}
+	return m.w.run.code.ask(pid, codeLazy, body)
+}
+
+// punchLocked deallocates [off, off+n) of the sparse object: the pages read
+// zero until filled again. sb.mu held.
+func (sb *shBacking) punchLocked(off, n int64) error {
+	z := struct{ off, end int64 }{off, off + n}
+	var got uint32
+	return windows.DeviceIoControl(windows.Handle(sb.f.Fd()), windows.FSCTL_SET_ZERO_DATA, (*byte)(unsafe.Pointer(&z)), uint32(unsafe.Sizeof(z)), nil, 0, &got, nil)
+}

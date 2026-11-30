@@ -1370,7 +1370,12 @@ fn msync(addr: u64, len0: u64, flags: u64) u64 {
             _ = NtFlushVirtualMemory(SELF, &b, &s, &iosb);
             if (regs[i].file and flags & MS_SYNC != 0) {
                 const foff = regs[i].off + (a - regs[i].lo);
-                const r = root.request(LC_SYNCBACKING, .{ regs[i].key, foff, foff + (end - a), 0, 0, 0 });
+                // The write-back has the other processes' stubs re-arm their
+                // views of the file (lazyRange), which takes their locks.
+                const key = regs[i].key;
+                releaseLock();
+                const r = root.request(LC_SYNCBACKING, .{ key, foff, foff + (end - a), 0, 0, 0 });
+                acquire();
                 if (r > ~@as(u64, 4095) and res == 0) res = r;
             }
         }
@@ -1782,20 +1787,47 @@ fn downLocked(lo: u64, hi: u64, to: Down) void {
     }
 }
 
-// closeFile closes the pages wholly past from of the lazy views of the file
-// with key, after a truncate cut the file there: a touch of one faults
-// SIGBUS, and a private copy there is gone, as on Linux.
-fn closeFile(key: u64, from: u64) void {
+// lazyRange serves the supervisor's codeLazy (sandbox/pager_stub.go) on file
+// range [lo, hi) of the views of the file with key. how 0 closes the lazy
+// pages there, to be read again on their next touch, unless a view runs the
+// range or maps it without the pager: it answers 1 and closes nothing. how 1
+// makes the writable pages of the shared ones read-only, the supervisor
+// having let them go (another process's msync). how 2 closes every page from
+// lo on, after a truncate cut the file there: a touch of one faults SIGBUS,
+// and a private copy there is gone, as on Linux. The lock is held.
+fn lazyRange(key: u64, lo: u64, hi: u64, how: u64) u64 {
+    if (how == 0) {
+        for (regs[0..nreg]) |r| {
+            if ((r.kind != .view and !r.hot) or !r.file or r.key != key) continue;
+            if (r.lazy != 0 and r.prot & PROT_EXEC == 0 and !r.hot) continue;
+            if (r.off < hi and r.off + (r.hi - r.lo) > lo) return 1;
+        }
+    }
+    const from = up(lo);
     for (regs[0..nreg]) |r| {
         if (r.lazy == 0 or r.kind != .view or r.key != key) continue;
-        const f = up(from);
-        if (f >= r.off + (r.hi - r.lo)) continue;
-        const a = r.lo + (@max(f, r.off) - r.off);
-        var pb: usize = a;
-        var ps: usize = r.hi - a;
-        var old: u32 = 0;
-        _ = NtProtectVirtualMemory(SELF, &pb, &ps, PAGE_NOACCESS, &old);
+        const vend = r.off + (r.hi - r.lo);
+        if (from >= vend or hi <= r.off) continue;
+        var a = r.lo + (@max(from, r.off) - r.off);
+        const end = r.lo + (@min(hi, vend) - r.off);
+        while (a < end) {
+            var mi: MemInfo = undefined;
+            if (NtQueryVirtualMemory(SELF, a, 0, &mi, @sizeOf(MemInfo), null) < 0) break;
+            const b = @min(end, mi.base + mi.size);
+            const hp = mi.protect & 0xff;
+            const np: ?u32 = if (how == 1)
+                (if (r.lazy & LAZY_SH != 0 and lets(hp, true)) PAGE_READONLY else null)
+            else if (hp != PAGE_NOACCESS) PAGE_NOACCESS else null;
+            if (np) |x| {
+                var pb: usize = a;
+                var ps: usize = b - a;
+                var old: u32 = 0;
+                _ = NtProtectVirtualMemory(SELF, &pb, &ps, x, &old);
+            }
+            a = b;
+        }
     }
+    return 0;
 }
 
 // snapView turns lazy private view i into anonymous memory holding what it
@@ -2705,7 +2737,7 @@ pub fn serveCode(ch: *root.Chan) u64 {
             wake();
         },
         5 => detachFile(a[1]), // codeDetachFile
-        6 => closeFile(a[1], a[2]), // codeCloseFile
+        6 => return lazyRange(a[1], a[2], a[3], a[4]), // codeLazy
         else => {},
     }
     return 0;

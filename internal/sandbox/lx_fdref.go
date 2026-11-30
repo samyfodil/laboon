@@ -29,9 +29,6 @@ func (d *dfile) releaseAll() {
 	if h := d.fsFile(); h != nil {
 		h.Close() // the File the Namespace opened it through
 	}
-	if d.mapf != nil {
-		d.mapf.Close() // darwin: the unlinked temp file a non-host file's mmap was materialized into
-	}
 	if up := d.pinUp.Load(); up != nil {
 		up.Close()
 	}

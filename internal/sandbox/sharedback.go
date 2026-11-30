@@ -43,6 +43,7 @@ type shBacking struct {
 	pg    []uint8         // per page: pgReady, pgDirty (lazy)
 	wopen map[int64]int32 // per page: the mappings holding it writable (lazy)
 
+	fs     *dfs                  // the run it is a backing of
 	pc     *pageCache            // the run's budget its ready pages count against (lazy)
 	nready int64                 // ready pages (lazy)
 	hand   int64                 // where reclaim looks next (pagecache.go)
@@ -388,7 +389,7 @@ func (fs *dfs) putBacking(id core.NodeID, sb *shBacking) {
 	}
 	fs.shared[id] = sb
 	fs.sharedN.Add(1)
-	sb.pc = &fs.pc
+	sb.fs, sb.pc = fs, &fs.pc
 }
 
 // sharedOf lends the host object that holds node's content for a truncate:

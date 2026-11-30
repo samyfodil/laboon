@@ -5,6 +5,8 @@ package sandbox
 import (
 	"encoding/binary"
 	"errors"
+
+	"golang.org/x/sys/unix"
 )
 
 // copyOp runs a stub copy, filling and opening the lazy pages it meets.
@@ -81,3 +83,19 @@ func (g *dguest) pageInRange(addr, n uint64, write bool) {
 // pagerFault reports no lazy mapping: the stub serves its lazy pages' faults
 // itself, asking lcPager.
 func (g *dguest) pagerFault(addr uint64) (bool, int) { return false, 0 }
+
+// lazyAsk has m's stub, pid, serve a codeLazy request.
+func (fs *dfs) lazyAsk(m *memProc, pid int, body []byte) (uint64, bool) {
+	if fs.run == nil {
+		return 0, true
+	}
+	return fs.run.broker.code.ask(pid, codeLazy, body)
+}
+
+// punchLocked gives the memory of [off, off+n) of the object back to the
+// host: the pages read zero until filled again. sb.mu held.
+func (sb *shBacking) punchLocked(off, n int64) error {
+	// struct fpunchhole is fstore_t's first fields: flags, a reserved word,
+	// offset and length.
+	return unix.FcntlFstore(sb.f.Fd(), unix.F_PUNCHHOLE, &unix.Fstore_t{Offset: off, Length: n})
+}

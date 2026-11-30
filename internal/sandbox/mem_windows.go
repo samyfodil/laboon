@@ -326,15 +326,7 @@ func (dg *dguest) sharedBackingWindows(d *dfile) (*shBacking, lxErrno) {
 	}
 	sb.lazy = true
 	sb.path, sb.key = tf.Name(), futexFileKey(windows.Handle(tf.Fd()))
-	if w := dg.mp.w; w != nil {
-		reg, key := &w.run.code, sb.key
-		sb.closePast = func(off int64) {
-			var body [16]byte
-			binary.LittleEndian.PutUint64(body[:], key)
-			binary.LittleEndian.PutUint64(body[8:], uint64(off))
-			reg.fileTell([2]uint64{key, mappedShared}, codeCloseFile, body[:])
-		}
-	}
+	sb.closePast = func(off int64) { sb.askStubs(sb.stubUsers(nil), off, 1<<62, lazyCut) }
 	sb.reserve(1) // as above
 	fs.putBacking(id, sb)
 	return sb, 0
@@ -401,7 +393,11 @@ func (dg *dguest) syncBacking(key, lo, hi uint64) int64 {
 	m.mu.Lock()
 	r := m.backing[key]
 	m.mu.Unlock()
-	if r != nil && r.sb.syncRange(int64(lo), int64(hi)) != nil {
+	if r == nil {
+		return 0
+	}
+	r.sb.rearmAcross(m, int64(lo), int64(hi))
+	if r.sb.syncRange(int64(lo), int64(hi)) != nil {
 		return sErr(lxEIO)
 	}
 	return 0
@@ -584,7 +580,7 @@ func codeView(d *dfile, off, n uint64) ([]byte, func(), error) {
 		return nil, nil, err
 	}
 	release := func() { windows.UnmapViewOfFile(base) }
-	view := unsafe.Slice((*byte)(unsafe.Pointer(base)), n)
+	view := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&base))), n)
 	for done := uint64(0); done < n; {
 		k, err := d.readAt(view[done:], int64(off+done))
 		done += uint64(k)

@@ -122,8 +122,8 @@ func isImage(d *dfile) bool {
 	return err == nil
 }
 
-// libFile is what backs a library mapping of d. A non-host file has no host
-// fd; its content is in the materialized mapf (mmapFd) the stub mapped.
+// libFile is what backs a library mapping of d: its host fd, or a non-host
+// file's own File.
 func libFile(d *dfile) (io.ReaderAt, os.FileInfo, bool) {
 	var ef io.ReaderAt
 	var fi os.FileInfo
@@ -132,9 +132,6 @@ func libFile(d *dfile) (io.ReaderAt, os.FileInfo, bool) {
 	case d.f != nil:
 		ef = d.f
 		fi, err = hostfs.FileStat(d.f)
-	case d.mapf != nil:
-		ef = d.mapf
-		fi, err = hostfs.FileStat(d.mapf)
 	case d.vf != nil:
 		ef = d.vf
 		fi, err = d.vf.Stat()

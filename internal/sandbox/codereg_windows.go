@@ -44,21 +44,26 @@ type winLink struct {
 type winReq struct {
 	op   codeOp
 	body []byte
-	ok   chan bool
+	ok   chan winAns
 }
 
-func (l *winLink) tell(op codeOp, body []byte) bool {
-	r := winReq{op, body, make(chan bool, 1)}
+type winAns struct {
+	v  uint64
+	ok bool
+}
+
+func (l *winLink) tell(op codeOp, body []byte) (uint64, bool) {
+	r := winReq{op, body, make(chan winAns, 1)}
 	select {
 	case l.reqs <- r:
 	case <-l.done:
-		return false
+		return 0, false
 	}
 	select {
-	case ok := <-r.ok:
-		return ok
+	case a := <-r.ok:
+		return a.v, a.ok
 	case <-l.done:
-		return false
+		return 0, false
 	}
 }
 
@@ -137,7 +142,7 @@ func (g *wguest) serveService(fs *dfs, c *hostChan, idx, pid int, l *winLink) {
 		}
 		c.reply(repCode)
 		err := c.wait()
-		r.ok <- err == nil && c.page.kind == msgHostRet
+		r.ok <- winAns{c.page.ret, err == nil && c.page.kind == msgHostRet}
 		if err != nil {
 			return
 		}

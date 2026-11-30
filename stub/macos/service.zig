@@ -43,6 +43,7 @@ const ID_COOLFILE: i32 = 0x4c430116; // inode
 const ID_STOP: i32 = 0x4c430117;
 const ID_GO: i32 = 0x4c430118;
 const ID_ACK: i32 = 0x4c430119;
+const ID_LAZY: i32 = 0x4c43011a; // open-file id, range, how (mem.serveLazy)
 const ID_HOTSET: i32 = 0x4c430106; // broker -> a registering stub: the pages held
 pub const ID_HOT: i32 = 0x4c430120; // stub -> broker: page
 pub const ID_COOL_ASK: i32 = 0x4c430121;
@@ -77,6 +78,7 @@ pub const Code = struct {
     coolFile: *const fn (ino: u64) void,
     stop: *const fn () void,
     go: *const fn () void,
+    lazy: *const fn (id: u64, lo: u64, hi: u64, how: u64) u64,
 };
 
 var port: u32 = 0;
@@ -148,11 +150,10 @@ fn serve() void {
         if (r == RCV_TOO_LARGE) continue; // not a request: the kernel destroyed it
         if (r != 0) return;
         const reply = in.h.remote; // the send-once right the request carried
-        if (in.h.id >= ID_FREEZE and in.h.id <= ID_GO and in.h.bits & COMPLEX == 0 and reply != 0) {
-            serveCode(in.h.id, @ptrCast(&in.trailer));
-            const a = Header{ .bits = MOVE_SEND_ONCE, .size = @sizeOf(Header), .remote = reply, .id = ID_ACK };
-            var am = a;
-            _ = mach_msg(&am, SEND_MSG, @sizeOf(Header), 0, 0, 0, 0);
+        if (((in.h.id >= ID_FREEZE and in.h.id <= ID_GO) or in.h.id == ID_LAZY) and in.h.bits & COMPLEX == 0 and reply != 0) {
+            var am = Ack{ .h = .{ .bits = MOVE_SEND_ONCE, .size = @sizeOf(Ack), .remote = reply, .id = ID_ACK } };
+            am.v = serveCode(in.h.id, @ptrCast(&in.trailer));
+            _ = mach_msg(&am, SEND_MSG, @sizeOf(Ack), 0, 0, 0, 0);
             continue;
         }
         if ((in.h.id != ID_MAPS and in.h.id != ID_SMAPS) or in.h.bits & COMPLEX != 0 or reply == 0) {
@@ -204,11 +205,16 @@ fn replySmaps(reply: u32, gpa: std.mem.Allocator) void {
     _ = mach_msg(&m, SEND_MSG, @sizeOf(MapsReply), 0, 0, 0, 0);
 }
 
-// serveCode does what a shared-code request asks, its body at b.
-fn serveCode(id: i32, b: [*]const u8) void {
-    const c = code_fns orelse return; // a stub with no shared code (hvf_stub.zig)
+// Ack answers a request, with what it answers.
+const Ack = extern struct { h: Header, v: u64 align(4) = 0 };
+
+// serveCode does what a shared-code request asks, its body at b, and returns
+// its answer.
+fn serveCode(id: i32, b: [*]const u8) u64 {
+    const c = code_fns orelse return 0; // a stub with no shared code (hvf_stub.zig)
     const w: [*]align(1) const u64 = @ptrCast(b);
     switch (id) {
+        ID_LAZY => return c.lazy(w[0], w[1], w[2], w[3]),
         ID_FREEZE, ID_COOL => {
             const p = Page{ .obj = @as(*align(1) const u32, @ptrCast(b)).*, .off = w[1] };
             if (id == ID_FREEZE) c.freeze(p) else c.cool(p);
@@ -218,4 +224,5 @@ fn serveCode(id: i32, b: [*]const u8) void {
         ID_GO => c.go(),
         else => {},
     }
+    return 0;
 }

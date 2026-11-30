@@ -4,7 +4,6 @@ package sandbox
 
 import (
 	"encoding/binary"
-	"io"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -73,7 +72,11 @@ func init() {
 		g.mp.mu.Lock()
 		r := g.mp.backing[a[0]]
 		g.mp.mu.Unlock()
-		if r != nil && r.sb.syncRange(int64(a[1]), int64(a[2])) != nil {
+		if r == nil {
+			return 0
+		}
+		r.sb.rearmAcross(g.mp, int64(a[1]), int64(a[2]))
+		if r.sb.syncRange(int64(a[1]), int64(a[2])) != nil {
 			return sErr(lxEIO)
 		}
 		return 0
@@ -96,7 +99,7 @@ func init() {
 	}
 	syscalls[lcRewrite] = func(g *dguest, a [6]uint64) int64 {
 		d, ok := g.ft.get(int(int32(a[3])))
-		known := ok && (d.held() || d.mapf != nil)
+		known := ok && d.held()
 		if a[4] == rewriteAskImage {
 			// Code in a file that is not an image is not rewritten as one:
 			// the stub runs it as it does memory a JIT wrote (wx.zig).
@@ -144,23 +147,6 @@ func (g *dguest) mmapFd(fd int64, shared, wshared, code bool) int64 {
 		// rewritten in place (lcRewrite -> libSites reads the backing).
 		if code {
 			return sErr(lxENODEV)
-		}
-		if g.ps.hvf {
-			// Under the hypervisor the guest's memory is VM RAM the stub fills
-			// from the fd (a copy), not a mapping of the host file: a shared
-			// mapping's stores would never reach the backing, so it is
-			// refused, and a private one maps a snapshot.
-			if shared {
-				return sErr(lxENODEV)
-			}
-			if e := g.materializeMapf(d); e != 0 {
-				return sErr(e)
-			}
-			sfd, e := g.mp.stubFd(g, d)
-			if e != 0 {
-				return sErr(e)
-			}
-			return int64(sfd)
 		}
 		sb, e := g.sharedBackingDarwin(d)
 		if e != 0 {
@@ -219,44 +205,6 @@ func (g *dguest) mmapFd(fd int64, shared, wshared, code bool) int64 {
 	return int64(sfd)
 }
 
-// materializeMapf makes (or refreshes) d.mapf, an unlinked temp file holding a
-// non-host file's whole content read through its ReadAt, for the stub to map.
-// mmapFd carries no offset or length, so the whole file is materialized, a
-// snapshot as the mapping is; it is kept on the description and remade only if the
-// file has since grown past it (else a map past its end would fault).
-func (g *dguest) materializeMapf(d *dfile) lxErrno {
-	a, err := d.vn.Stat()
-	if err != nil {
-		return osErrno(err)
-	}
-	if d.mapf != nil {
-		if fi, e := d.mapf.Stat(); e == nil && fi.Size() >= a.Size {
-			return 0
-		}
-		d.mapf.Close()
-		d.mapf = nil
-	}
-	tf, err := os.CreateTemp("", "lc-mmap")
-	if err != nil {
-		return osErrno(err)
-	}
-	os.Remove(tf.Name()) // unlink; the fd keeps it alive
-	if a.Size > 0 {
-		if err := tf.Truncate(a.Size); err != nil {
-			tf.Close()
-			return osErrno(err)
-		}
-		// Read current content (the shared backing if one is live, so a private
-		// mapping sees writes made through a shared mapping), not a stale snapshot.
-		if e := g.fillFile(tf, d.content(), a.Size); e != 0 {
-			tf.Close()
-			return e
-		}
-	}
-	d.mapf = tf
-	return 0
-}
-
 // sharedBackingDarwin returns the one host object every mapping of d's vnode
 // maps: an unlinked temp file as long as the file, filled page by page
 // through the file's ReadAt (pager.go), with a read-only description of it opened before
@@ -306,26 +254,6 @@ func (g *dguest) sharedBackingDarwin(d *dfile) (*shBacking, lxErrno) {
 	sb.reserve(1) // as above
 	fs.putBacking(id, sb)
 	return sb, 0
-}
-
-// fillFile copies size bytes of r into w through ReadAt; any part past the
-// content stays zero, as a file mapping's tail does.
-func (g *dguest) fillFile(w *os.File, r io.ReaderAt, size int64) lxErrno {
-	buf := g.ioBuf(int(min(size, ioChunk)))
-	for pos := int64(0); pos < size; {
-		b := buf[:min(size-pos, int64(len(buf)))]
-		n, err := r.ReadAt(b, pos)
-		if n > 0 {
-			if _, werr := w.WriteAt(b[:n], pos); werr != nil {
-				return osErrno(werr)
-			}
-			pos += int64(n)
-		}
-		if err != nil || n == 0 {
-			break
-		}
-	}
-	return 0
 }
 
 // memProc is one guest process's side of fdlink, shared by its threads.
@@ -477,8 +405,6 @@ func (m *memProc) stubFdOf(g *dguest, d *dfile, obj *os.File, write bool) (int, 
 		switch {
 		case d.f != nil:
 			obj = d.f
-		case d.mapf != nil && d.nonHost():
-			obj = d.mapf
 		}
 	}
 	if _, ok := m.sent[id]; ok && m.sentf[id] != obj {

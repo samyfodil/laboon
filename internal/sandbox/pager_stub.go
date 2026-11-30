@@ -2,6 +2,8 @@
 
 package sandbox
 
+import "encoding/binary"
+
 // The stub serves the guest's memory calls, so a lazy mapping's per-page state
 // lives there: a page's host protection is its state, and a touch of a closed
 // page asks the supervisor (lcPager) to fill the page's window of the backing
@@ -58,10 +60,14 @@ func (g *dguest) pagerServe(id, off, op, n uint64) int64 {
 		for f < hi && sb.pg[f]&pgReady != 0 {
 			f++
 		}
+		for q := b; q < f; q++ {
+			sb.opened(q)
+		}
 		sb.mu.Unlock()
 		if op == pgOpWrite {
 			m.hold(id, sb, o, o+int64(n), 1)
 		}
+		g.dfs.settle()
 		return (p-b)*bpage | (f-p)*bpage<<32
 	case pgOpFill:
 		sb.mu.Lock()
@@ -133,3 +139,104 @@ func (m *memProc) adoptHeld(c *memProc) {
 type errLazy struct{ page, id, off, op, n uint64 }
 
 func (e *errLazy) Error() string { return "guest range waits on a lazy page" }
+
+// Reclaim (pagecache.go) and msync reach the pages the stubs hold open through
+// each stub's service (codeLazy), which answers with its lock held: a stub's
+// thread never waits on the supervisor for one with its lock held.
+const reclaims = true
+
+const (
+	lazyClose = 0 // close the pages; answers 1, closing none, if a mapping not served by the pager maps them
+	lazyRearm = 1 // make the shared mappings' writable pages read-only
+	lazyCut   = 2 // close every page from the start on, a private copy's too
+)
+
+// stubUser is an address space mapping a backing and the stub's id for it.
+type stubUser struct {
+	m   *memProc
+	pid int
+	id  uint64
+}
+
+// stubUsers lists the address spaces, but skip, whose stubs map sb.
+func (sb *shBacking) stubUsers(skip *memProc) []stubUser {
+	fs := sb.fs
+	if fs == nil {
+		return nil
+	}
+	ms := map[*memProc]int{}
+	fs.mu.Lock()
+	for _, dp := range fs.procs {
+		if g := dp.g; g != nil && g.mp != nil && g.mp != skip && g.ps != nil && g.ps.ospid > 0 {
+			ms[g.mp] = g.ps.ospid
+		}
+	}
+	fs.mu.Unlock()
+	var us []stubUser
+	for m, pid := range ms {
+		m.mu.Lock()
+		for id, r := range m.backing {
+			if r.sb == sb {
+				us = append(us, stubUser{m, pid, id})
+			}
+		}
+		m.mu.Unlock()
+	}
+	return us
+}
+
+// askStubs has each of us serve how on [lo, hi) of sb, and reports whether
+// any kept the pages (or, stopped, could not answer).
+func (sb *shBacking) askStubs(us []stubUser, lo, hi int64, how uint64) bool {
+	kept := false
+	for _, u := range us {
+		var body [32]byte
+		binary.LittleEndian.PutUint64(body[:], u.id)
+		binary.LittleEndian.PutUint64(body[8:], uint64(lo))
+		binary.LittleEndian.PutUint64(body[16:], uint64(hi))
+		binary.LittleEndian.PutUint64(body[24:], how)
+		if v, ok := sb.fs.lazyAsk(u.m, u.pid, body[:]); !ok || v != 0 {
+			kept = true
+		}
+	}
+	return kept
+}
+
+// closeAcross closes pages ps (sorted) of sb in every stub that maps it; a
+// run some stub keeps open (it runs it, or cannot answer) is spared.
+func (sb *shBacking) closeAcross(ps []int64) {
+	us := sb.stubUsers(nil)
+	for i := 0; i < len(ps); {
+		j := i + 1
+		for j < len(ps) && ps[j] == ps[j-1]+1 {
+			j++
+		}
+		if sb.askStubs(us, ps[i]*bpage, (ps[j-1]+1)*bpage, lazyClose) {
+			sb.mu.Lock()
+			for _, p := range ps[i:j] {
+				sb.opened(p)
+			}
+			sb.mu.Unlock()
+		}
+		i = j
+	}
+}
+
+// rearmAcross makes the pages of [lo, hi) of sb that other address spaces
+// hold writable read-only again, as msync's write-back does in the caller's:
+// a later store there asks to hold its page again, marking it dirty. Each
+// lets its holds go first, so a store that races the re-arm holds its page
+// anew. sb.mu not held.
+func (sb *shBacking) rearmAcross(skip *memProc, lo, hi int64) {
+	for _, u := range sb.stubUsers(skip) {
+		u.m.mu.Lock()
+		for p, c := range u.m.held[u.id] {
+			if p >= lo/bpage && p < pagesOf(hi) {
+				sb.openWritable(p, -c)
+				delete(u.m.held[u.id], p)
+			}
+		}
+		u.m.mu.Unlock()
+		sb.askStubs([]stubUser{u}, lo, hi, lazyRearm)
+	}
+}

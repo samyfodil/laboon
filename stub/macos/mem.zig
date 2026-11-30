@@ -917,6 +917,40 @@ fn downLocked(lo: u64, hi: u64, to: ?u64) void {
     }
 }
 
+// serveLazy serves the supervisor's request (sandbox/pager_stub.go) on
+// [lo, hi) of the backing this stub maps through open-file id. how 0 closes
+// the lazy pages there, to be read again on their next touch, unless a
+// mapping of the backing not served by the pager maps the range: it answers
+// 1 and closes nothing. how 1 makes the writable pages of the shared ones
+// read-only, the supervisor having let them go (another process's msync).
+pub fn serveLazy(id: u64, lo: u64, hi: u64, how: u64) u64 {
+    lock.lock();
+    defer lock.unlock();
+    if (how == 0) {
+        for (vmas.items) |e| {
+            if (e.id != id or e.kind != .file or e.lazy != 0 or !e.backed or e.copy) continue;
+            if (e.off < hi and e.off + (e.hi - e.lo) > lo) return 1;
+        }
+    }
+    for (vmas.items) |e| {
+        if (e.lazy == 0 or e.id != id) continue;
+        const vend = e.off + (e.hi - e.lo);
+        if (lo >= vend or hi <= e.off) continue;
+        var a = e.lo + (@max(lo, e.off) - e.off);
+        const end = e.lo + (@min(hi, vend) - e.off);
+        while (a < end) {
+            const r = regionAt(a) orelse break;
+            const b = @min(r.hi, end);
+            const hp: u64 = @intCast(r.info.prot & 7);
+            if (how == 1) {
+                if (e.shared and hp & PROT_WRITE != 0) _ = sys(SYS_mprotect, a, b - a, PROT_READ & e.lazy & 7, 0, 0, 0);
+            } else if (hp != 0) _ = sys(SYS_mprotect, a, b - a, 0, 0, 0, 0);
+            a = b;
+        }
+    }
+    return 0;
+}
+
 fn anyLazy(lo: u64, hi: u64) bool {
     for (vmas.items) |e| {
         if (e.lazy != 0 and e.hi > lo and e.lo < hi) return true;
