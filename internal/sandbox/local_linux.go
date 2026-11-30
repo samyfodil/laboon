@@ -120,7 +120,20 @@ func (g *dguest) endRseq() {
 }
 
 // getcpu runs on the guest's own thread, which is the host thread it names.
-func (g *dguest) getcpu(cpu, node uint64) int64 { return g.host(unix.SYS_GETCPU, cpu, node, 0) }
+func (g *dguest) getcpu(cpu, node uint64) int64 {
+	r := g.host(unix.SYS_GETCPU, cpu, node, 0)
+	if g.pagedIn(r, cpu, 4, true) || g.pagedIn(r, node, 4, true) {
+		r = g.host(unix.SYS_GETCPU, cpu, node, 0)
+	}
+	return r
+}
+
+// pagedIn reports whether a call the guest's thread ran failed with EFAULT
+// on a lazy mapping's page at [addr, addr+n) not opened yet, and opens it for
+// the call to run again: Linux's own access would have faulted it in.
+func (g *dguest) pagedIn(r int64, addr, n uint64, write bool) bool {
+	return r == -int64(unix.EFAULT) && addr != 0 && g.mp.hadLazy.Load() && g.pageIn(addr, addr+n, write)
+}
 
 // hostClockGettime serves every clock but the CPU-time ones naming another
 // process or thread on the guest's own host thread, which is the host thread
@@ -129,14 +142,22 @@ func (g *dguest) hostClockGettime(id int32, addr uint64) (int64, bool) {
 	if id < 0 {
 		return 0, false
 	}
-	return g.host(unix.SYS_CLOCK_GETTIME, uint64(id), addr), true
+	r := g.host(unix.SYS_CLOCK_GETTIME, uint64(id), addr)
+	if g.pagedIn(r, addr, 16, true) {
+		r = g.host(unix.SYS_CLOCK_GETTIME, uint64(id), addr)
+	}
+	return r, true
 }
 
 func (g *dguest) hostClockGetres(id int32, addr uint64) (int64, bool) {
 	if id < 0 {
 		return 0, false
 	}
-	return g.host(unix.SYS_CLOCK_GETRES, uint64(id), addr), true
+	r := g.host(unix.SYS_CLOCK_GETRES, uint64(id), addr)
+	if g.pagedIn(r, addr, 16, true) {
+		r = g.host(unix.SYS_CLOCK_GETRES, uint64(id), addr)
+	}
+	return r, true
 }
 
 // futex runs the guest's futex call natively in its stub thread. A wait a
@@ -144,6 +165,14 @@ func (g *dguest) hostClockGetres(id int32, addr uint64) (int64, bool) {
 // restart or fail as the handler asks.
 func (g *dguest) futex(a [6]uint64) int64 {
 	r := g.host(unix.SYS_FUTEX, a[0], a[1], a[2], a[3], a[4], a[5])
+	op := a[1] & 0x7f
+	in := g.pagedIn(r, a[0], 4, op >= 6 && op <= 8 || op == 13)
+	if op >= 3 && op <= 5 || op == 11 || op == 12 {
+		in = g.pagedIn(r, a[4], 4, op == 5 || op == 12) || in
+	}
+	if in {
+		r = g.host(unix.SYS_FUTEX, a[0], a[1], a[2], a[3], a[4], a[5])
+	}
 	if r == -int64(unix.EINTR) {
 		return sErr(errRestart)
 	}

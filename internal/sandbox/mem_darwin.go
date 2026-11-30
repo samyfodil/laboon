@@ -4,9 +4,9 @@ package sandbox
 
 import (
 	"encoding/binary"
-	"io"
 	"os"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/sys/unix"
 )
@@ -32,7 +32,9 @@ const (
 	lcSyncFile    = 0x4c430007 // (open-file id): msync of a non-host file's MAP_SHARED mapping; write its backing back
 	lcUnmapFile   = 0x4c430008 // (open-file id): the stub's last MAP_SHARED mapping of that non-host file is unmapped
 
-	kindZero = 1
+	kindZero   = 1
+	kindLazy   = 2 // a non-host file's backing, filled on demand (pager_darwin.go)
+	kindLazyRO = 3 // the same, through a descriptor not open for writing
 )
 
 // repFdSync has the stub drop the closed ids packed in the slot scratch
@@ -48,10 +50,16 @@ const repForkChild = 21
 // fdlink datagram ops: {op, id} riding one fd.
 const (
 	fdOpInstall = 1
+	fdOpLink    = 2 // the pairing end of the HVF stub's fork child to be
 )
 
 func init() {
 	syscalls[lcMmapFd] = func(g *dguest, a [6]uint64) int64 {
+		// a[4]: the HVF stub, which maps only a file filled on demand
+		// itself and reads any other in.
+		if d, ok := g.ft.get(int(int32(a[0]))); a[4] != 0 && (!ok || !d.nonHost() || d.isZeroDev()) {
+			return 0
+		}
 		return g.mmapFd(int64(int32(a[0])), a[3] != 0, a[1] != 0, a[2] != 0)
 	}
 	syscalls[lcCodeFile] = func(g *dguest, a [6]uint64) int64 {
@@ -69,7 +77,11 @@ func init() {
 		g.mp.mu.Lock()
 		r := g.mp.backing[a[0]]
 		g.mp.mu.Unlock()
-		if r != nil && r.sb.syncRange(int64(a[1]), int64(a[2])) != nil {
+		if r == nil {
+			return 0
+		}
+		r.sb.rearmAcross(g.mp, int64(a[1]), int64(a[2]))
+		if r.sb.syncRange(int64(a[1]), int64(a[2])) != nil {
 			return sErr(lxEIO)
 		}
 		return 0
@@ -81,6 +93,9 @@ func init() {
 		g.mp.mu.Lock()
 		r := g.mp.backing[a[0]]
 		delete(g.mp.backing, a[0])
+		if r != nil {
+			g.mp.letGoLocked(a[0], r.sb)
+		}
 		g.mp.mu.Unlock()
 		if r != nil {
 			g.dfs.release(r.sb, int64(r.refs))
@@ -89,7 +104,7 @@ func init() {
 	}
 	syscalls[lcRewrite] = func(g *dguest, a [6]uint64) int64 {
 		d, ok := g.ft.get(int(int32(a[3])))
-		known := ok && (d.held() || d.mapf != nil)
+		known := ok && d.held()
 		if a[4] == rewriteAskImage {
 			// Code in a file that is not an image is not rewritten as one:
 			// the stub runs it as it does memory a JIT wrote (wx.zig).
@@ -126,63 +141,50 @@ func (g *dguest) mmapFd(fd int64, shared, wshared, code bool) int64 {
 	}
 	if d.nonHost() {
 		// A non-host file (in-memory, user-defined, network): the guest never
-		// touches the real backing. A shared mapping maps the one per-vnode
-		// shared backing (sharedback.go), so every mapping and fork child is
-		// coherent and its stores are written back to the file; one through a
-		// descriptor not open for writing maps the backing read-only, so it
-		// cannot be made writable. A shared executable mapping would have to
-		// be rewritten per process, which a shared file cannot be, so refuse
-		// it. A private mapping maps a snapshot the stub copies on write,
-		// materialized through the file's ReadAt. A private executable mapping
-		// is rewritten in place afterwards (lcRewrite -> libSites reads the
-		// materialized file).
+		// touches the real backing. A mapping maps the one per-vnode backing
+		// (sharedback.go), filled on demand (pager_darwin.go): every mapping
+		// and fork child is coherent, a shared one's stores are written back
+		// to the file, and a private one is the stub's view of it that copies
+		// a page on its first store. One through a descriptor not open for
+		// writing maps the backing read-only. A shared executable mapping
+		// would have to be rewritten per process, which a shared file cannot
+		// be, so refuse it; a private one is filled for its range and
+		// rewritten in place (lcRewrite -> libSites reads the backing).
 		if code {
 			return sErr(lxENODEV)
 		}
-		if shared {
-			// Under the hypervisor the guest's memory is VM RAM the stub fills
-			// from the fd (a copy), not a shared mapping of the host file: its
-			// stores would never reach the backing and later writes would not
-			// show through it. Keeping it coherent needs dirty-page tracking in
-			// VM RAM, which is not done yet; refuse rather than map a snapshot.
-			// The rewriter backend maps the backing directly.
-			if g.ps.hvf {
-				return sErr(lxENODEV)
-			}
-			sb, e := g.sharedBackingDarwin(d)
-			if e != 0 {
-				return sErr(e)
-			}
-			obj := sb.f
-			if !d.writable() {
-				obj = sb.ro
-			}
-			sfd, e := g.mp.stubFdOf(g, d, obj, false) // the mapping is coherent at the inode, across opens
-			if e != 0 {
-				return sErr(e)
-			}
-			// Record the backing under the stub's id for it, with one more
-			// reference for the mapping just made (reserved in sharedBackingDarwin),
-			// so the stub's msync writes it back (syncFile) and its last unmap
-			// releases it (unmapFile).
-			id := stubFiles.id(d, g.mp)
-			g.mp.mu.Lock()
-			if r := g.mp.backing[id]; r != nil {
-				r.refs++
-			} else {
-				g.mp.backing[id] = &backingRef{sb: sb, refs: 1}
-			}
-			g.mp.mu.Unlock()
-			return int64(sfd)
-		}
-		if e := g.materializeMapf(d); e != 0 {
-			return sErr(e)
-		}
-		sfd, e := g.mp.stubFd(g, d)
+		sb, e := g.sharedBackingDarwin(d)
 		if e != 0 {
 			return sErr(e)
 		}
-		return int64(sfd)
+		obj, kind := sb.f, int64(kindLazy)
+		if !d.writable() {
+			// The VM maps only a writable host mapping; its guest reaches
+			// it through its own stage-2 permissions.
+			kind = kindLazyRO
+			if !g.ps.hvf {
+				obj = sb.ro
+			}
+		}
+		sfd, e := g.mp.stubFdOf(g, d, obj, false) // the mapping is coherent at the inode, across opens
+		if e != 0 {
+			g.dfs.release(sb, 1)
+			return sErr(e)
+		}
+		// Record the backing under the stub's id for it, with one more
+		// reference for the mapping just made (reserved in sharedBackingDarwin),
+		// so the stub's faults fill it (lcPager), its msync writes it back
+		// (syncFile) and its last unmap releases it (unmapFile).
+		id := stubFiles.id(d, g.mp)
+		g.mp.mu.Lock()
+		if r := g.mp.backing[id]; r != nil {
+			r.refs++
+		} else {
+			g.mp.backing[id] = &backingRef{sb: sb, refs: 1}
+		}
+		g.mp.mu.Unlock()
+		g.mp.hadLazy.Store(true)
+		return kind<<32 | int64(sfd)
 	}
 	if !d.held() || d.ev != nil || d.ep != nil || d.kio() != nil {
 		return sErr(lxENODEV)
@@ -210,47 +212,9 @@ func (g *dguest) mmapFd(fd int64, shared, wshared, code bool) int64 {
 	return int64(sfd)
 }
 
-// materializeMapf makes (or refreshes) d.mapf, an unlinked temp file holding a
-// non-host file's whole content read through its ReadAt, for the stub to map.
-// mmapFd carries no offset or length, so the whole file is materialized, a
-// snapshot as the mapping is; it is kept on the description and remade only if the
-// file has since grown past it (else a map past its end would fault).
-func (g *dguest) materializeMapf(d *dfile) lxErrno {
-	a, err := d.vn.Stat()
-	if err != nil {
-		return osErrno(err)
-	}
-	if d.mapf != nil {
-		if fi, e := d.mapf.Stat(); e == nil && fi.Size() >= a.Size {
-			return 0
-		}
-		d.mapf.Close()
-		d.mapf = nil
-	}
-	tf, err := os.CreateTemp("", "lc-mmap")
-	if err != nil {
-		return osErrno(err)
-	}
-	os.Remove(tf.Name()) // unlink; the fd keeps it alive
-	if a.Size > 0 {
-		if err := tf.Truncate(a.Size); err != nil {
-			tf.Close()
-			return osErrno(err)
-		}
-		// Read current content (the shared backing if one is live, so a private
-		// mapping sees writes made through a shared mapping), not a stale snapshot.
-		if e := g.fillFile(tf, d.content(), a.Size); e != 0 {
-			tf.Close()
-			return e
-		}
-	}
-	d.mapf = tf
-	return 0
-}
-
-// sharedBackingDarwin returns the one host object every MAP_SHARED mapping of
-// d's vnode maps: an unlinked temp file holding the whole content, filled
-// through the file's ReadAt, with a read-only description of it opened before
+// sharedBackingDarwin returns the one host object every mapping of d's vnode
+// maps: an unlinked temp file as long as the file, filled page by page
+// through the file's ReadAt (pager.go), with a read-only description of it opened before
 // the unlink for the mappings of readers. All opens and fork children map the same
 // inode, so the mapping is coherent, and sharedback.go writes its stores back to
 // the file at teardown. mmapFd carries no offset or length, so the backing is the
@@ -286,42 +250,20 @@ func (g *dguest) sharedBackingDarwin(d *dfile) (*shBacking, lxErrno) {
 		ro.Close()
 		return nil, e
 	}
-	if a.Size > 0 {
-		if err := tf.Truncate(a.Size); err != nil {
-			return fail(osErrno(err))
-		}
-		if e := g.fillFile(tf, d.vf, a.Size); e != 0 {
-			return fail(e)
-		}
+	if err := tf.Truncate(a.Size); err != nil {
+		return fail(osErrno(err))
 	}
 	sb, err := newShBacking(d, tf, a.Size, a.Size)
 	if err != nil {
 		return fail(osErrno(err))
 	}
-	sb.ro = ro
+	sb.ro, sb.lazy = ro, true
+	sb.closePast = func(off int64) {
+		fs.pc.noForks(func() { sb.askStubs(sb.stubUsers(nil), off, 1<<62, lazyCut) })
+	}
 	sb.reserve(1) // as above
 	fs.putBacking(id, sb)
 	return sb, 0
-}
-
-// fillFile copies size bytes of r into w through ReadAt; any part past the
-// content stays zero, as a file mapping's tail does.
-func (g *dguest) fillFile(w *os.File, r io.ReaderAt, size int64) lxErrno {
-	buf := g.ioBuf(int(min(size, ioChunk)))
-	for pos := int64(0); pos < size; {
-		b := buf[:min(size-pos, int64(len(buf)))]
-		n, err := r.ReadAt(b, pos)
-		if n > 0 {
-			if _, werr := w.WriteAt(b[:n], pos); werr != nil {
-				return osErrno(werr)
-			}
-			pos += int64(n)
-		}
-		if err != nil || n == 0 {
-			break
-		}
-	}
-	return 0
 }
 
 // memProc is one guest process's side of fdlink, shared by its threads.
@@ -337,7 +279,9 @@ type memProc struct {
 	shm    map[uint64]*shmAttach  // SysV segments attached, by address
 	semadj map[int]map[uint16]int // SEM_UNDO adjustments, by set and semaphore
 
-	backing map[uint64]*backingRef // open-file id -> the MAP_SHARED backing the stub maps for it (sharedback.go)
+	backing map[uint64]*backingRef     // open-file id -> the backing the stub maps for it (sharedback.go)
+	held    map[uint64]map[int64]int32 // open-file id -> backing page -> its mappings here holding it writable (pager_stub.go)
+	hadLazy atomic.Bool                // the stub has mapped a backing filled on demand
 
 	anon anonCode // what is known of its code made executable at run time (anoncode.go)
 }
@@ -361,7 +305,7 @@ func newMemProc() (*memProc, *os.File, error) {
 	}
 	unix.CloseOnExec(fds[0])
 	unix.CloseOnExec(fds[1])
-	m := &memProc{sock: fds[0], sent: map[uint64]int32{}, sentf: map[uint64]*os.File{}, names: map[uint64]fileName{}, refs: 1, shm: map[uint64]*shmAttach{}, semadj: map[int]map[uint16]int{}, backing: map[uint64]*backingRef{}}
+	m := &memProc{sock: fds[0], sent: map[uint64]int32{}, sentf: map[uint64]*os.File{}, names: map[uint64]fileName{}, refs: 1, shm: map[uint64]*shmAttach{}, semadj: map[int]map[uint16]int{}, backing: map[uint64]*backingRef{}, held: map[uint64]map[int64]int32{}}
 	return m, os.NewFile(uintptr(fds[1]), "fdlink"), nil
 }
 
@@ -402,7 +346,8 @@ func (m *memProc) release(g *dguest) {
 	if last {
 		m.sent, m.sentf = nil, nil
 		unix.Close(m.sock)
-		for _, r := range m.backing {
+		for id, r := range m.backing {
+			m.letGoLocked(id, r.sb)
 			refs = append(refs, r)
 		}
 		m.backing = nil
@@ -419,6 +364,31 @@ func (m *memProc) release(g *dguest) {
 		m.detachAll(g)
 		m.undoSems(g)
 	}
+}
+
+// hvfForkPairing makes the pairing of an HVF fork child: the parent stub
+// gets its end (fdOpLink) and spawns the child on it, which inherits the
+// parent's files on the same fds and maps its lazy mappings' backings again.
+func (g *dguest) hvfForkPairing() *memProc {
+	c, link, err := newMemProc()
+	if err != nil {
+		return nil
+	}
+	defer link.Close()
+	m := g.mp
+	m.mu.Lock()
+	if err = m.send(fdOpLink, 0, int(link.Fd())); err == nil && m.sync(g, 1, 0) < 0 {
+		err = unix.EIO
+	}
+	m.mu.Unlock()
+	if err == nil {
+		err = m.adopt(c, g, false)
+	}
+	if err != nil {
+		c.release(g)
+		return nil
+	}
+	return c
 }
 
 func (m *memProc) send(op, id uint64, fd int) error {
@@ -466,11 +436,6 @@ func (m *memProc) stubFdOf(g *dguest, d *dfile, obj *os.File, write bool) (int, 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	id := stubFiles.id(d, m)
-	if obj == nil {
-		if d.mapf != nil && d.nonHost() {
-			obj = d.mapf
-		}
-	}
 	if _, ok := m.sent[id]; ok && m.sentf[id] != obj {
 		delete(m.sent, id)
 		m.closed = append(m.closed, id)
@@ -514,8 +479,10 @@ func (m *memProc) stubFdOf(g *dguest, d *dfile, obj *os.File, write bool) (int, 
 // adopt gives c, a pooled stub's pairing taken for a fork child of m's
 // process, m's cache: the parent stub hands the child its files on the same
 // fds (sfork.zig), so the supervisor's record of them is m's. The parent first
-// drops the closed ones, so the two agree on what it holds.
-func (m *memProc) adopt(c *memProc, g *dguest) error {
+// drops the closed ones, so the two agree on what it holds. held: the
+// child's mappings hold the pages m's do writable (an HVF child's start
+// closed, holding none).
+func (m *memProc) adopt(c *memProc, g *dguest, held bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if r := m.sync(g, 0, 0); r < 0 {
@@ -531,6 +498,12 @@ func (m *memProc) adopt(c *memProc, g *dguest) error {
 	for id, r := range m.backing {
 		c.backing[id] = &backingRef{sb: r.sb, refs: r.refs} // the child inherits the mappings
 		r.sb.reserve(int64(r.refs))                         // and keeps their backings live
+	}
+	if held {
+		m.adoptHeld(c)
+	}
+	if m.hadLazy.Load() {
+		c.hadLazy.Store(true)
 	}
 	c.mu.Unlock()
 	stubFiles.adopt(c, c.sent)

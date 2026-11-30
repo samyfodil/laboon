@@ -2,7 +2,10 @@
 
 package sandbox
 
-import "sync"
+import (
+	"sync"
+	"sync/atomic"
+)
 
 // Pieces of the unix backends the Windows backend does without: a descriptor
 // handed to the stub (stubFd), the direct host read of a stdio descriptor, and
@@ -21,11 +24,13 @@ type memProc struct {
 	names   map[uint64]fileName
 	shm     map[uint64]*shmAttach
 	semadj  map[int]map[uint16]int
-	backing map[uint64]*backingRef // shared-futex key -> the MAP_SHARED backing the stub maps for it (sharedback.go)
+	backing map[uint64]*backingRef     // shared-futex key -> the backing the stub maps for it (sharedback.go)
+	held    map[uint64]map[int64]int32 // shared-futex key -> backing page -> its mappings here holding it writable (pager_stub.go)
+	hadLazy atomic.Bool                // the stub has mapped a backing filled on demand
 }
 
 func newMemProc() *memProc {
-	return &memProc{names: map[uint64]fileName{}, shm: map[uint64]*shmAttach{}, semadj: map[int]map[uint16]int{}, backing: map[uint64]*backingRef{}}
+	return &memProc{names: map[uint64]fileName{}, shm: map[uint64]*shmAttach{}, semadj: map[int]map[uint16]int{}, backing: map[uint64]*backingRef{}, held: map[uint64]map[int64]int32{}}
 }
 
 func (m *memProc) stubFd(g *dguest, d *dfile) (int, lxErrno) { return 0, lxENOSYS }

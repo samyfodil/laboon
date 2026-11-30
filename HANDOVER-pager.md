@@ -1,80 +1,169 @@
-# Handover: wf/vfs-pager (stage 5a, lazy pager)
+# Handover: wf/vfs4-pager (lazy pager port), after round 6
 
-Base: wf/vfs-complete (d7b7a20).
+Base: wf/vfs-complete 164ff8e. Rounds 1-4 (354acef, 183e2a5, 2500e62,
+607ca7d): darwin native stub, Windows x64+arm64, Linux page-cache budget +
+reclaim, msync re-arm, exec ordering, the same reclaim/re-arm on darwin and
+Windows (`pager_stub.go`, `codeLazy` how 0 close / 1 rearm / 2 cut). Review
+fixes beab8a5 (darwin truncate shrink cuts in every process). The review
+notes (HANDOVER-pager-rev.md) are folded in here.
 
-## Done (Linux)
+## Round 5: darwin HVF is lazy (ccc7502..9e1585c)
 
-- `internal/sandbox/pager.go` (all OSes): a lazy `shBacking` (`sb.lazy`) is
-  reserved at file size and filled on demand: per-page `pgReady`/`pgDirty`,
-  16-page aligned fault-around (`faultLocked`; a failed speculative read falls
-  back to the demanded page alone, whose failure is SIGBUS), `wopen` counts
-  mappings holding a page writable, write-back writes only dirty pages clipped
-  to EOF (`writeBackPagesLocked`) and keeps a page dirty while any mapping holds
-  it writable. Reads/writes through the backing (`ReadAt`, `writeAtLocked`)
-  fill their range first. Truncate forgets pages past the end under `sb.mu`, so
-  no stale fill lands (fills and truncate are serialized by `sb.mu`).
-- `internal/sandbox/pager_linux.go`: per-mapping page state in `shMap.st`
-  (`mpClosed`/`mpRead`/`mpFull`). `mmapVF` maps shared AND private non-exec
-  mappings of a vnode over the one backing with PROT_NONE; private is host
-  MAP_PRIVATE over the memfd (exact Linux COW + truncate revoking COW pages).
-  `pagerFault` (hooked in `lx_signal.go` lxSigFault for SIGSEGV) looks the
-  address up in the supervisor's table, fills, opens; writable shared pages open
-  read-only and the first store faults again to mark dirty. msync re-arms
-  (write-protects) the caller's own writable pages before writing back.
-  mprotect (`reprotLazy`) closes lazy pages again (exec: fills + opens them);
-  mremap closes the range first (one host VMA) and carries the lazy entry;
-  fork deep-copies `st` and counts writable pages; `/proc/self/maps`
-  (`lazyView`) shows the guest's protection, merged per mapping.
-- Supervisor copies recover: `getBuf`/`readMem`/`writeMem`/`readPrefix`
-  (chan_linux.go, fault_linux.go) page in and retry once; `putOut` pages in a
-  deferred result's destination before the stub copies it; the stub's stdio
-  fast path falls back to the supervisor on EFAULT (stub/zig/stub.zig, stubs
-  rebuilt). Callers under `g.mp.mu` (installRange, installCode, mmap copy) use
-  raw `g.mp.read/write`.
-- A MAP_FIXED mmap (any kind) and an MREMAP_FIXED move drop the file
-  mappings they replace from the table (`takeShMaps`, put back if the mmap
-  fails); before, a replaced entry stayed (stale lazy entries reprotected
-  ld.so's segments: TestMemFSRootExec). `removeShMap` no longer appends into
-  the slice it iterates.
-- Tests: `mmaplazy_test.go` + `testdata/mmaplazy.c` (sparse touch with counted
-  ReadAt/WriteAt, private/shared coherence, SIGBUS past EOF and after
-  truncate, write()/read() through unfilled pages). `TestMmapMsyncWriteBack`
-  now expects exactly one write-back on Linux (dirty-only).
+The HVF stub (stub/macos/vmm.zig, guest at EL1 in Hypervisor.framework, RAM
+= one MAP_SHARED file at IPA 0) maps a non-host file's mapping lazily at
+stage 2:
+- `lcMmapFd` with a[4]=1 = "lazy only": the supervisor answers 0 for host
+  files and /dev/zero (they keep the pread copy), else sends the bridge fd
+  (the writable sb.f: hv_vm_map refuses a mapping from an O_RDONLY fd) on
+  fdlink fd 3. The stub hv_vm_unmaps the mapping's 16 KiB host pages, mmaps
+  the bridge MAP_FIXED|MAP_SHARED there and hv_vm_maps them with no access.
+  A non-fixed file mapping is placed congruent (address = offset mod 16 KiB)
+  in host pages of its own.
+- Per host page state (LST_R/W/COPY + guest prot): a stage-2 fault (EC 0x20
+  /0x24, `Fault.s2`) asks LC_PAGER and hv_vm_protects the answered run (one
+  call per run, c177456). A private store copies the page into anonymous RAM
+  (a MAP_PRIVATE file mapping under hv_vm_map is snapshotted, so it cannot
+  be used). Margins of a host page outside the mapping fault SEGV_MAPERR.
+- The stub's own accesses: REP_PEEK/POKE answer errLazy (2) for closed
+  pages; `lazyArgs` opens the pointer arguments of the calls it serves in
+  place (clocks, futex, sigprocmask, sigaltstack, getrandom, mincore, ...).
+- munmap/mremap shrink/msync/mprotect/madvise go through lazyUnmap/Sync/
+  Protect/Discard; LET for writable pages, LC_UNMAPFILE for the last vma.
+- `serveLazy` answers codeLazy (hvf_stub.zig `lazy_code`), so reclaim,
+  msync re-arm and truncate cut reach HVF processes.
+- cafa979: a mapping placed over part of a lazy one (MAP_FIXED, mremap's
+  target, a munmap hole inside one host page) first makes the shared host
+  pages plain RAM with the bytes the guest saw (`lazyCede`/`cede`), so no
+  later store reaches the file's backing. Congruent MAP_FIXED file maps are
+  lazy too.
+- 11415a5: fork. The supervisor makes the child its own pairing
+  (`hvfForkPairing`, fdOpLink sends the end to the parent stub, spawned as
+  the child's fd 3), the child inherits the files on the same fds
+  (`fdlink.inherit`) and the lazy vmas (`LazyRec` after the file list in the
+  fork regs file). The snapshot skips backing-held pages; the child maps the
+  backings again, closed. The eager `lazyForFork` is gone.
+- 9e1585c: mincore with its vector in an untouched lazy page returned EFAULT
+  on Linux (advise) and darwin/amd64 (native stub mem.zig); both open it
+  first now. stubmem mode checks it.
+- Tests: TestMmapLazyFixed (all platforms, checked against native Linux);
+  TestMmapLazyHvf (darwin/arm64, guest `mmaplazy4k` = 4 KiB-linked
+  static-pie, scripts/guests.sh) runs sparse, private, copy, threads,
+  regrow, exec, budget, fixed, fork, msyncfork on HVF.
 
-- Review fixes: a fault on a lazy page that another thread opened meanwhile
-  is retried (`lazyOpens`/`lazySeen`, pager_linux.go) instead of SIGSEGV
-  (TestMmapLazyThreads); a truncate that grows past the old end makes the new
-  pages ready zeros (`truncPagesLocked`), so a store through a mapping that
-  still holds them open is not overwritten by a later fill
-  (TestMmapLazyRegrow). TestMmapLazyFork covers fork. `mmaplazy` now builds
-  with `-pthread` and must be staged in the mac/Windows guest dirs before the
-  TestMmapLazy* tests run there.
+### Results at 9e1585c
 
-## Next steps
+`-run 'TestMmap|TestMemtest|TestTmpfs|TestSharedExec|TestSelfStore'`:
+windows/amd64 41/41, windows/arm64 41/41, linux/arm64 42/42 (VM),
+darwin/amd64 44/44 (+TestExec), darwin/arm64 53/53 (+TestPage4K, TestHvf,
+TestExec, TestX64Dynamic, Fork*); full darwin/arm64 sandbox suite passes
+(11415a5); linux/amd64 full sandbox suite ok 78.8 s. vet clean on all six.
 
-1. darwin: `mem_darwin.go sharedBackingDarwin` still fills whole (eager,
-   `lazy=false`); `pagerFault` is a no-op stub (`pager_other.go`). Port: map
-   bridge views PROT_NONE, route the stub's fault (stub/macos/sig.zig
-   LC_SIGFAULT, jit.zig fault-flip, HVF vmm.zig ~1161) to `pagerFault`
-   (already called from the shared lxSigFault); guarded copies chan_darwin.go
-   ~190 and HVF RAM copy vmm.zig ~1014 need the same retry. Private = read-only
-   view + explicit copy at first write.
-2. Windows: same with `sharedBackingWindows` and stub/windows/mem.zig
-   wxFault (~1517) handing unclaimed faults to LC_SIGFAULT (it already does);
-   ReadProcessMemory copies need the retry.
-3. Linux leftovers: bridge memory budget / clean-page reclaim (close the page
-   in every mapping, then punch the memfd hole); msync re-arm only re-arms the
-   calling process (other processes' writable pages stay dirty, correct but
-   rewritten each sync); 1 GB benchmark (touch 1%/100%) and node startup not
-   measured; exec-of-non-host-program test not added (mmapVFExec stays eager,
-   reads via the lazy backing's ReadAt).
-4. mac/Windows test runs not done; only vet for all six targets.
-5. `reprotLazy` making a range executable opens its lazy pages at the exec
-   protection before `installRange` rewrites them; open them without
-   PROT_EXEC there and let the exec path set the final protection.
+### Benchmarks (ms)
 
-## Notes
+1 GiB non-host file, guest reads one byte per 4 KiB page at every 100th
+page (1%) or every page (100%); guest-measured map+touch. Harness (not
+committed): a test that runs `lazybench.c` with `patternFS(1<<30/4096)` at
+/data, args `pct [s]`.
+- HVF (mac M4, load ~1.4), before f35411b (eager pread) / after c177456:
+  private 1% 219,158 / 258,231; private 100% 195,193 / 821,604;
+  shared 1% 123,119 / 671,323; shared 100% 184,178 / 1566,778.
+  Lazy HVF is SLOWER than the eager copy for an in-memory filesystem: each
+  stage-2 fault costs ~90 us (native darwin stub: ~25 us). Map time is
+  0.3 ms instead of 120-215 ms, so it wins for files much larger than what
+  is touched or for slow backends; see open item 1.
+- Native darwin stub, linux/amd64 and node startup: unchanged code since
+  round 4. Round 4 numbers: linux private 1% 153,144, 100% 910,938, shared
+  1% 103,116, 100% 764,738; mac native private 1% 77,67, shared 1% 283,349;
+  node -e 0 from a tarfs root linux 271-325 (before 273-333), mac median
+  ~133 (before ~140).
 
-- `GOOS=windows go vet ./internal/sandbox` reports `mem_windows.go:481
-  possible misuse of unsafe.Pointer`: pre-existing at the base, file untouched.
-- Full linux/amd64 sandbox log: scratchpad/pager-full.log.
+## Round 6: reclaim pins and fork windows (a28dda1)
+
+- Pins (pagecache.go `pagePin`, `g.pin`/`unpin`/`unpinFrom`, `sb.pins`): a
+  supervisor copy that opens a lazy page pins it. Linux `pageIn` pins the
+  file pages of the range per mapping; darwin/Windows `lazyOpen` pins the
+  page lz names (`pinLazy`). Immediate copies (Linux writeMem/getBuf/
+  readPrefix, darwin copyOp, Windows readMem/writeMem/getBuf) release their
+  pins when done (`defer g.unpinFrom(len(g.pins))`); pins for a result the
+  stub copies itself (pageInOut/pageInRange/pageInVec, pagedIn) last until
+  the thread's next call (`unpin` at handler dispatch in run_{linux,darwin,
+  windows}.go) or `release`. Reclaim skips pinned pages when choosing and
+  dropping; Linux closeAcross keeps them open; stub closeAcross drops
+  pinned pages from each run and publishes the run it is closing
+  (`sb.cutLo/cutHi`, `sb.cutEnd` cond): a pin of a page in it waits for
+  the close to end, then opens the page again.
+- Fork window, Linux: `forkCopy(fs, g)` sets `m.forker`; until `forkEnd`
+  (after hopFork, or deferred) other threads' pagerFault/pageIn wait
+  (`awaitFork`), so the child's copy of the page states equals the host's
+  at the host fork; closeAcross keeps the pages of a mid-fork parent and
+  of a child without a running hop (`m.forking()`); eachLazy also visits
+  address spaces added while it runs.
+- Fork window, darwin/Windows: `pc.forkBegin` before the child gets the
+  backings (fork_darwin.go before hvfForkPairing/forkTarget,
+  proc_windows.go before forkBacking); `child.forkWin` (OnceFunc forkEnd)
+  closes it once the child's ospid is registered (serveChild on darwin,
+  after code.fork on Windows) or in `release`/serveChild's defer. settle
+  skips reclaim while a window is open; a truncate's cut (`closePast`)
+  runs under `pc.noForks`, waiting for windows to close.
+- Tests (all platforms): TestPageCachePin, TestPageCacheForkBarrier;
+  Linux: TestPageCacheForkWindow.
+
+### Results at a28dda1
+
+`-run 'TestMmap|TestMemtest|TestTmpfs|TestSharedExec|TestSelfStore|TestPageCache'`:
+linux/amd64 full sandbox suite ok 78.5 s; linux/arm64 45/45 (VM);
+darwin/arm64 45/45 + TestHvf|TestFork|TestExec|TestPage4K|TestTruncate|
+TestVfork 11/11 + full darwin/arm64 sandbox suite PASS; darwin/amd64 46/46
+(+TestExec); windows/amd64 43/43 (homelab .11 load ~9); windows/arm64
+43/43. vet clean on all six. Benchmarks: no hot-path change (a pin costs
+one sb.mu round per opened copy range); round 5 numbers stand.
+
+## Open (in order)
+
+1. darwin and Windows refuse a shared executable mapping of a non-host
+   file (ENODEV, mem_darwin.go mmapFd `code`, mem_windows.go
+   `backingSection` path); Linux allows it. Needs the code registry's hot
+   page shadows (codereg_darwin.go `codeFile`/`infoModified`, Windows
+   `handleModified`) keyed by the backing (sb.f's host dev/ino or the
+   futex file key) and the lazy fault path to serve exec faults through it;
+   writes through sb (writeAt/msync) must cool the shadows.
+2. HVF fault cost: ~90 us per stage-2 fault (exit, lcCall round trip,
+   hv_vm_protect). Profile: the exit path, whether the pager's answered
+   run could be larger, batching LET/hv_vm_protect.
+3. HVF SIGBUS granularity is the 16 KiB host page, the guest's is 4 KiB:
+   modes sigbus and trunccross are not in TestMmapLazyHvf.
+4. HVF futex FUTEX_WAKE returns the requested count, not the number woken
+   (bucket broadcast, no waiter count): mode stubmem not in the HVF test.
+   Pre-existing.
+5. HVF mremap moving a lazy mapping returns ENOMEM; an incongruent or
+   non-exclusive MAP_FIXED file mapping still preads its range eagerly
+   (vmm.zig NR_MMAP fixed path; ld.so segments): a range fill, so the
+   "no eager fill" criterion is not met for that case.
+6. A stopped stub (ptrace/SIGSTOP) holds a reclaim or truncate cut already
+   sent until it resumes (others skip via TryLock). A fork child stopped
+   before it checks in likewise holds a truncate's cut (pc.noForks).
+7. Linux fork: the forking thread's own copies between forkCopy and the
+   host fork (CLONE_PARENT_SETTID / pidfd writes) may open a page the
+   child's state copy shows closed; harmless unless reclaim then punches
+   it while the child still has it open at host level. Narrow.
+8. Pre-existing Windows x64: map + mprotect(PROT_EXEC) + call + munmap loop
+   hangs after ~1500 iterations (host files too); snapView of a dirtied
+   private view races a reader; pages ready past EOF are never reclaimed;
+   holds stay after MAP_FIXED over / mremap shrink of a lazy shared range.
+
+## How to test (remote dirs were removed at the end of round 6)
+
+- Mac (`ssh mac`, keep the dir under 1.5 GB, ~4.7 GB free): rsync the tree
+  to ~/wfv4-pager/src, guests in ~/wfv4-pager/g (arm64: zig cc -target
+  aarch64-linux-musl -O2 -static-pie -fPIE; mmaplazy4k adds
+  -Wl,-z,max-page-size=4096) and gx (x64: gcc -O2 -static-pie -pthread).
+  Build `GOOS=darwin GOARCH=arm64 go test -c`, `codesign -s - -f`, run from
+  src/internal/sandbox with `LC_GUEST_DIR=~/wfv4-pager/g`. HVF stub:
+  `sh stub/macos/build-hvf.sh`; native stubs `sh stub/macos/build.sh`.
+- Windows VMs: test exe + guests dir, run with `LC_GUEST_DIR` set
+  (PowerShell script). linux/arm64 VM: test binary run from a source tree
+  (guestPath compiles testdata there).
+- Round 6 staging (local, reusable): guests with a fresh mmaplazy/
+  mmaplazy4k in scratchpad r6/ga (arm64) and r6/gx (x64), tarballs
+  r6/ga.tgz, r6/gx.tgz, r6/td.tgz (testdata), r6/run.ps1 (Windows:
+  `-exe -gt -pat -log`). zig is /tmp/zig-linux-x86_64-0.13.0/zig.

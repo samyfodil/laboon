@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -25,17 +26,14 @@ func TestMmapLazySparse(t *testing.T) {
 	if string(c.file.data[3000*4096:3000*4096+6]) != "STORED" {
 		t.Fatalf("store not written back")
 	}
-	if !lazyBacking {
-		return
-	}
 	var read int64
 	for _, r := range c.file.reads {
 		read += r[1]
 	}
-	if read > 5*faultAround*4096 {
-		t.Fatalf("read %d bytes in %d reads for 5 touched pages, want at most %d", read, len(c.file.reads), 5*faultAround*4096)
+	if read > 5*faultAround*bpage {
+		t.Fatalf("read %d bytes in %d reads for 5 touched pages, want at most %d", read, len(c.file.reads), 5*faultAround*bpage)
 	}
-	if len(c.file.wrote) != 1 || c.file.wrote[0] != [2]int64{3000 * 4096, 4096} {
+	if len(c.file.wrote) != 1 || c.file.wrote[0] != [2]int64{3000 * 4096 &^ (bpage - 1), bpage} {
 		t.Fatalf("write-backs %v, want the one stored page", c.file.wrote)
 	}
 }
@@ -50,7 +48,7 @@ func TestMmapLazyPrivate(t *testing.T) {
 // through shared and private mappings, also after a truncate shrinks it; the
 // last page's tail reads zero and is never written back.
 func TestMmapLazySigbus(t *testing.T) {
-	c := patternFS(4)
+	c := patternFS(16)
 	runMmapGuest(t, guestPath(t, "mmaplazy"), c, "LAZY-OK", "sigbus")
 	if n := wbSize(c); n != 100 {
 		t.Fatalf("size %d, want 100", n)
@@ -96,5 +94,78 @@ func TestMmapLazyFork(t *testing.T) {
 	runMmapGuest(t, guestPath(t, "mmaplazy"), c, "LAZY-OK", "fork")
 	if got := wbData(c, 2*4096, 5); got != "CHILD" {
 		t.Fatalf("file page 2 = %q, want the child's store", got)
+	}
+}
+
+// A file larger than the page cache, read twice through a shared and a
+// private mapping of it and by a fork child, reads right, stores through
+// either kept, while the pages the supervisor holds stay within the budget:
+// clean pages are dropped and read from the file again.
+func TestMmapLazyBudget(t *testing.T) {
+	const budget = 4 * minPageCache
+	c := patternFS(int(32 * budget * bpage / 4096))
+	var peak atomic.Int64
+	runMmapGuestWith(t, guestPath(t, "mmaplazy"), c, "LAZY-OK", func(cfg *Config) {
+		cfg.PageCache = budget * bpage
+		cfg.pagePeak = &peak
+	}, "budget")
+	if p := peak.Load(); p > budget+2*faultAround {
+		t.Fatalf("held %d pages, budget %d", p, budget)
+	}
+	c.file.mu.Lock()
+	defer c.file.mu.Unlock()
+	var read int64
+	for _, r := range c.file.reads {
+		read += r[1]
+	}
+	if size := int64(len(c.file.data)); read < 2*size {
+		t.Fatalf("read %d bytes of a %d-byte file read twice: nothing dropped", read, size)
+	}
+}
+
+// A page a fork child stores to through a shared mapping is written back by
+// the parent's msync once: the write-back makes the child's writable page
+// read-only too, so a second msync finds nothing dirty.
+func TestMmapLazyMsyncFork(t *testing.T) {
+	c := patternFS(4)
+	runMmapGuest(t, guestPath(t, "mmaplazy"), c, "LAZY-OK", "msyncfork")
+	c.file.mu.Lock()
+	defer c.file.mu.Unlock()
+	if len(c.file.wrote) != 1 || c.file.wrote[0] != [2]int64{4096 &^ (bpage - 1), bpage} {
+		t.Fatalf("write-backs %v, want the one stored page once", c.file.wrote)
+	}
+	if string(c.file.data[4096:4096+5]) != "CHILD" {
+		t.Fatalf("child's store not written back")
+	}
+}
+
+// Code written to a non-host file runs from a mapping of it made executable
+// (private and shared), its syscall rewritten before any of it can run.
+func TestMmapLazyExec(t *testing.T) {
+	runMmapGuest(t, guestPath(t, "mmaplazy"), patternFS(4), "LAZY-OK", "exec")
+}
+
+// A call whose memory argument lies in a page of a lazy mapping not touched
+// yet (futex, clock_gettime, sigaltstack, rt_sigprocmask, which a stub may
+// serve itself) acts on the file's page as on Linux.
+func TestMmapLazyStubMem(t *testing.T) {
+	runMmapGuest(t, guestPath(t, "mmaplazy"), patternFS(16), "LAZY-OK", "stubmem")
+}
+
+// A page past the end after another process's truncate faults SIGBUS in a
+// mapping that had it open, shared or private, as Linux unmaps the pages a
+// truncate cuts from every mapping.
+func TestMmapLazyTruncCross(t *testing.T) {
+	runMmapGuest(t, guestPath(t, "mmaplazy"), patternFS(16), "LAZY-OK", "trunccross")
+}
+
+// Mappings placed over parts of a shared mapping of a non-host file
+// (MAP_FIXED: anonymous, private and shared ones of the file) take their
+// pages, while the file and the pages beside them keep theirs.
+func TestMmapLazyFixed(t *testing.T) {
+	c := patternFS(16)
+	runMmapGuest(t, guestPath(t, "mmaplazy"), c, "LAZY-OK", "fixed")
+	if got := wbData(c, 2*4096, 1) + wbData(c, 12*4096+1, 1); got != "SG" {
+		t.Fatalf("stores %q, want SG", got)
 	}
 }

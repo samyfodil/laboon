@@ -121,11 +121,13 @@ func (d *dfile) appendAt(p []byte) (int, int64, error) {
 
 // vfReadAt reads at an explicit offset (pread); the file offset is untouched.
 func (d *dfile) vfReadAt(p []byte, off int64) (int, error) {
+	defer d.fs.settle()
 	return noEOF(liveContent{d}.ReadAt(p, off))
 }
 
 // vfWriteAt writes at an explicit offset (pwrite); the file offset is untouched.
 func (d *dfile) vfWriteAt(p []byte, off int64) (int, error) {
+	defer d.fs.settle()
 	for sb := d.shared(); sb != nil; sb = d.shared() {
 		if n, err := sb.writeAt(p, off); err != errEvicted {
 			return n, err
@@ -146,6 +148,7 @@ func (d *dfile) vfRead(p []byte) (int, error) {
 	if h := d.heldOffset(); h != nil {
 		return noEOF(h.ReadSeq(p))
 	}
+	defer d.fs.settle()
 	d.fmu.Lock()
 	defer d.fmu.Unlock()
 	n, err := noEOF(liveContent{d}.ReadAt(p, d.fpos))

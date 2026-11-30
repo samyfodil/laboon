@@ -91,6 +91,14 @@ const (
 	// now, as the call's return would (args.go flushOuts); ret 1 when one
 	// faults. Reply msgHostRet.
 	repOuts = 25
+	// macOS only: find the first lazy page [args[0], +args[1]) waits on (a
+	// store if args[2]): ret 2 with its address, open-file id, file offset
+	// and op | page size<<8 in args[2..5], as a copy that stops at one
+	// answers, or 0 (stub/macos/mem.zig lazyBlock).
+	repLazyFind = 26
+	// macOS only: open the pages of the lazy mapping at args[0] that lcPager's
+	// answer args[1] made ready (a store if args[2]); ret 1: SIGBUS.
+	repLazyOpen = 27
 	// Windows only: a stub started ahead on a spare slot moves to the slot
 	// at offset args[0], whose events it finds in that slot's stdio and
 	// pinfo fields, and reports msgReady there (stubpool_windows.go).

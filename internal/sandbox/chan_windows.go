@@ -213,15 +213,20 @@ func (g *dguest) scratch() []byte {
 // readMem copies n bytes of guest memory at addr straight out of the stub
 // process.
 func (g *dguest) readMem(addr uint64, n int) ([]byte, error) {
+	defer g.unpinFrom(len(g.pins))
 	out := make([]byte, n)
 	if n == 0 {
 		return out, nil
 	}
-	var got uintptr
-	if err := windows.ReadProcessMemory(g.ch.proc, uintptr(addr), &out[0], uintptr(n), &got); err != nil || int(got) != n {
-		return nil, errFault
+	for {
+		var got uintptr
+		if err := windows.ReadProcessMemory(g.ch.proc, uintptr(addr), &out[0], uintptr(n), &got); err == nil && int(got) == n {
+			return out, nil
+		}
+		if !g.pageIn(addr, uint64(n), false) {
+			return nil, errFault
+		}
 	}
-	return out, nil
 }
 
 // writeMem copies data into guest memory at addr as the guest's own write
@@ -231,8 +236,14 @@ func (g *dguest) readMem(addr uint64, n int) ([]byte, error) {
 // rewritten. It is for the thread's own syscalls, while its stub awaits the
 // reply; a write into a process another thread serves is writeMemCross.
 func (g *dguest) writeMem(addr uint64, data []byte) error {
+	defer g.unpinFrom(len(g.pins))
 	if len(data) == 0 || ntWrite(g.ch.proc, addr, data) {
 		return nil
+	}
+	for g.pageIn(addr, uint64(len(data)), true) {
+		if ntWrite(g.ch.proc, addr, data) {
+			return nil
+		}
 	}
 	cool := func(x objPage) {
 		if w := g.mp.w; w != nil {
@@ -332,6 +343,7 @@ func (g *dguest) putBuf(addr uint64, b []byte) error {
 
 // getBuf fills b from guest memory at addr, as putBuf does the other way.
 func (g *dguest) getBuf(addr uint64, b []byte) error {
+	defer g.unpinFrom(len(g.pins))
 	if len(b) == 0 {
 		return nil
 	}
@@ -340,11 +352,15 @@ func (g *dguest) getBuf(addr uint64, b []byte) error {
 			return err
 		}
 	}
-	var got uintptr
-	if err := windows.ReadProcessMemory(g.ch.proc, uintptr(addr), &b[0], uintptr(len(b)), &got); err != nil || int(got) != len(b) {
-		return errFault
+	for {
+		var got uintptr
+		if err := windows.ReadProcessMemory(g.ch.proc, uintptr(addr), &b[0], uintptr(len(b)), &got); err == nil && int(got) == len(b) {
+			return nil
+		}
+		if !g.pageIn(addr, uint64(len(b)), false) {
+			return errFault
+		}
 	}
-	return nil
 }
 
 // winOffset reports where b starts in the slot window, if it lies within it.

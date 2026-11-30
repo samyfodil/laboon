@@ -20,6 +20,8 @@ import (
 const (
 	pgReady uint8 = 1 << iota
 	pgDirty
+	pgRef   // opened or filled since reclaim last passed it
+	pgEvict // chosen by reclaim: dropped unless something opens it first
 )
 
 // faultAround is how many pages a fault fills at once, aligned, as Linux's
@@ -47,6 +49,9 @@ func (sb *shBacking) growPagesLocked(n int64) {
 			st |= pgDirty
 		}
 		sb.pg = append(sb.pg, st)
+		if st&pgReady != 0 {
+			sb.readyLocked(1)
+		}
 	}
 }
 
@@ -90,7 +95,10 @@ func (sb *shBacking) readPagesLocked(p, q int64) error {
 		return err
 	}
 	for ; p < q; p++ {
-		sb.pg[p] |= pgReady
+		if sb.pg[p]&pgReady == 0 {
+			sb.readyLocked(1)
+		}
+		sb.pg[p] |= pgReady | pgRef
 	}
 	return nil
 }
@@ -122,6 +130,9 @@ func (sb *shBacking) markDirtyLocked(lo, hi int64) {
 	}
 	sb.growPagesLocked(sb.size)
 	for p := lo / bpage; p < pagesOf(hi) && p < int64(len(sb.pg)); p++ {
+		if sb.pg[p]&pgReady == 0 {
+			sb.readyLocked(1)
+		}
 		sb.pg[p] |= pgDirty | pgReady
 	}
 	if lo < hi {
@@ -160,6 +171,11 @@ func (sb *shBacking) truncPagesLocked(size int64) {
 	}
 	sb.growPagesLocked(sb.size)
 	if n := pagesOf(size); int64(len(sb.pg)) > n {
+		for _, st := range sb.pg[n:] {
+			if st&pgReady != 0 {
+				sb.readyLocked(-1)
+			}
+		}
 		sb.pg = sb.pg[:n]
 	}
 	for p := int64(len(sb.pg)); p < pagesOf(size); p++ {
@@ -168,6 +184,7 @@ func (sb *shBacking) truncPagesLocked(size int64) {
 			st |= pgDirty
 		}
 		sb.pg = append(sb.pg, st)
+		sb.readyLocked(1)
 	}
 }
 

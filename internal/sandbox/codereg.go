@@ -37,12 +37,13 @@ const (
 	codeStop                   // cool every hot page, heat none until codeGo
 	codeGo
 	codeDetachFile // file: let the views of it go, to map again when touched (Windows)
+	codeLazy       // backing, range, how: close, re-arm or cut its lazy pages there (pager_stub.go)
 )
 
-// codeLink reaches a stub's service: tell has it serve op with body and
-// waits for it to; false if the stub has ended.
+// codeLink reaches a stub's service: tell has it serve op with body, waits
+// for it to and returns its answer; false if the stub has ended.
 type codeLink interface {
-	tell(op codeOp, body []byte) bool
+	tell(op codeOp, body []byte) (uint64, bool)
 }
 
 type objPage struct {
@@ -251,6 +252,11 @@ func (r *codeReg) fileWritten(k [2]uint64, body []byte) {
 // fileTruncating has every stub that maps file k, named to it by body, and
 // answers, serve op first.
 func (r *codeReg) fileTruncating(k [2]uint64, body []byte) {
+	r.fileTell(k, codeDetachFile, body)
+}
+
+// fileTell has every stub that maps file k serve op with body, and answers.
+func (r *codeReg) fileTell(k [2]uint64, op codeOp, body []byte) {
 	r.mu.Lock()
 	var to []int
 	for pid := range r.marks[k] {
@@ -259,7 +265,7 @@ func (r *codeReg) fileTruncating(k [2]uint64, body []byte) {
 		}
 	}
 	r.mu.Unlock()
-	r.tellAll(to, codeDetachFile, body)
+	r.tellAll(to, op, body)
 }
 
 // fork gives stub child the files its parent maps shared and executable,
@@ -294,5 +300,30 @@ func (r *codeReg) tell(pid int, op codeOp, body []byte) bool {
 	r.mu.Lock()
 	l := r.live[pid]
 	r.mu.Unlock()
-	return l != nil && l.tell(op, body)
+	if l == nil {
+		return false
+	}
+	_, ok := l.tell(op, body)
+	return ok
+}
+
+// ask has stub pid serve op with body and returns its answer, 0 if the stub
+// has ended or never answered (it holds nothing); false if it is stopped and
+// cannot answer.
+func (r *codeReg) ask(pid int, op codeOp, body []byte) (uint64, bool) {
+	r.mu.Lock()
+	_, stopped := r.stopped[pid]
+	l := r.live[pid]
+	r.mu.Unlock()
+	if stopped {
+		return 0, false
+	}
+	if l == nil {
+		return 0, true
+	}
+	v, ok := l.tell(op, body)
+	if !ok {
+		return 0, true
+	}
+	return v, true
 }

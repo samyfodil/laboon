@@ -624,8 +624,12 @@ fn once(ch: *Chan, n: u64, a: [6]u64, f: *arch.Frame, site: u64, resume_at: u64,
     // Clocks and the CPU, as the vDSO serves them: the stub thread is the
     // guest's thread, so even the CPU-time clocks read the right one. A
     // negative clock names a host pid; the supervisor serves it.
-    if (ch.stdio & STDIO_TRACED == 0 and (((n == nr(.clock_gettime) or n == nr(.clock_getres)) and a[0] < 12) or n == nr(.gettimeofday) or n == nr(.getcpu)))
-        return sys(n, a[0], a[1], 0, 0, 0, 0);
+    // A result the host cannot store (EFAULT) goes the slow way too: it may
+    // be a lazy file mapping's page not yet read.
+    if (ch.stdio & STDIO_TRACED == 0 and (((n == nr(.clock_gettime) or n == nr(.clock_getres)) and a[0] < 12) or n == nr(.gettimeofday) or n == nr(.getcpu))) {
+        const r = sys(n, a[0], a[1], 0, 0, 0, 0);
+        if (r != @as(u64, @bitCast(@as(i64, -14)))) return r;
+    }
     args.prefetch(ch, n, a);
     ch.kind = MSG_SYSCALL;
     ch.nr = n;

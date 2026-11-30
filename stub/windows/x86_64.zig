@@ -569,6 +569,7 @@ fn faultHandle(ep: *win.EXCEPTION_POINTERS) i32 {
         }
     }
     if (code == STATUS_ACCESS_VIOLATION and ep.ExceptionRecord.NumberParameters >= 2) {
+        if (!stub.ownCode(c.Rip) and stub.mem.lazyFault(ep.ExceptionRecord.ExceptionInformation[1], ep.ExceptionRecord.ExceptionInformation[0]) == .handled) return -1;
         const page = ep.ExceptionRecord.ExceptionInformation[1] & ~@as(u64, 0xfff);
         var st: stub.mem.Step = .{ .from_slot = ool.inSlot(stub.curSlot(), c.Rip), .lost = ool.lost(stub.curSlot(), c.Rip, page) };
         switch (stub.mem.wxFault(ep.ExceptionRecord.ExceptionInformation[1], ep.ExceptionRecord.ExceptionInformation[0], c.Rip, &st)) {

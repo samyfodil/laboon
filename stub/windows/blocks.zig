@@ -23,6 +23,7 @@ pub const Block = struct {
     vfork: thread.Vfork = undefined,
     ool: ool.Slot = .{},
     wspan: mem.Span = .{},
+    lazy_bus: u64 = 0, // the page of the thread's last fault on a lazy view wholly past the end of its file (mem.pastEof)
     ev_stub: stub.HANDLE = 0, // the supervisor wakes the slot's thread by it
     ev_sup: stub.HANDLE = 0, // and the thread wakes the supervisor by this
 };

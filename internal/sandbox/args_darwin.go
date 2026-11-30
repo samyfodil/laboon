@@ -11,7 +11,7 @@ func argsTaken(a []byte) { clear(a[:8]) }
 
 // writeOuts has the stub copy the results left so far to guest memory, in
 // order, and reports whether all of them landed.
-func (g *dguest) writeOuts() bool { return g.ch.copyOp(repOuts, 0, 0) == nil }
+func (g *dguest) writeOuts() bool { return g.copyOp(repOuts, 0, 0) == nil }
 
 // argMem is n bytes of guest memory at addr, for argCheck: peeked through the
 // window as readMem does, but with the results left in it neither flushed nor
@@ -24,7 +24,7 @@ func (g *dguest) argMem(addr uint64, n int) ([]byte, error) {
 	defer copy(w, saved)
 	for off := 0; off < n; {
 		chunk := min(n-off, winSize)
-		if err := g.ch.copyOp(repPeek, addr+uint64(off), uint64(chunk)); err != nil {
+		if err := g.copyOp(repPeek, addr+uint64(off), uint64(chunk)); err != nil {
 			return nil, err
 		}
 		copy(out[off:off+chunk], w[:chunk])

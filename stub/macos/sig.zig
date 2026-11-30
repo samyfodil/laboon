@@ -335,6 +335,7 @@ const Tls = struct {
     alt: u64 = 0, // this thread's Darwin alternate stack
 };
 threadlocal var tl: Tls = .{};
+threadlocal var lazy_seen: u64 = 0; // mem.lazyGen as this thread's last lazy fault was served
 
 fn bit(sig: u32) u64 {
     return @as(u64, 1) << @intCast(sig - 1);
@@ -1049,7 +1050,8 @@ extern fn lc_load32_fault() callconv(.C) void;
 // load32 reads the aligned guest word at addr in one load (a futex word), or
 // null when it faults: onFault resumes a fault in lc_load32 at lc_load32_fault.
 pub fn load32(addr: u64) ?u32 {
-    const v = lc_load32(addr);
+    var v = lc_load32(addr);
+    if (v > 0xffffffff and touch(addr, 4, false)) v = lc_load32(addr);
     return if (v > 0xffffffff) null else @truncate(v);
 }
 
@@ -1057,16 +1059,43 @@ pub fn copyGuest(dst: u64, src: u64, n: u64) bool {
     return lc_copy(dst, src, n) == 0;
 }
 
+// touch opens the lazy pages of [addr, addr+n) not filled yet that an access
+// the stub makes for the guest's call waits on, as Linux's own access faults
+// them in, and reports whether it opened any. Only a guest thread between
+// requests asks: the supervisor fills the pages.
+pub fn touch(addr: u64, n: u64, write: bool) bool {
+    if (!tl.ready or !mem.lazyAny()) return false;
+    var did = false;
+    var left = n / mem.PAGE + 2;
+    while (left > 0) : (left -= 1) {
+        const k = mem.lazyBlock(addr, n, write) orelse break;
+        const res = if (k.op == mem.PG_NONE) 0 else goCallArgs(mem.LC_PAGER, .{ k.id, k.off, k.op, mem.PAGE, 0, 0 });
+        if (!mem.lazyApply(k.page, res, write)) break;
+        did = true;
+    }
+    return did;
+}
+
+// copyIn and copyOut are copyGuest for a call the stub serves on the
+// guest's behalf: a lazy page the copy waits on is filled first.
+pub fn copyIn(dst: u64, src: u64, n: u64) bool {
+    return copyGuest(dst, src, n) or touch(src, n, false) and copyGuest(dst, src, n);
+}
+
+pub fn copyOut(dst: u64, src: u64, n: u64) bool {
+    return copyGuest(dst, src, n) or touch(dst, n, true) and copyGuest(dst, src, n);
+}
+
 // get and put access guest memory that may be bad, for syscalls that return
 // EFAULT rather than crash the stub.
 fn get(comptime T: type, addr: u64) ?T {
     var v: T = undefined;
-    if (!copyGuest(@intFromPtr(&v), addr, @sizeOf(T))) return null;
+    if (!copyIn(@intFromPtr(&v), addr, @sizeOf(T))) return null;
     return v;
 }
 
 fn put(comptime T: type, addr: u64, v: T) bool {
-    return copyGuest(addr, @intFromPtr(&v), @sizeOf(T));
+    return copyOut(addr, @intFromPtr(&v), @sizeOf(T));
 }
 
 pub fn getTimespec(addr: u64) ?[2]i64 {
@@ -1881,6 +1910,27 @@ fn onFault(dsig_in: c_int, si: *std.c.siginfo_t, ctx: ?*anyopaque) callconv(.C) 
     if (!tstate.arm64 and (dsig_in == DW_SIGSEGV or dsig_in == DW_SIGBUS) and mc.es.trapno == 14) {
         if (mem.unfence(mc.es.faultvaddr)) return;
     }
+    // A touch of a lazy mapping's page not filled yet: the supervisor fills
+    // it and the access is tried again, or it lies past the file's end.
+    var lazy_bus = false;
+    if ((dsig_in == DW_SIGSEGV or dsig_in == DW_SIGBUS) and (tstate.arm64 or mc.es.trapno == 14) and tl.ready and !tl.busy and mem.lazyAny()) {
+        const far = if (tstate.arm64) mc.es.far else mc.es.faultvaddr;
+        const write = if (tstate.arm64) mc.es.esr >> 26 >= 0x24 and mc.es.esr & (1 << 6) != 0 else mc.es.err & 2 != 0;
+        // A touch of a page another thread opened since this one's last
+        // lazy fault was served may have faulted before the page opened: it
+        // is tried again. With none opened since, the fault is the guest's.
+        const seen = lazy_seen;
+        if (mem.lazyAsk(far, write)) |k| {
+            const res = if (k.op == mem.PG_NONE) 0 else goCallArgs(mem.LC_PAGER, .{ k.id, k.off, k.op, mem.PAGE, 0, 0 });
+            const ok = mem.lazyApply(far, res, write);
+            lazy_seen = mem.lazyGen();
+            if (ok) return;
+            lazy_bus = true;
+        } else {
+            lazy_seen = mem.lazyGen();
+            if (seen != lazy_seen and mem.lazyLets(far, write)) return;
+        }
+    }
     var dsig = dsig_in;
     if ((dsig == DW_SIGSEGV or dsig == DW_SIGBUS) and (tstate.arm64 or mc.es.trapno == 14)) {
         const pc = tstate.pc(mc);
@@ -1942,7 +1992,13 @@ fn onFault(dsig_in: c_int, si: *std.c.siginfo_t, ctx: ?*anyopaque) callconv(.C) 
     // Linux's force_sigsegv on a failed setup_rt_frame.
     if (tl.in_handler) die(SIGSEGV);
     var info: Info = undefined;
-    const sig = faultSignal(dsig, mc, &info);
+    var sig = faultSignal(dsig, mc, &info);
+    if (lazy_bus) {
+        sig = SIGBUS;
+        info.signo = SIGBUS;
+        info.code = BUS_ADRERR;
+        info.a = if (tstate.arm64) mc.es.far else mc.es.faultvaddr;
+    }
     var c: Ctx = undefined;
     fromMc(&c, mc);
     tl.in_handler = true;

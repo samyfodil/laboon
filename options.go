@@ -140,6 +140,14 @@ func WithMaxMemory(bytes uint64) Option {
 	return func(o *options) { o.cfg.MaxBytes = bytes }
 }
 
+// WithPageCache bounds the memory, in bytes, that the guest's mappings of
+// files not on the host hold in the supervisor (default 512 MiB): past it,
+// pages no mapping has changed are dropped and read from the file again
+// on their next touch, as Linux reclaims its page cache.
+func WithPageCache(bytes int64) Option {
+	return func(o *options) { o.cfg.PageCache = bytes }
+}
+
 // WithNet enables networking: guest sockets are proxied to host sockets.
 // Without it the guest has loopback only, as Linux has with no network.
 func WithNet() Option {

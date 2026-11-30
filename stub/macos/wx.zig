@@ -1521,7 +1521,7 @@ pub fn cooled(p: service.Page, gen: u32) void {
 }
 
 // The broker's requests, which the service thread serves (service.zig).
-pub const code = service.Code{ .held = svcHeld, .freeze = svcFreeze, .cool = svcCool, .coolFile = svcCoolFile, .stop = svcStop, .go = svcGo };
+pub const code = service.Code{ .held = svcHeld, .freeze = svcFreeze, .cool = svcCool, .coolFile = svcCoolFile, .stop = svcStop, .go = svcGo, .lazy = mem.serveLazy };
 
 fn svcHeld(pages: []const service.Page) void {
     for (pages) |p| svcFreeze(p);

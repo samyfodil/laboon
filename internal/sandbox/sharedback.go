@@ -37,9 +37,21 @@ type shBacking struct {
 	path  string       // the backing file to delete on release (Windows, which cannot unlink an open file); empty when already unlinked
 	key   uint64       // the shared-futex key every mapping of this backing uses (Windows)
 
+	closePast func(off int64) // closes every mapping's lazy pages from off on, after a shrink (darwin, Windows)
+
 	lazy  bool            // filled on demand, page by page (pager.go); else filled whole when made
 	pg    []uint8         // per page: pgReady, pgDirty (lazy)
 	wopen map[int64]int32 // per page: the mappings holding it writable (lazy)
+
+	fs     *dfs                  // the run it is a backing of
+	pc     *pageCache            // the run's budget its ready pages count against (lazy)
+	nready int64                 // ready pages (lazy)
+	hand   int64                 // where reclaim looks next (pagecache.go)
+	users  map[*memProc]struct{} // the address spaces that have mapped it lazily (Linux)
+	pins   []pagePin             // the page runs supervisor copies opened and have not finished (pagecache.go)
+	cutLo  int64                 // reclaim is closing [cutLo, cutHi) in the stubs (darwin, Windows)
+	cutHi  int64
+	cutEnd *sync.Cond // signalled when a reclaim close ends; on mu
 }
 
 // errEvicted reports a backing evicted after the caller found it; the caller
@@ -168,22 +180,32 @@ func (sb *shBacking) writeAtLocked(p []byte, off int64) (int, error) {
 // end reads zeros), and the logical end moves.
 func (sb *shBacking) truncate(size int64) error {
 	sb.mu.Lock()
-	defer sb.mu.Unlock()
+	cut, err := sb.truncateLocked(size)
+	sb.mu.Unlock()
+	if cut && sb.closePast != nil {
+		sb.closePast(size)
+	}
+	return err
+}
+
+// truncateLocked is truncate under sb.mu; cut reports a shrink whose
+// mappings close their pages past the end (resizeLocked).
+func (sb *shBacking) truncateLocked(size int64) (cut bool, err error) {
 	if sb.gone {
-		return errEvicted
+		return false, errEvicted
 	}
 	if err := sb.writableLocked(); err != nil {
-		return err
+		return false, err
 	}
 	if err := sb.vf.Truncate(size); err != nil {
-		return err
+		return false, err
 	}
-	if err := sb.f.Truncate(size); err != nil {
-		return err
+	if cut, err = sb.resizeLocked(size); err != nil {
+		return false, err
 	}
 	sb.truncPagesLocked(size)
-	sb.size, sb.eof = size, size
-	return nil
+	sb.eof = size
+	return cut, nil
 }
 
 // size0 is the current logical size (for SEEK_END, O_APPEND and fstat). An
@@ -276,26 +298,6 @@ func (sb *shBacking) syncRange(lo, hi int64) error {
 	return nil
 }
 
-// fillFrom copies size bytes of r into w at the same offsets, for filling a
-// fresh backing from its file. Bytes past the content stay zero.
-func fillFrom(w *os.File, r io.ReaderAt, size int64) error {
-	buf := make([]byte, min(size, 1<<20))
-	for pos := int64(0); pos < size; {
-		b := buf[:min(size-pos, int64(len(buf)))]
-		n, err := r.ReadAt(b, pos)
-		if n > 0 {
-			if _, werr := w.WriteAt(b[:n], pos); werr != nil {
-				return werr
-			}
-			pos += int64(n)
-		}
-		if err != nil || n == 0 {
-			break
-		}
-	}
-	return nil
-}
-
 // closeFile releases the backing's host object and its handle on the file,
 // removing the backing file too where it could not be unlinked while open
 // (Windows).
@@ -349,7 +351,7 @@ func (fs *dfs) evict(sb *shBacking) {
 			return
 		}
 		if !sb.dirty.Load() {
-			sb.gone = true
+			sb.goneLocked()
 			delete(fs.shared, sb.id)
 			fs.sharedN.Add(-1)
 			sb.mu.Unlock()
@@ -391,6 +393,7 @@ func (fs *dfs) putBacking(id core.NodeID, sb *shBacking) {
 	}
 	fs.shared[id] = sb
 	fs.sharedN.Add(1)
+	sb.fs, sb.pc = fs, &fs.pc
 }
 
 // sharedOf lends the host object that holds node's content for a truncate:
@@ -443,7 +446,7 @@ func (fs *dfs) flushSharedMem() {
 	for _, sb := range sbs {
 		sb.mu.Lock()
 		sb.writeBackLocked(0, sb.eof)
-		sb.gone = true
+		sb.goneLocked()
 		sb.mu.Unlock()
 		sb.closeFile()
 	}

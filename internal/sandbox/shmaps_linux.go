@@ -106,6 +106,9 @@ func (m *memProc) dropShMaps(fs *dfs) {
 	m.shMaps = nil
 	for _, s := range freed {
 		s.dropWritable()
+		if s.st != nil {
+			s.sb.dropUser(m)
+		}
 		fs.release(s.sb, int64((s.hi-s.lo)/pageSize))
 	}
 }
@@ -126,6 +129,7 @@ func (c *memProc) forkShMaps(parent *memProc, fs *dfs) {
 		if s.st != nil {
 			c.shMaps[i].st = append([]uint8(nil), s.st...)
 			s.holdWritable()
+			s.sb.addUser(c)
 		}
 	}
 	fs.shMu.Unlock()

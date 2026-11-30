@@ -99,6 +99,7 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 		return 0, err
 	}
 	defer fs.close()
+	fs.pc.init(cfg.PageCache, cfg.pagePeak)
 	fs.backSlot = chans.back
 	if cfg.RootFS == nil {
 		if prog, err = fs.bindProgram(prog); err != nil {
@@ -998,7 +999,10 @@ func (g *wguest) mapImage(img *wimage, brk bool) error {
 func (g *wguest) syscall(dg *dguest, nr uint64, a [6]uint64) int64 {
 	switch nr {
 	case lcMapFill:
-		return g.mapFill(dg, a[0], a[1], a[2], a[3])
+		return g.mapFill(dg, a[0], a[1], a[2], a[3], a[4])
+	case lcPager:
+		dg.unpin()
+		return dg.pagerServe(a[0], a[1], a[2], a[3])
 	case lcMapSection:
 		return g.mapSection(dg, a[0], a[1], a[2], a[3])
 	case lcSyncBacking:
@@ -1047,6 +1051,7 @@ func (g *wguest) syscall(dg *dguest, nr uint64, a [6]uint64) int64 {
 	if !ok {
 		return sErr(lxENOSYS)
 	}
+	dg.unpin()
 	h, ok := handler(gnr)
 	if !ok {
 		dg.traceNosys(gnr, ga)

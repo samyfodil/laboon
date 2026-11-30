@@ -106,6 +106,8 @@ const REP_THREAD_END: u64 = 11;
 const REP_MAPS: u64 = 12; // list the mappings into the scratch, reply MSG_HOSTRET
 const REP_ADOPT: u64 = 13; // a pooled stub moves to the slot at offset args[0]
 const REP_WRITABLE: u64 = 15; // make [args[0], +args[1]) writable for the supervisor's write, reply MSG_HOSTRET: ret 1 when the guest may not write all of it, 2 when a page of it is frozen for memory another process runs (mem.makeWritable)
+const REP_LAZYFIND: u64 = 26; // the first lazy page [args[0], +args[1]) waits on (a store if args[2]): ret 2 with it in args[2..5] (mem.lazyFind), else 0
+const REP_LAZYOPEN: u64 = 27; // open what the supervisor filled for a REP_LAZYFIND (mem.lazyOpen)
 const REP_CODE: u64 = 23; // the service thread: serve the shared-code registry's request (mem.serveCode)
 const MSG_HOSTRET: u64 = 3;
 pub const SCRATCH_OFF: u64 = 128;
@@ -234,6 +236,8 @@ fn exchange(ch: *Chan) void {
             REP_PEEK, REP_POKE => ch.ret = copyWin(ch),
             REP_WRITABLE => ch.ret = mem.makeWritable(ch.args[0], ch.args[1], ch),
             REP_CODE => ch.ret = mem.serveCode(ch),
+            REP_LAZYFIND => ch.ret = mem.lazyFind(ch),
+            REP_LAZYOPEN => ch.ret = mem.lazyOpen(ch),
             else => return,
         }
         ch.kind = MSG_HOSTRET;

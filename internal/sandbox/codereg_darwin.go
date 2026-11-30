@@ -28,7 +28,8 @@ const (
 	svcCoolFile = 0x4c430116 // inode
 	svcStop     = 0x4c430117 // cool every hot page, heat none until svcGo
 	svcGo       = 0x4c430118
-	svcAck      = 0x4c430119 // a stub's service: the reply to any of these
+	svcAck      = 0x4c430119 // a stub's service: the reply to any of these, its answer in the body
+	svcLazy     = 0x4c43011a // open-file id, range, how (codeLazy)
 )
 
 // brokerLink reaches stub pid's service port.
@@ -37,8 +38,11 @@ type brokerLink struct {
 	pid int
 }
 
-func (l brokerLink) tell(op codeOp, body []byte) bool {
-	id := [...]int32{codeFreeze: svcFreeze, codeCool: svcCool, codeCoolFile: svcCoolFile, codeStop: svcStop, codeGo: svcGo}[op]
+func (l brokerLink) tell(op codeOp, body []byte) (uint64, bool) {
+	id := [...]int32{codeFreeze: svcFreeze, codeCool: svcCool, codeCoolFile: svcCoolFile, codeStop: svcStop, codeGo: svcGo, codeLazy: svcLazy}[op]
+	if id == 0 {
+		return 0, false
+	}
 	return l.b.tell(l.pid, id, body)
 }
 
@@ -53,21 +57,22 @@ func (b *broker) codeReq(id int32, pid int, x objPage, reply uint32) {
 }
 
 // tell sends stub pid's service request id with body and waits for its
-// ack; false if the stub has ended. The request carries a send-once right
-// for the ack: a stub ending with it, the kernel answers in its place.
-func (b *broker) tell(pid int, id int32, body []byte) bool {
+// ack, returning the answer it carries; false if the stub has ended. The
+// request carries a send-once right for the ack: a stub ending with it, the
+// kernel answers in its place.
+func (b *broker) tell(pid int, id int32, body []byte) (uint64, bool) {
 	b.mu.Lock()
 	svc := b.services[pid]
 	b.mu.Unlock()
 	if svc == 0 {
-		return false // not started yet, or ended: it holds no page
+		return 0, false // not started yet, or ended: it holds no page
 	}
 	var kr int32
 	task, right, reply := machTask, uint32(machPortRightReceive), uint32(0)
 	rp := unsafe.Pointer(&reply)
 	mpAllocate.call(unsafe.Pointer(&kr), unsafe.Pointer(&task), unsafe.Pointer(&right), unsafe.Pointer(&rp))
 	if kr != 0 {
-		return false
+		return 0, false
 	}
 	defer func() {
 		delta := int32(-1)
@@ -82,13 +87,19 @@ func (b *broker) tell(pid int, id int32, body []byte) bool {
 	mMsg.call(unsafe.Pointer(&kr), unsafe.Pointer(&mp), unsafe.Pointer(&opt), unsafe.Pointer(&size), unsafe.Pointer(&zero), unsafe.Pointer(&zero), unsafe.Pointer(&zero), unsafe.Pointer(&zero))
 	runtime.KeepAlive(msg)
 	if kr != 0 {
-		return false
+		return 0, false
 	}
 	var in [16]uint32
 	ip := unsafe.Pointer(&in)
 	opt, rcvSize := int32(machRcvMsg), uint32(unsafe.Sizeof(in))
 	mMsg.call(unsafe.Pointer(&kr), unsafe.Pointer(&ip), unsafe.Pointer(&opt), unsafe.Pointer(&zero), unsafe.Pointer(&rcvSize), unsafe.Pointer(&reply), unsafe.Pointer(&zero), unsafe.Pointer(&zero))
-	return kr == 0 && int32(in[5]) == svcAck
+	if kr != 0 || int32(in[5]) != svcAck {
+		return 0, false
+	}
+	if in[1] < 32 {
+		return 0, true
+	}
+	return uint64(in[6]) | uint64(in[7])<<32, true
 }
 
 // reply sends an empty message id on the send-once right reply.

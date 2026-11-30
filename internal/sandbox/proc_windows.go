@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"sync/atomic"
 
 	"github.com/samyfodil/laboon/internal/namespace"
@@ -466,6 +467,8 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 	cw := &wguest{run: w.run, cfg: w.cfg, cache: w.cache, entry: w.entry, exitEntry: w.exitEntry, segs: w.segs, traps: w.traps.clone()}
 	w.anon.cloneInto(&cw.anon)
 	child.mp.w = cw
+	fs.pc.forkBegin()
+	child.forkWin = sync.OnceFunc(fs.pc.forkEnd)
 	child.mp.forkBacking(g.mp) // the child inherits the shared mappings; keep their backings live
 
 	fs.mu.Lock()
@@ -559,6 +562,7 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 	fs.mu.Unlock()
 	fs.watchStub(int(ospid), h)
 	w.run.code.fork(g.ps.ospid, int(ospid)) // the files it maps as its parent does
+	child.endForkWin()
 	fs.wg.Add(1)
 	go serveChild(child)
 	w.tracef("[lc] [%d] fork: pid %d, ospid %d\n", g.pid, gpid, ospid)
@@ -758,6 +762,7 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 		windows.TerminateProcess(old.sp.proc, 0)
 		windows.WaitForSingleObject(old.sp.proc, windows.INFINITE)
 		dg.mp.detachAll(dg) // exec detaches every SysV segment; SEM_UNDO adjustments carry over
+		dg.mp.dropBackings(fs)
 		fs.mu.Lock()
 		dg.ps.ruPrev = dg.ps.ruPrev.plus(ru)
 		fs.mu.Unlock()

@@ -98,7 +98,7 @@ func (g *dguest) onOwnStack(addr, n uint64) bool {
 func (h *hop) call(c *channel, nr uintptr, args ...uint64) int64 {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if atomic.LoadUint32(&c.page.state) == stDead {
+	if c != nil && atomic.LoadUint32(&c.page.state) == stDead {
 		return sErr(lxEIO)
 	}
 	req, rep := h.req, h.rep

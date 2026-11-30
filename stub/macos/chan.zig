@@ -48,6 +48,12 @@ pub const REP_FORCEPOKE: u64 = 24;
 // Copy the results the supervisor left in the slot window to guest memory
 // now (args.flush); ret 1 when one faults. Reply MSG_HOSTRET.
 pub const REP_OUTS: u64 = 25;
+// Find the first lazy page [args[0], +args[1]) waits on (a store if args[2]):
+// ret 2 and lazyRet's args, or 0.
+pub const REP_LAZYFIND: u64 = 26;
+// Open the pages of the lazy mapping at args[0] the supervisor's answer
+// args[1] made ready, for a store if args[2]; ret 1: it faults SIGBUS.
+pub const REP_LAZYOPEN: u64 = 27;
 
 // Per-slot scratch buffer after the header, for the small ops that pass data.
 pub const SCRATCH_OFF: usize = 128;

@@ -49,6 +49,8 @@ type memProc struct {
 	shMaps     []shMap      // this address space's mappings of non-host files (shmaps_linux.go, pager_linux.go)
 	hadLazy    atomic.Bool  // shMaps has held a lazy mapping
 	lazyOpens  uint64       // lazy pages opened so far: a fault taken before one opened may be stale (pager_linux.go)
+	forker     *dguest      // the thread forking it, from the child's copy of its page states until the host fork (pager_linux.go)
+	forkDone   *sync.Cond   // signalled on mu when forker is done
 	special    []specialMap // the kernel's special mappings the guest has, in place or moved aside (vdso_linux.go)
 	lay        mmapLayout   // where mappings the guest leaves unplaced go
 	used       int64
@@ -359,6 +361,26 @@ func (g *dguest) rewriteInto(addr uint64, code []byte, inPlace bool, apply func(
 // execNotWritable reports whether all of [addr, addr+n) is mapped
 // executable and not writable in the stub. Such memory only ever holds code
 // installCode or the loader rewrote, which cannot have changed since.
+// sharedRuns lists the parts of [lo, hi) the stub maps shared.
+func (g *dguest) sharedRuns(lo, hi uint64) runSet {
+	maps, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", g.mp.pid.Load()))
+	if err != nil {
+		return nil
+	}
+	var s runSet
+	for line := range strings.Lines(string(maps)) {
+		var a, b uint64
+		var perms string
+		if _, err := fmt.Sscanf(line, "%x-%x %s", &a, &b, &perms); err != nil || len(perms) < 4 {
+			continue
+		}
+		if perms[3] == 's' {
+			s.add(max(a, lo), min(b, hi))
+		}
+	}
+	return s
+}
+
 func (g *dguest) execNotWritable(addr, n uint64) bool {
 	maps, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", g.mp.pid.Load()))
 	if err != nil {

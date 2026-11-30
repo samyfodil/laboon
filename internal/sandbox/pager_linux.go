@@ -1,6 +1,11 @@
 package sandbox
 
-import "golang.org/x/sys/unix"
+import (
+	"sort"
+	"sync"
+
+	"golang.org/x/sys/unix"
+)
 
 // A lazy mapping of a non-host file maps its vnode's backing (pager.go) with
 // no access at first: the guest's first touch of a page faults into the
@@ -69,7 +74,22 @@ func (m *memProc) lazyAt(addr uint64) int {
 
 // setPages moves pages [i, j) of s to state st and gives them its host
 // protection, in runs. g.mp.mu held.
-func (g *dguest) setPages(s *shMap, i, j int, st uint8) {
+func (g *dguest) setPages(s *shMap, i, j int, st uint8) { g.mp.setPagesVia(g.host, s, i, j, st) }
+
+// hostFn runs a host call in an address space.
+type hostFn func(nr uintptr, args ...uint64) int64
+
+// hopHost runs a host call on the address space's host-op thread, for a
+// caller that is none of its threads.
+func (m *memProc) hopHost(nr uintptr, args ...uint64) int64 {
+	h := m.hopP.Load()
+	if h == nil {
+		return sErr(lxEIO)
+	}
+	return h.call(nil, nr, args...)
+}
+
+func (m *memProc) setPagesVia(host hostFn, s *shMap, i, j int, st uint8) {
 	for i < j {
 		k := i
 		for k < j && s.st[k] == s.st[i] {
@@ -77,9 +97,9 @@ func (g *dguest) setPages(s *shMap, i, j int, st uint8) {
 		}
 		if s.st[i] != st {
 			if st != mpClosed {
-				g.mp.lazyOpens++
+				m.lazyOpens++
 			}
-			g.host(unix.SYS_MPROTECT, s.lo+uint64(i)*pageSize, uint64(k-i)*pageSize, s.hostProt(st))
+			host(unix.SYS_MPROTECT, s.lo+uint64(i)*pageSize, uint64(k-i)*pageSize, s.hostProt(st))
 			for x := i; x < k; x++ {
 				if s.writableShared() {
 					if st == mpFull {
@@ -122,6 +142,9 @@ func (g *dguest) fillOpen(s *shMap, i, j, d int) error {
 	for x := i; x < j; x++ {
 		p := s.filePage(x)
 		ready[x-i] = s.st[x] == mpClosed && (p >= pagesOf(sb.eof) && x == d || p < int64(len(sb.pg)) && sb.pg[p]&pgReady != 0)
+		if ready[x-i] {
+			sb.opened(p)
+		}
 	}
 	sb.mu.Unlock()
 	for x := i; x < j; {
@@ -149,8 +172,10 @@ func (g *dguest) fillOpen(s *shMap, i, j, d int) error {
 // fault is the guest's own.
 func (g *dguest) pagerFault(addr uint64) (bool, int) {
 	m := g.mp
+	defer g.dfs.settle()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	g.awaitFork()
 	seen := g.lazySeen
 	defer func() { g.lazySeen = m.lazyOpens }()
 	k := m.lazyAt(addr)
@@ -187,8 +212,10 @@ func (g *dguest) pagerFault(addr uint64) (bool, int) {
 // tried again. g.mp.mu not held.
 func (g *dguest) pageIn(lo, hi uint64, write bool) bool {
 	m := g.mp
+	defer g.dfs.settle()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	g.awaitFork()
 	lo &^= pageSize - 1
 	did := false
 	for k := range m.shMaps {
@@ -200,6 +227,7 @@ func (g *dguest) pageIn(lo, hi uint64, write bool) bool {
 			continue
 		}
 		i, j := int((max(lo, s.lo)-s.lo)/pageSize), int((alignUp(min(hi, s.hi))-s.lo)/pageSize)
+		g.pin(s.sb, s.filePage(i), s.filePage(j))
 		for x := i; x < j; x++ {
 			if s.st[x] == mpClosed || write && s.st[x] == mpRead && s.writableShared() {
 				did = true
@@ -240,10 +268,13 @@ func (g *dguest) pageInOut(addr, n uint64) {
 // reprotLazy is mprotect over [lo, hi), which a lazy mapping overlaps. The
 // rest of the range gets prot from the host; the lazy pages close, to reopen
 // at prot on their next touch, so none is ever open over bytes not yet read.
-// Made executable, they are filled and opened now instead, for the code to
-// be rewritten. A shared mapping through a descriptor not open for writing
-// refuses write, as the host would. g.mp.mu held.
-func (g *dguest) reprotLazy(lo, hi, prot uint64) int64 {
+// Made executable, a private mapping's pages are filled and opened now
+// instead, for the code to be rewritten, and nothing private of the range is
+// executable yet: the caller makes it so once rewritten. Shared memory (sh)
+// is not rewritten: its pages open executable on their next touch. A shared
+// mapping through a descriptor not open for writing refuses write, as the
+// host would. g.mp.mu held.
+func (g *dguest) reprotLazy(lo, hi, prot uint64, sh runSet) int64 {
 	m := g.mp
 	for _, s := range m.shMaps {
 		if s.st != nil && s.lo < hi && s.hi > lo && !s.priv && s.ro && prot&unix.PROT_WRITE != 0 {
@@ -263,8 +294,21 @@ func (g *dguest) reprotLazy(lo, hi, prot uint64) int64 {
 			next = min(next, s.lo)
 		}
 		if k < 0 {
-			if r := g.host(unix.SYS_MPROTECT, at, next-at, prot); r < 0 {
-				return r
+			for x := at; x < next; {
+				i := sort.Search(len(sh), func(i int) bool { return sh[i].hi > x })
+				y, p := next, prot
+				if i < len(sh) && sh[i].lo <= x {
+					y = min(sh[i].hi, next)
+				} else {
+					p &^= unix.PROT_EXEC
+					if i < len(sh) {
+						y = min(sh[i].lo, next)
+					}
+				}
+				if r := g.host(unix.SYS_MPROTECT, x, y-x, p); r < 0 {
+					return r
+				}
+				x = y
 			}
 			at = next
 			continue
@@ -293,8 +337,10 @@ func (g *dguest) reprotLazy(lo, hi, prot uint64) int64 {
 		if r := g.host(unix.SYS_MPROTECT, at, end-at, unix.PROT_NONE); r < 0 {
 			return r
 		}
-		p.prot = prot
-		if prot&unix.PROT_EXEC != 0 {
+		// Made executable, the range is filled and opened without execute:
+		// the caller rewrites it before any of it runs.
+		p.prot = prot &^ unix.PROT_EXEC
+		if prot&unix.PROT_EXEC != 0 && p.priv {
 			g.fillOpen(p, 0, len(p.st), -1)
 			for x := range p.st {
 				if p.st[x] == mpRead {
@@ -302,6 +348,7 @@ func (g *dguest) reprotLazy(lo, hi, prot uint64) int64 {
 				}
 			}
 		}
+		p.prot = prot
 		at = end
 	}
 	return 0
@@ -318,13 +365,18 @@ func (g *dguest) closeLazy(lo, hi uint64) {
 	}
 }
 
-// syncShMaps writes the part of each backing that [lo, hi) maps back to its
-// file and makes it durable, as msync(MS_SYNC) writes a range's dirty pages.
-// A lazy mapping's writable pages are made read-only first, so a store from
-// here on faults and marks its page dirty again rather than being lost.
-// g.mp.mu held.
-func (g *dguest) syncShMaps(lo, hi uint64) error {
-	var first error
+// shSync is a file range of a backing msync writes back.
+type shSync struct {
+	sb     *shBacking
+	lo, hi int64
+}
+
+// armShMaps lists the part of each backing that [lo, hi) maps, for
+// syncShMaps, and makes this address space's writable lazy pages there
+// read-only, so a store from here on faults and marks its page dirty again
+// rather than being lost. g.mp.mu held.
+func (g *dguest) armShMaps(lo, hi uint64) []shSync {
+	var ws []shSync
 	for k := range g.mp.shMaps {
 		s := &g.mp.shMaps[k]
 		if s.hi <= lo || s.lo >= hi || s.priv {
@@ -340,7 +392,20 @@ func (g *dguest) syncShMaps(lo, hi uint64) error {
 			}
 		}
 		foff := s.off + int64(ol-s.lo)
-		if err := s.sb.syncRange(foff, foff+int64(oh-ol)); err != nil && first == nil {
+		ws = append(ws, shSync{s.sb, foff, foff + int64(oh-ol)})
+	}
+	return ws
+}
+
+// syncShMaps writes each range back to its file and makes it durable, as
+// msync(MS_SYNC) writes a range's dirty pages, after the other address
+// spaces' writable pages there are made read-only too. A backing evicted
+// meanwhile was written back whole. g.mp.mu not held.
+func (g *dguest) syncShMaps(ws []shSync) error {
+	var first error
+	for _, w := range ws {
+		w.sb.rearmAcross(g.mp, w.lo, w.hi)
+		if err := w.sb.syncRange(w.lo, w.hi); err != nil && err != errEvicted && first == nil {
 			first = err
 		}
 	}
@@ -356,6 +421,7 @@ func (m *memProc) addLazyMap(lo, hi uint64, fs *dfs, t shMap) {
 	m.removeShMap(lo, hi, fs)
 	t.lo, t.hi, t.st = lo, hi, make([]uint8, (hi-lo)/pageSize)
 	m.hadLazy.Store(true)
+	t.sb.addUser(m)
 	m.shMaps = append(m.shMaps, t)
 }
 
@@ -407,3 +473,132 @@ func (g *dguest) lazyView(es []mapEnt) []mapEnt {
 	}
 	return out
 }
+
+// reclaims: a page is closed in every address space through its host-op
+// thread, and its memfd page punched out (pagecache.go).
+const reclaims = true
+
+// addUser records that m maps sb lazily, for closeAcross to reach.
+func (sb *shBacking) addUser(m *memProc) {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	if sb.users == nil {
+		sb.users = map[*memProc]struct{}{}
+	}
+	sb.users[m] = struct{}{}
+}
+
+// dropUser forgets m, whose mappings are gone.
+func (sb *shBacking) dropUser(m *memProc) {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	delete(sb.users, m)
+}
+
+// eachLazy runs fn on every lazy mapping of sb in every address space that
+// maps it, but skip's, under that address space's lock. An address space
+// that comes to map sb meanwhile (a fork child, which copies its parent's
+// page states under the parent's lock) is visited too. sb.mu not held.
+func (sb *shBacking) eachLazy(skip *memProc, fn func(m *memProc, s *shMap)) {
+	done := map[*memProc]bool{skip: true}
+	for {
+		sb.mu.Lock()
+		var us []*memProc
+		for m := range sb.users {
+			if !done[m] {
+				us = append(us, m)
+				done[m] = true
+			}
+		}
+		sb.mu.Unlock()
+		if len(us) == 0 {
+			return
+		}
+		for _, m := range us {
+			m.mu.Lock()
+			for k := range m.shMaps {
+				if s := &m.shMaps[k]; s.sb == sb && s.st != nil {
+					fn(m, s)
+				}
+			}
+			m.mu.Unlock()
+		}
+	}
+}
+
+// closeAcross closes pages ps (sorted) of sb in every mapping of it. A page
+// an executable mapping holds open stays: its code was rewritten in place.
+func (sb *shBacking) closeAcross(ps []int64) {
+	sb.eachLazy(nil, func(m *memProc, s *shMap) {
+		lo, hi := s.filePage(0), s.filePage(len(s.st))
+		var keep []int64
+		sb.mu.Lock()
+		pinned := map[int64]bool{}
+		for _, p := range ps {
+			if sb.pinned(p) {
+				pinned[p] = true
+			}
+		}
+		sb.mu.Unlock()
+		for _, p := range ps {
+			if p < lo || p >= hi {
+				continue
+			}
+			x := int(p - lo)
+			if s.st[x] == mpClosed {
+				continue
+			}
+			if s.prot&unix.PROT_EXEC != 0 || pinned[p] || m.forking() {
+				keep = append(keep, p)
+				continue
+			}
+			m.setPagesVia(m.hopHost, s, x, x+1, mpClosed)
+		}
+		if len(keep) > 0 {
+			sb.mu.Lock()
+			for _, p := range keep {
+				sb.opened(p)
+			}
+			sb.mu.Unlock()
+		}
+	})
+}
+
+// punchLocked gives the memory of [off, off+n) of the object back to the
+// host: the pages read zero until filled again. sb.mu held.
+func (sb *shBacking) punchLocked(off, n int64) error {
+	return unix.Fallocate(sb.fd(), unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, off, n)
+}
+
+// rearmAcross makes the pages of [lo, hi) of sb that other address spaces
+// hold writable read-only again, as msync's write-back does in the caller's:
+// a later store there faults and marks its page dirty. sb.mu not held.
+func (sb *shBacking) rearmAcross(skip *memProc, lo, hi int64) {
+	sb.eachLazy(skip, func(m *memProc, s *shMap) {
+		if !s.writableShared() {
+			return
+		}
+		for x := range s.st {
+			if p := s.filePage(x); s.st[x] == mpFull && p >= lo/bpage && p < pagesOf(hi) {
+				m.setPagesVia(m.hopHost, s, x, x+1, mpRead)
+			}
+		}
+	})
+}
+
+// awaitFork waits, m.mu held, while another thread forks m: a page opened
+// between the child's copy of the page states and the host fork would be
+// open in the child unbeknownst to it.
+func (g *dguest) awaitFork() {
+	m := g.mp
+	for m.forker != nil && m.forker != g {
+		if m.forkDone == nil {
+			m.forkDone = sync.NewCond(&m.mu)
+		}
+		m.forkDone.Wait()
+	}
+}
+
+// forking reports whether m is mid-fork or a fork child whose host process
+// does not run yet: reclaim leaves its open pages be. m.mu held.
+func (m *memProc) forking() bool { return m.forker != nil || m.hopP.Load() == nil }

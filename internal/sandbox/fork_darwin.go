@@ -5,6 +5,7 @@ package sandbox
 import (
 	"crypto/sha256"
 	"fmt"
+	"sync"
 	"sync/atomic"
 
 	"golang.org/x/sys/unix"
@@ -158,14 +159,21 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 	cch.page.rip = 0
 	// A native child is a fresh stub, a pooled one adopted for it, which gets
 	// the parent's memory from the parent stub (sfork.zig) and its file cache
-	// on its own pairing. The HVF stub keeps no such cache (file I/O goes
-	// through the supervisor) and snapshot-copies its memory itself
-	// (forkSpawn), so it shares the (unused) memProc.
+	// on its own pairing. An HVF child is spawned by the parent stub, which
+	// snapshot-copies its memory (forkSpawn), on a pairing made for it.
 	var mp *memProc
 	var pooled *pooledStub
+	fs.pc.forkBegin()
 	if g.ps.hvf {
-		mp = g.mp.share()
+		if mp = g.hvfForkPairing(); mp == nil {
+			fs.pc.forkEnd()
+			fs.freeSlot(idx)
+			g.ch.page.ret = errno(lxEAGAIN)
+			g.ch.reply(repResult)
+			return -1
+		}
 	} else if pooled, mp = g.forkTarget(idx, gpid); pooled == nil {
+		fs.pc.forkEnd()
 		fs.freeSlot(idx)
 		g.ch.page.ret = errno(lxEAGAIN)
 		g.ch.reply(repResult)
@@ -174,6 +182,7 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 	stop := make(chan struct{})
 	cch.stop = stop
 	child := g.fork(cch, idx, gpid)
+	child.forkWin = sync.OnceFunc(fs.pc.forkEnd)
 	child.mp = mp
 	if !g.ps.hvf {
 		g.mp.forkShm(mp, g)
@@ -337,7 +346,7 @@ func (g *dguest) forkTarget(idx, gpid int) (*pooledStub, *memProc) {
 			return nil, nil
 		}
 	}
-	if g.mp.adopt(p.mp, g) != nil {
+	if g.mp.adopt(p.mp, g, true) != nil {
 		p.mu.Lock()
 		p.released = true // ours to end
 		p.mu.Unlock()
@@ -415,6 +424,7 @@ func (g *dguest) stubTraced() bool {
 func serveChild(fs *dfs, child *dguest, gpid int, cfg Config) {
 	defer fs.wg.Done()
 	defer fs.releaseSlot(child)
+	defer child.endForkWin()
 	ch := child.ch
 	if err := ch.wait(); err != nil || ch.page.kind != msgForked {
 		// Killed before it checked in (the parent's report named its stub):
@@ -435,6 +445,7 @@ func serveChild(fs *dfs, child *dguest, gpid int, cfg Config) {
 		p.ospid = ospid
 	}
 	fs.mu.Unlock()
+	child.endForkWin()
 	fs.watchStub(ospid) // unless the parent's report (forked) did already
 	// A kill that came before the stub checked in found no host process.
 	if fs.sigs().killedBy(child.tgid) != 0 {

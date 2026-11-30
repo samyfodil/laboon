@@ -7,6 +7,18 @@
 //   threads: threads touching the same untouched pages at once
 //   regrow:  a store after a truncate shrinks and grows the file stays
 //   fork:    a fork child's shared stores reach the parent, private ones not
+//   exec:    code written to the file runs from a mapping made executable,
+//            rewritten before it can run
+//   budget:  a file larger than the page cache, read twice through shared
+//            and private mappings and by a fork child, reads right
+//   msyncfork: a page a fork child stores to is written back once by the
+//            parent's msync, not again by a second one
+//   trunccross: a page past the end after another process's truncate
+//            faults SIGBUS, though this one had it open
+//   stubmem: calls whose memory argument lies in a page not touched yet
+//            (futex, clock_gettime, sigaltstack, rt_sigprocmask) act on it
+//   fixed:   mappings placed over parts of a shared one (MAP_FIXED) take
+//            their pages, and the file and the pages beside them keep theirs
 // build: -static-pie -pthread
 #include <fcntl.h>
 #include <pthread.h>
@@ -16,6 +28,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
+#include <errno.h>
+#include <time.h>
 #include <unistd.h>
 
 #define PG 4096
@@ -95,21 +111,22 @@ static int sigbus(void) {
 	if (fd < 0)
 		return bad("open");
 	signal(SIGBUS, onbus);
-	if (ftruncate(fd, PG + 100) != 0)
+	long ps = sysconf(_SC_PAGESIZE);
+	if (ftruncate(fd, ps + 100) != 0)
 		return bad("ftruncate");
-	char *p = mmap(0, 3 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-	char *q = mmap(0, 3 * PG, PROT_READ, MAP_PRIVATE, fd, 0);
+	char *p = mmap(0, 3 * ps, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	char *q = mmap(0, 3 * ps, PROT_READ, MAP_PRIVATE, fd, 0);
 	if (p == MAP_FAILED || q == MAP_FAILED)
 		return bad("mmap");
-	if (touch(p + PG) || p[PG + 99] != 'B' || p[PG + 100] != 0)
+	if (touch(p + ps) || p[ps + 99] != 'A' + (ps + 99) / PG % 26 || p[ps + 100] != 0)
 		return bad("last page");
-	if (!touch(p + 2 * PG) || !touch(q + 2 * PG))
+	if (!touch(p + 2 * ps) || !touch(q + 2 * ps))
 		return bad("no SIGBUS past the end");
-	if (q[PG] != 'B')
+	if (q[ps] != 'A' + ps / PG % 26)
 		return bad("private last page");
 	if (ftruncate(fd, 100) != 0)
 		return bad("shrink");
-	if (!touch(p + PG) || !touch(q + PG))
+	if (!touch(p + ps) || !touch(q + ps))
 		return bad("no SIGBUS after truncate");
 	if (touch(p) || p[99] != 'A' || p[100] != 0)
 		return bad("first page");
@@ -241,6 +258,223 @@ static int forked(void) {
 	return 0;
 }
 
+#if defined(__x86_64__)
+static const unsigned char code[] = {0xb8, 0x27, 0, 0, 0, 0x0f, 0x05, 0xc3}; // getpid
+#else
+static const unsigned int code[] = {0xd2801588, 0xd4000001, 0xd65f03c0}; // getpid
+#endif
+static int lazyexec(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0 || pwrite(fd, code, sizeof code, 0) != sizeof code)
+		return bad("write code");
+	for (int i = 0; i < 100; i++) {
+		char *p = mmap(0, PG, PROT_READ, i % 2 ? MAP_SHARED : MAP_PRIVATE, fd, 0);
+		if (p == MAP_FAILED)
+			return bad("mmap");
+		if (mprotect(p, PG, PROT_READ | PROT_EXEC) != 0)
+			return bad("mprotect");
+		if (((long (*)(void))p)() != getpid())
+			return bad("code");
+		char back[sizeof code];
+		if (pread(fd, back, sizeof back, 0) != sizeof back || memcmp(back, code, sizeof code))
+			return bad("code rewritten in the file");
+		munmap(p, PG);
+	}
+	printf("LAZY-OK\n");
+	return 0;
+}
+
+static int allOK(const char *p, const char *q, int n) {
+	for (int k = 3; k < n; k++)
+		if (!pageOK(p + (long)k * PG, k) || !pageOK(q + (long)k * PG, k))
+			return 0;
+	return !memcmp(p + 2 * PG, "SHARED", 6) && !memcmp(q + 2 * PG, "SHARED", 6) &&
+	       !memcmp(q + PG, "PRIVATE", 7) && p[PG] == 'B';
+}
+
+static int budget(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0)
+		return bad("open");
+	off_t size = lseek(fd, 0, SEEK_END);
+	int n = size / PG;
+	char *p = mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	char *q = mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+	if (p == MAP_FAILED || q == MAP_FAILED)
+		return bad("mmap");
+	memcpy(p + 2 * PG, "SHARED", 6);
+	memcpy(q + PG, "PRIVATE", 7);
+	for (int r = 0; r < 2; r++)
+		if (!allOK(p, q, n))
+			return bad("content");
+	pid_t c = fork();
+	if (c == 0)
+		_exit(allOK(p, q, n) ? 0 : 2);
+	int st;
+	if (c < 0 || waitpid(c, &st, 0) != c || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+		return bad("child");
+	if (!allOK(p, q, n))
+		return bad("content after child");
+	char b[7];
+	if (pread(fd, b, 7, PG) != 7 || memcmp(b, "BBBBBBB", 7) != 0)
+		return bad("private store reached the file");
+	if (pread(fd, b, 6, 2 * PG) != 6 || memcmp(b, "SHARED", 6) != 0)
+		return bad("shared store");
+	printf("LAZY-OK\n");
+	return 0;
+}
+
+static int msyncfork(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0)
+		return bad("open");
+	char *s = mmap(0, 4 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (s == MAP_FAILED)
+		return bad("mmap");
+	int up[2], down[2];
+	if (pipe(up) || pipe(down))
+		return bad("pipe");
+	pid_t c = fork();
+	if (c == 0) {
+		char x;
+		close(down[1]);
+		memcpy(s + PG, "CHILD", 5);
+		if (write(up[1], "s", 1) != 1 || read(down[0], &x, 1) < 0)
+			_exit(2);
+		_exit(0);
+	}
+	char x;
+	close(down[0]);
+	if (c < 0 || read(up[0], &x, 1) != 1)
+		return bad("child store");
+	if (msync(s, 4 * PG, MS_SYNC) != 0 || msync(s, 4 * PG, MS_SYNC) != 0)
+		return bad("msync");
+	close(down[1]);
+	int st;
+	if (waitpid(c, &st, 0) != c || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+		return bad("child");
+	if (memcmp(s + PG, "CHILD", 5) != 0)
+		return bad("child's store not seen");
+	printf("LAZY-OK\n");
+	return 0;
+}
+
+static int trunccross(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0)
+		return bad("open");
+	signal(SIGBUS, onbus);
+	long ps = sysconf(_SC_PAGESIZE);
+	if (ftruncate(fd, 4 * ps) != 0)
+		return bad("ftruncate");
+	char *p = mmap(0, 4 * ps, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	char *q = mmap(0, 4 * ps, PROT_READ, MAP_PRIVATE, fd, 0);
+	if (p == MAP_FAILED || q == MAP_FAILED)
+		return bad("mmap");
+	if (touch(p + 3 * ps) || touch(q + 3 * ps))
+		return bad("touch");
+	pid_t c = fork();
+	if (c == 0)
+		_exit(ftruncate(fd, ps) == 0 ? 0 : 2);
+	int st;
+	if (c < 0 || waitpid(c, &st, 0) != c || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+		return bad("child");
+	if (!touch(p + 3 * ps) || !touch(q + 3 * ps))
+		return bad("no SIGBUS after another process's truncate");
+	if (touch(p) || p[0] != 'A' || q[0] != 'A')
+		return bad("first page");
+	printf("LAZY-OK\n");
+	return 0;
+}
+
+static int restOK(const char *p, int from, int k) {
+	for (int i = from; i < PG; i++)
+		if (p[i] != 'A' + k % 26)
+			return 0;
+	return 1;
+}
+
+static int badErr(const char *m) {
+	printf("FAIL %s: errno %d\n", m, errno);
+	return 1;
+}
+
+static int stubmem(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0)
+		return bad("open");
+	char *s = mmap(0, 16 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	char *p = mmap(0, 16 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+	if (s == MAP_FAILED || p == MAP_FAILED)
+		return bad("mmap");
+	int f = 0;
+	struct timespec to = {0, 1000000};
+	if (syscall(SYS_futex, s + 3 * PG, FUTEX_WAIT, 7, &to, 0, 0) != -1 || errno != EAGAIN)
+		f |= badErr("futex wait on a shared page not touched yet");
+	if (syscall(SYS_futex, s + 4 * PG, FUTEX_WAKE, 1, 0, 0, 0) != 0)
+		f |= badErr("futex wake on a shared page not touched yet");
+	if (syscall(SYS_futex, p + 5 * PG, FUTEX_WAIT_PRIVATE, 7, &to, 0, 0) != -1 || errno != EAGAIN)
+		f |= badErr("futex wait on a private page not touched yet");
+	if (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, p + 6 * PG) != 0 || !restOK(p + 6 * PG, sizeof(struct timespec), 6))
+		f |= badErr("clock_gettime into a private page not touched yet");
+	if (syscall(SYS_clock_gettime, CLOCK_REALTIME, s + 7 * PG) != 0 || !restOK(s + 7 * PG, sizeof(struct timespec), 7))
+		f |= badErr("clock_gettime into a shared page not touched yet");
+	if (syscall(SYS_rt_sigprocmask, SIG_BLOCK, 0, p + 8 * PG, 8) != 0 || !restOK(p + 8 * PG, 8, 8))
+		f |= badErr("rt_sigprocmask into a private page not touched yet");
+	if (syscall(SYS_sigaltstack, 0, p + 9 * PG) != 0 || !restOK(p + 9 * PG, sizeof(stack_t), 9))
+		f |= badErr("sigaltstack into a private page not touched yet");
+	if (mincore(s, 4 * PG, (unsigned char *)p + 10 * PG) != 0 || !restOK(p + 10 * PG, 4, 10))
+		f |= badErr("mincore into a private page not touched yet");
+	char b[sizeof(struct timespec)];
+	if (pread(fd, b, sizeof b, 7 * PG) != (ssize_t)sizeof b || memcmp(b, s + 7 * PG, sizeof b) != 0)
+		return bad("shared store not in the file");
+	if (pread(fd, b, sizeof b, 6 * PG) != (ssize_t)sizeof b || b[0] != 'A' + 6)
+		return bad("private store reached the file");
+	if (f)
+		return 1;
+	printf("LAZY-OK\n");
+	return 0;
+}
+
+static int fixed(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0)
+		return bad("open");
+	char *p = mmap(0, 16 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED)
+		return bad("mmap");
+	if (!pageOK(p + 4 * PG, 4))
+		return bad("before");
+	char *a = mmap(p + 4 * PG, 4 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+	if (a != p + 4 * PG)
+		return bad("fixed anon");
+	for (int i = 0; i < 4 * PG; i++)
+		if (a[i] != 0)
+			return bad("fixed anon not zero");
+	memset(a, 'z', 4 * PG);
+	char *f = mmap(p + 8 * PG, 4 * PG, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 12 * PG);
+	if (f != p + 8 * PG || !pageOK(f, 12) || !pageOK(f + 3 * PG, 15))
+		return bad("fixed file");
+	char *g = mmap(p + 12 * PG, 4 * PG, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 12 * PG);
+	if (g != p + 12 * PG || !pageOK(g, 12))
+		return bad("fixed file in place");
+	if (!pageOK(p, 0) || !pageOK(p + 3 * PG, 3))
+		return bad("neighbours");
+	p[2 * PG] = 'S';
+	g[1] = 'G';
+	if (msync(p, 16 * PG, MS_SYNC) != 0)
+		return bad("msync");
+	char b[PG];
+	if (pread(fd, b, PG, 4 * PG) != PG || !pageOK(b, 4))
+		return bad("file page under the anon mapping");
+	if (pread(fd, b, 2, 12 * PG) != 2 || b[1] != 'G' || pread(fd, b, 1, 2 * PG) != 1 || b[0] != 'S')
+		return bad("stores");
+	if (munmap(p, 16 * PG) != 0 || pread(fd, b, 1, 2 * PG) != 1 || b[0] != 'S')
+		return bad("munmap");
+	printf("LAZY-OK\n");
+	return 0;
+}
+
 int main(int argc, char **argv) {
 	setvbuf(stdout, 0, _IONBF, 0);
 	const char *m = argc > 1 ? argv[1] : "sparse";
@@ -258,5 +492,17 @@ int main(int argc, char **argv) {
 		return regrow();
 	if (!strcmp(m, "fork"))
 		return forked();
+	if (!strcmp(m, "exec"))
+		return lazyexec();
+	if (!strcmp(m, "budget"))
+		return budget();
+	if (!strcmp(m, "msyncfork"))
+		return msyncfork();
+	if (!strcmp(m, "trunccross"))
+		return trunccross();
+	if (!strcmp(m, "stubmem"))
+		return stubmem();
+	if (!strcmp(m, "fixed"))
+		return fixed();
 	return bad("mode");
 }

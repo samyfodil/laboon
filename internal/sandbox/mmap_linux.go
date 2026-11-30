@@ -9,6 +9,7 @@ import (
 	"os"
 	"runtime/debug"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -59,25 +60,31 @@ func init() {
 	}
 	syscalls[lxMadvise] = func(g *dguest, a [6]uint64) int64 { return g.advise(unix.SYS_MADVISE, a) }
 	syscalls[lxMsync] = func(g *dguest, a [6]uint64) int64 { return g.advise(unix.SYS_MSYNC, a) }
-	syscalls[lxMincore] = func(g *dguest, a [6]uint64) int64 { return g.advise(unix.SYS_MINCORE, a) }
+	syscalls[lxMincore] = func(g *dguest, a [6]uint64) int64 {
+		g.pageInOut(a[2], alignUp(a[1])/pageSize)
+		return g.advise(unix.SYS_MINCORE, a)
+	}
 }
 
 // advise runs madvise, msync or mincore on the guest's memory. The stub's own
 // ranges are not part of it: there they fail as on unmapped memory.
 func (g *dguest) advise(nr uintptr, a [6]uint64) int64 {
 	g.mp.mu.Lock()
-	defer g.mp.mu.Unlock()
 	if g.isReserved(a[0], a[1]) {
+		g.mp.mu.Unlock()
 		return sErr(lxENOMEM)
 	}
 	r := g.host(nr, a[0], a[1], a[2])
 	// The host validated the call. MS_SYNC writes the non-host files' shared
 	// mappings in the range back to them; MS_ASYNC and MS_INVALIDATE have nothing
 	// to do, the backing being every mapping's and every read's one copy.
+	var ws []shSync
 	if nr == unix.SYS_MSYNC && r == 0 && a[2]&unix.MS_SYNC != 0 {
-		if g.syncShMaps(a[0], a[0]+alignUp(a[1])) != nil {
-			return sErr(lxEIO)
-		}
+		ws = g.armShMaps(a[0], a[0]+alignUp(a[1]))
+	}
+	g.mp.mu.Unlock()
+	if g.syncShMaps(ws) != nil {
+		return sErr(lxEIO)
 	}
 	return r
 }
@@ -274,8 +281,17 @@ func (g *dguest) mprotect(addr, length, prot uint64) (r int64) {
 	if g.isReserved(addr, length) || addr%pageSize != 0 {
 		return sErr(lxEINVAL)
 	}
-	if g.mp.hasLazy(addr, addr+alignUp(length)) {
-		if r := g.reprotLazy(addr, addr+alignUp(length), prot); r < 0 || prot&unix.PROT_EXEC == 0 {
+	if prot&unix.PROT_EXEC != 0 && prot&unix.PROT_WRITE != 0 && g.cfg.RejectRWX {
+		return sErr(lxEACCES)
+	}
+	end := addr + alignUp(length)
+	var sh runSet
+	if prot&unix.PROT_EXEC != 0 && prot&unix.PROT_WRITE == 0 {
+		sh = g.sharedRuns(addr, end)
+	}
+	lazy := g.mp.hasLazy(addr, end)
+	if lazy {
+		if r := g.reprotLazy(addr, end, prot, sh); r < 0 || prot&unix.PROT_EXEC == 0 {
 			return r
 		}
 	}
@@ -283,15 +299,41 @@ func (g *dguest) mprotect(addr, length, prot uint64) (r int64) {
 		return g.host(unix.SYS_MPROTECT, addr, length, prot)
 	}
 	if prot&unix.PROT_WRITE != 0 {
-		// Writable and executable unless RejectRWX: the code is mutable, so
-		// it cannot be rewritten; a syscall it makes meets the stub's
-		// seccomp filter instead.
-		if g.cfg.RejectRWX {
-			return sErr(lxEACCES)
-		}
+		// Writable and executable: the code is mutable, so it cannot be
+		// rewritten; a syscall it makes meets the stub's seccomp filter
+		// instead.
 		return g.host(unix.SYS_MPROTECT, addr, length, prot)
 	}
-	length = alignUp(length)
+	// Shared memory's bytes are the file's and every other mapping's: its
+	// code is not rewritten in place, and a syscall it makes meets the
+	// seccomp filter, as for a shared mapping made executable at mmap.
+	for at := addr; at < end; {
+		i := sort.Search(len(sh), func(i int) bool { return sh[i].hi > at })
+		if i < len(sh) && sh[i].lo <= at {
+			next := min(sh[i].hi, end)
+			if !lazy {
+				if r := g.host(unix.SYS_MPROTECT, at, next-at, prot); r < 0 {
+					return r
+				}
+			}
+			at = next
+			continue
+		}
+		next := end
+		if i < len(sh) {
+			next = min(sh[i].lo, end)
+		}
+		if r := g.protectCode(at, next-at, prot); r < 0 {
+			return r
+		}
+		at = next
+	}
+	return 0
+}
+
+// protectCode makes the private memory [addr, addr+length) executable with
+// prot, its code rewritten first. g.mp.mu held.
+func (g *dguest) protectCode(addr, length, prot uint64) int64 {
 	if g.execNotWritable(addr, length) {
 		// Already rewritten and unchanged since: glibc on arm64 does this
 		// to every library segment it maps, to add PROT_BTI.

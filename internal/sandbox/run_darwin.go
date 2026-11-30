@@ -20,7 +20,6 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/samyfodil/laboon/filesystems/hostfs"
 	"github.com/samyfodil/laboon/internal/namespace"
 	"github.com/samyfodil/laboon/internal/rewrite"
 	macstub "github.com/samyfodil/laboon/stub/macos"
@@ -121,16 +120,13 @@ func isImage(d *dfile) bool {
 	return err == nil
 }
 
-// libFile is what backs a library mapping of d. A non-host file has no host
-// fd; its content is in the materialized mapf (mmapFd) the stub mapped.
+// libFile is what backs a library mapping of d: its host fd, or a non-host
+// file's own File.
 func libFile(d *dfile) (io.ReaderAt, os.FileInfo, bool) {
 	var ef io.ReaderAt
 	var fi os.FileInfo
 	var err error
 	switch {
-	case d.mapf != nil:
-		ef = d.mapf
-		fi, err = hostfs.FileStat(d.mapf)
 	case d.vf != nil:
 		ef = d.vf
 		fi, err = d.vf.Stat()
@@ -283,6 +279,7 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 		return 0, err
 	}
 	defer fs.close()
+	fs.pc.init(cfg.PageCache, cfg.pagePeak)
 	if cfg.RootFS == nil {
 		if path, err = fs.bindProgram(path); err != nil {
 			return 0, fmt.Errorf("laboon: program: %w", err)
@@ -723,6 +720,7 @@ func serveLoop(g *dguest, cfg Config) (code int, err error) {
 			// pipe or file) takes the in-stub fast path; everything else the
 			// supervisor performs on the guest's open file.
 			if sfd := g.stubFd(int64(a[0])); sfd >= 0 {
+				g.pageInRange(a[1], a[2], false)
 				call := g.traceStart(gnr, ga)
 				ch.page.nr = dwWrite
 				ch.page.args[0] = uint64(sfd)
@@ -742,6 +740,7 @@ func serveLoop(g *dguest, cfg Config) (code int, err error) {
 
 		case lxRead:
 			if sfd := g.stubFd(int64(a[0])); sfd >= 0 {
+				g.pageInRange(a[1], a[2], true)
 				call := g.traceStart(gnr, ga)
 				ch.page.nr = dwRead
 				ch.page.args[0] = uint64(sfd)
@@ -761,6 +760,7 @@ func serveLoop(g *dguest, cfg Config) (code int, err error) {
 
 		case lxWritev:
 			if sfd := g.stubFd(int64(a[0])); sfd >= 0 {
+				g.pageInVec(a[1], a[2], false)
 				call := g.traceStart(gnr, ga)
 				ch.page.nr = dwWritev
 				ch.page.args[0] = uint64(sfd)
@@ -780,6 +780,7 @@ func serveLoop(g *dguest, cfg Config) (code int, err error) {
 
 		case lxReadv:
 			if sfd := g.stubFd(int64(a[0])); sfd >= 0 {
+				g.pageInVec(a[1], a[2], true)
 				call := g.traceStart(gnr, ga)
 				ch.page.nr = dwReadv
 				ch.page.args[0] = uint64(sfd)
@@ -869,6 +870,7 @@ func serveLoop(g *dguest, cfg Config) (code int, err error) {
 			ch.reply(repResult)
 
 		default:
+			g.unpin()
 			if h, ok := handler(gnr); ok && generic {
 				g.moveRseq()
 				if cfg.Trace != nil {

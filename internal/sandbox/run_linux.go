@@ -95,6 +95,7 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 		return 0, err
 	}
 	defer fs.close()
+	fs.pc.init(cfg.PageCache, cfg.pagePeak)
 	if cfg.RootFS == nil {
 		if prog, err = fs.bindProgram(prog); err != nil {
 			return 0, fmt.Errorf("laboon: program: %w", err)
@@ -561,6 +562,7 @@ func serveGuest(dg *dguest) (code int, err error) {
 			return code, nil
 		default:
 			var r int64
+			dg.unpin()
 			if h, ok := handler(gnr); ok && generic {
 				if dg.cfg.Trace != nil {
 					r = fromGeneric(nr, a, dg.serveTraced(h, gnr, ga))
