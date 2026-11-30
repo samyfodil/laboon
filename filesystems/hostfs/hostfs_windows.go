@@ -623,8 +623,11 @@ func isSockHandle(h windows.Handle) bool {
 // sunPathMax is the room Winsock's sockaddr_un has for a path and its NUL.
 const sunPathMax = 108
 
-// hReachSock hands op the host path of the AF_UNIX socket at p. Winsock takes
-// only a path, so op names the socket by p once the walk has found it there.
+// hReachSock hands op the host path of the AF_UNIX socket at p. Winsock
+// connects only by path, so op names the socket by p once the walk has found
+// a socket there (exception D in core/socket.go): the walk refuses a reparse
+// point on the way, and only a swap in the moment between it and the connect
+// could redirect it, to another socket the host user owns.
 func (fs *WinFS) hReachSock(p string, op func(addr string) error) error {
 	err := fs.openObj(p, 0, shareAll, 0, func(h windows.Handle, _ *windows.ByHandleFileInformation, _ winPlace) error {
 		if !isSockHandle(h) {
@@ -644,21 +647,70 @@ func (fs *WinFS) hReachSock(p string, op func(addr string) error) error {
 	return op(p)
 }
 
-// hBindSock has bind make the AF_UNIX socket at p, once a walk reaches its
-// directory.
+// hBindSock binds the AF_UNIX socket in a directory of its own that only the
+// supervisor knows, then renames it into place by handle, relative to p's
+// directory reached by the walk, refusing an existing name. Winsock binds
+// only by path, and a path through the guest's tree could be redirected by a
+// junction swapped in after a walk checked it; the private directory's path
+// has no component the guest can change.
 func (fs *WinFS) hBindSock(p string, bind func(addr string) error) error {
-	if err := fs.at(p, true, func(pl winPlace) error {
+	var berr error
+	err := fs.at(p, true, func(pl winPlace) error {
 		if pl.base == "" {
 			return windows.ERROR_ALREADY_EXISTS
 		}
+		priv, err := fs.sockDir(p)
+		if err != nil {
+			return err
+		}
+		defer os.Remove(priv)
+		tmp := filepath.Join(priv, "s")
+		if len(tmp) >= sunPathMax {
+			return lxENAMETOOLONG
+		}
+		if berr = bind(tmp); berr != nil {
+			return berr
+		}
+		h, err := windows.CreateFile(extPath(tmp), windows.DELETE|windows.FILE_READ_ATTRIBUTES, shareAll, nil, windows.OPEN_EXISTING, fileFlagsReparseBackup, 0)
+		if err != nil {
+			os.Remove(tmp)
+			return err
+		}
+		defer windows.CloseHandle(h)
+		if err := renameAt(h, pl, false); err != nil {
+			deleteHandle(h)
+			if err == windows.ERROR_ALREADY_EXISTS || err == windows.ERROR_FILE_EXISTS {
+				return lxEADDRINUSE
+			}
+			return err
+		}
 		return nil
-	}); err != nil {
+	})
+	if err != nil && err != berr && err != lxEADDRINUSE && err != lxENAMETOOLONG {
 		return &os.PathError{Op: "bind", Path: p, Err: err}
 	}
-	if len(p) >= sunPathMax {
-		return lxENAMETOOLONG
+	return err
+}
+
+// sockDir makes a directory of the supervisor's own on p's volume, for a
+// socket to be bound in and renamed out of: in the temp directory, the work
+// directory, or beside the layer directory p lies in, whichever is first on
+// that volume, since a rename cannot cross volumes.
+func (fs *WinFS) sockDir(p string) (string, error) {
+	bases := []string{os.TempDir(), fs.workAbs}
+	for _, a := range fs.anchors {
+		if strings.HasPrefix(p, a.path+`\`) {
+			bases = append(bases, filepath.Dir(a.path))
+			break
+		}
 	}
-	return bind(p)
+	vol := filepath.VolumeName(p)
+	for _, b := range bases {
+		if b != "" && strings.EqualFold(filepath.VolumeName(b), vol) {
+			return os.MkdirTemp(b, "lcs")
+		}
+	}
+	return "", windows.ERROR_NOT_SAME_DEVICE
 }
 
 func (fs *WinFS) hReadlink(p string) (string, error) {
