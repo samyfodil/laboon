@@ -1,4 +1,4 @@
-//go:build darwin || linux
+//go:build darwin || linux || windows
 
 package sandbox
 
@@ -7,8 +7,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 // A guest epoll instance is the supervisor's own eventpoll. Each registration
@@ -53,8 +51,12 @@ func (g *dguest) epollCreate1(flags int64) int64 {
 	if flags&^lxOCloexec != 0 {
 		return sErr(lxEINVAL)
 	}
+	f, e := anonFile("anon_inode:[eventpoll]")
+	if e != 0 {
+		return sErr(e)
+	}
 	ep := &epoll{interest: map[int]*epItem{}}
-	ep.self = &dfile{gp: "anon_inode:[eventpoll]", stub: -1, ep: ep}
+	ep.self = &dfile{f: f, gp: "anon_inode:[eventpoll]", stub: -1, ep: ep}
 	fd := g.ft.add(ep.self, 0)
 	if flags&lxOCloexec != 0 {
 		g.ft.setCloexec(fd, true)
@@ -386,8 +388,8 @@ type pendEv struct {
 
 // epollWait blocks up to timeout ms (-1 = forever) for readiness and writes
 // the ready registrations as struct epoll_event. The wait is queued on the
-// epoll and wakes on the thread's wake pipe, which a signal or the guest's
-// teardown also makes readable.
+// epoll and wakes the thread's block, as a signal or the guest's teardown
+// does.
 func (g *dguest) epollWait(epfd int64, evAddr uint64, maxEvents int64, timeout int64) int64 {
 	epd, ok := g.ft.get(int(epfd))
 	if !ok || epd.ep == nil {
@@ -414,36 +416,30 @@ func (g *dguest) epollWait(epfd int64, evAddr uint64, maxEvents int64, timeout i
 	if timeout > 0 {
 		deadline = time.Now().Add(time.Duration(timeout) * time.Millisecond)
 	}
-	wt, wake, e := g.wakeFd()
+	tw, e := g.threadWait()
 	if e != 0 {
 		return sErr(e)
 	}
-	defer wt.putWake()
-	tw := &waiter{exclusive: true, wake: func(uint16) bool {
-		wt.wakeWrite()
+	defer tw.release()
+	w := &waiter{exclusive: true, wake: func(uint16) bool {
+		tw.wake()
 		return true
 	}}
-	defer tw.done()
-	ep.wq.add(tw)
-	fds := []unix.PollFd{{Fd: int32(wake), Events: unix.POLLIN}}
+	defer w.done()
+	ep.wq.add(w)
 	for {
 		if evs, more := ep.send(g, room, fit == 0); len(evs) > 0 {
-			tw.done()
+			w.done()
 			return g.epollDeliver(ep, evAddr, evs, fit, more)
 		}
-		// A signal or teardown after this check writes the wake pipe, which
-		// ends the poll; a signal already pending has none.
-		if g.sigIntr() || g.ch.dead() {
-			return sErr(lxEINTR)
-		}
-		if !deadline.IsZero() && !time.Now().Before(deadline) {
+		switch e := g.block(tw, deadline); e {
+		case 0:
+		case lxEAGAIN:
 			return 0
-		}
-		if _, err := unix.Poll(fds, waitMs(deadline)); err != nil && err != unix.EINTR {
-			return sErr(osErrno(err))
-		}
-		if fds[0].Revents != 0 {
-			drainWake(wake)
+		case errRestart:
+			return sErr(lxEINTR)
+		default:
+			return sErr(e)
 		}
 	}
 }

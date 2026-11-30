@@ -8,15 +8,16 @@ import (
 )
 
 // bufferPipe belongs to the supervisor, including across fork/exec and
-// SCM_RIGHTS. n.mu protects the ring, endpoint counts and readiness stamps.
-// No guest ever receives the placeholder NUL handles.
+// SCM_RIGHTS. n.mu protects the ring and endpoint counts; its blocked reads
+// and writes wait on the run's bus, its pollers on q, as Linux's rd_wait and
+// wr_wait. No guest ever receives the placeholder NUL handles.
 type bufferPipe struct {
 	n                *dnet
 	buf              []byte
 	head, used       int
 	readers, writers int
-	wgen             uint64 // write ends ever opened, so a FIFO's read open that raced a writer is not stranded
-	stamp            [2]uint64
+	wgen             uint64       // write ends ever opened, so a FIFO's read open that raced a writer is not stranded
+	q                [2]waitQueue // the read ends' pollers, the write ends'
 }
 
 func (g *dguest) pipeFiles() (*os.File, *os.File, pipeIO, error) {
@@ -33,12 +34,11 @@ func (g *dguest) pipeFiles() (*os.File, *os.File, pipeIO, error) {
 	return r, w, p, nil
 }
 
-// touch is called under n.mu. Reads only change write readiness; writes only
-// change read readiness. Separate stamps avoid spurious EPOLLET on drains.
-func (p *bufferPipe) touch(end int) {
-	p.n.seq++
-	p.stamp[end] = p.n.seq
+// touch wakes the pipe's blocked calls and the pollers of its read ends
+// (end 0) or write ends (end 1) with key. Called under n.mu.
+func (p *bufferPipe) touch(end int, key uint16) {
 	p.n.notify()
+	p.q[end].wakeAll(key)
 }
 
 func (p *bufferPipe) open(mode int64) {
@@ -46,12 +46,12 @@ func (p *bufferPipe) open(mode int64) {
 	defer p.n.mu.Unlock()
 	if mode != lxOWronly {
 		p.readers++
-		p.touch(1)
+		p.touch(1, ^uint16(0))
 	}
 	if mode != lxORdonly {
 		p.writers++
 		p.wgen++
-		p.touch(0)
+		p.touch(0, ^uint16(0))
 	}
 }
 
@@ -61,13 +61,13 @@ func (p *bufferPipe) close(mode int64) {
 	if mode != lxOWronly {
 		p.readers--
 		if p.readers == 0 {
-			p.touch(1)
+			p.touch(1, ^uint16(0))
 		}
 	}
 	if mode != lxORdonly {
 		p.writers--
 		if p.writers == 0 {
-			p.touch(0)
+			p.touch(0, ^uint16(0))
 		}
 	}
 }
@@ -82,7 +82,7 @@ func (p *bufferPipe) resize(size int32) lxErrno {
 	k := copy(b, p.buf[p.head:min(p.head+p.used, len(p.buf))])
 	copy(b[k:], p.buf[:p.used-k])
 	p.buf, p.head = b, 0
-	p.touch(1)
+	p.touch(1, lxPollOut|lxPollWrnorm)
 	return 0
 }
 
@@ -118,7 +118,7 @@ func (p *bufferPipe) read(g *dguest, d *dfile, b []byte, nb, whole bool) (int, e
 	copy(b[k:take], p.buf[:take-k])
 	p.head = (p.head + take) % len(p.buf)
 	p.used -= take
-	p.touch(1)
+	p.touch(1, lxPollOut|lxPollWrnorm)
 	return take, nil
 }
 
@@ -146,7 +146,7 @@ func (p *bufferPipe) write(g *dguest, d *dfile, b []byte, nb bool) (int, error) 
 			k := copy(p.buf[tail:], b[:take])
 			copy(p.buf, b[k:take])
 			p.used += take
-			p.touch(0)
+			p.touch(0, lxPollIn|lxPollRdnorm)
 			return take, nil // large writes may be partial; never restart these bytes
 		}
 		if nb {
@@ -158,29 +158,31 @@ func (p *bufferPipe) write(g *dguest, d *dfile, b []byte, nb bool) (int, error) 
 	}
 }
 
-func (p *bufferPipe) poll(mode int64) pollState {
+// poll is the readiness of an end opened with mode, with w queued on that
+// end's waiters.
+func (p *bufferPipe) poll(mode int64, w *waiter) uint16 {
 	p.n.mu.Lock()
 	defer p.n.mu.Unlock()
-	var st pollState
+	var m uint16
 	if mode != lxOWronly {
-		st.stamp += p.stamp[0]
+		queue(&p.q[0], w)
 		if p.used > 0 || p.writers == 0 {
-			st.mask |= pollInSet
+			m |= pollInSet
 		}
 		if p.writers == 0 {
-			st.mask |= lxPollHup
+			m |= lxPollHup
 		}
 	}
 	if mode != lxORdonly {
-		st.stamp += p.stamp[1]
+		queue(&p.q[1], w)
 		if p.used < len(p.buf) || p.readers == 0 {
-			st.mask |= pollOutSet
+			m |= pollOutSet
 		}
 		if p.readers == 0 {
-			st.mask |= lxPollErr
+			m |= lxPollErr
 		}
 	}
-	return st
+	return m
 }
 
 func (g *dguest) pollNote() pollNote {

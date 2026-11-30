@@ -216,27 +216,27 @@ func (p *ringPipe) write(g *dguest, d *dfile, b []byte, nb bool) (int, error) {
 	}
 }
 
-func (p *ringPipe) poll(mode int64) pollState {
+func (p *ringPipe) poll(mode int64) uint16 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	var st pollState
+	var m uint16
 	if mode != lxOWronly {
 		if p.used > 0 || p.writers == 0 {
-			st.mask |= pollInSet
+			m |= pollInSet
 		}
 		if p.writers == 0 {
-			st.mask |= lxPollHup
+			m |= lxPollHup
 		}
 	}
 	if mode != lxORdonly {
 		if p.used < len(p.buf) || p.readers == 0 {
-			st.mask |= pollOutSet
+			m |= pollOutSet
 		}
 		if p.readers == 0 {
-			st.mask |= lxPollErr
+			m |= lxPollErr
 		}
 	}
-	return st
+	return m
 }
 
 func ringOf(d *dfile) (*ringPipe, bool) {
@@ -261,7 +261,7 @@ func ringPoll(d *dfile, w *waiter) (uint16, bool) {
 	if mode != lxORdonly {
 		queue(&p.wq, w)
 	}
-	return p.poll(mode).mask, true
+	return p.poll(mode), true
 }
 
 // ringQueued is what a supervisor pipe holds (FIONREAD).

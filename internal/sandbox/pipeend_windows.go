@@ -75,9 +75,8 @@ type pipeEnd struct {
 	stopped  bool           // and has ended
 	watchTh  windows.Handle // the watcher's thread, which a cancel names
 	data     windows.Handle // read end: manual-reset, set while ready
-	stamp    uint64
-	buses    map[*dnet]struct{} // the runs that polled it, woken on a change
-	bg       sync.WaitGroup     // background writes in flight
+	wq       waitQueue      // its pollers
+	bg       sync.WaitGroup // background writes in flight
 }
 
 var pipeEnds struct {
@@ -131,7 +130,7 @@ func openPipeEnd(h windows.Handle, write bool) *pipeEnd {
 	if info.end == filePipeServerEnd {
 		size = info.outboundQuota
 	}
-	p := &pipeEnd{out: write, size: max(int(size), 1), refs: 1, buses: map[*dnet]struct{}{}}
+	p := &pipeEnd{out: write, size: max(int(size), 1), refs: 1}
 	p.cond = sync.NewCond(&p.mu)
 	self := windows.CurrentProcess()
 	if windows.DuplicateHandle(self, h, self, &p.h, 0, false, windows.DUPLICATE_SAME_ACCESS) != nil {
@@ -209,16 +208,8 @@ func (p *pipeEnd) closeHandles() {
 	}
 }
 
-// changed marks a readiness change and wakes the runs that polled the end.
-// p.mu is held.
-func (p *pipeEnd) changed() {
-	p.stamp++
-	for n := range p.buses {
-		n.mu.Lock()
-		n.notify()
-		n.mu.Unlock()
-	}
-}
+// changed wakes the end's pollers on a readiness change. p.mu is held.
+func (p *pipeEnd) changed() { p.wq.wakeAll(^uint16(0)) }
 
 // arm starts the watcher's wait for data, unless data is there. p.mu is held.
 func (p *pipeEnd) arm() {
@@ -575,26 +566,26 @@ func (p *pipeEnd) close(int64) { p.release() }
 // resize keeps the host pipe's capacity, which laboon cannot change.
 func (p *pipeEnd) resize(int32) lxErrno { return 0 }
 
-// poll is the end's readiness, arming the watcher when there is no data yet.
-func (p *pipeEnd) poll(n *dnet) pollState {
+// poll is the end's readiness, with w queued for its next change, arming the
+// watcher when there is no data yet.
+func (p *pipeEnd) poll(w *waiter) uint16 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.buses[n] = struct{}{}
-	st := pollState{stamp: p.stamp}
+	queue(&p.wq, w)
 	switch {
 	case p.out:
 		if !p.busy {
-			st.mask = pollOutSet
+			return pollOutSet
 		}
 	case p.ready:
-		st.mask = pollInSet
 		if p.eof {
-			st.mask |= lxPollHup
+			return pollInSet | lxPollHup
 		}
+		return pollInSet
 	default:
 		p.arm()
 	}
-	return st
+	return 0
 }
 
 // avail is FIONREAD: what a read end holds.
@@ -633,18 +624,6 @@ func flushPipeEnds(files []*os.File) {
 		for _, p := range wait {
 			p.bg.Wait()
 		}
-	}
-}
-
-// forgetPipeBus stops waking run n's waiters on pipe end changes.
-func forgetPipeBus(n *dnet) {
-	pipeEnds.mu.Lock()
-	ends := append([]*pipeEnd(nil), pipeEnds.ends...)
-	pipeEnds.mu.Unlock()
-	for _, p := range ends {
-		p.mu.Lock()
-		delete(p.buses, n)
-		p.mu.Unlock()
 	}
 }
 

@@ -37,24 +37,10 @@ type termState struct {
 
 // touch wakes every waiter on d, its pollers with its new readiness. d.mu is held.
 func (d *ttyDev) touch() {
-	d.stamp++
 	close(d.bus)
 	d.bus = make(chan struct{})
 	d.q[0].wakeAll(d.mask(true))
 	d.q[1].wakeAll(d.mask(false))
-}
-
-// poll is the side's readiness, with w queued for its next change.
-func (p *ptmx) poll(w *waiter) (uint16, pollKind) {
-	d := p.dev
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if p.master {
-		queue(&d.q[0], w)
-	} else {
-		queue(&d.q[1], w)
-	}
-	return d.mask(p.master), pollQueue
 }
 
 // ttyWait parks until the next change on d, a signal, the deadline or

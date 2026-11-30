@@ -10,10 +10,13 @@ import (
 	"time"
 )
 
-// A Windows terminal's hub is the run's socket state: its lock and readiness
-// bus, so reads, writes, poll, select and epoll on a terminal wait as they do
-// on a socket.
-type ttyHub struct{ n *dnet }
+// A Windows terminal's hub is the run's socket state: its lock and bus, so
+// blocked reads and writes on a terminal wait as they do on a socket; its
+// pollers wait on q.
+type ttyHub struct {
+	n *dnet
+	q [2]waitQueue // master, slave
+}
 
 func (h *ttyHub) mutex() *sync.Mutex { return &h.n.mu }
 
@@ -23,11 +26,11 @@ type termState struct {
 	devs map[int]*ttyDev
 }
 
-// touch records a readiness change and wakes every waiter. d.mu is held.
+// touch wakes every waiter on d, its pollers with its new readiness. d.mu is held.
 func (d *ttyDev) touch() {
-	d.n.seq++
-	d.stamp = d.n.seq
 	d.n.notify()
+	d.q[0].wakeAll(d.mask(true))
+	d.q[1].wakeAll(d.mask(false))
 }
 
 func (d *ttyDev) free() {}
@@ -41,9 +44,6 @@ func (g *dguest) ttyWait(d *ttyDev, deadline time.Time) lxErrno {
 func (g *dguest) newTTY() (*ttyDev, lxErrno) {
 	return g.term.newDev(g.dfs, &ttyHub{n: g.netState()}, -1), 0
 }
-
-// poll is the side's readiness; a Windows wait watches the run's bus.
-func (p *ptmx) poll(*waiter) (uint16, pollKind) { return p.pollState().mask, pollHost }
 
 // ptsDir is a devpts instance: ptmx and the run's terminals.
 func (g *dguest) ptsDir() *pnode {

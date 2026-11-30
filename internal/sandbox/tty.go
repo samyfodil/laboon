@@ -32,7 +32,6 @@ type ttyDev struct {
 	slaves    int  // open slave descriptions
 	slaveSeen bool // a slave was opened: the master reads EIO once all close
 	hungup    bool // the master is gone: slaves read EOF and fail writes
-	stamp     uint64
 	excl      bool
 
 	con ttyConsole // the host console behind it; nil for a pty
@@ -47,13 +46,6 @@ type ttyConsole interface {
 
 // ptyOutMax bounds a pty's output a master has not read; writers wait.
 const ptyOutMax = 64 << 10
-
-// pollState is a Linux poll mask now and a stamp that changes whenever the
-// mask may have (for EPOLLET).
-type pollState struct {
-	mask  uint16
-	stamp uint64
-}
 
 const (
 	pollInSet  = lxPollIn | lxPollRdnorm
@@ -588,11 +580,17 @@ func (g *dguest) masterWrite(df *dfile, bufAddr uint64, n int64) int64 {
 
 // ---- readiness ----------------------------------------------------------------
 
-func (p *ptmx) pollState() pollState {
+// poll is the side's readiness, with w queued for its next change.
+func (p *ptmx) poll(w *waiter) (uint16, pollKind) {
 	d := p.dev
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return pollState{mask: d.mask(p.master), stamp: d.stamp}
+	if p.master {
+		queue(&d.q[0], w)
+	} else {
+		queue(&d.q[1], w)
+	}
+	return d.mask(p.master), pollQueue
 }
 
 // mask is the poll mask of d's master or slave side. d.mu is held.

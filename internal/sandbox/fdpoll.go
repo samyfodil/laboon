@@ -1,16 +1,12 @@
-//go:build darwin || linux
+//go:build darwin || linux || windows
 
 package sandbox
 
-import (
-	"time"
-
-	"golang.org/x/sys/unix"
-)
+import "time"
 
 // ppoll, pselect6 and the blocking waits of host-backed kinds ask only each
 // open file's poll (fileOps), with one waiter queued on every file waited on,
-// which wakes the waiting thread through its wake pipe; a signal or the
+// which wakes the waiting thread's block (threadWait); a signal or the
 // guest's teardown wakes it the same way.
 
 // pollWait asks ds's files (nil ones are skipped) for their readiness until
@@ -29,13 +25,13 @@ func (g *dguest) pollWait(ds []*dfile, timeout time.Duration, ready func([]uint1
 		ask(nil)
 		return masks, 0
 	}
-	wt, wake, e := g.wakeFd()
+	tw, e := g.threadWait()
 	if e != 0 {
 		return nil, e
 	}
-	defer wt.putWake()
+	defer tw.release()
 	w := &waiter{wake: func(uint16) bool {
-		wt.wakeWrite()
+		tw.wake()
 		return true
 	}}
 	defer w.done()
@@ -44,27 +40,16 @@ func (g *dguest) pollWait(ds []*dfile, timeout time.Duration, ready func([]uint1
 		deadline = time.Now().Add(timeout)
 	}
 	ask(w)
-	fds := []unix.PollFd{{Fd: int32(wake), Events: unix.POLLIN}}
 	for {
 		if ready(masks) {
 			return masks, 0
 		}
-		// A signal or teardown after these checks writes the wake pipe; a
-		// signal already pending has none.
-		if g.sigIntr() {
-			return nil, errRestart
-		}
-		if g.ch.dead() {
-			return nil, lxEINTR
-		}
-		if !deadline.IsZero() && !time.Now().Before(deadline) {
+		switch e := g.block(tw, deadline); e {
+		case 0:
+		case lxEAGAIN:
 			return masks, 0
-		}
-		if _, err := unix.Poll(fds, waitMs(deadline)); err != nil && err != unix.EINTR {
-			return nil, osErrno(err)
-		}
-		if fds[0].Revents != 0 {
-			drainWake(wake)
+		default:
+			return nil, e
 		}
 		ask(nil)
 	}

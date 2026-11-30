@@ -60,12 +60,12 @@ func (g *dguest) openFifo(gp string, flags int64) int64 {
 	}
 	if acc != lxOWronly {
 		p.readers++
-		p.touch(1)
+		p.touch(1, ^uint16(0))
 	}
 	if acc != lxORdonly {
 		p.writers++
 		p.wgen++
-		p.touch(0)
+		p.touch(0, ^uint16(0))
 	}
 	var e lxErrno
 	switch {
