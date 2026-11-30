@@ -8,7 +8,9 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <poll.h>
 #include <sys/mount.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -52,6 +54,20 @@ static void run(const char *dir) {
 	}
 	struct stat s0, s1, s2;
 	fstat(p, &s0);
+	struct pollfd pf = {.fd = p, .events = POLLIN | POLLOUT};
+	if (poll(&pf, 1, 0) != 1 || pf.revents != POLLNVAL) {
+		printf("%s: poll of an O_PATH fd: revents %#x\n", dir, pf.revents);
+		bad = 1;
+	}
+	fd_set rs;
+	FD_ZERO(&rs);
+	FD_SET(p, &rs);
+	struct timeval tv = {0, 0};
+	int sr = select(p + 1, &rs, NULL, NULL, &tv);
+	if (sr != 1 || !FD_ISSET(p, &rs)) {
+		printf("%s: select of an O_PATH fd: %d errno %d\n", dir, sr, errno);
+		bad = 1;
+	}
 	if (rename(a, b)) {
 		printf("%s: rename: %s\n", dir, strerror(errno));
 		bad = 1;
