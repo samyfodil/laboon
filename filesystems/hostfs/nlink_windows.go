@@ -11,6 +11,10 @@ import (
 // least one, and the host may carry no count.
 const nlinkFloor = 1
 
+// holdDirOpen is unset: an open directory stops every directory above it
+// from being renamed, so a held directory is kept by identity.
+const holdDirOpen = false
+
 // unlinkedPin reports whether f's file has had its last name removed: a
 // POSIX delete leaves the open file delete-pending.
 func unlinkedPin(f *os.File) bool {

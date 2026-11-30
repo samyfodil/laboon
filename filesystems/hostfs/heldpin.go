@@ -11,10 +11,13 @@ import (
 )
 
 // heldPins are, for a filesystem whose nodes reach their objects by path,
-// the objects a node holds: a descriptor of each, opened through the name
-// the holding node's lookup checked, so a held object is reached after its
-// name is renamed, removed or taken by another object. One per object, as
-// every node of it is one inode.
+// the objects a node holds, one per object, as every node of it is one
+// inode. A held regular file keeps a descriptor opened through the name the
+// holding node's lookup checked, so it is reached after its name is renamed,
+// removed or taken by another object. A held directory is kept by identity
+// where an open descriptor would stop a directory above it from being
+// renamed (holdDirOpen unset); it gets a descriptor as laboon removes it, so
+// the dead directory is still reached.
 type heldPins struct {
 	n  atomic.Int32
 	mu sync.Mutex
@@ -22,47 +25,40 @@ type heldPins struct {
 }
 
 type heldPin struct {
-	f     *os.File
+	f     *os.File // nil for a directory kept by identity
 	write bool
 	refs  int
 }
 
 // hold pins n's object until the release.
 func (p *heldPins) hold(n *HostNode) func() {
-	if n.kind != core.Reg {
+	if n.kind != core.Reg && n.kind != core.Dir {
 		return func() {}
 	}
+	var f *os.File
+	var write bool
 	p.mu.Lock()
 	pin := p.m[n.id]
 	p.mu.Unlock()
-	if pin == nil {
-		f, write := n.openPin()
-		if f == nil {
+	if pin == nil && (n.kind == core.Reg || holdDirOpen) {
+		if f, write = n.openPin(); f == nil {
 			return func() {}
 		}
-		p.mu.Lock()
-		if pin = p.m[n.id]; pin == nil {
-			if p.m == nil {
-				p.m = map[core.NodeID]*heldPin{}
-			}
-			pin = &heldPin{f: f, write: write}
-			p.m[n.id] = pin
-			p.n.Add(1)
-			f = nil
+	}
+	p.mu.Lock()
+	if pin = p.m[n.id]; pin == nil {
+		if p.m == nil {
+			p.m = map[core.NodeID]*heldPin{}
 		}
-		pin.refs++
-		p.mu.Unlock()
-		if f != nil {
-			f.Close()
-		}
-	} else {
-		p.mu.Lock()
-		if p.m[n.id] != pin {
-			p.mu.Unlock()
-			return p.hold(n)
-		}
-		pin.refs++
-		p.mu.Unlock()
+		pin = &heldPin{f: f, write: write}
+		p.m[n.id] = pin
+		p.n.Add(1)
+		f = nil
+	}
+	pin.refs++
+	p.mu.Unlock()
+	if f != nil {
+		f.Close()
 	}
 	var once sync.Once
 	return func() { once.Do(func() { p.release(n.id, pin) }) }
@@ -77,33 +73,70 @@ func (p *heldPins) release(id core.NodeID, pin *heldPin) {
 		p.n.Add(-1)
 	}
 	p.mu.Unlock()
-	if last {
+	if last && pin.f != nil {
 		pin.f.Close()
 	}
 }
 
-// dup is a new descriptor of id's pin for an open with flags, which the
-// pin's own access must cover; nil when id is not held.
-func (p *heldPins) dup(id core.NodeID, flags int) (*os.File, error) {
+// file runs use on id's pin descriptor while it is kept; false when id is
+// not held by a descriptor.
+func (p *heldPins) file(id core.NodeID, use func(f *os.File)) bool {
 	if p.n.Load() == 0 {
-		return nil, nil
+		return false
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	pin := p.m[id]
-	if pin == nil {
-		return nil, nil
+	if pin == nil || pin.f == nil {
+		return false
 	}
-	if flags&(os.O_WRONLY|os.O_RDWR) != 0 && !pin.write {
-		return nil, core.Errno(13)
+	use(pin.f)
+	return true
+}
+
+// holds is whether id is held.
+func (p *heldPins) holds(id core.NodeID) bool {
+	if p.n.Load() == 0 {
+		return false
 	}
-	return dupOf(pin.f)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.m[id] != nil
+}
+
+// dup is a new descriptor of id's pin for an open with flags, which the
+// pin's own access must cover; nil when id is not held by a descriptor.
+func (p *heldPins) dup(id core.NodeID, flags int) (f *os.File, err error) {
+	p.file(id, func(pf *os.File) {
+		if flags&(os.O_WRONLY|os.O_RDWR) != 0 && !p.m[id].write {
+			err = core.Errno(13)
+			return
+		}
+		f, err = dupOf(pf)
+	})
+	return f, err
+}
+
+// stat is id's attributes through its pin, false when id is not held by a
+// descriptor.
+func (p *heldPins) stat(id core.NodeID) (a core.Attr, ok bool) {
+	p.file(id, func(pf *os.File) {
+		st, err := FstatOf(pf)
+		if err != nil {
+			return
+		}
+		a, ok = attrFromHostStat(st), true
+		if unlinkedPin(pf) {
+			a.Nlink = 0
+		}
+	})
+	return a, ok
 }
 
 // open opens n's object with flags through its name or, where the name no
 // longer reaches a held object, through its pin.
 func (p *heldPins) open(n *HostNode, flags int) (*os.File, error) {
-	if p.n.Load() == 0 || !p.holds(n.id) {
+	if !p.holds(n.id) {
 		return n.fs.h.hOpen(n.fs.hp(n.p), flags, 0)
 	}
 	f, err := n.fs.h.hOpen(n.fs.hp(n.p), flags&^os.O_TRUNC, 0)
@@ -137,38 +170,53 @@ func (p *heldPins) open(n *HostNode, flags int) (*os.File, error) {
 	return g, nil
 }
 
-func (p *heldPins) holds(id core.NodeID) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.m[id] != nil
-}
-
-// stat is id's attributes through its pin, false when id is not held.
-func (p *heldPins) stat(id core.NodeID) (core.Attr, bool) {
-	if p.n.Load() == 0 {
-		return core.Attr{}, false
+// removeDir removes the directory at p, which, held by identity, keeps a
+// descriptor once it is gone.
+func (p *heldPins) removeDir(f *HostDirFS, rel string) error {
+	hp := f.hp(rel)
+	if holdDirOpen || p.n.Load() == 0 {
+		return f.h.hUnlink(hp, true)
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	pin := p.m[id]
-	if pin == nil {
-		return core.Attr{}, false
-	}
-	st, err := FstatOf(pin.f)
+	fi, err := f.h.hLstat(hp)
 	if err != nil {
-		return core.Attr{}, false
+		return f.h.hUnlink(hp, true)
 	}
-	a := attrFromHostStat(st)
-	if unlinkedPin(pin.f) {
-		a.Nlink = 0
+	id := fileID(fi)
+	if !p.holds(id) {
+		return f.h.hUnlink(hp, true)
 	}
-	return a, true
+	n := &HostNode{fs: f, p: rel, kind: core.Dir, id: id}
+	d, _ := n.openPin()
+	p.mu.Lock()
+	pin := p.m[id]
+	if pin != nil && pin.f == nil && d != nil {
+		pin.f, d = d, nil
+	}
+	p.mu.Unlock()
+	if d != nil {
+		d.Close()
+	}
+	err = f.h.hUnlink(hp, true)
+	p.mu.Lock()
+	if pin != nil && pin.f != nil && !unlinkedPin(pin.f) {
+		d, pin.f = pin.f, nil
+	}
+	p.mu.Unlock()
+	if d != nil {
+		d.Close()
+	}
+	return err
 }
 
-// openPin opens n's object through its name, read-write where the host lets
-// it, else read-only, and only if the name still reaches n's object.
+// openPin opens n's object through its name, a regular file read-write where
+// the host lets it, else read-only, and only if the name still reaches n's
+// object.
 func (n *HostNode) openPin() (*os.File, bool) {
-	for _, acc := range []int{os.O_RDWR, os.O_RDONLY} {
+	accs := []int{os.O_RDWR, os.O_RDONLY}
+	if n.kind == core.Dir {
+		accs = accs[1:]
+	}
+	for _, acc := range accs {
 		f, err := n.fs.h.hOpen(n.fs.hp(n.p), acc, 0)
 		if err != nil {
 			continue

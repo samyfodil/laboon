@@ -391,6 +391,10 @@ func (f *HostDirFS) ReadDir(dir core.Node) ([]core.Dirent, error) {
 		infos, err = f.hh.readDirH(d)
 		d.unref()
 	} else {
+		var unlinked bool
+		if f.held.file(dn.id, func(pf *os.File) { unlinked = unlinkedPin(pf) }) && unlinked {
+			return []core.Dirent{}, nil
+		}
 		infos, err = f.h.hReadDir(f.hp(dn.p))
 	}
 	if err != nil {
@@ -558,6 +562,9 @@ func (f *HostDirFS) Remove(dir core.Node, name string, isDir bool) error {
 		}
 		return nil
 	}
+	if isDir {
+		return f.held.removeDir(f, path.Join(dn.p, name))
+	}
 	return f.h.hUnlink(f.hp(path.Join(dn.p, name)), isDir)
 }
 
@@ -611,7 +618,7 @@ func (n *HostNode) Stat() (core.Attr, error) {
 		return n.statH()
 	}
 	fi, err := n.fs.h.hLstat(n.fs.hp(n.p))
-	if err != nil || (n.kind == core.Reg && fileID(fi) != n.id) {
+	if err != nil || fileID(fi) != n.id {
 		if a, ok := n.fs.held.stat(n.id); ok {
 			applyMeta(&a, n.fs.meta, n.id)
 			return a, nil

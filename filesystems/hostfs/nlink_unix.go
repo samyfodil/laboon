@@ -10,3 +10,6 @@ const nlinkFloor = 0
 
 // unlinkedPin is false: an fstat of f carries its link count.
 func unlinkedPin(*os.File) bool { return false }
+
+// holdDirOpen is set: a held directory keeps a descriptor of its own.
+const holdDirOpen = true
