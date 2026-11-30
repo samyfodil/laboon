@@ -393,6 +393,16 @@ static int vectors(void) {
 	CHECK(readv(in, i2, 2) == -1 && errno == EINVAL);
 	struct iovec i3[2] = { { b, 200 }, { b + 200, 50 } };
 	CHECK(readv(in, i3, 2) == 32);
+	errno = 0;
+	CHECK(write(in, b, 1) == -1 && errno == EBADF); // opened for reading only
+	errno = 0;
+	CHECK(writev(in, i3, 2) == -1 && errno == EBADF);
+	errno = 0;
+	CHECK(pwrite(in, b, 1, 0) == -1 && errno == ESPIPE);
+	errno = 0;
+	CHECK(write(t, b, 8) == -1 && errno == EINVAL); // opened read-write, with no write
+	errno = 0;
+	CHECK(write(s, b, 8) == -1 && errno == EINVAL);
 	unlink("/tmp/ekvec/x");
 	rmdir("/tmp/ekvec");
 	close(in);

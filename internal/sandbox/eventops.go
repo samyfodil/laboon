@@ -28,8 +28,19 @@ func (anonOps) reopen(*dguest, *dfile, int64) (*dfile, lxErrno) { return nil, lx
 // Linux.
 const anonIno = 1
 
-func (anonOps) read(*dguest, *dfile, [][2]uint64, int64) int64       { return sErr(lxEINVAL) }
-func (anonOps) write(*dguest, *dfile, [][2]uint64) int64             { return sErr(lxEINVAL) }
+// read and write of a kind without them: EBADF when the description is not
+// open for it (an inotify file is read-only), else EINVAL, as vfs_read and
+// vfs_write check FMODE_READ/FMODE_WRITE before FMODE_CAN_READ/FMODE_CAN_WRITE.
+func (anonOps) read(_ *dguest, d *dfile, _ [][2]uint64, _ int64) int64 { return noIO(d, false) }
+func (anonOps) write(_ *dguest, d *dfile, _ [][2]uint64) int64         { return noIO(d, true) }
+
+func noIO(d *dfile, write bool) int64 {
+	if !d.accessOK(write) {
+		return sErr(lxEBADF)
+	}
+	return sErr(lxEINVAL)
+}
+
 func (anonOps) pread(*dguest, *dfile, [][2]uint64, int64) int64      { return sErr(lxESPIPE) }
 func (anonOps) pwrite(*dguest, *dfile, [][2]uint64, int64) int64     { return sErr(lxESPIPE) }
 func (anonOps) seek(*dguest, *dfile, int64, int64) int64             { return 0 }
