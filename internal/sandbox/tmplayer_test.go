@@ -15,8 +15,9 @@ import (
 
 // A guest-writable tree's backend never follows a symlink the guest swapped in
 // for a directory after resolving a path through it: a node resolved while
-// race was a directory, used once race is a symlink to a host directory, must
-// neither read the host's file nor create one there. This is the window a
+// race was a directory, used once race is a symlink to a host directory, acts
+// on the directory it resolved and never reads the host's file or creates one
+// there. This is the window a
 // guest thread opens by renaming a directory away and symlinking its name.
 func TestTmpLayerRefusesSwappedSymlink(t *testing.T) {
 	host := t.TempDir()
@@ -52,14 +53,20 @@ func TestTmpLayerRefusesSwappedSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The nodes pin what their lookup found, so they reach the renamed-away
+	// objects or fail; never the host directory behind the symlink.
 	if f, err := file.Open(os.O_RDONLY); err == nil {
 		b := make([]byte, 16)
 		n, _ := f.ReadAt(b, 0)
 		f.Close()
-		t.Errorf("opened the file through the swapped symlink, read %q", b[:n])
+		if string(b[:n]) != "GUEST" {
+			t.Errorf("opened the file through the swapped symlink, read %q", b[:n])
+		}
 	}
 	if _, err := layer.Create(dir, "made", core.CreateSpec{Kind: core.Reg, Mode: 0o644}); err == nil {
-		t.Error("created a file through the swapped symlink")
+		if _, err := os.Stat(filepath.Join(root, "racetmp", "made")); err != nil {
+			t.Errorf("create landed outside the looked-up directory: %v", err)
+		}
 	}
 	if _, err := os.Stat(filepath.Join(host, "made")); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("a file appeared in the host directory: %v", err)

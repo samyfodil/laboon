@@ -164,6 +164,26 @@ type Node interface {
 	Open(flags int) (File, error)
 }
 
+// A Holder is a Node whose filesystem pins the object it names: while the node
+// is held, every operation through it acts on that object, whatever is renamed
+// onto or away from its name, and the filesystem keeps the object reachable. A
+// node kept past the call that found it (an O_PATH descriptor, a working or root
+// directory, a mountpoint) is held, and its release is called exactly once when
+// the keeper lets it go. An unheld node is valid for the operation at hand; a
+// filesystem may drop what pins it afterwards and look its name up fresh.
+type Holder interface {
+	Hold() (release func())
+}
+
+// Hold holds n when its filesystem pins objects and returns the release, which
+// does nothing for a node that needs no holding.
+func Hold(n Node) (release func()) {
+	if h, ok := n.(Holder); ok {
+		return h.Hold()
+	}
+	return func() {}
+}
+
 // A FileSystem owns a tree of objects and the single-component operations on
 // them. The Namespace resolver supplies an already-resolved parent Node and one
 // name; a FileSystem never resolves a multi-component path or a symlink itself.

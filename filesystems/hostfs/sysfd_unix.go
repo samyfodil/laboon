@@ -2,7 +2,11 @@
 
 package hostfs
 
-import "os"
+import (
+	"os"
+
+	"golang.org/x/sys/unix"
+)
 
 // hostFd is the host file descriptor backing f, or -1.
 func hostFd(f *os.File) int {
@@ -11,4 +15,15 @@ func hostFd(f *os.File) int {
 		rc.Control(func(h uintptr) { fd = int(h) })
 	}
 	return fd
+}
+
+func closeHandleFd(fd int) { unix.Close(fd) }
+
+// nofileLimit is the process's soft descriptor limit.
+func nofileLimit() int {
+	var r unix.Rlimit
+	if unix.Getrlimit(unix.RLIMIT_NOFILE, &r) != nil {
+		return 1024
+	}
+	return int(min(r.Cur, 1<<20))
 }

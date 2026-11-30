@@ -42,6 +42,8 @@ type HostDirFS struct {
 	making [64]sync.RWMutex
 	gens   *dirGens                 // set for an OwnedDir
 	rootN  atomic.Pointer[HostNode] // the root, once it is known to stay one object
+	hh     handleHost               // set when nodes pin their objects
+	rootH  atomic.Pointer[hostHandle]
 }
 
 // dirGens versions an owned tree's names: one counter per directory path hash,
@@ -123,7 +125,11 @@ func (f *HostDirFS) makingLock(p string) *sync.RWMutex {
 }
 
 func NewHostDirFS(root string, h HostFS) *HostDirFS {
-	return &HostDirFS{root: root, h: h, meta: core.NewMetaStore()}
+	f := &HostDirFS{root: root, h: h, meta: core.NewMetaStore()}
+	if hh, ok := h.(handleHost); ok && root != "" {
+		f.hh = hh
+	}
+	return f
 }
 
 func (f *HostDirFS) LooseNames() bool { return !namesExact(f.root) }
@@ -167,11 +173,15 @@ func (f *HostDirFS) RootDir() string { return f.root }
 // HostPath is a plain join.
 func (f *HostDirFS) hp(p string) string { return HostPath(f.root, p) }
 
+// A HostNode is one host object. Where the backend pins objects (ref set), it
+// reaches the object through its handle and p only names it; otherwise p is
+// how every operation reaches it.
 type HostNode struct {
 	fs   *HostDirFS
 	p    string // clean, no leading slash ("" is the root)
 	kind core.Kind
 	id   core.NodeID
+	ref  *nodeRef
 }
 
 // idStater is a HostFS that answers a lookup's lstat, which reads only the
@@ -182,6 +192,14 @@ type idStater interface {
 
 func (f *HostDirFS) node(p string) (core.Node, error) {
 	p = path.Clean("/" + p)[1:]
+	if f.hh != nil {
+		h, fi, err := f.lookupFromRoot(p)
+		if err != nil {
+			return nil, lookupErr(p, err)
+		}
+		defer h.unref()
+		return f.handleNode(p, h, fi), nil
+	}
 	lstat := f.h.hLstat
 	if c, ok := f.h.(idStater); ok {
 		lstat = c.hLstatID
@@ -196,6 +214,29 @@ func (f *HostDirFS) node(p string) (core.Node, error) {
 	return f.nodeOf(p, fi), nil
 }
 
+func lookupErr(p string, err error) error {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return core.NotExist("lookup", p)
+	}
+	return core.MaybeNotExist("lookup", p, err)
+}
+
+// childNode looks name, or plain names rel, up below the directory node dir
+// through dir's handle.
+func (f *HostDirFS) childNode(dir *HostNode, rel string) (*HostNode, error) {
+	d, err := dir.handle()
+	if err != nil {
+		return nil, err
+	}
+	defer d.unref()
+	h, fi, err := f.hh.lookupH(d, rel)
+	if err != nil {
+		return nil, err
+	}
+	defer h.unref()
+	return f.handleNode(path.Join(dir.p, rel), h, fi), nil
+}
+
 func (f *HostDirFS) nodeOf(p string, fi os.FileInfo) *HostNode {
 	dev, ino := HostDevIno(fi)
 	return &HostNode{fs: f, p: p, kind: HostKind(fi), id: core.NodeID{Dev: dev, Ino: ino}}
@@ -208,6 +249,19 @@ type heldRoot interface{ rootHeld() bool }
 func (f *HostDirFS) Root() core.Node {
 	if r := f.rootN.Load(); r != nil {
 		return r
+	}
+	if f.hh != nil {
+		r, ok := f.rootHandle()
+		if !ok {
+			return nil
+		}
+		fi, err := f.hh.statH(r)
+		if err != nil {
+			return nil
+		}
+		n := f.handleNode("", r, fi)
+		f.rootN.Store(n)
+		return n
 	}
 	h, ok := f.h.(heldRoot)
 	held := ok && h.rootHeld()
@@ -230,6 +284,9 @@ type beneathStater interface {
 // LookupPath looks up rel, plain names below dir, with one host lstat that
 // refuses a symlink on the way.
 func (f *HostDirFS) LookupPath(dir core.Node, rel string) (core.Node, error) {
+	if dn := dir.(*HostNode); dn.ref != nil {
+		return f.lookupPathH(dn, rel)
+	}
 	b, ok := f.h.(beneathStater)
 	if !ok {
 		return nil, core.ErrStepwise
@@ -258,10 +315,38 @@ func (f *HostDirFS) LookupPath(dir core.Node, rel string) (core.Node, error) {
 	return nil, core.NotExist("lookup", p)
 }
 
+func (f *HostDirFS) lookupPathH(dir *HostNode, rel string) (core.Node, error) {
+	l := f.makingLock(path.Join(dir.p, rel))
+	l.RLock()
+	defer l.RUnlock()
+	n, err := f.childNode(dir, rel)
+	if err == nil {
+		return n, nil
+	}
+	if !errors.Is(err, syscall.ENOENT) {
+		return nil, core.ErrStepwise
+	}
+	if i := strings.LastIndexByte(rel, '/'); i >= 0 {
+		pn, err := f.childNode(dir, rel[:i])
+		if err != nil || pn.kind != core.Dir {
+			return nil, core.ErrStepwise
+		}
+	}
+	return nil, core.NotExist("lookup", path.Join(dir.p, rel))
+}
+
 // StatFS reports the statfs of the host filesystem backing n (its own directory,
 // or its parent when n is not one, since the host call opens a directory).
 func (f *HostDirFS) StatFS(n core.Node) (core.StatFS, error) {
 	hn := n.(*HostNode)
+	if hn.ref != nil {
+		h, err := hn.handle()
+		if err != nil {
+			return core.StatFS{}, err
+		}
+		defer h.unref()
+		return f.hh.statfsH(h)
+	}
 	p := hn.p
 	if hn.kind != core.Dir {
 		if p = path.Dir(p); p == "." {
@@ -276,15 +361,34 @@ func (f *HostDirFS) StatFS(n core.Node) (core.StatFS, error) {
 }
 
 func (f *HostDirFS) Lookup(dir core.Node, name string) (core.Node, error) {
-	p := path.Join(dir.(*HostNode).p, name)
+	dn := dir.(*HostNode)
+	p := path.Join(dn.p, name)
 	l := f.makingLock(p)
 	l.RLock()
 	defer l.RUnlock()
+	if dn.ref != nil {
+		n, err := f.childNode(dn, name)
+		if err != nil {
+			return nil, lookupErr(p, err)
+		}
+		return n, nil
+	}
 	return f.node(p)
 }
 
 func (f *HostDirFS) ReadDir(dir core.Node) ([]core.Dirent, error) {
-	infos, err := f.h.hReadDir(f.hp(dir.(*HostNode).p))
+	var infos []os.FileInfo
+	var err error
+	if dn := dir.(*HostNode); dn.ref != nil {
+		var d *hostHandle
+		if d, err = dn.handle(); err != nil {
+			return nil, err
+		}
+		infos, err = f.hh.readDirH(d)
+		d.unref()
+	} else {
+		infos, err = f.h.hReadDir(f.hp(dn.p))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -302,8 +406,11 @@ func (f *HostDirFS) Create(dir core.Node, name string, spec core.CreateSpec) (co
 	l := f.makingLock(p)
 	l.Lock()
 	defer l.Unlock()
-	hp := f.hp(p)
 	hm := uint32(core.HostMode(spec.Mode, spec.Kind == core.Dir)) // keep the host file owner-writable
+	if dn := dir.(*HostNode); dn.ref != nil {
+		return f.createH(dn, name, p, spec, hm)
+	}
+	hp := f.hp(p)
 	var err error
 	switch spec.Kind {
 	case core.Dir:
@@ -333,6 +440,25 @@ func (f *HostDirFS) Create(dir core.Node, name string, spec core.CreateSpec) (co
 	return n, err
 }
 
+func (f *HostDirFS) createH(dir *HostNode, name, p string, spec core.CreateSpec, hm uint32) (core.Node, error) {
+	d, err := dir.handle()
+	if err != nil {
+		return nil, err
+	}
+	defer d.unref()
+	if err := f.hh.makeAt(d, name, spec, hm); err != nil {
+		return nil, err
+	}
+	h, fi, err := f.hh.lookupH(d, name)
+	if err != nil {
+		return nil, lookupErr(p, err)
+	}
+	defer h.unref()
+	n := f.handleNode(p, h, fi)
+	f.record(n.ID(), spec)
+	return n, nil
+}
+
 // record keeps, for the new node, the guest metadata a host file cannot hold: a
 // non-root owner, a sub-floor mode, and a device node's kind/number.
 func (f *HostDirFS) record(id core.NodeID, spec core.CreateSpec) {
@@ -359,26 +485,91 @@ func (f *HostDirFS) record(id core.NodeID, spec core.CreateSpec) {
 
 func (f *HostDirFS) Link(dir core.Node, name string, target core.Node) (core.Node, error) {
 	defer f.changed(dir.(*HostNode).p)
-	p := path.Join(dir.(*HostNode).p, name)
-	if err := f.h.hLink(f.hp(target.(*HostNode).p), f.hp(p)); err != nil {
+	dn, tn := dir.(*HostNode), target.(*HostNode)
+	p := path.Join(dn.p, name)
+	if dn.ref != nil && tn.ref != nil {
+		return f.linkH(dn, tn, name, p)
+	}
+	if err := f.h.hLink(f.hp(tn.p), f.hp(p)); err != nil {
 		return nil, err
 	}
 	return f.node(p)
 }
 
+func (f *HostDirFS) linkH(dir, target *HostNode, name, p string) (core.Node, error) {
+	d, err := dir.handle()
+	if err != nil {
+		return nil, err
+	}
+	defer d.unref()
+	t, err := target.handle()
+	if err != nil {
+		return nil, err
+	}
+	err = f.hh.linkAt(t, d, name)
+	t.unref()
+	if err != nil {
+		return nil, err
+	}
+	n, err := f.childNode(dir, name)
+	if err != nil {
+		return nil, lookupErr(p, err)
+	}
+	return n, nil
+}
+
 func (f *HostDirFS) Remove(dir core.Node, name string, isDir bool) error {
-	defer f.changed(dir.(*HostNode).p)
-	return f.h.hUnlink(f.hp(path.Join(dir.(*HostNode).p, name)), isDir)
+	dn := dir.(*HostNode)
+	defer f.changed(dn.p)
+	if dn.ref != nil {
+		d, err := dn.handle()
+		if err != nil {
+			return err
+		}
+		defer d.unref()
+		id, had := f.hh.idAt(d, name)
+		if err := f.hh.unlinkAt(d, name, isDir); err != nil {
+			return err
+		}
+		if had {
+			handles.unpinned(id)
+		}
+		return nil
+	}
+	return f.h.hUnlink(f.hp(path.Join(dn.p, name)), isDir)
 }
 
 func (f *HostDirFS) Rename(fromDir core.Node, from string, toDir core.Node, to string) error {
-	defer f.changed(fromDir.(*HostNode).p, toDir.(*HostNode).p)
-	return f.h.hRename(f.hp(path.Join(fromDir.(*HostNode).p, from)), f.hp(path.Join(toDir.(*HostNode).p, to)), false)
+	return f.rename(fromDir.(*HostNode), from, toDir.(*HostNode), to, false)
 }
 
 func (f *HostDirFS) RenameExchange(fromDir core.Node, from string, toDir core.Node, to string) error {
-	defer f.changed(fromDir.(*HostNode).p, toDir.(*HostNode).p)
-	return f.h.hRename(f.hp(path.Join(fromDir.(*HostNode).p, from)), f.hp(path.Join(toDir.(*HostNode).p, to)), true)
+	return f.rename(fromDir.(*HostNode), from, toDir.(*HostNode), to, true)
+}
+
+func (f *HostDirFS) rename(fd *HostNode, from string, td *HostNode, to string, exchange bool) error {
+	defer f.changed(fd.p, td.p)
+	if fd.ref == nil || td.ref == nil {
+		return f.h.hRename(f.hp(path.Join(fd.p, from)), f.hp(path.Join(td.p, to)), exchange)
+	}
+	fh, err := fd.handle()
+	if err != nil {
+		return err
+	}
+	defer fh.unref()
+	th, err := td.handle()
+	if err != nil {
+		return err
+	}
+	defer th.unref()
+	id, had := f.hh.idAt(th, to)
+	if err := f.hh.renameAt(fh, from, th, to, exchange); err != nil {
+		return err
+	}
+	if had && !exchange {
+		handles.unpinned(id)
+	}
+	return nil
 }
 
 func (n *HostNode) ID() core.NodeID { return n.id }
@@ -396,6 +587,9 @@ func (n *HostNode) Kind() core.Kind {
 }
 
 func (n *HostNode) Stat() (core.Attr, error) {
+	if n.ref != nil {
+		return n.statH()
+	}
 	fi, err := n.fs.h.hLstat(n.fs.hp(n.p))
 	if err != nil {
 		return core.Attr{}, err
@@ -406,6 +600,25 @@ func (n *HostNode) Stat() (core.Attr, error) {
 	}
 	if a.Kind == core.Symlink {
 		a.Target, _ = n.fs.h.hReadlink(n.fs.hp(n.p))
+	}
+	applyMeta(&a, n.fs.meta, n.id)
+	return a, nil
+}
+
+func (n *HostNode) statH() (core.Attr, error) {
+	h, err := n.handle()
+	if err != nil {
+		return core.Attr{}, err
+	}
+	defer h.unref()
+	fi, err := n.fs.hh.statH(h)
+	if err != nil {
+		return core.Attr{}, err
+	}
+	st, _ := StatOf(fi)
+	a := attrFromHostStat(st)
+	if a.Kind == core.Symlink {
+		a.Target, _ = n.fs.hh.readlinkH(h)
 	}
 	applyMeta(&a, n.fs.meta, n.id)
 	return a, nil
@@ -485,9 +698,23 @@ func applyMeta(a *core.Attr, meta *core.MetaStore, id core.NodeID) {
 
 func (n *HostNode) SetAttr(u core.AttrUpdate) error {
 	hp := n.fs.hp(n.p)
+	var h *hostHandle
+	if n.ref != nil {
+		var err error
+		if h, err = n.handle(); err != nil {
+			return err
+		}
+		defer h.unref()
+	}
 	if u.Mode != nil {
 		hm := uint32(core.HostMode(*u.Mode, n.kind == core.Dir))
-		if err := n.fs.h.hChmod(hp, hm); err != nil {
+		var err error
+		if h != nil {
+			err = n.fs.hh.chmodH(h, hm)
+		} else {
+			err = n.fs.h.hChmod(hp, hm)
+		}
+		if err != nil {
 			return err
 		}
 		if n.fs.meta != nil {
@@ -519,7 +746,13 @@ func (n *HostNode) SetAttr(u core.AttrUpdate) error {
 		if at == nil || mt == nil {
 			// Keep the unspecified time at its current value — the real atime for
 			// atime (ModTime is only mtime, so it cannot fill an omitted atime).
-			fi, err := n.fs.h.hLstat(hp)
+			var fi os.FileInfo
+			var err error
+			if h != nil {
+				fi, err = n.fs.hh.statH(h)
+			} else {
+				fi, err = n.fs.h.hLstat(hp)
+			}
 			if err != nil {
 				return err
 			}
@@ -534,16 +767,40 @@ func (n *HostNode) SetAttr(u core.AttrUpdate) error {
 				mt = &cm
 			}
 		}
+		if h != nil {
+			return n.fs.hh.utimesH(h, syscall.NsecToTimespec(*at), syscall.NsecToTimespec(*mt))
+		}
 		return n.fs.h.hUtimes(hp, syscall.NsecToTimespec(*at), syscall.NsecToTimespec(*mt))
 	}
 	return nil
 }
 
-func (n *HostNode) Readlink() (string, error) { return n.fs.h.hReadlink(n.fs.hp(n.p)) }
+func (n *HostNode) Readlink() (string, error) {
+	if n.ref != nil {
+		h, err := n.handle()
+		if err != nil {
+			return "", err
+		}
+		defer h.unref()
+		return n.fs.hh.readlinkH(h)
+	}
+	return n.fs.h.hReadlink(n.fs.hp(n.p))
+}
 
 func (n *HostNode) Open(flags int) (core.File, error) {
-	// Open is for existing content; a nonzero mode without O_CREATE is EINVAL.
-	f, err := n.fs.h.hOpen(n.fs.hp(n.p), flags, 0)
+	var f *os.File
+	var err error
+	if n.ref != nil {
+		var h *hostHandle
+		if h, err = n.handle(); err != nil {
+			return nil, err
+		}
+		f, err = n.fs.hh.openH(h, flags)
+		h.unref()
+	} else {
+		// Open is for existing content; a nonzero mode without O_CREATE is EINVAL.
+		f, err = n.fs.h.hOpen(n.fs.hp(n.p), flags, 0)
+	}
 	if err != nil {
 		return nil, err
 	}
