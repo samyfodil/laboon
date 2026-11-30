@@ -95,6 +95,7 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 		return 0, err
 	}
 	defer fs.close()
+	fs.pc.init(cfg.PageCache, cfg.pagePeak)
 	if cfg.RootFS == nil {
 		if prog, err = fs.bindProgram(prog); err != nil {
 			return 0, fmt.Errorf("laboon: program: %w", err)

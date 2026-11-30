@@ -9,6 +9,10 @@
 //   fork:    a fork child's shared stores reach the parent, private ones not
 //   exec:    code written to the file runs from a mapping made executable,
 //            rewritten before it can run
+//   budget:  a file larger than the page cache, read twice through shared
+//            and private mappings and by a fork child, reads right
+//   msyncfork: a page a fork child stores to is written back once by the
+//            parent's msync, not again by a second one
 // build: -static-pie -pthread
 #include <fcntl.h>
 #include <pthread.h>
@@ -267,6 +271,81 @@ static int lazyexec(void) {
 	return 0;
 }
 
+static int allOK(const char *p, const char *q, int n) {
+	for (int k = 3; k < n; k++)
+		if (!pageOK(p + (long)k * PG, k) || !pageOK(q + (long)k * PG, k))
+			return 0;
+	return !memcmp(p + 2 * PG, "SHARED", 6) && !memcmp(q + 2 * PG, "SHARED", 6) &&
+	       !memcmp(q + PG, "PRIVATE", 7) && p[PG] == 'B';
+}
+
+static int budget(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0)
+		return bad("open");
+	off_t size = lseek(fd, 0, SEEK_END);
+	int n = size / PG;
+	char *p = mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	char *q = mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+	if (p == MAP_FAILED || q == MAP_FAILED)
+		return bad("mmap");
+	memcpy(p + 2 * PG, "SHARED", 6);
+	memcpy(q + PG, "PRIVATE", 7);
+	for (int r = 0; r < 2; r++)
+		if (!allOK(p, q, n))
+			return bad("content");
+	pid_t c = fork();
+	if (c == 0)
+		_exit(allOK(p, q, n) ? 0 : 2);
+	int st;
+	if (c < 0 || waitpid(c, &st, 0) != c || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+		return bad("child");
+	if (!allOK(p, q, n))
+		return bad("content after child");
+	char b[7];
+	if (pread(fd, b, 7, PG) != 7 || memcmp(b, "BBBBBBB", 7) != 0)
+		return bad("private store reached the file");
+	if (pread(fd, b, 6, 2 * PG) != 6 || memcmp(b, "SHARED", 6) != 0)
+		return bad("shared store");
+	printf("LAZY-OK\n");
+	return 0;
+}
+
+static int msyncfork(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0)
+		return bad("open");
+	char *s = mmap(0, 4 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (s == MAP_FAILED)
+		return bad("mmap");
+	int up[2], down[2];
+	if (pipe(up) || pipe(down))
+		return bad("pipe");
+	pid_t c = fork();
+	if (c == 0) {
+		char x;
+		close(down[1]);
+		memcpy(s + PG, "CHILD", 5);
+		if (write(up[1], "s", 1) != 1 || read(down[0], &x, 1) < 0)
+			_exit(2);
+		_exit(0);
+	}
+	char x;
+	close(down[0]);
+	if (c < 0 || read(up[0], &x, 1) != 1)
+		return bad("child store");
+	if (msync(s, 4 * PG, MS_SYNC) != 0 || msync(s, 4 * PG, MS_SYNC) != 0)
+		return bad("msync");
+	close(down[1]);
+	int st;
+	if (waitpid(c, &st, 0) != c || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+		return bad("child");
+	if (memcmp(s + PG, "CHILD", 5) != 0)
+		return bad("child's store not seen");
+	printf("LAZY-OK\n");
+	return 0;
+}
+
 int main(int argc, char **argv) {
 	setvbuf(stdout, 0, _IONBF, 0);
 	const char *m = argc > 1 ? argv[1] : "sparse";
@@ -286,5 +365,9 @@ int main(int argc, char **argv) {
 		return forked();
 	if (!strcmp(m, "exec"))
 		return lazyexec();
+	if (!strcmp(m, "budget"))
+		return budget();
+	if (!strcmp(m, "msyncfork"))
+		return msyncfork();
 	return bad("mode");
 }

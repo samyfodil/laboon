@@ -66,18 +66,21 @@ func init() {
 // ranges are not part of it: there they fail as on unmapped memory.
 func (g *dguest) advise(nr uintptr, a [6]uint64) int64 {
 	g.mp.mu.Lock()
-	defer g.mp.mu.Unlock()
 	if g.isReserved(a[0], a[1]) {
+		g.mp.mu.Unlock()
 		return sErr(lxENOMEM)
 	}
 	r := g.host(nr, a[0], a[1], a[2])
 	// The host validated the call. MS_SYNC writes the non-host files' shared
 	// mappings in the range back to them; MS_ASYNC and MS_INVALIDATE have nothing
 	// to do, the backing being every mapping's and every read's one copy.
+	var ws []shSync
 	if nr == unix.SYS_MSYNC && r == 0 && a[2]&unix.MS_SYNC != 0 {
-		if g.syncShMaps(a[0], a[0]+alignUp(a[1])) != nil {
-			return sErr(lxEIO)
-		}
+		ws = g.armShMaps(a[0], a[0]+alignUp(a[1]))
+	}
+	g.mp.mu.Unlock()
+	if g.syncShMaps(ws) != nil {
+		return sErr(lxEIO)
 	}
 	return r
 }

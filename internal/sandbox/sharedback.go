@@ -42,6 +42,11 @@ type shBacking struct {
 	lazy  bool            // filled on demand, page by page (pager.go); else filled whole when made
 	pg    []uint8         // per page: pgReady, pgDirty (lazy)
 	wopen map[int64]int32 // per page: the mappings holding it writable (lazy)
+
+	pc     *pageCache            // the run's budget its ready pages count against (lazy)
+	nready int64                 // ready pages (lazy)
+	hand   int64                 // where reclaim looks next (pagecache.go)
+	users  map[*memProc]struct{} // the address spaces that have mapped it lazily (Linux)
 }
 
 // errEvicted reports a backing evicted after the caller found it; the caller
@@ -341,7 +346,7 @@ func (fs *dfs) evict(sb *shBacking) {
 			return
 		}
 		if !sb.dirty.Load() {
-			sb.gone = true
+			sb.goneLocked()
 			delete(fs.shared, sb.id)
 			fs.sharedN.Add(-1)
 			sb.mu.Unlock()
@@ -383,6 +388,7 @@ func (fs *dfs) putBacking(id core.NodeID, sb *shBacking) {
 	}
 	fs.shared[id] = sb
 	fs.sharedN.Add(1)
+	sb.pc = &fs.pc
 }
 
 // sharedOf lends the host object that holds node's content for a truncate:
@@ -435,7 +441,7 @@ func (fs *dfs) flushSharedMem() {
 	for _, sb := range sbs {
 		sb.mu.Lock()
 		sb.writeBackLocked(0, sb.eof)
-		sb.gone = true
+		sb.goneLocked()
 		sb.mu.Unlock()
 		sb.closeFile()
 	}

@@ -164,19 +164,27 @@ func wbData(c *wbFS, off, n int) string {
 // mounted at /data, requiring want in its output.
 func runMmapGuest(t *testing.T, exe string, mem core.FileSystem, want string, args ...string) {
 	t.Helper()
+	runMmapGuestWith(t, exe, mem, want, func(*Config) {}, args...)
+}
+
+// runMmapGuestWith is runMmapGuest with the run's Config changed by set.
+func runMmapGuestWith(t *testing.T, exe string, mem core.FileSystem, want string, set func(*Config), args ...string) {
+	t.Helper()
 	dir := t.TempDir()
 	copyFile(t, exe, filepath.Join(dir, filepath.Base(exe)))
 	root, gp := HostRoot(dir), "/"+filepath.Base(exe)
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	var out bytes.Buffer
-	code, err := Run(ctx, gp, Config{
+	cfg := Config{
 		Args:   append([]string{gp}, args...),
 		RootFS: root,
 		Mounts: []Mount{{Guest: "/data", FS: mem}},
 		Stdout: &out,
 		Stderr: &out,
-	})
+	}
+	set(&cfg)
+	code, err := Run(ctx, gp, cfg)
 	if err != nil || code != 0 || !strings.Contains(out.String(), want) {
 		t.Fatalf("code=%d err=%v out=%q", code, err, out.String())
 	}

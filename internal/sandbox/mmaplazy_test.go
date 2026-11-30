@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -93,6 +94,48 @@ func TestMmapLazyFork(t *testing.T) {
 	runMmapGuest(t, guestPath(t, "mmaplazy"), c, "LAZY-OK", "fork")
 	if got := wbData(c, 2*4096, 5); got != "CHILD" {
 		t.Fatalf("file page 2 = %q, want the child's store", got)
+	}
+}
+
+// A file larger than the page cache, read twice through a shared and a
+// private mapping of it and by a fork child, reads right, stores through
+// either kept, while the pages the supervisor holds stay within the budget:
+// clean pages are dropped and read from the file again.
+func TestMmapLazyBudget(t *testing.T) {
+	const budget = 4 * minPageCache
+	c := patternFS(int(32 * budget * bpage / 4096))
+	var peak atomic.Int64
+	runMmapGuestWith(t, guestPath(t, "mmaplazy"), c, "LAZY-OK", func(cfg *Config) {
+		cfg.PageCache = budget * bpage
+		cfg.pagePeak = &peak
+	}, "budget")
+	if p := peak.Load(); p > budget+2*faultAround {
+		t.Fatalf("held %d pages, budget %d", p, budget)
+	}
+	c.file.mu.Lock()
+	defer c.file.mu.Unlock()
+	var read int64
+	for _, r := range c.file.reads {
+		read += r[1]
+	}
+	if size := int64(len(c.file.data)); read < 2*size {
+		t.Fatalf("read %d bytes of a %d-byte file read twice: nothing dropped", read, size)
+	}
+}
+
+// A page a fork child stores to through a shared mapping is written back by
+// the parent's msync once: the write-back makes the child's writable page
+// read-only too, so a second msync finds nothing dirty.
+func TestMmapLazyMsyncFork(t *testing.T) {
+	c := patternFS(4)
+	runMmapGuest(t, guestPath(t, "mmaplazy"), c, "LAZY-OK", "msyncfork")
+	c.file.mu.Lock()
+	defer c.file.mu.Unlock()
+	if len(c.file.wrote) != 1 || c.file.wrote[0] != [2]int64{4096 &^ (bpage - 1), bpage} {
+		t.Fatalf("write-backs %v, want the one stored page once", c.file.wrote)
+	}
+	if string(c.file.data[4096:4096+5]) != "CHILD" {
+		t.Fatalf("child's store not written back")
 	}
 }
 

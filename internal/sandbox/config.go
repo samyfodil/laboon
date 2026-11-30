@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 
 	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/internal/rewrite"
@@ -142,11 +143,22 @@ type Config struct {
 	// mapped address space together on Linux and macOS, its stubs' committed
 	// memory on Windows (the job's limit).
 	MaxBytes uint64
+	// PageCache bounds the memory that mappings of files not on the host
+	// (an in-memory or overlay file system's) hold in the supervisor: past
+	// it, pages no mapping has changed are dropped and read from the file
+	// again on their next touch, as Linux reclaims its page cache. 0 uses
+	// DefaultPageCache.
+	PageCache int64
 	// Control, if set, receives a handle to the running guest: its host leader
 	// pid and a way to signal its init process (Control.Pid / Control.Signal),
 	// valid while the run is live.
 	Control *Control
+
+	pagePeak *atomic.Int64 // records the most PageCache ever held, in pages (tests)
 }
+
+// DefaultPageCache is Config.PageCache's default.
+const DefaultPageCache = 512 << 20
 
 // Hostname is the node name a run has until the guest sets its own.
 const Hostname = "laboon"
