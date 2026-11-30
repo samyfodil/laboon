@@ -1162,7 +1162,13 @@ func (g *dguest) sockIoctl(d *dfile, req, arg uint64) (int64, bool) {
 	default:
 		return 0, false
 	}
-	v, err := unix.IoctlGetInt(hostFd(d.f), dw)
+	var v int
+	var err error
+	if dw == hostFIONREAD && d.sk != nil {
+		v, err = sockInq(hostFd(d.f), d.sk.typ == lxSockStream)
+	} else {
+		v, err = unix.IoctlGetInt(hostFd(d.f), dw)
+	}
 	if err != nil {
 		return sErr(osErrno(err)), true
 	}

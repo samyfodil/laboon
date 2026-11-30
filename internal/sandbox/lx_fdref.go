@@ -21,12 +21,6 @@ func (d *dfile) unref() {
 // is gone.
 func (d *dfile) releaseAll() {
 	d.epollRelease()
-	if d.pipe != nil && d.pipe.io != nil {
-		d.pipe.io.close(d.fx.oflags & lxOAccmod)
-	}
-	if d.fifo != nil {
-		d.fifo.drop(d.fx.oflags & lxOAccmod)
-	}
 	stubFiles.closed(d)
 	d.releaseFx()
 	if d.f != nil {

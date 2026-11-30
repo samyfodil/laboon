@@ -40,6 +40,9 @@ type pollRes struct{ in, out, pri, rdhup, hup, err bool }
 // pollReqOf maps an open-file description to the host fds that carry its
 // readiness. ok is false for one with nothing to watch (always ready).
 func pollReqOf(d *dfile) (pollReq, bool) {
+	if h, ok := d.ops.(hostReadiness); ok {
+		return h.hostReq(d)
+	}
 	if d.ops != nil {
 		if _, k := d.ops.poll(nil, d, nil); k == pollFixed {
 			return pollReq{}, false
