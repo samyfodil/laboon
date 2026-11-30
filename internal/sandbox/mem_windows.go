@@ -148,10 +148,9 @@ func (g *wguest) mapSection(dg *dguest, fd, off, n, prot uint64) int64 {
 			dg.ch.page.args[3] = 1
 		}
 		if d.nonHost() {
-			// An executable mapping is rewritten elsewhere, so refuse it here.
-			if prot&lxProtExec != 0 {
-				return sErr(lxENODEV)
-			}
+			// One mapped executable is filled whole by the stub and runs as
+			// its shadows of the backing (stub/windows/mem.zig), which the
+			// supervisor's writes to the file cool (modified).
 			return g.backingSection(dg, d, off, n, false)
 		} else {
 			// The section reaches only as far into the file as the view does:

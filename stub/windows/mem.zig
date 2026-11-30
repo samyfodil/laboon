@@ -1029,7 +1029,15 @@ fn mmap(hint: u64, len0: u64, prot: u64, flags: u64, fd: u64, off: u64) u64 {
         _ = release(i, lo, lo + len);
         return r;
     }
-    return mapSectionAt(i, lo, len, prot, r, if (anon) 0 else off, anon, if (root.slot().args[4] != 0) LAZY_SH else 0);
+    const lz: u8 = if (root.slot().args[4] != 0) LAZY_SH else 0;
+    const m = mapSectionAt(i, lo, len, prot, r, if (anon) 0 else off, anon, lz);
+    // A lazy view mapped executable runs as shared code does, filled first
+    // (protect).
+    if (lz != 0 and prot & PROT_EXEC != 0 and @as(i64, @bitCast(m)) >= 0 and !protect(lo, lo + len, prot)) {
+        _ = unmapRange(lo, lo + len);
+        return neg(ENOMEM);
+    }
+    return m;
 }
 
 // mapSectionAt maps free region i, [lo, lo+len), as the view of section r
@@ -1604,10 +1612,65 @@ fn hostLets(lo: u64, hi: u64, write: bool) bool {
     while (a < hi) {
         var mi: MemInfo = undefined;
         if (NtQueryVirtualMemory(SELF, a, 0, &mi, @sizeOf(MemInfo), null) < 0 or mi.state != MEM_COMMIT_STATE) return false;
-        if (!lets(mi.protect & 0xff, write)) return false;
-        a = mi.base + mi.size;
+        const r = lazyRun(a, hi) orelse return false;
+        if (!lets(r.hp, write)) return false;
+        a = r.hi;
     }
     return true;
+}
+
+// A lazy page frozen for a hot one (Frozen) has the state it thaws to in its
+// record, and only there: the lazy paths read and change it through lazyRun
+// and lazySet.
+
+const LazyRun = struct { hi: u64, hp: u32 };
+
+// lazyRun is the run of pages from a up to at most end in a's state. The
+// lock is held.
+fn lazyRun(a: u64, end: u64) ?LazyRun {
+    var mi: MemInfo = undefined;
+    if (NtQueryVirtualMemory(SELF, a, 0, &mi, @sizeOf(MemInfo), null) < 0) return null;
+    var hi = @min(end, mi.base + mi.size);
+    for (frozen[0..nfrozen]) |f| {
+        if (f.raw == 0 or f.page < a or f.page >= hi) continue;
+        if (f.page == a) return .{ .hi = a + PAGE, .hp = f.raw };
+        hi = f.page;
+    }
+    return .{ .hi = hi, .hp = mi.protect & 0xff };
+}
+
+fn lazyProt(page: u64) ?u32 {
+    if (frozenAt(page)) |f| {
+        if (frozen[f].raw != 0) return frozen[f].raw;
+    }
+    return pageProt(page);
+}
+
+// lazySet gives the lazy pages of [lo, hi) host protection hp: a frozen
+// one keeps it to thaw to, and a page opened for writing over memory a hot
+// page runs freezes. The lock is held.
+fn lazySet(lo: u64, hi: u64, hp: u32) void {
+    var a = lo;
+    while (a < hi) {
+        if (frozenAt(a)) |f| {
+            if (frozen[f].raw != 0) {
+                frozen[f].raw = hp;
+                _ = setProt(a, if (lets(hp, true)) PAGE_READONLY else hp);
+                a += PAGE;
+                continue;
+            }
+        }
+        var b = a + PAGE;
+        while (b < hi and frozenAt(b) == null) b += PAGE;
+        var pb: usize = a;
+        var ps: usize = b - a;
+        var old: u32 = 0;
+        _ = NtProtectVirtualMemory(SELF, &pb, &ps, hp, &old);
+        a = b;
+    }
+    if (!lets(hp, true)) return;
+    const k = find(lo);
+    if (k != nreg and regs[k].kind == .view and regs[k].lazy & LAZY_SH != 0) bornFrozen(k);
 }
 
 // askLocked is what an access at addr (a store if write) waits on: null when
@@ -1619,7 +1682,7 @@ fn askLocked(addr: u64, write: bool) ?Ask {
     const need: u64 = if (write) PROT_WRITE else PROT_READ;
     if (regs[i].prot & need == 0) return null;
     const page = addr & ~(PAGE - 1);
-    const hp = pageProt(page) orelse return null;
+    const hp = lazyProt(page) orelse return null;
     if (lets(hp, write)) return .{ .page = page, .key = 0, .off = 0, .op = PG_OPEN };
     const shared = regs[i].lazy & LAZY_SH != 0;
     const op = if (write and shared) PG_WRITE else if (write and hp != PAGE_NOACCESS) PG_NONE else PG_READ;
@@ -1646,7 +1709,10 @@ pub fn lazyTouch(addr: u64, write: bool) LazyV {
     const k = blk: {
         acquire();
         defer releaseLock();
-        break :blk askLocked(addr, write);
+        const k = askLocked(addr, write) orelse break :blk null;
+        // A store to a page frozen for a hot one cools it first (wxFault).
+        if (k.op == PG_OPEN and write and frozenAt(k.page) != null) break :blk null;
+        break :blk k;
     } orelse return .none;
     if (k.op == PG_OPEN) return .handled;
     var res: u64 = 0;
@@ -1671,28 +1737,21 @@ fn applyLocked(k: Ask, res: u64, write: bool) void {
     const hi = @min(regs[i].hi, k.page + (res >> 32 & 0x3fffffff));
     var a = lo;
     while (a < hi) {
-        var mi: MemInfo = undefined;
-        if (NtQueryVirtualMemory(SELF, a, 0, &mi, @sizeOf(MemInfo), null) < 0) return;
-        const b = @min(hi, mi.base + mi.size);
-        if (mi.protect & 0xff == PAGE_NOACCESS) {
-            var pb: usize = a;
-            var ps: usize = b - a;
-            var old: u32 = 0;
-            _ = NtProtectVirtualMemory(SELF, &pb, &ps, PAGE_READONLY, &old);
-        }
-        a = b;
+        const r = lazyRun(a, hi) orelse return;
+        if (r.hp == PAGE_NOACCESS) lazySet(a, r.hi, PAGE_READONLY);
+        a = r.hi;
     }
     if (!write) return;
-    const hp = pageProt(k.page) orelse return;
     if (regs[i].lazy & LAZY_SH != 0) {
         // Another thread held it meanwhile: this hold is one too many.
-        if (lets(hp, true)) {
+        if (lets(lazyProt(k.page) orelse return, true)) {
             _ = root.request(LC_PAGER, .{ k.key, k.off, PG_LET, PAGE, 0, 0 });
             return;
         }
-        _ = setProt(k.page, viewProt(regs[i].prot));
+        lazySet(k.page, k.page + PAGE, viewProt(regs[i].prot));
         return;
     }
+    const hp = pageProt(k.page) orelse return;
     if (hp == PAGE_READONLY) {
         _ = setProt(k.page, viewProt(regs[i].prot));
         regs[i].dirtied = true;
@@ -1765,10 +1824,9 @@ fn downLocked(lo: u64, hi: u64, to: Down) void {
         var a = @max(lo, r.lo);
         const end = @min(hi, r.hi);
         while (a < end) {
-            var mi: MemInfo = undefined;
-            if (NtQueryVirtualMemory(SELF, a, 0, &mi, @sizeOf(MemInfo), null) < 0) break;
-            const b = @min(end, mi.base + mi.size);
-            const hp = mi.protect & 0xff;
+            const run = lazyRun(a, end) orelse break;
+            const b = run.hi;
+            const hp = run.hp;
             const w = lets(hp, true);
             if (r.lazy & LAZY_SH != 0 and w) _ = root.request(LC_PAGER, .{ r.key, r.off + (a - r.lo), PG_LET, b - a, 0, 0 });
             const np: ?u32 = switch (to) {
@@ -1776,12 +1834,7 @@ fn downLocked(lo: u64, hi: u64, to: Down) void {
                 .ro => if (w and r.lazy & LAZY_SH != 0) PAGE_READONLY else null,
                 .close => if (hp != PAGE_NOACCESS) PAGE_NOACCESS else null,
             };
-            if (np) |x| {
-                var pb: usize = a;
-                var ps: usize = b - a;
-                var old: u32 = 0;
-                _ = NtProtectVirtualMemory(SELF, &pb, &ps, x, &old);
-            }
+            if (np) |x| lazySet(a, b, x);
             a = b;
         }
     }
@@ -1811,19 +1864,13 @@ fn lazyRange(key: u64, lo: u64, hi: u64, how: u64) u64 {
         var a = r.lo + (@max(from, r.off) - r.off);
         const end = r.lo + (@min(hi, vend) - r.off);
         while (a < end) {
-            var mi: MemInfo = undefined;
-            if (NtQueryVirtualMemory(SELF, a, 0, &mi, @sizeOf(MemInfo), null) < 0) break;
-            const b = @min(end, mi.base + mi.size);
-            const hp = mi.protect & 0xff;
+            const run = lazyRun(a, end) orelse break;
+            const b = run.hi;
+            const hp = run.hp;
             const np: ?u32 = if (how == 1)
                 (if (r.lazy & LAZY_SH != 0 and lets(hp, true)) PAGE_READONLY else null)
             else if (hp != PAGE_NOACCESS) PAGE_NOACCESS else null;
-            if (np) |x| {
-                var pb: usize = a;
-                var ps: usize = b - a;
-                var old: u32 = 0;
-                _ = NtProtectVirtualMemory(SELF, &pb, &ps, x, &old);
-            }
+            if (np) |x| lazySet(a, b, x);
             a = b;
         }
     }
@@ -1982,8 +2029,12 @@ pub fn wxFault(addr: u64, kind: u64, pc: u64, st: *Step) Verdict {
 // lock is free its access is retried (transient).
 
 // A writable view page frozen read-only for a hot page of its memory: the
-// section's key and the offset in it, and the guest's protection of it.
-const Frozen = struct { page: u64, key: u64, soff: u64, prot: u64 };
+// section's key and the offset in it, and the guest's protection of it. A
+// lazy shared view's page freezes only while open for writing, and keeps in
+// raw the host protection it thaws to, which the lazy paths change as they
+// open and close it (lazySet), so a store still faults and cools the hot
+// page first.
+const Frozen = struct { page: u64, key: u64, soff: u64, prot: u64, raw: u32 = 0 };
 const MAXFROZEN = 1024;
 var frozen: [MAXFROZEN]Frozen = undefined;
 var nfrozen: usize = 0;
@@ -2010,7 +2061,7 @@ fn mapPiece(k: usize, r: Region, off: u64) bool {
 // hot page runs.
 fn bornFrozen(k: usize) void {
     const r = regs[k];
-    if (r.kind != .view or r.prot & PROT_WRITE == 0 or r.lazy != 0) return;
+    if (r.kind != .view or r.prot & PROT_WRITE == 0 or r.lazy & LAZY_PRIV != 0) return;
     for (regs[0..nreg]) |h| {
         if (h.hot and h.key == r.key) freezeIn(k, h.off);
     }
@@ -2024,10 +2075,28 @@ fn bornFrozen(k: usize) void {
 fn freezeIn(k: usize, soff: u64) void {
     const r = regs[k];
     if (soff < r.off or soff >= r.off + (r.hi - r.lo)) return;
-    const v = r.lo + (soff - r.off);
-    if (frozenAt(v) != null or nfrozen == MAXFROZEN or !setProt(v, PAGE_READONLY)) return;
-    frozen[nfrozen] = .{ .page = v, .key = r.key, .soff = soff, .prot = r.prot };
+    freezePage(k, r.lo + (soff - r.off), soff);
+}
+
+// freezePage freezes page v of view region k, which maps section offset
+// soff. A lazy view's page not open for writing is left be: it freezes as it
+// opens (lazySet).
+fn freezePage(k: usize, v: u64, soff: u64) void {
+    const r = regs[k];
+    if (frozenAt(v) != null or nfrozen == MAXFROZEN) return;
+    var raw: u32 = 0;
+    if (r.lazy != 0) {
+        raw = pageProt(v) orelse return;
+        if (!lets(raw, true)) return;
+    }
+    if (!setProt(v, PAGE_READONLY)) return;
+    frozen[nfrozen] = .{ .page = v, .key = r.key, .soff = soff, .prot = r.prot, .raw = raw };
     nfrozen += 1;
+}
+
+// thawProt is the host protection frozen page f thaws to.
+fn thawProt(f: Frozen) u32 {
+    return if (f.raw != 0) f.raw else viewProt(f.prot);
 }
 
 // splitView unmaps view region i and maps it again, but for [lo, hi), which
@@ -2049,23 +2118,29 @@ fn splitView(i: usize, lo: u64, hi: u64) ?usize {
 }
 
 // refreeze makes the frozen pages of [lo, hi), mapped again, read-only again.
+// A lazy view's page mapped again comes back closed, and thaws so.
 fn refreeze(lo: u64, hi: u64) void {
-    for (frozen[0..nfrozen]) |f| {
-        if (f.page >= lo and f.page < hi) _ = setProt(f.page, PAGE_READONLY);
+    for (frozen[0..nfrozen]) |*f| {
+        if (f.page < lo or f.page >= hi) continue;
+        if (f.raw != 0) {
+            if (pageProt(f.page)) |hp| {
+                if (hp == PAGE_NOACCESS) f.raw = PAGE_NOACCESS;
+            }
+            continue;
+        }
+        _ = setProt(f.page, PAGE_READONLY);
     }
 }
 
 // freezeViews freezes every writable view page of memory (key, soff) but
 // except.
 fn freezeViews(key: u64, soff: u64, except: u64) void {
-    for (regs[0..nreg]) |r| {
-        if (r.kind != .view or r.key != key or r.prot & PROT_WRITE == 0 or r.lazy != 0) continue;
+    for (regs[0..nreg], 0..) |r, k| {
+        if (r.kind != .view or r.key != key or r.prot & PROT_WRITE == 0 or r.lazy & LAZY_PRIV != 0) continue;
         if (soff < r.off or soff >= r.off + (r.hi - r.lo)) continue;
         const v = r.lo + (soff - r.off);
-        if (v == except or frozenAt(v) != null or nfrozen == MAXFROZEN) continue;
-        if (!setProt(v, PAGE_READONLY)) continue;
-        frozen[nfrozen] = .{ .page = v, .key = key, .soff = soff, .prot = r.prot };
-        nfrozen += 1;
+        if (v == except) continue;
+        freezePage(k, v, soff);
     }
 }
 
@@ -2075,7 +2150,7 @@ fn thawKey(key: u64, soff: u64) void {
     while (k < nfrozen) {
         const f = frozen[k];
         if (f.key == key and f.soff == soff) {
-            _ = setProt(f.page, viewProt(f.prot));
+            _ = setProt(f.page, thawProt(f));
             nfrozen -= 1;
             frozen[k] = frozen[nfrozen];
         } else k += 1;
@@ -2089,7 +2164,7 @@ fn thawIn(lo: u64, hi: u64) void {
     while (k < nfrozen) {
         const f = frozen[k];
         if (f.page >= lo and f.page < hi) {
-            _ = setProt(f.page, viewProt(f.prot));
+            _ = setProt(f.page, thawProt(f));
             nfrozen -= 1;
             frozen[k] = frozen[nfrozen];
         } else k += 1;

@@ -769,15 +769,39 @@ pub fn lazyGen() u64 {
     return lazy_gen.load(.acquire);
 }
 
+// A lazy page's state is its host protection, which wx keeps while the page
+// is frozen for a hot one (wx.setLazy). Every lazy path takes wx's lock
+// before this file's, as wx's freezes do.
+
+const LazyRun = struct { hi: u64, prot: u64 };
+
+// lazyRun is the run of pages from a up to at most end with a's protection
+// as its lazy mapping knows it. wx held.
+fn lazyRun(a: u64, end: u64) ?LazyRun {
+    const r = regionAt(a) orelse return null;
+    const hi = @min(r.hi, end);
+    if (wx.frozenIn(a, hi)) |f| {
+        if (f.page == a) return .{ .hi = a + PAGE, .prot = f.prot };
+        return .{ .hi = f.page, .prot = @intCast(r.info.prot & 7) };
+    }
+    return .{ .hi = hi, .prot = @intCast(r.info.prot & 7) };
+}
+
+fn lazyProt(page: u64) ?u64 {
+    return (lazyRun(page, page + PAGE) orelse return null).prot;
+}
+
 // lazyLets reports whether addr is in a lazy mapping whose protection and
 // page let the access.
 pub fn lazyLets(addr: u64, write: bool) bool {
+    wx.hold();
+    defer wx.release();
     lock.lock();
     defer lock.unlock();
     const v = vmaAt(addr) orelse return false;
     const need: u64 = if (write) PROT_WRITE else PROT_READ;
     if (v.lazy & need == 0) return false;
-    const hp: u64 = @intCast((regionAt(addr) orelse return false).info.prot & 7);
+    const hp = lazyProt(addr & ~(PAGE - 1)) orelse return false;
     return hp & need != 0;
 }
 
@@ -813,6 +837,8 @@ pub const Ask = struct { page: u64, id: u64, off: u64, op: u64 };
 // lets it already.
 pub fn lazyAsk(addr: u64, write: bool) ?Ask {
     if (!lazyAny()) return null;
+    wx.hold();
+    defer wx.release();
     lock.lock();
     defer lock.unlock();
     return askLocked(addr, write);
@@ -824,7 +850,7 @@ fn askLocked(addr: u64, write: bool) ?Ask {
     const need: u64 = if (write) PROT_WRITE else PROT_READ;
     if (v.lazy & need == 0) return null;
     const page = addr & ~(PAGE - 1);
-    const hp: u64 = @intCast((regionAt(page) orelse return null).info.prot & 7);
+    const hp = lazyProt(page) orelse return null;
     if (hp & need != 0) return null;
     const op = if (write and v.shared) PG_WRITE else if (write and hp & PROT_READ != 0) PG_NONE else PG_READ;
     return .{ .page = page, .id = v.id, .off = v.off + (page - v.lo), .op = op };
@@ -846,6 +872,8 @@ pub fn lazyBlock(addr: u64, n: u64, write: bool) ?Ask {
 // fault SIGBUS.
 pub fn lazyApply(addr: u64, res: u64, write: bool) bool {
     if (res & PG_BUS != 0) return false;
+    wx.hold();
+    defer wx.release();
     lock.lock();
     defer lock.unlock();
     const v = vmaAt(addr) orelse return true;
@@ -857,17 +885,16 @@ pub fn lazyApply(addr: u64, res: u64, write: bool) bool {
     const hi = @min(v.hi, page + (res >> 32 & 0x3fffffff));
     var a = lo;
     while (a < hi) {
-        const r = regionAt(a) orelse break;
-        const b = @min(r.hi, hi);
-        if (r.info.prot & 7 == 0) _ = sys(SYS_mprotect, a, b - a, gp & ~PROT_WRITE, 0, 0, 0);
-        a = b;
+        const r = lazyRun(a, hi) orelse break;
+        if (r.prot == 0) wx.setLazy(a, r.hi - a, gp & ~PROT_WRITE);
+        a = r.hi;
     }
     if (!write or gp & PROT_WRITE == 0) return true;
     if (v.shared) {
-        _ = sys(SYS_mprotect, page, PAGE, gp, 0, 0, 0);
+        wx.setLazy(page, PAGE, gp);
         return true;
     }
-    const hp: u64 = @intCast((regionAt(page) orelse return true).info.prot & 7);
+    const hp = lazyProt(page) orelse return true;
     if (hp & PROT_READ != 0 and hp & PROT_WRITE == 0) _ = privCopy(page, PAGE, gp);
     return true;
 }
@@ -892,25 +919,28 @@ fn privCopy(a: u64, n: u64, prot: u64) bool {
 // only: msync re-arms them; none: they close), or leaves them be (null: they
 // are about to go). A closing private mapping keeps its copied pages, closed.
 fn lazyDown(lo: u64, hi: u64, to: ?u64) void {
+    wx.hold();
+    defer wx.release();
     lock.lock();
     defer lock.unlock();
     downLocked(lo, hi, to);
 }
 
+// downLocked is lazyDown with wx and lock held.
 fn downLocked(lo: u64, hi: u64, to: ?u64) void {
     for (vmas.items) |e| {
         if (e.lazy == 0 or e.hi <= lo or e.lo >= hi) continue;
         var a = @max(lo, e.lo);
         const end = @min(hi, e.hi);
         while (a < end) {
-            const r = regionAt(a) orelse break;
-            const b = @min(r.hi, end);
-            const w = r.info.prot & 2 != 0;
+            const r = lazyRun(a, end) orelse break;
+            const b = r.hi;
+            const w = r.prot & 2 != 0;
             if (e.shared and w) _ = root.hostCall(LC_PAGER, .{ e.id, e.off + (a - e.lo), PG_LET, b - a, 0, 0 });
             if (to) |p| {
-                if (p == 0 and r.info.prot & 7 != 0) {
-                    _ = sys(SYS_mprotect, a, b - a, 0, 0, 0, 0);
-                } else if (p != 0 and e.shared and w) _ = sys(SYS_mprotect, a, b - a, p & e.lazy & 7, 0, 0, 0);
+                if (p == 0 and r.prot != 0) {
+                    wx.setLazy(a, b - a, 0);
+                } else if (p != 0 and e.shared and w) wx.setLazy(a, b - a, p & e.lazy & 7);
             }
             a = b;
         }
@@ -924,6 +954,8 @@ fn downLocked(lo: u64, hi: u64, to: ?u64) void {
 // 1 and closes nothing. how 1 makes the writable pages of the shared ones
 // read-only, the supervisor having let them go (another process's msync).
 pub fn serveLazy(id: u64, lo: u64, hi: u64, how: u64) u64 {
+    wx.hold();
+    defer wx.release();
     lock.lock();
     defer lock.unlock();
     if (how == 0) {
@@ -940,12 +972,12 @@ pub fn serveLazy(id: u64, lo: u64, hi: u64, how: u64) u64 {
         var a = e.lo + (@max(from, e.off) - e.off);
         const end = e.lo + (@min(hi, vend) - e.off);
         while (a < end) {
-            const r = regionAt(a) orelse break;
-            const b = @min(r.hi, end);
-            const hp: u64 = @intCast(r.info.prot & 7);
+            const r = lazyRun(a, end) orelse break;
+            const b = r.hi;
+            const hp = r.prot;
             if (how == 1) {
-                if (e.shared and hp & PROT_WRITE != 0) _ = sys(SYS_mprotect, a, b - a, PROT_READ & e.lazy & 7, 0, 0, 0);
-            } else if (hp != 0) _ = sys(SYS_mprotect, a, b - a, 0, 0, 0, 0);
+                if (e.shared and hp & PROT_WRITE != 0) wx.setLazy(a, b - a, PROT_READ & e.lazy & 7);
+            } else if (hp != 0) wx.setLazy(a, b - a, 0);
             a = b;
         }
     }
@@ -974,6 +1006,8 @@ pub fn lazyIn(lo: u64, n: u64) bool {
 // one through a descriptor not open for writing refuses write.
 fn lazyProtect(addr: u64, n: u64, p: u64) u64 {
     const end = addr + n;
+    wx.hold();
+    defer wx.release();
     lock.lock();
     for (vmas.items) |e| {
         if (e.lazy & LAZY_RO != 0 and e.shared and p & PROT_WRITE != 0 and e.hi > addr and e.lo < end) {
@@ -1041,6 +1075,8 @@ fn unlazyLocked(lo: u64, hi: u64) void {
 // one too, so a touch of it faults SIGBUS as on Linux.
 pub fn relazy() void {
     if (!lazyAny()) return;
+    wx.hold();
+    defer wx.release();
     lock.lock();
     defer lock.unlock();
     for (vmas.items) |e| {
@@ -1050,6 +1086,7 @@ pub fn relazy() void {
         if (e.off + (e.hi - e.lo) <= end) continue;
         const f = if (end > e.off) e.lo + (end - e.off) else e.lo;
         downLocked(f, e.hi, null);
+        wx.unfreezeIn(f, e.hi);
         _ = sys(SYS_mmap, f, e.hi - f, 0, D_SHARED | D_FIXED, @intCast(fd), e.off + (f - e.lo));
     }
 }

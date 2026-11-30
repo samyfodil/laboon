@@ -65,7 +65,12 @@ func init() {
 	syscalls[lcCodeFile] = func(g *dguest, a [6]uint64) int64 {
 		g.mp.mu.Lock()
 		fn, ok := g.mp.names[a[0]]
+		r := g.mp.backing[a[0]]
 		g.mp.mu.Unlock()
+		if r != nil {
+			g.markBacking(r.sb) // a non-host file: the stub maps its backing
+			return 0
+		}
 		if ok && g.dfs.run != nil && g.ps.ospid > 0 {
 			g.dfs.run.broker.code.mark(g.ps.ospid, [2]uint64{fn.dev, fn.ino})
 		}
@@ -146,13 +151,11 @@ func (g *dguest) mmapFd(fd int64, shared, wshared, code bool) int64 {
 		// and fork child is coherent, a shared one's stores are written back
 		// to the file, and a private one is the stub's view of it that copies
 		// a page on its first store. One through a descriptor not open for
-		// writing maps the backing read-only. A shared executable mapping
-		// would have to be rewritten per process, which a shared file cannot
-		// be, so refuse it; a private one is filled for its range and
-		// rewritten in place (lcRewrite -> libSites reads the backing).
-		if code {
-			return sErr(lxENODEV)
-		}
+		// writing maps the backing read-only. A private executable mapping
+		// is filled for its range and rewritten in place (lcRewrite ->
+		// libSites reads the backing); a shared one runs its pages as the
+		// stub's shadows of the backing (stub/macos/wx.zig), which the
+		// supervisor's writes to the file cool (modified).
 		sb, e := g.sharedBackingDarwin(d)
 		if e != 0 {
 			return sErr(e)
@@ -184,6 +187,9 @@ func (g *dguest) mmapFd(fd int64, shared, wshared, code bool) int64 {
 		}
 		g.mp.mu.Unlock()
 		g.mp.hadLazy.Store(true)
+		if code {
+			g.markBacking(sb)
+		}
 		return kind<<32 | int64(sfd)
 	}
 	if !d.held() || d.vf == nil {

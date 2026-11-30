@@ -376,6 +376,14 @@ func (fs *dfs) backing(id core.NodeID) *shBacking {
 	return sb
 }
 
+// liveBacking is the live shared backing of d's file, a non-host one, or nil.
+func (g *dguest) liveBacking(d *dfile) *shBacking {
+	if d.vn == nil || !d.nonHost() {
+		return nil
+	}
+	return g.dfs.backing(d.vn.ID())
+}
+
 // liveSize gives st the size of vnode id's live shared backing, which leads
 // the backend while writes go to it. A host file has no backing.
 func (fs *dfs) liveSize(id core.NodeID, st *lxStat) {

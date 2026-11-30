@@ -9,6 +9,8 @@
 //   fork:    a fork child's shared stores reach the parent, private ones not
 //   exec:    code written to the file runs from a mapping made executable,
 //            rewritten before it can run
+//   sharedexec: a shared executable mapping runs code written to the file
+//            after it was made, by this process and a fork child
 //   budget:  a file larger than the page cache, read twice through shared
 //            and private mappings and by a fork child, reads right
 //   msyncfork: a page a fork child stores to is written back once by the
@@ -284,6 +286,91 @@ static int lazyexec(void) {
 	return 0;
 }
 
+#if defined(__x86_64__)
+// mov eax, k; ret
+static void retFn(unsigned char *p, int k) {
+	unsigned char f[] = {0xb8, (unsigned char)k, 0, 0, 0, 0xc3};
+	memcpy(p, f, sizeof f);
+}
+#else
+// mov w0, #k; ret
+static void retFn(unsigned char *p, int k) {
+	unsigned int f[] = {0x52800000 | (unsigned)k << 5, 0xd65f03c0};
+	memcpy(p, f, sizeof f);
+}
+#endif
+
+// syncCode makes the n bytes of code written at p the code that runs there.
+static void syncCode(void *p, size_t n) {
+#if defined(__aarch64__)
+	unsigned long ctr;
+	__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+	unsigned long d = 4UL << (ctr >> 16 & 15), i = 4UL << (ctr & 15);
+	unsigned long lo = (unsigned long)p, hi = lo + n;
+	if (!(ctr >> 28 & 1))
+		for (unsigned long a = lo & ~(d - 1); a < hi; a += d)
+			__asm__ volatile("dc cvau, %0" ::"r"(a) : "memory");
+	__asm__ volatile("dsb ish" ::: "memory");
+	if (!(ctr >> 29 & 1))
+		for (unsigned long a = lo & ~(i - 1); a < hi; a += i)
+			__asm__ volatile("ic ivau, %0" ::"r"(a) : "memory");
+	__asm__ volatile("dsb ish\n\tisb" ::: "memory");
+#else
+	(void)p, (void)n;
+#endif
+}
+
+static long callAt(const char *p) { return ((long (*)(void))p)(); }
+
+// sharedexec: a shared executable mapping runs the file's code, and what is
+// written to the file after, through a writable mapping or write(2), in this
+// process and in a fork child; the file keeps its bytes.
+static int sharedexec(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0 || pwrite(fd, code, sizeof code, 0) != sizeof code)
+		return bad("write code");
+	char *x = mmap(0, 2 * PG, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+	if (x == MAP_FAILED)
+		return bad("mmap shared exec");
+	if (callAt(x) != getpid())
+		return bad("syscall in shared exec");
+	unsigned char *w = mmap(0, 2 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (w == MAP_FAILED)
+		return bad("mmap shared write");
+	for (int k = 1; k < 40; k++) {
+		retFn(w + 64, k);
+		syncCode(x + 64, 16);
+		if (callAt(x + 64) != k)
+			return bad("code stored through a writable mapping");
+		unsigned char f[16];
+		retFn(f, k + 50);
+		if (pwrite(fd, f, sizeof f, PG + 128) != sizeof f)
+			return bad("pwrite");
+		syncCode(x + PG + 128, 16);
+		if (callAt(x + PG + 128) != k + 50)
+			return bad("code written with write(2)");
+	}
+	pid_t c = fork();
+	if (c == 0) {
+		retFn(w + 256, 99);
+		syncCode(x + 256, 16);
+		_exit(callAt(x) == getpid() && callAt(x + 256) == 99 ? 0 : 1);
+	}
+	int st;
+	if (waitpid(c, &st, 0) != c || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+		return bad("fork child");
+	syncCode(x + 256, 16);
+	if (callAt(x + 256) != 99)
+		return bad("code stored by a fork child");
+	char back[sizeof code];
+	if (pread(fd, back, sizeof back, 0) != sizeof back || memcmp(back, code, sizeof code))
+		return bad("code rewritten in the file");
+	munmap(w, 2 * PG);
+	munmap(x, 2 * PG);
+	printf("LAZY-OK\n");
+	return 0;
+}
+
 static int allOK(const char *p, const char *q, int n) {
 	for (int k = 3; k < n; k++)
 		if (!pageOK(p + (long)k * PG, k) || !pageOK(q + (long)k * PG, k))
@@ -494,6 +581,8 @@ int main(int argc, char **argv) {
 		return forked();
 	if (!strcmp(m, "exec"))
 		return lazyexec();
+	if (!strcmp(m, "sharedexec"))
+		return sharedexec();
 	if (!strcmp(m, "budget"))
 		return budget();
 	if (!strcmp(m, "msyncfork"))

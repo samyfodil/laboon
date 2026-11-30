@@ -649,9 +649,11 @@ func (g *dguest) mmapFile(a [6]uint64) int64 {
 // the guest touches it (pager_linux.go). A shared mapping's stores are written
 // back to the file; a private one is the host's copy-on-write over the
 // backing, so until a page is written it sees the file's current bytes, as on
-// Linux. An executable mapping is rewritten first (mmapVFExec).
+// Linux. A private executable mapping is rewritten first (mmapVFExec); a
+// shared one is not, as shared memory never is (mprotect): its code runs as
+// mapped and its syscalls meet the seccomp filter.
 func (g *dguest) mmapVF(d *dfile, a [6]uint64) int64 {
-	if a[2]&unix.PROT_EXEC != 0 {
+	if a[2]&unix.PROT_EXEC != 0 && (a[3]&unix.MAP_SHARED == 0 || d.vn == nil) {
 		return g.mmapVFExec(d, a)
 	}
 	if d.vn != nil {

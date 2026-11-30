@@ -179,10 +179,25 @@ func (g *dguest) codeFile(fi os.FileInfo) {
 	g.dfs.run.broker.code.mark(g.ps.ospid, [2]uint64{dev, ino})
 }
 
+// markBacking records that g's stub maps sb, a non-host file's backing,
+// shared and executable: the stubs know it by its host inode.
+func (g *dguest) markBacking(sb *shBacking) {
+	if fi, err := sb.f.Stat(); err == nil {
+		g.codeFile(fi)
+	}
+}
+
 // modified is a write to d's file: inotify hears of it, and the stubs that
-// map the file shared and executable cool their hot pages of it.
+// map the file shared and executable cool their hot pages of it. A non-host
+// file's writes land in its live backing, which is what the stubs map.
 func (g *dguest) modified(d *dfile) {
 	g.notifyFd(d, inModify)
+	if sb := g.liveBacking(d); sb != nil {
+		if fi, err := sb.f.Stat(); err == nil {
+			g.infoModified(fi)
+		}
+		return
+	}
 	if h := d.fsFile(); h != nil {
 		g.fileModified(h)
 	}

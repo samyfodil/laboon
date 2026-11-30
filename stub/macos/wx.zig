@@ -1010,6 +1010,68 @@ pub fn frozenProt(addr: u64) ?u64 {
     return f.prot;
 }
 
+// Lazy mappings (mem.zig) change the host protection of their pages as the
+// supervisor fills and lets go of them, under the lock here: a page frozen
+// for a hot one keeps the protection it is given to thaw to, read-only
+// meanwhile, so a store still reaches fault and cools the hot page first.
+
+pub const FrozenAt = struct { page: u64, prot: u64 };
+
+// frozenIn is the first page of [lo, hi) frozen for a hot page, with the
+// protection it thaws to; null if none is.
+pub fn frozenIn(lo: u64, hi: u64) ?FrozenAt {
+    lock();
+    defer unlock();
+    var at: ?FrozenAt = null;
+    var it = frozen.iterator();
+    while (it.next()) |kv| {
+        const p = kv.key_ptr.*;
+        if (p >= lo and p < hi and (at == null or p < at.?.page)) at = .{ .page = p, .prot = kv.value_ptr.prot };
+    }
+    return at;
+}
+
+// setLazy gives the lazy pages of [lo, lo+n) host protection p. A page made
+// writable over memory with a hot page is born frozen.
+pub fn setLazy(lo: u64, n: u64, p: u64) void {
+    lock();
+    defer unlock();
+    const hi = lo + n;
+    var a = lo;
+    while (a < hi) {
+        if (frozen.getPtr(a)) |f| {
+            f.prot = p;
+            _ = setProt(a, PAGE, @intCast(p & ~@as(u64, PROT_WRITE)));
+            a += PAGE;
+            continue;
+        }
+        var b = a + PAGE;
+        while (b < hi and !frozen.contains(b)) b += PAGE;
+        _ = setProt(a, b - a, @intCast(p));
+        a = b;
+    }
+    if (p & PROT_WRITE != 0) bornFrozen(lo, hi);
+}
+
+// unfreezeIn forgets the frozen pages of [lo, hi), which map fresh memory.
+pub fn unfreezeIn(lo: u64, hi: u64) void {
+    lock();
+    defer unlock();
+    var gone: [64]u64 = undefined;
+    while (frozen.count() > 0) {
+        var n: usize = 0;
+        var it = frozen.keyIterator();
+        while (it.next()) |k| {
+            if (k.* >= lo and k.* < hi and n < gone.len) {
+                gone[n] = k.*;
+                n += 1;
+            }
+        }
+        for (gone[0..n]) |v| _ = frozen.remove(v);
+        if (n < gone.len) break;
+    }
+}
+
 // nextAt is where the first emulated region at or above addr starts, or
 // maxInt.
 pub fn nextAt(addr: u64) u64 {

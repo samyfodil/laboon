@@ -145,6 +145,13 @@ func TestMmapLazyExec(t *testing.T) {
 	runMmapGuest(t, guestPath(t, "mmaplazy"), patternFS(4), "LAZY-OK", "exec")
 }
 
+// A shared executable mapping of a non-host file runs the file's code and
+// what is written to the file after, through a writable mapping, write(2) or
+// a fork child, as Linux's, and the file keeps its bytes.
+func TestMmapLazySharedExec(t *testing.T) {
+	runMmapGuest(t, guestPath(t, "mmaplazy"), patternFS(4), "LAZY-OK", "sharedexec")
+}
+
 // A call whose memory argument lies in a page of a lazy mapping not touched
 // yet (futex, clock_gettime, sigaltstack, rt_sigprocmask, which a stub may
 // serve itself) acts on the file's page as on Linux.

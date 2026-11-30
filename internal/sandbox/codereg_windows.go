@@ -202,9 +202,14 @@ func (g *dguest) codeKey(key uint64) {
 func (g *dguest) codeFile(fi os.FileInfo) {}
 
 // modified is a write to d's file: inotify hears of it, and the stubs that
-// map the file shared and executable cool their hot pages of it.
+// map the file shared and executable cool their hot pages of it. A non-host
+// file's writes land in its live backing, which is what the stubs map.
 func (g *dguest) modified(d *dfile) {
 	g.notifyFd(d, inModify)
+	if sb := g.liveBacking(d); sb != nil {
+		g.handleModified(sb.fd())
+		return
+	}
 	d.mapObj(g.handleModified)
 }
 
