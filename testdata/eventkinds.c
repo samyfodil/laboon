@@ -339,6 +339,66 @@ static int fdops(void) {
 	return 0;
 }
 
+// A kind with only ->read or ->write (signalfd, timerfd and inotify reads,
+// eventfd writes) takes a vector one buffer at a time, as Linux's
+// do_loop_readv_writev does; an eventfd read takes it whole.
+static int vectors(void) {
+	int e = eventfd(0, EFD_NONBLOCK);
+	CHECK(e >= 0);
+	uint64_t a = 1, c = 2, v = 0;
+	struct iovec w2[2] = { { &a, 8 }, { &c, 8 } };
+	CHECK(writev(e, w2, 2) == 16);
+	uint32_t h[2] = { 1, 0 };
+	struct iovec hw[2] = { { &h[0], 4 }, { &h[1], 4 } };
+	errno = 0;
+	CHECK(writev(e, hw, 2) == -1 && errno == EINVAL);
+	struct iovec hr[2] = { { &h[0], 4 }, { &h[1], 4 } };
+	CHECK(readv(e, hr, 2) == 8);
+	memcpy(&v, h, 8);
+	CHECK(v == 3);
+	int t = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
+	CHECK(t >= 0);
+	struct itimerspec it = { .it_value = { 0, 1000 } };
+	CHECK(timerfd_settime(t, 0, &it, NULL) == 0);
+	CHECK(pollone(t, POLLIN, 5000) == POLLIN);
+	errno = 0;
+	CHECK(readv(t, hr, 2) == -1 && errno == EINVAL);
+	CHECK(read(t, &v, 8) == 8 && v == 1);
+	sigset_t m;
+	sigemptyset(&m);
+	sigaddset(&m, SIGUSR1);
+	CHECK(sigprocmask(SIG_BLOCK, &m, NULL) == 0);
+	int s = signalfd(-1, &m, SFD_NONBLOCK);
+	CHECK(s >= 0);
+	CHECK(kill(getpid(), SIGUSR1) == 0);
+	char b[256];
+	struct iovec s2[2] = { { b, 64 }, { b + 64, 64 } };
+	errno = 0;
+	CHECK(readv(s, s2, 2) == -1 && errno == EINVAL);
+	struct signalfd_siginfo si;
+	CHECK(read(s, &si, sizeof si) == sizeof si);
+	CHECK(sigprocmask(SIG_UNBLOCK, &m, NULL) == 0);
+	int in = inotify_init1(IN_NONBLOCK);
+	CHECK(in >= 0);
+	CHECK(mkdir("/tmp/ekvec", 0700) == 0 || errno == EEXIST);
+	CHECK(inotify_add_watch(in, "/tmp/ekvec", IN_CREATE) >= 0);
+	int f = open("/tmp/ekvec/x", O_CREAT | O_WRONLY, 0600);
+	CHECK(f >= 0);
+	close(f);
+	struct iovec i2[2] = { { b, 16 }, { b + 16, 200 } };
+	errno = 0;
+	CHECK(readv(in, i2, 2) == -1 && errno == EINVAL);
+	struct iovec i3[2] = { { b, 200 }, { b + 200, 50 } };
+	CHECK(readv(in, i3, 2) == 32);
+	unlink("/tmp/ekvec/x");
+	rmdir("/tmp/ekvec");
+	close(in);
+	close(s);
+	close(t);
+	close(e);
+	return 0;
+}
+
 static int execs(const char *self) {
 	int keep = eventfd(0, EFD_NONBLOCK), gone = eventfd(0, EFD_CLOEXEC);
 	int tk = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
@@ -393,7 +453,7 @@ int main(int argc, char **argv) {
 	if (argc > 5 && strcmp(argv[1], "child") == 0)
 		return child(argv);
 	int r;
-	if ((r = eventfds()) || (r = timerfds()) || (r = signalfds()) || (r = pidfds()) || (r = inotifys()) || (r = fdops()))
+	if ((r = eventfds()) || (r = timerfds()) || (r = signalfds()) || (r = pidfds()) || (r = inotifys()) || (r = fdops()) || (r = vectors()))
 		return r;
 	if ((r = execs("/proc/self/exe")))
 		return r;

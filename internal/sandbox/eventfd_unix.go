@@ -117,7 +117,9 @@ func (g *dguest) eventfdWrite(d *dfile, vec [][2]uint64) int64 {
 type evOps struct{ anonOps }
 
 func (evOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 { return g.eventfdRead(d, v) }
-func (evOps) write(g *dguest, d *dfile, v [][2]uint64) int64         { return g.eventfdWrite(d, v) }
+func (evOps) write(g *dguest, d *dfile, v [][2]uint64) int64 {
+	return eachVec(v, func(b [][2]uint64) int64 { return g.eventfdWrite(d, b) })
+}
 
 func (evOps) poll(_ *dguest, d *dfile, w *waiter) (uint16, pollKind) {
 	ev := d.ev

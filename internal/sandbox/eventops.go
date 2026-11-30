@@ -32,6 +32,27 @@ func (anonOps) statfs(*dguest, *dfile) (core.StatFS, error) {
 	return core.StatFS{Bsize: 4096, Type: anonInodeMagic}, nil
 }
 
+// eachVec runs a vectored read or write on a kind with only Linux's ->read or
+// ->write as do_loop_readv_writev does: one call per buffer, stopping after a
+// short one; an error is the result only when nothing moved.
+func eachVec(v [][2]uint64, fn func([][2]uint64) int64) int64 {
+	var done int64
+	for i := range v {
+		r := fn(v[i : i+1])
+		if r < 0 {
+			if done == 0 {
+				return r
+			}
+			return done
+		}
+		done += r
+		if uint64(r) != v[i][1] {
+			break
+		}
+	}
+	return done
+}
+
 // queue adds w, when set, to q: a poll's poll_wait.
 func queue(q *waitQueue, w *waiter) {
 	if w != nil {
@@ -43,7 +64,9 @@ func queue(q *waitQueue, w *waiter) {
 // the count is non-zero.
 type tfdOps struct{ anonOps }
 
-func (tfdOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 { return g.timerfdRead(d, v) }
+func (tfdOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 {
+	return eachVec(v, func(b [][2]uint64) int64 { return g.timerfdRead(d, b) })
+}
 
 func (tfdOps) poll(_ *dguest, d *dfile, w *waiter) (uint16, pollKind) {
 	t := d.tfd
@@ -61,7 +84,9 @@ func (tfdOps) poll(_ *dguest, d *dfile, w *waiter) (uint16, pollKind) {
 // caller's context.
 type sfOps struct{ anonOps }
 
-func (sfOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 { return g.sigFileRead(d, v) }
+func (sfOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 {
+	return eachVec(v, func(b [][2]uint64) int64 { return g.sigFileRead(d, b) })
+}
 
 func (sfOps) poll(g *dguest, d *dfile, w *waiter) (uint16, pollKind) {
 	sf := d.sf
@@ -98,7 +123,9 @@ func (pidOps) poll(_ *dguest, d *dfile, w *waiter) (uint16, pollKind) {
 // readable while any is queued, and FIONREAD reports their bytes.
 type inOps struct{ anonOps }
 
-func (inOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 { return g.inotifyRead(d, v) }
+func (inOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 {
+	return eachVec(v, func(b [][2]uint64) int64 { return g.inotifyRead(d, b) })
+}
 
 func (inOps) ioctl(g *dguest, d *dfile, req, arg uint64) int64 {
 	if req != lxFIONREAD {

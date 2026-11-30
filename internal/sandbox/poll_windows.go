@@ -706,7 +706,9 @@ func (ep *epoll) forget(d *dfile) {
 type evOps struct{ anonOps }
 
 func (evOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 { return g.eventfdRead(d, v) }
-func (evOps) write(g *dguest, d *dfile, v [][2]uint64) int64         { return g.eventfdWrite(d, v) }
+func (evOps) write(g *dguest, d *dfile, v [][2]uint64) int64 {
+	return eachVec(v, func(b [][2]uint64) int64 { return g.eventfdWrite(d, b) })
+}
 
 func (evOps) poll(_ *dguest, d *dfile, _ *waiter) (uint16, pollKind) {
 	n := d.ev.n
