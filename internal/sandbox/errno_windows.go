@@ -44,7 +44,9 @@ var winToLinuxErrno = map[windows.Errno]lxErrno{
 	windows.ERROR_NOT_A_REPARSE_POINT:   lxEINVAL,
 	windows.ERROR_TOO_MANY_LINKS:        lxEMLINK,
 	windows.ERROR_TOO_MANY_OPEN_FILES:   lxEMFILE,
-	windows.Errno(syscall.EROFS):        lxEROFS, // Go's invented value, which read-only backends return
+	windows.Errno(syscall.EROFS):        lxEROFS, // Go's invented values, which read-only backends return
+	windows.Errno(syscall.EACCES):       lxEACCES,
+	windows.Errno(syscall.ENXIO):        lxENXIO,
 
 	// Winsock
 	10004: lxEINTR,
