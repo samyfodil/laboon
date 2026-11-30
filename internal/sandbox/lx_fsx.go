@@ -521,6 +521,7 @@ func (g *dguest) unlinkat(dirfd int64, pathAddr uint64, flags int64) int64 {
 	}
 	if fi.IsDir() {
 		g.dfs.removedDir(gp)
+		g.dfs.detachMounts(loc)
 	}
 	g.notifyRemoved(gp, fi.IsDir())
 	return 0
@@ -640,6 +641,7 @@ func (g *dguest) renameat2(odfd int64, oaddr uint64, ndfd int64, naddr uint64, f
 		g.ov.retarget(op, np, false)
 		if dexists && dfi.IsDir() {
 			g.dfs.removedDir(np)
+			g.dfs.detachMounts(nloc)
 		}
 		g.dfs.moveCwds(op, np, false)
 		g.moveMounts(op, np, false)

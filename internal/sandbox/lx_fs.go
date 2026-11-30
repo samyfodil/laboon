@@ -308,21 +308,30 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 		ns.MountShadow("/dev/shm", shm)
 	}
 	fs.ensureBinds(g.cfg.Mounts)
-	for _, m := range fs.binds {
+	fs.dynMu.Lock()
+	binds, dm := fs.binds, fs.dynMounts
+	fs.dynMu.Unlock()
+	for _, m := range binds {
 		ns.MountShadow(m.at, m.mfs) // Config.Mounts host-directory binds
 	}
-	fs.dynMu.Lock()
-	dm := fs.dynMounts
-	fs.dynMu.Unlock()
 	for _, m := range dm {
 		// A guest sees the mount(2) mounts of its own mount namespace, plus the
 		// root namespace's (a CLONE_NEWNS child inherits those). A mount made in
 		// one namespace must not appear in a sibling's -- e.g. one nested
 		// container must not see another's mounts.
-		if m.ns == g.ps.mntns || m.ns == 0 {
-			ns.Mount(m.at, m.mfs)
+		if m.ns != g.ps.mntns && m.ns != 0 {
+			continue
+		}
+		// The mount is on its directory wherever that is now; a directory no
+		// path reaches any more has had its mount detached.
+		if pt, ok := ns.Locate(m.pt); ok {
+			ns.MountOn(pt, m.mfs)
+			if pt.Path != m.at {
+				fs.relocated(m.mfs, pt.Path)
+			}
 		}
 	}
+	ns.OnMountMoved(func() { fs.dynGen.Add(1) })
 	return ns
 }
 
@@ -331,7 +340,10 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 func (fs *dfs) progNS(mounts []Mount) *namespace.Namespace {
 	ns := namespace.NewNamespace(fs.overlay)
 	fs.ensureBinds(mounts)
-	for _, m := range fs.binds {
+	fs.dynMu.Lock()
+	binds := fs.binds
+	fs.dynMu.Unlock()
+	for _, m := range binds {
 		ns.MountShadow(m.at, m.mfs)
 	}
 	return ns
@@ -403,7 +415,9 @@ func (fs *dfs) ensureBinds(mounts []Mount) {
 				continue // the root is Config.RootFS, not a dynamic mount
 			}
 			if m.FS != nil {
+				fs.dynMu.Lock()
 				fs.binds = append(fs.binds, dynMount{at: at, mfs: m.FS})
+				fs.dynMu.Unlock()
 			}
 		}
 	})

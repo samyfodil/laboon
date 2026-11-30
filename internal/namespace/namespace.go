@@ -37,6 +37,15 @@ type Namespace struct {
 	srcs    map[string]*genSrc // mount point -> its versions, for a mount that owns its names
 	cacheMu sync.Mutex
 	cache   resolveCache
+
+	// held is the directory each mount on a filesystem that changes beside
+	// the namespace (a host bind) is on, by mount point, and heldFS those
+	// mount points by that filesystem. A walk finds such a mount on its
+	// directory wherever that is now, and calls moved when it is no longer
+	// at its mount point.
+	held   map[string]Loc
+	heldFS map[FileSystem][]string
+	moved  func()
 }
 
 // genSrc is a filesystem whose versions a cached walk can depend on: the root,
@@ -193,6 +202,13 @@ func NewNamespace(root FileSystem) *Namespace {
 // there when mfs is nil, and drops every cached walk.
 func (ns *Namespace) setMount(at string, mfs FileSystem) {
 	delete(ns.srcs, at)
+	if pt, ok := ns.held[at]; ok {
+		delete(ns.held, at)
+		ns.heldFS[pt.FS] = slices.DeleteFunc(ns.heldFS[pt.FS], func(mp string) bool { return mp == at })
+		if len(ns.heldFS[pt.FS]) == 0 {
+			delete(ns.heldFS, pt.FS)
+		}
+	}
 	if mfs == nil {
 		delete(ns.mounts, at)
 	} else {
@@ -249,6 +265,66 @@ func (ns *Namespace) Mount(at string, mfs FileSystem) error {
 	}
 	ns.setMount(at, mfs)
 	return nil
+}
+
+// MountOn attaches mfs on the directory pt, a location this namespace
+// resolved. The mount stays on that directory: when pt's filesystem can
+// change beside the namespace, a walk that meets the directory under another
+// name enters the mount there, a walk of the old point no longer does, and
+// either calls the function OnMountMoved set.
+func (ns *Namespace) MountOn(pt Loc, mfs FileSystem) {
+	at := "/" + clean(pt.Path)
+	ns.setMount(at, mfs)
+	if pt.Node == nil || ns.owned(pt.FS) {
+		return
+	}
+	if ns.held == nil {
+		ns.held, ns.heldFS = map[string]Loc{}, map[FileSystem][]string{}
+	}
+	pt.Path = at
+	ns.held[at] = pt
+	ns.heldFS[pt.FS] = append(ns.heldFS[pt.FS], at)
+}
+
+// OnMountMoved sets what a walk calls when it finds a mount made with
+// MountOn away from its mount point.
+func (ns *Namespace) OnMountMoved(f func()) { ns.moved = f }
+
+// owned is whether only this namespace's own operations change the names of
+// fsys, so a mount point's path stays its directory's.
+func (ns *Namespace) owned(fsys FileSystem) bool {
+	if fsys == ns.root {
+		return ns.rootSrc != nil
+	}
+	_, ok := fsys.(OwnedNames)
+	return ok
+}
+
+// mountMoved reports a mount found away from its mount point.
+func (ns *Namespace) mountMoved() {
+	if ns.moved != nil {
+		ns.moved()
+	}
+}
+
+// stillOn is whether the mount at cur/name is still on its directory.
+func (ns *Namespace) stillOn(cur Loc, name string, pt Loc) bool {
+	if cur.FS != pt.FS || cur.Node == nil || cur.Node.Kind() != Dir {
+		return false
+	}
+	c, err := cur.FS.Lookup(cur.Node, name)
+	return err == nil && sameLoc(Loc{FS: cur.FS, Node: c}, pt)
+}
+
+// heldOn is the mount point of a MountOn mount on the directory child of
+// fsys, when it has one.
+func (ns *Namespace) heldOn(fsys FileSystem, child Node) (string, bool) {
+	for _, mp := range ns.heldFS[fsys] {
+		if sameLoc(Loc{FS: fsys, Node: child}, ns.held[mp]) {
+			return mp, true
+		}
+	}
+	return "", false
 }
 
 // MountShadow attaches fs at the absolute directory at without requiring at to
@@ -843,12 +919,17 @@ func (ns *Namespace) walkIn(cur Loc, p string, followLast bool, hops int, st *wa
 		// a bind at a path the backing fs lacks still resolves (a mount point
 		// that does exist ends up here too, with the same result).
 		if mfs, ok := ns.mounts[childPath]; ok {
+			if pt, held := ns.held[childPath]; held && !ns.stillOn(cur, name, pt) {
+				ns.mountMoved()
+				goto look
+			}
 			ns.enter(st, childPath, ns.srcs[childPath])
 			cur = Loc{FS: mfs, Node: mfs.Root(), Path: childPath}
 			trail = append(trail, cur)
 			tried = false
 			continue
 		}
+	look:
 		if cur.Node.Kind() != Dir {
 			return Loc{}, &fs.PathError{Op: "resolve", Path: p, Err: ErrNotDir}
 		}
@@ -948,6 +1029,17 @@ func (ns *Namespace) walkIn(cur Loc, p string, followLast bool, hops int, st *wa
 			trail = append(trail, cur)
 			continue
 		}
+		if ns.heldFS != nil && child.Kind() == Dir {
+			if mp, ok := ns.heldOn(cur.FS, child); ok && mp != childPath {
+				ns.mountMoved()
+				mfs := ns.mounts[mp]
+				ns.enter(st, mp, ns.srcs[mp])
+				cur = Loc{FS: mfs, Node: mfs.Root(), Path: childPath}
+				trail = append(trail, cur)
+				tried = false
+				continue
+			}
+		}
 		cur = Loc{FS: cur.FS, Node: child, Path: childPath}
 		trail = append(trail, cur)
 	}
@@ -971,7 +1063,7 @@ func passed(trail []Loc, p string) (Loc, bool) {
 // time, as it must too for a final symlink to follow.
 func (ns *Namespace) lookupRest(p string, parts []string, i, last, off int, cur Loc, followLast bool, st *walkState, o *walkOpts) (Loc, error, bool) {
 	pl, ok := cur.FS.(PathLooker)
-	if !ok || i >= last {
+	if !ok || i >= last || ns.heldFS[cur.FS] != nil {
 		return Loc{}, nil, false
 	}
 	end := off - 1
