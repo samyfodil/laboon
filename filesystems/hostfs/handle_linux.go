@@ -3,7 +3,6 @@ package hostfs
 import (
 	"os"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"syscall"
 	"unsafe"
@@ -34,17 +33,6 @@ func (fs *LinuxFS) lookupH(dir *hostHandle, rel string) (*hostHandle, os.FileInf
 	if rel == "" {
 		rel = "."
 	}
-	if i := strings.LastIndexByte(rel, '/'); i > 0 {
-		p, pfi, err := fs.lookupH(dir, rel[:i])
-		if err != nil {
-			return nil, nil, err
-		}
-		defer p.unref()
-		if HostKind(pfi) != core.Dir {
-			return nil, nil, &os.PathError{Op: "lookup", Path: rel, Err: unix.ENOTDIR}
-		}
-		return fs.lookupH(p, rel[i+1:])
-	}
 	fd, err := openBeneath(dir.fd, rel, unix.O_PATH)
 	if err != nil {
 		return nil, nil, &os.PathError{Op: "lookup", Path: rel, Err: err}
@@ -54,10 +42,12 @@ func (fs *LinuxFS) lookupH(dir *hostHandle, rel string) (*hostHandle, os.FileInf
 		unix.Close(fd)
 		return nil, nil, err
 	}
-	if HostKind(fi) != core.Dir && rel != "." {
-		return newNamedHandle(fd, dir, rel, fileID(fi)), fi, nil
+	if HostKind(fi) == core.Dir || rel == "." {
+		return newHandle(fd, fileID(fi)), fi, nil
 	}
-	return newHandle(fd, fileID(fi)), fi, nil
+	// A non-directory keeps the names that led to it below dir; every use
+	// of them checks it reached this object again.
+	return newNamedHandle(fd, dir, rel, fileID(fi)), fi, nil
 }
 
 func (fs *LinuxFS) idAt(dir *hostHandle, name string) (core.NodeID, bool) {
