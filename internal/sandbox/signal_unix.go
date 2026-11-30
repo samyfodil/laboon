@@ -168,6 +168,9 @@ func (sr *sigRun) forwardHost(s syscall.Signal) {
 	case unix.SIGQUIT:
 		sig = sigQUIT
 	case unix.SIGWINCH:
+		if sr.fs.con != nil {
+			return // the run's terminal raises it in its foreground group
+		}
 		sig = sigWINCH
 	case unix.SIGTERM:
 		sig, all, si.code = sigTERM, false, siUser

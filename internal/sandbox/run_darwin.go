@@ -427,16 +427,9 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 		return 0, err
 	}
 	defer std.finish()
-	fs.feed = std.feed
+	fs.feed, fs.con = std.feed, std.con
 	stdin, stdout, stderr := std.files[0], std.files[1], std.files[2]
 	cfg.Stdin, cfg.Stdout, cfg.Stderr = stdin, stdout, stderr
-	var term *ttyGuard
-	for _, f := range []*os.File{stdin, stdout, stderr} {
-		if term = saveTTY(f); term != nil {
-			defer term.restore()
-			break
-		}
-	}
 	mp, linkEnd, err := newMemProc()
 	if err != nil {
 		return 0, err
@@ -461,9 +454,6 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 	defer context.AfterFunc(ctx, func() { cmd.Process.Kill() })()
 
 	defer fs.term.close()
-	if term != nil {
-		fs.adoptCtty(term.fd, 1)
-	}
 	// /proc/self/exe is the binary the kernel actually loaded, which for a #!
 	// script is its interpreter (gp was walked to it above), not the script --
 	// matching Linux. uutils coreutils (Ubuntu's env/sh) refuses to run when the
@@ -473,7 +463,6 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 		exe = filepath.Clean("/" + gp)
 	}
 	fs.initProcfs(cmd.Process.Pid, exe, guestArgv, cfg.Env, std.files)
-	fs.serveResize(std) // deliver terminal resizes (SIGWINCH) to the guest
 	fs.newInitProc(cmd.Process.Pid, path, cfg.User).hvf = entryHvf
 	fs.noteStub(cmd.Process.Pid)
 	fs.run = &runInfo{
@@ -562,6 +551,7 @@ func serve(ch *channel, fs *dfs, mp *memProc, cfg Config) (int, error) {
 	fs.addProc(1, &dproc{ospid: g.ps.ospid, ch: ch, ps: g.ps, g: g})
 	fs.bindStub(g.ps.ospid)
 	defer g.release()
+	fs.attachConsole(g, fs.con)
 	if err := g.applyInitDir(cfg); err != nil {
 		return 0, err
 	}

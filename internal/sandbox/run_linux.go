@@ -123,7 +123,7 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 		return 0, err
 	}
 	defer std.finish()
-	fs.feed = std.feed
+	fs.feed, fs.con = std.feed, std.con
 	cfg.Stdin, cfg.Stdout, cfg.Stderr = std.files[0], std.files[1], std.files[2]
 
 	// The stub execs from its fd 6, which it closes at start with every fd
@@ -172,7 +172,6 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 	exe := path.Clean("/" + prog)
 	fs.initProcfs(cmd.Process.Pid, exe, cfg.Args, cfg.Env, std.files)
 	fs.newInitProc(cmd.Process.Pid, prog, cfg.User)
-	fs.serveResize(std) // deliver terminal resizes (SIGWINCH) to the guest
 	sr := newSigRun(fs, mem, cmd.Process.Pid)
 	defer sr.close()
 
@@ -219,6 +218,7 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 	fs.mu.Unlock()
 	fs.addProc(1, &dproc{ospid: cmd.Process.Pid, ch: ch, ps: dg.ps, g: dg})
 	defer dg.release()
+	fs.attachConsole(dg, fs.con)
 
 	src, argv, e := initProgram(dg, exe, cfg.Args)
 	if e != 0 {

@@ -2,7 +2,10 @@ module github.com/samyfodil/laboon/cmd/laboon
 
 go 1.27.1
 
-require github.com/samyfodil/laboon v0.0.0
+require (
+	github.com/samyfodil/laboon v0.0.0
+	golang.org/x/sys v0.49.0
+)
 
 require (
 	github.com/docker/cli v29.7.2+incompatible // indirect
@@ -15,7 +18,6 @@ require (
 	github.com/sirupsen/logrus v1.9.4 // indirect
 	golang.org/x/net v0.48.0 // indirect
 	golang.org/x/sync v0.22.0 // indirect
-	golang.org/x/sys v0.49.0 // indirect
 )
 
 replace github.com/samyfodil/laboon => ../..
