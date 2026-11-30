@@ -42,3 +42,31 @@ func (h hostFile) SetAppend(on bool) error {
 	_, err = unix.FcntlInt(fd, unix.F_SETFL, fl)
 	return err
 }
+
+// SeekData on an inherited file asks a description of its own: lseek on the
+// caller's would move the offset the caller shares.
+func (h inheritedFile) SeekData(off int64) (int64, error) { return h.ownExtent(off, unix.SEEK_DATA) }
+
+// SeekHole on an inherited file, as SeekData.
+func (h inheritedFile) SeekHole(off int64) (int64, error) { return h.ownExtent(off, unix.SEEK_HOLE) }
+
+// ownExtent is seekExtent on a new description of h's file. A file that will
+// not open again is all data, its end the only hole.
+func (h inheritedFile) ownExtent(off int64, whence int) (int64, error) {
+	f, err := reopenOwn(h.File)
+	if err != nil {
+		var st unix.Stat_t
+		if err := unix.Fstat(int(fdOf(h.File)), &st); err != nil {
+			return 0, err
+		}
+		switch {
+		case off < 0 || off >= st.Size:
+			return 0, unix.ENXIO
+		case whence == unix.SEEK_HOLE:
+			return st.Size, nil
+		}
+		return off, nil
+	}
+	defer f.Close()
+	return hostFile{File: f}.seekExtent(off, whence)
+}

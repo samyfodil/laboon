@@ -1,7 +1,6 @@
 package sandbox
 
 import (
-	"errors"
 	"io"
 	"math"
 	"syscall"
@@ -263,7 +262,7 @@ func (d *dfile) seekDataHole(off int64, hole bool) (int64, error) {
 		}
 		p, err := seek(off)
 		if err != nil {
-			if errors.Is(err, syscall.ENXIO) {
+			if osErrno(err) == lxENXIO {
 				return 0, lxErr(lxENXIO)
 			}
 			return 0, lxErr(lxEINVAL)

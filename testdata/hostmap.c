@@ -34,6 +34,27 @@ static void shared_map(void) {
 	close(fd);
 }
 
+// host_writer: a write the host makes to the file reaches the guest's shared
+// mapping, and the mapping's stores reach the host file, while it is mapped.
+// The host writes when it reads MAPPED and answers on stdin.
+static void host_writer(void) {
+	int fd = open("/w/h", O_RDWR);
+	CHECK(fd >= 0, "open /w/h errno=%d", errno);
+	char *m = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	CHECK(m != MAP_FAILED, "mmap shared errno=%d", errno);
+	if (m == MAP_FAILED)
+		return;
+	CHECK(m[100] == 'h', "host file content %c", m[100]);
+	m[200] = 'G';
+	printf("MAPPED\n");
+	fflush(stdout);
+	char c = 0;
+	CHECK(read(0, &c, 1) == 1 && c == 'w', "host answer %c errno=%d", c, errno);
+	CHECK(m[100] == 'H', "host write not seen by the mapping: %c", m[100]);
+	munmap(m, 4096);
+	close(fd);
+}
+
 static void private_map(void) {
 	int fd = open("/w/f", O_RDONLY);
 	char *m = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
@@ -123,6 +144,7 @@ static void readonly(void) {
 
 int main(void) {
 	shared_map();
+	host_writer();
 	private_map();
 	holes();
 	append();

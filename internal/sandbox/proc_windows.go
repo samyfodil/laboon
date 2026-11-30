@@ -641,13 +641,17 @@ func endWinProcess(child *dguest, code int, err error) {
 	if errors.Is(err, errExited) && fs.sigs().killedBy(child.tgid) == 0 {
 		child.faultDied()
 	}
-	fs.childDone(child, code, err)
-	if !shared && child.mp.w != nil && child.mp.w.sp != nil {
+	own := !shared && child.mp.w != nil && child.mp.w.sp != nil
+	if own {
 		// The address space is gone: settle its SysV attachments and SEM_UNDO
-		// adjustments, and release its shared backings.
+		// adjustments, and release its shared backings, before the parent's
+		// wait can see the exit (Linux's exit_sem before exit_notify).
 		child.mp.detachAll(child)
 		child.mp.undoSems(child)
 		child.mp.dropBackings(fs)
+	}
+	fs.childDone(child, code, err)
+	if own {
 		child.mp.w.sp.close()
 	}
 }
