@@ -1,5 +1,26 @@
 package hostfs
 
+import (
+	"os"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
 // nlinkFloor is the least link count a stat reports: a live object has at
 // least one, and the host may carry no count.
 const nlinkFloor = 1
+
+// unlinkedPin reports whether f's file has had its last name removed: a
+// POSIX delete leaves the open file delete-pending.
+func unlinkedPin(f *os.File) bool {
+	var si struct {
+		alloc, eof     int64
+		links          uint32
+		pending, isDir bool
+	}
+	if windows.GetFileInformationByHandleEx(windows.Handle(f.Fd()), windows.FileStandardInfo, (*byte)(unsafe.Pointer(&si)), uint32(unsafe.Sizeof(si))) != nil {
+		return false
+	}
+	return si.pending
+}

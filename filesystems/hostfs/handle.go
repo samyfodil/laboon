@@ -572,7 +572,7 @@ func (n *HostNode) handle() (*hostHandle, error) {
 // Hold pins n's object until the release.
 func (n *HostNode) Hold() func() {
 	if n.ref == nil {
-		return func() {}
+		return n.fs.held.hold(n)
 	}
 	h, err := n.handle()
 	if err != nil {

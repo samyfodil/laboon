@@ -44,6 +44,7 @@ type HostDirFS struct {
 	rootN  atomic.Pointer[HostNode] // the root, once it is known to stay one object
 	hh     handleHost               // set when nodes pin their objects
 	rootH  atomic.Pointer[hostHandle]
+	held   heldPins // set where nodes reach their objects by path
 }
 
 // dirGens versions an owned tree's names: one counter per directory path hash,
@@ -610,6 +611,12 @@ func (n *HostNode) Stat() (core.Attr, error) {
 		return n.statH()
 	}
 	fi, err := n.fs.h.hLstat(n.fs.hp(n.p))
+	if err != nil || (n.kind == core.Reg && fileID(fi) != n.id) {
+		if a, ok := n.fs.held.stat(n.id); ok {
+			applyMeta(&a, n.fs.meta, n.id)
+			return a, nil
+		}
+	}
 	if err != nil {
 		return core.Attr{}, err
 	}
@@ -820,8 +827,7 @@ func (n *HostNode) Open(flags int) (core.File, error) {
 		f, err = n.fs.hh.openH(h, flags)
 		h.unref()
 	} else {
-		// Open is for existing content; a nonzero mode without O_CREATE is EINVAL.
-		f, err = n.fs.h.hOpen(n.fs.hp(n.p), flags, 0)
+		f, err = n.fs.held.open(n, flags)
 	}
 	if err != nil {
 		return nil, err
