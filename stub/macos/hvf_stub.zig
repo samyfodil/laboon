@@ -160,6 +160,14 @@ fn loadGuestAt(ram: []u8, path: [*:0]const u8, base: u64, slide: u64, limit: u64
 
 var heap = std.heap.c_allocator;
 
+// The VM runs no shared code; of the broker's requests it serves only the
+// pager's (vmm.serveLazy).
+fn noPages(_: []const service.Page) void {}
+fn noPage(_: service.Page) void {}
+fn noFile(_: u64) void {}
+fn noStop() void {}
+const lazy_code = service.Code{ .held = noPages, .freeze = noPage, .cool = noPage, .coolFile = noFile, .stop = noStop, .go = noStop, .lazy = vmm.serveLazy };
+
 fn serviceMaps(out: [*]service.MapEnt, cap: usize, from: u64, next: *u64) u64 {
     return vmm.listMaps(@ptrCast(out), cap, from, next);
 }
@@ -405,7 +413,7 @@ pub fn main() void {
     // holding its Hypervisor.framework VM (new hv_vm_create then fails).
     const chan_path = argv[1];
     const guest_path = argv[2];
-    service.start(serviceMaps, serviceSmaps, null);
+    service.start(serviceMaps, serviceSmaps, &lazy_code);
 
     const ram = mapRamFile()[0..RAM_LEN];
     var vm = vmm.Vmm.init(ram.ptr, RAM_LEN) catch _exit(1);
@@ -555,7 +563,7 @@ fn forkChildMain(argv: [][*:0]u8) noreturn {
     readAll(rfd, std.mem.sliceAsBytes(maps));
     vmm.adoptMaps(maps);
     heap.free(maps);
-    service.start(serviceMaps, serviceSmaps, null);
+    service.start(serviceMaps, serviceSmaps, &lazy_code);
     _ = close(rfd);
     _ = unlink(vram_path); // the mmap keeps the RAM; the snapshot files are done
     _ = unlink(regs_path);

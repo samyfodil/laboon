@@ -1,0 +1,56 @@
+package sandbox
+
+import "testing"
+
+// TestMmapLazyHvf runs mmaplazy linked for 4 KiB pages, which the HVF stub
+// runs: its mappings of a non-host file map the one backing, filled on
+// demand page by page, and see the file, each other and the supervisor's
+// copies as on Linux.
+func TestMmapLazyHvf(t *testing.T) {
+	exe := guestPath(t, "mmaplazy4k")
+	for _, m := range []struct {
+		mode  string
+		pages int
+		want  string
+	}{
+		{"sparse", 10000, "LAZY-OK"},
+		{"private", 4, "LAZY-OK"},
+		{"copy", 64, "OOOOOOOO"},
+		{"threads", 512, "LAZY-OK"},
+		{"regrow", 4, "LAZY-OK"},
+		{"exec", 4, "LAZY-OK"},
+		{"budget", 4096, "LAZY-OK"},
+	} {
+		t.Run(m.mode, func(t *testing.T) {
+			c := patternFS(m.pages)
+			runMmapGuest(t, exe, c, m.want, m.mode)
+			switch m.mode {
+			case "sparse":
+				if got := wbData(c, 3000*4096, 6); got != "STORED" {
+					t.Fatalf("store not written back: %q", got)
+				}
+				var read int64
+				c.file.mu.Lock()
+				for _, r := range c.file.reads {
+					read += r[1]
+				}
+				wrote := c.file.wrote
+				c.file.mu.Unlock()
+				if read > 5*faultAround*bpage {
+					t.Fatalf("read %d bytes for 5 touched pages, want at most %d", read, 5*faultAround*bpage)
+				}
+				if len(wrote) != 1 || wrote[0] != [2]int64{3000 * 4096 &^ (bpage - 1), bpage} {
+					t.Fatalf("write-backs %v, want the one stored page", wrote)
+				}
+			case "copy":
+				if got := wbData(c, 50*4096, 8); got != "PIPEDATA" {
+					t.Fatalf("file = %q, want PIPEDATA written back", got)
+				}
+			case "regrow":
+				if got := wbData(c, 3*4096, 1); got != "y" {
+					t.Fatalf("file page 3 = %q, want the store after the regrow", got)
+				}
+			}
+		})
+	}
+}

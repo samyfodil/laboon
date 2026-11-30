@@ -55,6 +55,11 @@ const (
 
 func init() {
 	syscalls[lcMmapFd] = func(g *dguest, a [6]uint64) int64 {
+		// a[4]: the HVF stub, which maps only a file filled on demand
+		// itself and reads any other in.
+		if d, ok := g.ft.get(int(int32(a[0]))); a[4] != 0 && (!ok || !d.nonHost() || d.isZeroDev()) {
+			return 0
+		}
 		return g.mmapFd(int64(int32(a[0])), a[3] != 0, a[1] != 0, a[2] != 0)
 	}
 	syscalls[lcCodeFile] = func(g *dguest, a [6]uint64) int64 {
@@ -154,7 +159,12 @@ func (g *dguest) mmapFd(fd int64, shared, wshared, code bool) int64 {
 		}
 		obj, kind := sb.f, int64(kindLazy)
 		if !d.writable() {
-			obj, kind = sb.ro, kindLazyRO
+			// The VM maps only a writable host mapping; its guest reaches
+			// it through its own stage-2 permissions.
+			kind = kindLazyRO
+			if !g.ps.hvf {
+				obj = sb.ro
+			}
 		}
 		sfd, e := g.mp.stubFdOf(g, d, obj, false) // the mapping is coherent at the inode, across opens
 		if e != 0 {
