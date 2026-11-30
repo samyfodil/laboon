@@ -41,6 +41,15 @@ Base: wf/vfs-complete (d7b7a20).
   truncate, write()/read() through unfilled pages). `TestMmapMsyncWriteBack`
   now expects exactly one write-back on Linux (dirty-only).
 
+- Review fixes: a fault on a lazy page that another thread opened meanwhile
+  is retried (`lazyOpens`/`lazySeen`, pager_linux.go) instead of SIGSEGV
+  (TestMmapLazyThreads); a truncate that grows past the old end makes the new
+  pages ready zeros (`truncPagesLocked`), so a store through a mapping that
+  still holds them open is not overwritten by a later fill
+  (TestMmapLazyRegrow). TestMmapLazyFork covers fork. `mmaplazy` now builds
+  with `-pthread` and must be staged in the mac/Windows guest dirs before the
+  TestMmapLazy* tests run there.
+
 ## Next steps
 
 1. darwin: `mem_darwin.go sharedBackingDarwin` still fills whole (eager,
@@ -60,6 +69,9 @@ Base: wf/vfs-complete (d7b7a20).
    measured; exec-of-non-host-program test not added (mmapVFExec stays eager,
    reads via the lazy backing's ReadAt).
 4. mac/Windows test runs not done; only vet for all six targets.
+5. `reprotLazy` making a range executable opens its lazy pages at the exec
+   protection before `installRange` rewrites them; open them without
+   PROT_EXEC there and let the exec path set the final protection.
 
 ## Notes
 
