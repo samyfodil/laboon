@@ -156,7 +156,7 @@ static void moved_outside(int fds) {
 	CHECK(mkdir(at("o"), 0755) == 0, "mkdir o");
 	CHECK(mkdir(at("o/p"), 0755) == 0, "mkdir o/p");
 	CHECK(chdir(at("o/p")) == 0, "chdir o/p");
-	int dfd = -1, pfd = -1, gfd = -1;
+	int dfd = -1, pfd = -1, gfd = -1, rfd = -1;
 	if (fds) {
 		dfd = open(at("o"), O_RDONLY | O_DIRECTORY);
 		CHECK(dfd >= 0, "open o");
@@ -167,6 +167,8 @@ static void moved_outside(int fds) {
 		close(g);
 		gfd = open(at("o/p/g"), O_PATH);
 		CHECK(gfd >= 0, "open o/p/g O_PATH");
+		rfd = open(at("o/p/g"), O_RDONLY);
+		CHECK(rfd >= 0, "open o/p/g");
 	}
 	printf("ready\n");
 	fflush(stdout);
@@ -202,6 +204,14 @@ static void moved_outside(int fds) {
 		n = readlink(link, buf, sizeof buf - 1);
 		buf[n > 0 ? n : 0] = 0;
 		CHECK(strcmp(buf, at("q/p/g")) == 0, "O_PATH fd link of a file moved outside: %s", buf);
+		snprintf(link, sizeof link, "/proc/self/fd/%d", rfd);
+		n = readlink(link, buf, sizeof buf - 1);
+		buf[n > 0 ? n : 0] = 0;
+		CHECK(strcmp(buf, at("q/p/g")) == 0, "fd link of a file moved outside: %s", buf);
+		struct stat g1, g2;
+		CHECK(linkat(AT_FDCWD, link, AT_FDCWD, at("q/g2"), AT_SYMLINK_FOLLOW) == 0, "link a file moved outside through its fd");
+		CHECK(stat(at("q/g2"), &g2) == 0 && fstat(rfd, &g1) == 0 && g1.st_ino == g2.st_ino, "the link reaches the open file");
+		close(rfd);
 		close(gfd);
 		close(pfd);
 		close(dfd);

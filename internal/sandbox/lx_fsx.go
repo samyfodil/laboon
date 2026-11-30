@@ -772,6 +772,23 @@ func (g *dguest) linkat(odfd int64, oaddr uint64, ndfd int64, naddr uint64, flag
 	return 0
 }
 
+// locateOpen is where the object the description d has open is now, found
+// by its node from name, where it was last seen; false when no name reaches
+// it.
+func (g *dguest) locateOpen(d *dfile, name string) (namespace.Loc, bool) {
+	n, fs := d.dirNode, d.dirFS
+	if n == nil {
+		n, fs = d.vn, d.nfs
+		if n == nil {
+			n = d.sn
+		}
+	}
+	if n == nil || fs == nil {
+		return namespace.Loc{}, false
+	}
+	return g.vns().Locate(namespace.Loc{FS: fs, Node: n, Path: name})
+}
+
 // sameObject is whether loc is the object the description d has open.
 func (g *dguest) sameObject(d *dfile, loc namespace.Loc) bool {
 	ds, e := g.fdStatOf(d)

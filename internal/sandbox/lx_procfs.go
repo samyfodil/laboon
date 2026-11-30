@@ -1188,10 +1188,8 @@ func (t *dguest) fdNode(d *dfile) *pnode {
 		if t.sameObject(d, namespace.Loc{Path: name}) {
 			return plink(name)
 		}
-		if d.dirNode != nil && d.dirFS != nil {
-			if l, ok := t.vns().Locate(namespace.Loc{FS: d.dirFS, Node: d.dirNode, Path: name}); ok {
-				return plink(l.Path)
-			}
+		if l, ok := t.locateOpen(d, name); ok {
+			return plink(l.Path)
 		}
 		// The name is gone, or names another object now, but the descriptor
 		// still pins the object: reopen it.

@@ -689,7 +689,7 @@ func (g *dguest) openTmpfile(dir string, flags, mode int64) int64 {
 // special (a device or socket node) keeps the File as its vfs handle (fstat)
 // and streams through an owned duplicate of its descriptor, as a pipe does.
 func (g *dguest) install(fsys core.FileSystem, node core.Node, nf core.File, gp string, flags int64) int64 {
-	d, e := g.describe(node, nf, gp)
+	d, e := g.describe(fsys, node, nf, gp)
 	if e != 0 {
 		return sErr(e)
 	}
@@ -697,14 +697,14 @@ func (g *dguest) install(fsys core.FileSystem, node core.Node, nf core.File, gp 
 }
 
 // describe is a new description of the file nf, opened through node at gp.
-func (g *dguest) describe(node core.Node, nf core.File, gp string) (*dfile, lxErrno) {
+func (g *dguest) describe(fsys core.FileSystem, node core.Node, nf core.File, gp string) (*dfile, lxErrno) {
 	host := hostBacked(nf)
 	info, err := nf.Stat()
 	if err != nil {
 		nf.Close()
 		return nil, osErrno(err)
 	}
-	d := &dfile{gp: gp, isDir: info.IsDir(), stub: -1}
+	d := &dfile{gp: gp, isDir: info.IsDir(), stub: -1, nfs: fsys}
 	switch {
 	case info.Mode().IsRegular() || !host:
 		d.vf, d.vn, d.fs = nf, node, g.dfs
@@ -758,7 +758,7 @@ func (g *dguest) reopenPath(d *dfile, flags int64) (*dfile, lxErrno) {
 	if err != nil {
 		return nil, osErrno(err)
 	}
-	return g.describe(loc.Node, nf, d.gp)
+	return g.describe(loc.FS, loc.Node, nf, d.gp)
 }
 
 // pathDesc is an O_PATH description of the object at loc, reached at gp: it
