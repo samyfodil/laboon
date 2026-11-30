@@ -1230,7 +1230,7 @@ func (fs *dfs) fdTarget(d *dfile) string {
 	case d.stub >= 0 && d.stub < 3:
 		f = fs.pst.stdio[d.stub]
 	}
-	if d.f != nil && strings.HasPrefix(d.gp, "anon_inode:") || d.pty != nil && strings.HasPrefix(d.gp, "/dev/") {
+	if strings.HasPrefix(d.gp, "anon_inode:") || d.pty != nil && strings.HasPrefix(d.gp, "/dev/") {
 		return d.gp
 	}
 	if f == nil && d.vf == nil {
