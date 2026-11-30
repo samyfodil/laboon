@@ -214,8 +214,10 @@ prefixes:
 			addr32 = true
 		case 0x64:
 			fs = true // %fs segment
-		case 0x65, 0x2e, 0x36, 0x3e, 0x26:
-			fs = false // another segment prefix overrides %fs (last one wins)
+		case 0x65:
+			fs = false // a later %gs overrides %fs
+		case 0x2e, 0x36, 0x3e, 0x26:
+			// cs, ss, ds and es overrides have no effect in 64-bit mode
 		case 0xf3:
 			rep = true
 		case 0xf0, 0xf2:
@@ -288,6 +290,9 @@ prefixes:
 		in.fsMem = fs && mem
 		i += m
 	}
+	if fs && !is0F && !is3A && x86fsImplicit(op) {
+		in.fsMem = true
+	}
 	in.destAX = x86destAX(op, is0F, is3A, modReg, modRM, modIsReg, opsize16, rexR, rexB)
 
 	// Immediate.
@@ -309,6 +314,17 @@ prefixes:
 
 	x86classify(&in, op, is0F, is3A, modReg, code, immAt, opsize16, rexW, rexB, rep)
 	return in
+}
+
+// x86fsImplicit is whether the one-byte opcode op reads memory at an implicit
+// operand a segment override moves: OUTS, MOVS, CMPS and LODS read [rsi],
+// XLAT reads [rbx+al].
+func x86fsImplicit(op byte) bool {
+	switch op {
+	case 0x6e, 0x6f, 0xa4, 0xa5, 0xa6, 0xa7, 0xac, 0xad, 0xd7:
+		return true
+	}
+	return false
 }
 
 // x86immSize resolves an immediate-size code to a byte count.

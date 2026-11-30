@@ -100,6 +100,25 @@ func FuzzX86Decode(f *testing.F) {
 
 // RipDisp finds a RIP-relative operand's displacement, legacy and VEX, and
 // none where the operand is not RIP-relative.
+// TestX86FsImplicit checks, against the disassembler, every one-byte opcode
+// under an %fs override and with each operand-size and REP form: the string
+// instructions and XLAT read through %fs with no ModRM.
+func TestX86FsImplicit(t *testing.T) {
+	for op := 0; op < 256; op++ {
+		for _, pre := range [][]byte{{0x64}, {0x66, 0x64}, {0x64, 0x48}, {0xf3, 0x64}} {
+			code := append(append([]byte{}, pre...), byte(op), 0, 0, 0, 0, 0, 0, 0, 0)
+			ref, err := x86asm.Decode(code, 64)
+			if err != nil || ref.Len == 0 || ref.Op == 0 {
+				continue
+			}
+			got := x86decode(code)
+			if got.ok && got.fsMem != (fsMem(ref) != nil) {
+				t.Errorf("% x: fsMem %v, oracle %v (%s)", code[:ref.Len], got.fsMem, fsMem(ref) != nil, ref.Op)
+			}
+		}
+	}
+}
+
 func TestRipDisp(t *testing.T) {
 	for _, c := range []struct {
 		code  []byte
