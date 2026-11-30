@@ -751,6 +751,12 @@ func (g *dguest) linkat(odfd int64, oaddr uint64, ndfd int64, naddr uint64, flag
 			if sloc, err = g.vns().Resolve(nm, false); err != nil {
 				return sErr(osErrno(err))
 			}
+			// The name must still reach the open object: one unlinked, or
+			// replaced by another file, has nothing to link (ENOENT, as
+			// Linux refuses to link a file whose last name is gone).
+			if !g.sameObject(d, sloc) {
+				return sErr(lxENOENT)
+			}
 		}
 	}
 	// A hard link cannot cross filesystems (a pseudo mount like /proc, or any
@@ -764,6 +770,16 @@ func (g *dguest) linkat(odfd int64, oaddr uint64, ndfd int64, naddr uint64, flag
 	g.notify(op, inAttrib, 0)
 	g.notify(np, inCreate, 0)
 	return 0
+}
+
+// sameObject is whether loc is the object the description d has open.
+func (g *dguest) sameObject(d *dfile, loc namespace.Loc) bool {
+	ds, e := g.fdStatOf(d)
+	if e != 0 {
+		return false
+	}
+	ls, e := g.statLoc(loc)
+	return e == 0 && ds.dev == ls.dev && ds.ino == ls.ino
 }
 
 // createIn is the directory a create of the name loc's walk ended at goes

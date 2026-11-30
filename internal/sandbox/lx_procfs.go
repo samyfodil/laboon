@@ -16,6 +16,7 @@ import (
 
 	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
+	"github.com/samyfodil/laboon/internal/namespace"
 )
 
 // Synthetic /proc, /sys and /dev. The rootfs carries none of them, so the
@@ -1181,10 +1182,16 @@ func (t *dguest) fdNode(d *dfile) *pnode {
 		if !d.held() {
 			return plink(name) // a memfd named by a path: no host object to reopen
 		}
-		if _, e := t.lstatGuest(name); e != lxENOENT {
+		if t.sameObject(d, namespace.Loc{Path: name}) {
 			return plink(name)
 		}
-		// The name is gone but the descriptor still pins the object: reopen it.
+		if d.dirNode != nil && d.dirFS != nil {
+			if l, ok := t.vns().Locate(namespace.Loc{FS: d.dirFS, Node: d.dirNode, Path: name}); ok {
+				return plink(l.Path)
+			}
+		}
+		// The name is gone, or names another object now, but the descriptor
+		// still pins the object: reopen it.
 		return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: name + " (deleted)"}
 	}
 	return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: t.fdTarget(d)}
