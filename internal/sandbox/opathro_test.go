@@ -17,7 +17,7 @@ import (
 // O_PATH descriptor of it through /proc/self/fd.
 func TestOPathReadOnly(t *testing.T) {
 	root, exe := guestRoot(t, "opathro")
-	for _, n := range []string{"lower1", "lower2"} {
+	for _, n := range []string{"lower1", "lower2", "lower3"} {
 		if err := os.WriteFile(filepath.Join(root, n), []byte("original"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -45,7 +45,7 @@ func TestOPathReadOnly(t *testing.T) {
 	if fi, err := os.Stat(filepath.Join(host, "f")); err != nil || fi.Mode() != before.Mode() || !fi.ModTime().Equal(before.ModTime()) {
 		t.Errorf("host file under the read-only mount: mode %v mtime %v err=%v", fi.Mode(), fi.ModTime(), err)
 	}
-	for _, n := range []string{"lower1", "lower2"} {
+	for _, n := range []string{"lower1", "lower2", "lower3"} {
 		if b, err := os.ReadFile(filepath.Join(root, n)); err != nil || string(b) != "original" {
 			t.Errorf("lower-layer %s = %q err=%v", n, b, err)
 		}

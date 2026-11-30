@@ -1,12 +1,9 @@
 package sandbox
 
 import (
-	"io"
 	"os"
 	"strconv"
 
-	"github.com/samyfodil/laboon/core"
-	"github.com/samyfodil/laboon/filesystems/hostfs"
 	"golang.org/x/sys/unix"
 )
 
@@ -22,23 +19,6 @@ func osFstatIno(f *os.File) (devIno, error) {
 		return devIno{}, err
 	}
 	return devIno{st.Dev, st.Ino}, nil
-}
-
-// pinPathFD opens a confined host O_PATH handle to node, pinning its object so
-// the descriptor keeps referring to it after its name is removed (O_PATH inode
-// semantics). It returns nil when the backend has no single host file (a
-// pseudo or synthetic node), in which case the O_PATH fd stays path-based.
-func pinPathFD(n core.Node) *os.File {
-	f, err := n.Open(oPathHost)
-	if err != nil {
-		return nil
-	}
-	of, ok := hostDupOf(f, "")
-	f.Close()
-	if !ok {
-		return nil
-	}
-	return of
 }
 
 // reopenReadable re-opens a pinned O_PATH handle for reading. The only way to
@@ -69,67 +49,6 @@ func reopenMode(p *os.File, hf int) (*os.File, lxErrno) {
 		return nil, lxEACCES
 	}
 	return f, 0
-}
-
-// copyUpPin gives the O_PATH fd d, pinning a file a union holds below its
-// writable top, a private copy for a write reopen to open, as overlayfs copies
-// a file up before writing it: the layer's own file is never written. The copy
-// is made once; every later reopen opens it.
-func (g *dguest) copyUpPin(d *dfile) (*os.File, lxErrno) {
-	src, e := reopenReadable(d.pathFD)
-	if e != 0 {
-		return nil, e
-	}
-	defer src.Close()
-	fi, err := src.Stat()
-	if err != nil {
-		return nil, osErrno(err)
-	}
-	tmp, err := hostfs.AnonFile(g.dfs.tmpDir, "lc-copyup-")
-	if err != nil {
-		return nil, osErrno(err)
-	}
-	defer tmp.Close()
-	if _, err := io.Copy(tmp, src); err != nil {
-		return nil, osErrno(err)
-	}
-	if err := tmp.Chmod(fi.Mode().Perm() | 0o600); err != nil {
-		return nil, osErrno(err)
-	}
-	up := pinExeFD(tmp)
-	if up == nil {
-		return nil, lxEIO
-	}
-	if !d.pinUp.CompareAndSwap(nil, up) {
-		up.Close()
-	}
-	return d.pinUp.Load(), 0
-}
-
-// pinExeFD pins the inode f refers to as a fresh confined O_PATH handle, so
-// /proc/<pid>/exe keeps resolving the exec'd binary after its name is removed.
-// It re-opens through the supervisor's own fd (the O_PATH capability for f),
-// independent of f's lifetime.
-func pinExeFD(f *os.File) *os.File {
-	if f == nil {
-		return nil
-	}
-	fd, err := unix.Open(procFdPath(int(f.Fd())), unix.O_PATH|unix.O_CLOEXEC, 0) // follow the proc magic link to the inode
-	if err != nil {
-		return nil
-	}
-	return os.NewFile(uintptr(fd), "exe")
-}
-
-// exePinOf is /proc/<pid>/exe's pin of the exec'd file f (pinExeFD).
-func exePinOf(f *os.File, gp string) *dfile {
-	p := pinExeFD(f)
-	if p == nil {
-		return nil
-	}
-	d := &dfile{pathFD: p, gp: gp, stub: -1}
-	d.refs.Store(1)
-	return d
 }
 
 // procFdPath is the /proc magic link that names fd of this process.

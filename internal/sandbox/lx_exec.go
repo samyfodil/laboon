@@ -9,6 +9,9 @@ import (
 	"os"
 	"path"
 	"strings"
+
+	"github.com/samyfodil/laboon/core"
+	"github.com/samyfodil/laboon/internal/namespace"
 )
 
 // execve's host-neutral half: resolving the program (and its #! chain), the
@@ -33,28 +36,27 @@ func (t *execTarget) drop() {
 	}
 }
 
-// exePin is what /proc/<pid>/exe holds of the program an exec ran: the
-// descriptor's file when it ran one (its name may be gone), else the file at
-// the ELF's path, opened for reading. nil leaves the link path-based.
+// exePin is what /proc/<pid>/exe holds of the program an exec ran: an O_PATH
+// description of the descriptor's file when it ran one (its name may be gone),
+// else of the file at the ELF's path. nil leaves the link path-based.
 func (g *dguest) exePin(t *execTarget) *dfile {
+	var p *dfile
 	if d := t.from; d != nil {
 		t.from = nil
-		if p := d.pin(); p != nil {
-			p.refs.Add(1)
-			d.unref()
-			d = p
+		switch {
+		case d.path.Node != nil:
+			p = pathDesc(d.path, d.gp)
+		case d.vn != nil:
+			p = pathDesc(namespace.Loc{Node: d.vn, Path: d.gp}, d.gp)
 		}
-		if d.vf == nil {
-			d.unref()
-			return nil
-		}
-		return d
+		d.unref()
+	} else if loc, err := g.vns().Resolve(t.elf, true); err == nil {
+		p = pathDesc(loc, t.elf)
 	}
-	loc, err := g.vns().Resolve(t.elf, true)
-	if err != nil {
-		return nil
+	if p != nil {
+		p.refs.Store(1)
 	}
-	return g.pinOpen(t.elf, loc.Node)
+	return p
 }
 
 const maxArgStrlen = 32 * 4096 // Linux's MAX_ARG_STRLEN
@@ -261,34 +263,30 @@ func (g *dguest) execDirSuffix(dirfd int64, prog string) lxErrno {
 // unmounts and unlinks the name before execing the fd). own reports whether the
 // loader must close the returned file after dup'ing it.
 func (g *dguest) descExec(d *dfile) (rf *os.File, own bool, e lxErrno) {
-	if p := d.pin(); p != nil {
-		return g.descExec(p)
-	}
 	if d.isDir || d.ev != nil || d.ep != nil || d.sk != nil || d.sf != nil || d.tfd != nil || d.pid != 0 {
 		return nil, false, lxEACCES
 	}
 	switch {
-	case d.pathFD != nil: // O_PATH: re-open the pinned inode for reading
-		pin := d.pathFD
-		if up := d.pinUp.Load(); up != nil {
-			pin = up
+	case d.path.Node != nil: // O_PATH: open the held object for reading
+		if d.path.Node.Kind() != core.Reg {
+			return nil, false, lxEACCES
 		}
-		f, er := reopenReadable(pin)
-		if er != 0 {
-			return nil, false, er
+		nf, err := d.path.Node.Open(os.O_RDONLY)
+		if err != nil {
+			return nil, false, osErrno(err)
+		}
+		f, de := execFileOf(nf, d.gp)
+		nf.Close()
+		if de != 0 {
+			return nil, false, de
 		}
 		rf, own = f, true
 	case d.f != nil:
 		rf = d.f
 	case d.vf != nil: // a regular file the host maps: the loader maps a descriptor of its own
-		var f *os.File
-		de := lxEACCES
-		withMapObject(d.vf, false, func(fd int) error {
-			f, de = dupFd(fd, d.gp)
-			return nil
-		})
+		f, de := execFileOf(d.vf, d.gp)
 		if de != 0 {
-			return nil, false, lxEACCES
+			return nil, false, de
 		}
 		rf, own = f, true
 	default:
@@ -312,6 +310,21 @@ func (g *dguest) descExec(d *dfile) (rf *os.File, own bool, e lxErrno) {
 		return nil, false, e
 	}
 	return rf, own, 0
+}
+
+// execFileOf is a descriptor of the regular file f of its own, for the loader
+// to map.
+func execFileOf(f core.File, gp string) (*os.File, lxErrno) {
+	var rf *os.File
+	de := lxEACCES
+	withMapObject(f, false, func(fd int) error {
+		rf, de = dupFd(fd, gp)
+		return nil
+	})
+	if de != 0 {
+		return nil, lxEACCES
+	}
+	return rf, 0
 }
 
 // execTarget resolves an execve's program within the root, following #!

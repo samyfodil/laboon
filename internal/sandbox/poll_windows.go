@@ -503,6 +503,9 @@ func (g *dguest) epollCtl(epfd, op, fd int64, evAddr uint64) int64 {
 	if ed.ep == nil || epfd == fd {
 		return sErr(lxEINVAL)
 	}
+	if d.fx.opath {
+		return sErr(lxEBADF)
+	}
 	if d.ops != nil {
 		if _, k := d.ops.poll(g, d, nil); k == pollFixed {
 			return sErr(lxEPERM)

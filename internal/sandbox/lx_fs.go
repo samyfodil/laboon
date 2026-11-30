@@ -697,29 +697,24 @@ type dfile struct {
 
 	rkind atomic.Uint32 // the host file's readKind, once asked
 
-	nonblock atomic.Bool // O_NONBLOCK: a status flag of the description, as on Linux
-	ev       *eventfd    // set for an eventfd (f is its readiness pipe's read end)
-	ep       *epoll      // set for an epoll instance (f is its kqueue)
-	epw      epWatch     // the epolls this description is registered in
-	fx       fileX       // status flags, O_PATH, memfd seals, inotify, locks
-	pathFD   *os.File    // O_PATH: a confined host O_PATH handle pinning the object (f stays nil), so it survives its name being removed and can be re-opened for exec/stat
-	dirNode  core.Node   // a directory's node as its open found it, which fchdir enters
-	pinned   *dfile      // O_PATH where the host has no such handle: the regular file held open for reading, for the same
-	tfd      *timerfd    // set for a timerfd (f is its readiness pipe's read end)
-	pty      *ptmx       // set for any end of a supervisor terminal (tty.go)
-	mem      *memFile    // set for a synthetic /proc or /sys file (no host file)
-	pipe     *pipeObj    // set for a pipe end: both ends, for reopening via /proc/<pid>/fd
-	fifo     *fifoRv     // set for a named-pipe end: its open rendezvous, to drop its count on close
-	sk       *dsock      // set for a socket (f is the host socket)
-	pid      int         // set for a pidfd: the process it refers to
-	px       *pidExit    // a pidfd's process exit
-	sf       *sigFile    // set for a signalfd (f is its readiness pipe)
-	null     bool        // the run's null device for discarded stdio (windows: the stub serves it)
-
-	roMount  bool                    // opened through a read-only mount: changing the file through this fd fails with EROFS
-	pinLower bool                    // the O_PATH pin is a regular file in a layer below a union's writable top, never written in place
-	pinUp    atomic.Pointer[os.File] // pinLower: the private copy the first write reopen made, which every later reopen opens
-	pinCopy  atomic.Pointer[dfile]   // pinLower without pathFD: the same private copy, of pinned
+	nonblock atomic.Bool   // O_NONBLOCK: a status flag of the description, as on Linux
+	ev       *eventfd      // set for an eventfd (f is its readiness pipe's read end)
+	ep       *epoll        // set for an epoll instance (f is its kqueue)
+	epw      epWatch       // the epolls this description is registered in
+	fx       fileX         // status flags, O_PATH, memfd seals, inotify, locks
+	path     namespace.Loc // O_PATH: the object it names, held until the last reference goes
+	pathRel  func()        // releases path's hold
+	dirNode  core.Node     // a directory's node as its open found it, which fchdir enters
+	tfd      *timerfd      // set for a timerfd (f is its readiness pipe's read end)
+	pty      *ptmx         // set for any end of a supervisor terminal (tty.go)
+	mem      *memFile      // set for a synthetic /proc or /sys file (no host file)
+	pipe     *pipeObj      // set for a pipe end: both ends, for reopening via /proc/<pid>/fd
+	fifo     *fifoRv       // set for a named-pipe end: its open rendezvous, to drop its count on close
+	sk       *dsock        // set for a socket (f is the host socket)
+	pid      int           // set for a pidfd: the process it refers to
+	px       *pidExit      // a pidfd's process exit
+	sf       *sigFile      // set for a signalfd (f is its readiness pipe)
+	null     bool          // the run's null device for discarded stdio (windows: the stub serves it)
 
 	devUp atomic.Pointer[core.File] // a device opened in a lower layer: a handle on its copy-up, which replaces hf for its metadata
 }
@@ -2514,23 +2509,39 @@ func (g *dguest) readlinkat(dirfd int64, pathAddr, bufAddr uint64, bufsiz int64)
 	if bufsiz <= 0 {
 		return sErr(lxEINVAL)
 	}
-	var gp string
+	var target string
 	if g.rawPath(pathAddr) == "" {
 		// "" names the dirfd itself, which must be an O_PATH|O_NOFOLLOW symlink.
 		d, ok := g.ft.get(int(dirfd))
 		if !ok || !d.fx.opath {
 			return sErr(lxENOENT)
 		}
-		gp = d.name()
+		if n := d.path.Node; n != nil {
+			if n.Kind() != core.Symlink {
+				return sErr(lxENOENT)
+			}
+			t, err := n.Readlink()
+			if err != nil {
+				return sErr(osErrno(err))
+			}
+			target = t
+		} else {
+			t, e := g.readlinkGuest(d.name())
+			if e != 0 {
+				return sErr(e)
+			}
+			target = t
+		}
 	} else {
-		var errno lxErrno
-		if gp, errno = g.lookup(dirfd, pathAddr, false); errno != 0 {
+		gp, errno := g.lookup(dirfd, pathAddr, false)
+		if errno != 0 {
 			return sErr(errno)
 		}
-	}
-	target, lerr := g.readlinkGuest(gp)
-	if lerr != 0 {
-		return sErr(lerr)
+		t, e := g.readlinkGuest(gp)
+		if e != 0 {
+			return sErr(e)
+		}
+		target = t
 	}
 	b := []byte(target)
 	if int64(len(b)) > bufsiz {

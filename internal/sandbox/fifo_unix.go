@@ -8,6 +8,7 @@ import (
 
 	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
+	"github.com/samyfodil/laboon/internal/namespace"
 )
 
 // fifo returns the rendezvous of the FIFO object id, creating it once. It
@@ -44,6 +45,16 @@ func (g *dguest) openFifo(gp string, flags int64) int64 {
 	if err != nil {
 		return sErr(osErrno(err))
 	}
+	d, e := g.fifoDesc(loc, gp, flags)
+	if e != 0 {
+		return sErr(e)
+	}
+	return g.installD(d, flags)
+}
+
+// fifoDesc opens the FIFO at loc, reached at gp: a new description of it once
+// its peer end is open.
+func (g *dguest) fifoDesc(loc namespace.Loc, gp string, flags int64) (*dfile, lxErrno) {
 	release := core.Hold(loc.Node)
 	defer release()
 	acc := flags & lxOAccmod
@@ -56,11 +67,11 @@ func (g *dguest) openFifo(gp string, flags int64) int64 {
 		for rv.realReads == 0 {
 			if nonblock {
 				rv.mu.Unlock()
-				return sErr(lxENXIO)
+				return nil, lxENXIO
 			}
 			if !g.condWaitIntr(rv.cond) {
 				rv.mu.Unlock()
-				return sErr(errRestart)
+				return nil, errRestart
 			}
 		}
 	}
@@ -68,7 +79,7 @@ func (g *dguest) openFifo(gp string, flags int64) int64 {
 	of, e := openFifoHost(loc.Node, gp, flags)
 	if e != 0 {
 		rv.mu.Unlock()
-		return sErr(e)
+		return nil, e
 	}
 	if acc != lxOWronly {
 		rv.realReads++
@@ -91,12 +102,12 @@ func (g *dguest) openFifo(gp string, flags int64) int64 {
 				rv.cond.Broadcast()
 				rv.mu.Unlock()
 				of.Close()
-				return sErr(errRestart)
+				return nil, errRestart
 			}
 		}
 	}
 	rv.mu.Unlock()
-	return g.installD(&dfile{f: of, gp: gp, stub: -1, fifo: rv}, flags)
+	return &dfile{f: of, gp: gp, stub: -1, fifo: rv}, 0
 }
 
 // openFifoHost opens the FIFO node n non-blocking, so the open never blocks
