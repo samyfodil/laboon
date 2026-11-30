@@ -157,9 +157,9 @@ func sysSignalfd4(g *dguest, a [6]uint64) int64 {
 	mask := le64(b) &^ killStopMask
 	sr := g.sigs()
 	if fd != -1 {
-		d, e := g.file(fd)
-		if e != 0 {
-			return sErr(e)
+		d, ok := g.ft.get(int(fd))
+		if !ok {
+			return sErr(lxEBADF)
 		}
 		if d.sf == nil || d.sf.pidfd {
 			return sErr(lxEINVAL)
