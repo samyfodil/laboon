@@ -25,7 +25,7 @@ type shBacking struct {
 	id    core.NodeID
 	mu    sync.Mutex
 	f     *os.File  // the mapping-capable host object; the stub maps this
-	ro    *os.File  // a read-only handle on f, mapped for a reader (Linux)
+	ro    *os.File  // a read-only description of f, mapped for a reader (Linux, darwin)
 	vn    core.Node // the file, reopened for writing when a writer first uses the backing
 	vf    core.File // the backing's own handle on the file: written back to, closed with it
 	rw    bool      // vf is open for writing

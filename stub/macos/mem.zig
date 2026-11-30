@@ -143,7 +143,7 @@ const NR_PREADV2: u64 = 286;
 const NR_EPOLL_PWAIT2: u64 = 441;
 
 // Supervisor services the stub calls like syscalls (sandbox/mem_darwin.go).
-pub const LC_MMAPFD: u64 = 0x4c430001; // (guest fd, shared writable, shared executable) -> stub fd | kind << 32
+pub const LC_MMAPFD: u64 = 0x4c430001; // (guest fd, shared writable, shared executable, shared) -> stub fd | kind << 32
 const LC_CODEFILE: u64 = 0x4c430006; // (open-file id): this stub maps that file shared and executable
 const LC_SYNCFILE: u64 = 0x4c430007; // (open-file id): msync of its MAP_SHARED mapping; write the backing back to the file
 const LC_UNMAPFILE: u64 = 0x4c430008; // (open-file id): this stub's last MAP_SHARED mapping of that non-host file is gone
@@ -1249,7 +1249,7 @@ fn mmap(addr: u64, len: u64, prot_in: u64, flags: u64, fd: u64, off: u64) u64 {
         // A file mapped shared and executable: the supervisor's writes to it
         // reach the shadows of its pages (wx.zig).
         const code: u64 = @intFromBool(shared and prot & PROT_EXEC != 0);
-        const k = root.hostCall(LC_MMAPFD, .{ fd, wshared, code, 0, 0, 0 });
+        const k = root.hostCall(LC_MMAPFD, .{ fd, wshared, code, @intFromBool(shared), 0, 0 });
         if (isErr(k)) return k;
         if (k >> 32 == KIND_ZERO) {
             r = mapAnon(hint, n, prot, flags, shared, fixed, noreplace);

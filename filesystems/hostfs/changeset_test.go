@@ -25,7 +25,7 @@ func TestChangeSetClosesEachFile(t *testing.T) {
 	seen := 0
 	err = l.ChangeSet().Walk(func(ch Change, r io.Reader) error {
 		if prev != nil {
-			if _, err := prev.Stat(); !errors.Is(err, os.ErrClosed) {
+			if _, err := prev.ReadAt(make([]byte, 1), 0); !errors.Is(err, os.ErrClosed) {
 				t.Errorf("file before %s still open: %v", ch.Path, err)
 			}
 			prev = nil
@@ -47,7 +47,7 @@ func TestChangeSetClosesEachFile(t *testing.T) {
 		t.Fatalf("saw %d files", seen)
 	}
 	if prev != nil {
-		if _, err := prev.Stat(); !errors.Is(err, os.ErrClosed) {
+		if _, err := prev.ReadAt(make([]byte, 1), 0); !errors.Is(err, os.ErrClosed) {
 			t.Errorf("last file still open after Walk: %v", err)
 		}
 	}
