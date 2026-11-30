@@ -13,10 +13,16 @@ Commit "vfs: fd metadata, statfs and xattr changes go through the open file or i
   dup as `d.f` data plane, the same shape as a host special. fchmod/futimens go
   through `hf.SetAttr`; owner/mode overrides live in that layer's MetaStore and
   fstat reads them back through `hf.Stat`.
-- Directory fds keep `dn`/`dfsys` (their vfs node and fs). fchmod, futimens,
-  fchown, fstatfs and darwin fsetxattr act on the node; fstat is live
-  (`dn.Stat`; the open-time `vinfo` snapshot is gone, it went stale after a
-  change through the fd).
+- Directory fds act on their vfs node reached through `dguest.dirAt`
+  (lx_fsopen.go): it resolves the description's current name (`d.name()`,
+  which follows renames) and checks `d.dirID`, so fchmod, futimens, fchown,
+  fstatfs, darwin fsetxattr and fstat reach the opened directory and never an
+  impostor at its old path, and see a union copy-up made by any handle. A node
+  held since open is not a handle (a HostNode is its path; an overlayNode
+  caches its layer and is mutated by copyUp), so none is kept on the dfile
+  (review fix 8542d00, TestFdDirMoved). Once the directory is gone from its
+  name, fstat reports the open-time `dinfo` and a change fails ENOENT (Linux
+  would still change the unlinked inode: needs a real directory handle, step 3).
 - `inPlaceSetAttr` has no raw fallback any more; `attrTarget.f` is gone.
 - fstatfs: `fdStatfs` asks `core.FileStatFSer` on the open file (hostFile
   implements it), else the directory's `core.StatFSer`, else reports
@@ -74,5 +80,5 @@ raw FchmodOf/FutimesOf/FstatfsOf/F*xattr calls in handlers 7 -> 0.
   check: it is per filesystem, and covers a read-only-of-itself filesystem
   whose nodes do not refuse on their own.
 - Pre-existing: an fd on a non-host (in-memory) directory has `d.f == nil`, so
-  fchmodat's `!d.held()` check gives it EBADF before the `dn` route; `held()`
-  could include `dn`.
+  fchmodat's `!d.held()` check gives it EBADF before the `dirAt` route;
+  `held()` could include `dirIDok`.
