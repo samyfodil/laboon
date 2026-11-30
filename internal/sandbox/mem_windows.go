@@ -129,16 +129,29 @@ func (g *wguest) mapSection(dg *dguest, fd, off, n, prot uint64) int64 {
 				if e != 0 {
 					return sErr(e)
 				}
-				// A file-backed section may run past the end of the file, which
-				// grows the backing file; write-back still covers only the file's
-				// logical size, so the tail is not written to the backend.
-				sec, err = windows.CreateFileMapping(windows.Handle(sb.f.Fd()), nil, windows.PAGE_READWRITE, uint32(end>>32), uint32(end), nil)
-				if err != nil {
+				// The backing file is as long as the file, and the mapping is
+				// made as a host file's is: the section reaches only as far as
+				// the file, and the stub holds the backing file for the part past
+				// its end, which raises SIGBUS until the file grows to reach it
+				// (eofGrow) and lets its views go for a truncate (detachFile).
+				h := windows.Handle(sb.f.Fd())
+				if e := g.fileToStub(dg, h); e != 0 {
 					dg.dfs.release(sb, 1) // the mapping did not take: undo the reservation
-					return sErr(osErrno(err))
+					return sErr(e)
 				}
 				dg.mp.recordBacking(sb) // so the stub's msync/munmap reach it (syncBacking/dropBacking)
-				key, size = sb.key, end
+				fend := min(end, uint64(sb.size0()))
+				if fend <= off {
+					dg.ch.page.args[0], dg.ch.page.args[1] = sb.key, fend
+					return 0
+				}
+				sec, err = windows.CreateFileMapping(h, nil, windows.PAGE_READWRITE, uint32(fend>>32), uint32(fend), nil)
+				if err != nil {
+					dg.mp.unrecordBacking(sb) // the mapping did not take: undo the reservation
+					dg.dfs.release(sb, 1)
+					return sErr(osErrno(err))
+				}
+				key, size = sb.key, fend
 			} else {
 				if sec, err = windows.CreateFileMapping(windows.InvalidHandle, nil, windows.PAGE_READWRITE, uint32(end>>32), uint32(end), nil); err == nil {
 					err = g.fillSection(sec, d, off, n)
@@ -218,6 +231,9 @@ func (dg *dguest) sharedBackingWindows(d *dfile) (*shBacking, lxErrno) {
 	fs.shMu.Lock()
 	defer fs.shMu.Unlock()
 	if sb := fs.shared[id]; sb != nil {
+		if err := sb.mapFor(d); err != nil {
+			return nil, osErrno(err)
+		}
 		sb.reserve(1) // the mapping about to be made keeps it live (held under shMu, race-free vs evict)
 		return sb, 0
 	}
@@ -241,7 +257,13 @@ func (dg *dguest) sharedBackingWindows(d *dfile) (*shBacking, lxErrno) {
 			return nil, osErrno(err)
 		}
 	}
-	sb := &shBacking{f: tf, vf: d.vf, size: a.Size, eof: a.Size, path: tf.Name(), key: sectionKeys.Add(1)}
+	sb, err := newShBacking(d, tf, a.Size, a.Size)
+	if err != nil {
+		tf.Close()
+		os.Remove(tf.Name())
+		return nil, osErrno(err)
+	}
+	sb.path, sb.key = tf.Name(), futexFileKey(windows.Handle(tf.Fd()))
 	sb.reserve(1) // as above
 	fs.putBacking(id, sb)
 	return sb, 0
@@ -269,35 +291,41 @@ func (m *memProc) recordBacking(sb *shBacking) {
 	m.mu.Unlock()
 }
 
+// unrecordBacking takes back a recordBacking whose mapping did not take.
+func (m *memProc) unrecordBacking(sb *shBacking) {
+	m.mu.Lock()
+	if r := m.backing[sb.key]; r != nil {
+		if r.refs--; r.refs == 0 {
+			delete(m.backing, sb.key)
+		}
+	}
+	m.mu.Unlock()
+}
+
 // syncBacking writes the backing of a msynced mapping back to its file now, not
 // only at teardown; a key that is not a backing (a host-file mapping) is ignored.
-func (dg *dguest) syncBacking(key uint64) int64 {
+func (dg *dguest) syncBacking(key, lo, hi uint64) int64 {
 	m := dg.mp
 	m.mu.Lock()
 	r := m.backing[key]
 	m.mu.Unlock()
-	if r != nil {
-		r.sb.writeBack()
+	if r != nil && r.sb.syncRange(int64(lo), int64(hi)) != nil {
+		return sErr(lxEIO)
 	}
 	return 0
 }
 
-// dropBacking releases one mapping of a backing that a view's unmap removed,
-// writing it back and evicting it once nothing maps it.
+// dropBacking releases this address space's mappings of a backing once the
+// stub's last view or past-the-end region of it is unmapped, writing it back and
+// evicting it once nothing maps it.
 func (dg *dguest) dropBacking(key uint64) int64 {
 	m := dg.mp
-	var sb *shBacking
 	m.mu.Lock()
-	if r := m.backing[key]; r != nil {
-		r.refs--
-		sb = r.sb
-		if r.refs == 0 {
-			delete(m.backing, key)
-		}
-	}
+	r := m.backing[key]
+	delete(m.backing, key)
 	m.mu.Unlock()
-	if sb != nil {
-		dg.dfs.release(sb, 1)
+	if r != nil {
+		dg.dfs.release(r.sb, int64(r.refs))
 	}
 	return 0
 }

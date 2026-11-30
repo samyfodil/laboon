@@ -666,16 +666,17 @@ fn unmapRange(lo: u64, hi: u64) bool {
             a = end;
             continue;
         }
-        // A file view is unmapped whole: tell the supervisor so it releases the
-        // backing this mapping held (a non-backing key is ignored there).
-        const drop = regs[i].kind == .view and regs[i].file;
+        // Once the last of a file's views and past-the-end regions is gone,
+        // tell the supervisor so it releases the backing those mappings held
+        // (a non-backing key is ignored there).
+        const drop = (regs[i].kind == .view or regs[i].kind == .eof) and regs[i].file;
         const key = regs[i].key;
         const fh = regs[i].fh;
         if (!release(i, s, end)) {
             ok = false;
             break;
         }
-        if (drop) _ = root.request(LC_DROPBACKING, .{ key, 0, 0, 0, 0, 0 });
+        if (drop and !fileMapped(key)) _ = root.request(LC_DROPBACKING, .{ key, 0, 0, 0, 0, 0 });
         if (fh != 0) closeFileIfUnused(fh);
         a = end;
     }
@@ -1236,28 +1237,48 @@ fn madvise(addr: u64, len0: u64, advice: u64) u64 {
     return 0;
 }
 
-// msync writes a shared mapping's dirty pages to its file.
-fn msync(addr: u64, len0: u64) u64 {
-    if (addr & (PAGE - 1) != 0) return neg(EINVAL);
+// msync writes a shared mapping's dirty pages to its file. As on Linux, an
+// unmapped page in the range is ENOMEM, and MS_SYNC has the supervisor write
+// the part of a non-host file's backing the range maps back to the file (a
+// non-backing key is ignored there); MS_ASYNC and MS_INVALIDATE have nothing
+// more to do, every mapping of a file sharing its pages.
+fn msync(addr: u64, len0: u64, flags: u64) u64 {
+    const MS_ASYNC: u64 = 1;
+    const MS_INVALIDATE: u64 = 2;
+    const MS_SYNC: u64 = 4;
+    if (addr & (PAGE - 1) != 0 or flags & ~(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0) return neg(EINVAL);
+    if (flags & MS_ASYNC != 0 and flags & MS_SYNC != 0) return neg(EINVAL);
     const hi = addr + up(len0);
+    var res: u64 = 0;
     var a = addr;
     while (a < hi) {
         const i = find(a);
         if (i == nreg) break;
+        if (regs[i].kind == .free) return neg(ENOMEM);
         const end = @min(hi, regs[i].hi);
         if (regs[i].kind == .view) {
             var b: usize = a;
             var s: usize = end - a;
             var iosb: [2]usize = .{ 0, 0 };
             _ = NtFlushVirtualMemory(SELF, &b, &s, &iosb);
-            // A file view: its dirty pages are now in the backing file; have the
-            // supervisor write that file back to the backend (a non-backing key
-            // is ignored there).
-            if (regs[i].file) _ = root.request(LC_SYNCBACKING, .{ regs[i].key, 0, 0, 0, 0, 0 });
+            if (regs[i].file and flags & MS_SYNC != 0) {
+                const foff = regs[i].off + (a - regs[i].lo);
+                const r = root.request(LC_SYNCBACKING, .{ regs[i].key, foff, foff + (end - a), 0, 0, 0 });
+                if (r > ~@as(u64, 4095) and res == 0) res = r;
+            }
         }
         a = end;
     }
-    return 0;
+    return res;
+}
+
+// fileMapped reports whether some view or past-the-end region of the file with
+// key is still mapped.
+fn fileMapped(key: u64) bool {
+    for (regs[0..nreg]) |r| {
+        if (r.file and r.key == key and (r.kind == .view or r.kind == .eof)) return true;
+    }
+    return false;
 }
 
 fn brk(want: u64) u64 {
@@ -2962,7 +2983,7 @@ pub fn serve(nr: u64, a: [6]u64) ?u64 {
         NR.munmap => munmap(a[0], a[1]),
         NR.brk => brk(a[0]),
         NR.mremap => mremap(a[0], a[1], a[2], a[3], a[4]),
-        NR.msync => msync(a[0], a[1]),
+        NR.msync => msync(a[0], a[1], a[2]),
         NR.madvise => madvise(a[0], a[1], a[2]),
         NR.shmat => shmat(a[0], a[1], a[2]),
         NR.shmdt => shmdt(a[0]),

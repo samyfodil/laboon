@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -57,6 +58,75 @@ func TestMmapMsyncWriteBack(t *testing.T) {
 	if got != "SHARED-WRITTEN" {
 		t.Fatalf("file = %q, want SHARED-WRITTEN written back", got)
 	}
+}
+
+// Closing the descriptor a file was mapped through leaves the mapping's
+// backing a handle of its own on the file: the stores still reach it.
+func TestMmapSharedCloseFd(t *testing.T) {
+	cfs := newWBFS(4096)
+	runMmapGuest(t, mmapGuestBin(t), cfs, "MMAP-OK", "closefd")
+	if got := wbData(cfs, 0, 9); got != "CLOSED-FD" {
+		t.Fatalf("file = %q, want CLOSED-FD written back after close(fd)", got)
+	}
+}
+
+// fsync and fdatasync write a shared mapping's stores back before syncing.
+func TestMmapSharedFsync(t *testing.T) {
+	cfs := newWBFS(4096)
+	runMmapGuest(t, mmapGuestBin(t), cfs, "MMAP-OK", "fsync")
+	cfs.file.mu.Lock()
+	defer cfs.file.mu.Unlock()
+	if len(cfs.file.synced) < 2 {
+		t.Fatalf("syncs = %d, want 2 (fsync, fdatasync)", len(cfs.file.synced))
+	}
+	if got := string(cfs.file.synced[0][:10]); got != "FSYNC-DATA" {
+		t.Fatalf("file at fsync = %q, want the mapping store FSYNC-DATA", got)
+	}
+}
+
+// msync(MS_SYNC) writes back only the range it names and syncs; MS_ASYNC
+// writes nothing back, as on Linux.
+func TestMmapMsyncRange(t *testing.T) {
+	cfs := newWBFS(1 << 16)
+	runMmapGuest(t, mmapGuestBin(t), cfs, "MMAP-OK", "msyncrange")
+	cfs.file.mu.Lock()
+	defer cfs.file.mu.Unlock()
+	if len(cfs.file.synced) != 1 {
+		t.Fatalf("syncs = %d, want 1 (the MS_SYNC only)", len(cfs.file.synced))
+	}
+	snap := cfs.file.synced[0]
+	if snap[0] != 0 || bytes.IndexByte(snap, 'B') <= 0 {
+		t.Fatalf("file at msync: [0]=%q, B at %d; want only the msynced page written", snap[0], bytes.IndexByte(snap, 'B'))
+	}
+	if cfs.file.data[0] != 'A' {
+		t.Fatalf("file at exit [0] = %q, want A written back at teardown", cfs.file.data[0])
+	}
+}
+
+// A write-back the file refuses is EIO from msync(MS_SYNC) and fsync.
+func TestMmapMsyncEIO(t *testing.T) {
+	cfs := newWBFS(4096)
+	cfs.file.fail = true
+	runMmapGuest(t, mmapGuestBin(t), cfs, "MMAP-OK", "msyncerr")
+}
+
+// A page of a shared mapping wholly past the end of a non-host file raises
+// SIGBUS, the partial last page does not, ftruncate moves the boundary both
+// ways, and only the file's bytes are written back.
+func TestMmapSharedSigbus(t *testing.T) {
+	cfs := newWBFS(100)
+	runMmapGuest(t, mmapGuestBin(t), cfs, "MMAP-OK", "sigbus")
+	cfs.file.mu.Lock()
+	defer cfs.file.mu.Unlock()
+	if len(cfs.file.data) != 100 || string(cfs.file.data[:2]) != "IN" {
+		t.Fatalf("file = %d bytes %q, want 100 bytes starting IN", len(cfs.file.data), cfs.file.data[:min(2, len(cfs.file.data))])
+	}
+}
+
+func wbData(c *wbFS, off, n int) string {
+	c.file.mu.Lock()
+	defer c.file.mu.Unlock()
+	return string(c.file.data[off : off+n])
 }
 
 // runMmapGuest runs exe (with any guest args) in a private root with mem
@@ -187,6 +257,8 @@ type wbNode struct {
 	mu     sync.Mutex
 	data   []byte
 	writes *atomic.Int64
+	fail   bool     // WriteAt fails, as a backend that cannot store does
+	synced [][]byte // the content at each Sync
 }
 
 func (n *wbNode) ID() core.NodeID { return n.id }
@@ -211,7 +283,12 @@ func (n *wbNode) SetAttr(core.AttrUpdate) error { return nil }
 func (n *wbNode) Readlink() (string, error)     { return "", fs.ErrInvalid }
 func (n *wbNode) Open(int) (core.File, error)   { return &wbFile{n: n}, nil }
 
-type wbFile struct{ n *wbNode }
+// wbFile is an open handle on a wbNode; once closed it refuses I/O, as a real
+// backend's handle does.
+type wbFile struct {
+	n      *wbNode
+	closed atomic.Bool
+}
 
 func (f *wbFile) ReadAt(p []byte, off int64) (int, error) {
 	f.n.mu.Lock()
@@ -229,6 +306,12 @@ func (f *wbFile) WriteAt(p []byte, off int64) (int, error) {
 	f.n.writes.Add(1)
 	f.n.mu.Lock()
 	defer f.n.mu.Unlock()
+	if f.closed.Load() {
+		return 0, fs.ErrClosed
+	}
+	if f.n.fail {
+		return 0, syscall.EIO
+	}
 	if end := off + int64(len(p)); end > int64(len(f.n.data)) {
 		f.n.data = append(f.n.data, make([]byte, end-int64(len(f.n.data)))...)
 	}
@@ -245,7 +328,13 @@ func (f *wbFile) Truncate(size int64) error {
 	return nil
 }
 func (f *wbFile) SetAttr(u core.AttrUpdate) error { return f.n.SetAttr(u) }
-func (f *wbFile) Close() error                    { return nil }
+func (f *wbFile) Close() error                    { f.closed.Store(true); return nil }
+func (f *wbFile) Sync() error {
+	f.n.mu.Lock()
+	defer f.n.mu.Unlock()
+	f.n.synced = append(f.n.synced, bytes.Clone(f.n.data))
+	return nil
+}
 func (f *wbFile) Stat() (core.Info, error) {
 	a, err := f.n.Stat()
 	if err != nil {

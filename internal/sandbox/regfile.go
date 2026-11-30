@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"io"
+	"math"
 	"syscall"
 
 	"github.com/samyfodil/laboon/core"
@@ -54,10 +55,26 @@ func (d *dfile) shared() *shBacking {
 // one (so a private or executable mapping, or a sendfile, sees stores made
 // through a shared mapping), else the backend directly.
 func (d *dfile) content() io.ReaderAt {
-	if sb := d.shared(); sb != nil {
-		return sb
+	if d.shared() != nil {
+		return liveContent{d}
 	}
 	return d.vf
+}
+
+// liveContent reads d's current bytes, from its shared backing while it has one
+// and from the file once the backing is evicted.
+type liveContent struct{ d *dfile }
+
+func (c liveContent) ReadAt(p []byte, off int64) (int, error) {
+	for {
+		sb := c.d.shared()
+		if sb == nil {
+			return c.d.vf.ReadAt(p, off)
+		}
+		if n, err := sb.ReadAt(p, off); err != errEvicted {
+			return n, err
+		}
+	}
 }
 
 // size0 is the file's current logical size (for SEEK_END, O_APPEND and fstat):
@@ -86,10 +103,10 @@ func (d *dfile) size0() (int64, error) {
 // where the backing can (a host file, memfs), else at its current size with
 // every such append in the run serialized.
 func (d *dfile) appendAt(p []byte) (int, int64, error) {
-	if sb := d.shared(); sb != nil {
-		off := sb.size0()
-		n, err := sb.writeAt(p, off)
-		return n, off + int64(n), err
+	for sb := d.shared(); sb != nil; sb = d.shared() {
+		if n, end, err := sb.appendAt(p); err != errEvicted {
+			return n, end, err
+		}
 	}
 	if a, ok := d.vf.(core.Appender); ok {
 		return a.Append(p)
@@ -108,16 +125,15 @@ func (d *dfile) appendAt(p []byte) (int, int64, error) {
 
 // vfReadAt reads at an explicit offset (pread); the file offset is untouched.
 func (d *dfile) vfReadAt(p []byte, off int64) (int, error) {
-	if sb := d.shared(); sb != nil {
-		return noEOF(sb.ReadAt(p, off))
-	}
-	return noEOF(d.vf.ReadAt(p, off))
+	return noEOF(liveContent{d}.ReadAt(p, off))
 }
 
 // vfWriteAt writes at an explicit offset (pwrite); the file offset is untouched.
 func (d *dfile) vfWriteAt(p []byte, off int64) (int, error) {
-	if sb := d.shared(); sb != nil {
-		return sb.writeAt(p, off)
+	for sb := d.shared(); sb != nil; sb = d.shared() {
+		if n, err := sb.writeAt(p, off); err != errEvicted {
+			return n, err
+		}
 	}
 	return d.vf.WriteAt(p, off)
 }
@@ -126,13 +142,7 @@ func (d *dfile) vfWriteAt(p []byte, off int64) (int, error) {
 func (d *dfile) vfRead(p []byte) (int, error) {
 	d.fmu.Lock()
 	defer d.fmu.Unlock()
-	var n int
-	var err error
-	if sb := d.shared(); sb != nil {
-		n, err = noEOF(sb.ReadAt(p, d.fpos))
-	} else {
-		n, err = noEOF(d.vf.ReadAt(p, d.fpos))
-	}
+	n, err := noEOF(liveContent{d}.ReadAt(p, d.fpos))
 	d.fpos += int64(n)
 	return n, err
 }
@@ -236,14 +246,27 @@ func (d *dfile) seekDataHole(off int64, hole bool) (int64, error) {
 }
 
 func (d *dfile) vfTruncate(size int64) error {
-	if sb := d.shared(); sb != nil {
-		return sb.truncate(size)
+	for sb := d.shared(); sb != nil; sb = d.shared() {
+		if err := sb.truncate(size); err != errEvicted {
+			return err
+		}
 	}
 	return d.vf.Truncate(size)
 }
 
-// vfSync flushes the backing if it can; an in-memory backing is already durable.
+// vfSync flushes the file: the content of a live shared backing is written back
+// to it first, as fsync writes a file's dirty mapped pages. An in-memory backing
+// is then already durable.
 func (d *dfile) vfSync() error {
+	for sb := d.shared(); sb != nil; sb = d.shared() {
+		err := sb.syncRange(0, math.MaxInt64)
+		if err == nil {
+			break
+		}
+		if err != errEvicted {
+			return err
+		}
+	}
 	if s, ok := d.vf.(interface{ Sync() error }); ok {
 		return s.Sync()
 	}
@@ -288,7 +311,7 @@ func (g *dguest) vfFstat(d *dfile) (lxStat, lxErrno) {
 func (g *dguest) vfFallocate(d *dfile, mode, off, length int64) int64 {
 	if mode == 0 {
 		if size, e := d.size0(); e == nil && off+length > size {
-			if te := d.vf.Truncate(off + length); te != nil {
+			if te := d.vfTruncate(off + length); te != nil {
 				return sErr(osErrno(te))
 			}
 		}

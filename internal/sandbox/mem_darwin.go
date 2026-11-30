@@ -63,14 +63,13 @@ func init() {
 		return 0
 	}
 	syscalls[lcSyncFile] = func(g *dguest, a [6]uint64) int64 {
-		// The stub has flushed its pages to the host temp file; write that back
-		// to the backend so an msync reaches the composed filesystem, not just at
-		// teardown.
+		// msync(MS_SYNC) of file range [a[1], a[2]): the stub has flushed its
+		// pages to the host temp file; write that range back to the backend.
 		g.mp.mu.Lock()
 		r := g.mp.backing[a[0]]
 		g.mp.mu.Unlock()
-		if r != nil {
-			r.sb.writeBack()
+		if r != nil && r.sb.syncRange(int64(a[1]), int64(a[2])) != nil {
+			return sErr(lxEIO)
 		}
 		return 0
 	}
@@ -257,6 +256,9 @@ func (g *dguest) sharedBackingDarwin(d *dfile) (*shBacking, lxErrno) {
 	fs.shMu.Lock()
 	defer fs.shMu.Unlock()
 	if sb := fs.shared[id]; sb != nil {
+		if err := sb.mapFor(d); err != nil {
+			return nil, osErrno(err)
+		}
 		sb.reserve(1) // the mapping about to be made keeps it live (held under shMu, race-free vs evict)
 		return sb, 0
 	}
@@ -279,7 +281,11 @@ func (g *dguest) sharedBackingDarwin(d *dfile) (*shBacking, lxErrno) {
 			return nil, e
 		}
 	}
-	sb := &shBacking{f: tf, vf: d.vf, size: a.Size, eof: a.Size}
+	sb, err := newShBacking(d, tf, a.Size, a.Size)
+	if err != nil {
+		tf.Close()
+		return nil, osErrno(err)
+	}
 	sb.reserve(1) // as above
 	fs.putBacking(id, sb)
 	return sb, 0

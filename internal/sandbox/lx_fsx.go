@@ -1122,7 +1122,8 @@ func (g *dguest) truncate(pathAddr uint64, length int64) int64 {
 	if err != nil {
 		return sErr(osErrno(err))
 	}
-	err = g.truncated(func() (int, bool) { return hostFdOf(f) }, func() error { return f.Truncate(length) })
+	sbh := g.dfs.sharedOf(loc.Node, f)
+	err = g.truncated(sbh, func() error { return g.dfs.truncateLive(loc.Node, f, length) })
 	if err == nil {
 		g.fileModified(f) // cool any shared, executable mappings of this file
 	}
@@ -1153,7 +1154,11 @@ func (g *dguest) ftruncate(fd int64, length int64) int64 {
 		if e := d.checkSeals(st.size, length, false); e != 0 {
 			return sErr(e)
 		}
-		if err := g.truncated(d.hostFd, func() error { return d.vfTruncate(length) }); err != nil {
+		host := d.hostFd
+		if d.vn != nil {
+			host = g.dfs.sharedOf(d.vn, d.vf)
+		}
+		if err := g.truncated(host, func() error { return d.vfTruncate(length) }); err != nil {
 			return sErr(osErrno(err))
 		}
 		g.modified(d)

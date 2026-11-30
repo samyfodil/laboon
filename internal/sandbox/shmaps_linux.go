@@ -15,18 +15,19 @@ package sandbox
 // shMap is one MAP_SHARED mapping of a non-host file in an address space.
 type shMap struct {
 	lo, hi uint64
+	off    int64 // the file offset mapped at lo
 	sb     *shBacking
 }
 
 // addShMap records [lo, hi) as mapping sb, after dropping any shared mapping the
 // range replaces (a MAP_FIXED mapping lands on top of what was there). The
 // caller has already reserved sb's pages for this mapping.
-func (m *memProc) addShMap(lo, hi uint64, sb *shBacking, fs *dfs) {
+func (m *memProc) addShMap(lo, hi uint64, off int64, sb *shBacking, fs *dfs) {
 	if lo >= hi {
 		return
 	}
 	m.removeShMap(lo, hi, fs)
-	m.shMaps = append(m.shMaps, shMap{lo, hi, sb})
+	m.shMaps = append(m.shMaps, shMap{lo, hi, off, sb})
 }
 
 // removeShMap drops [lo, hi) from the shared mappings, releasing the pages each
@@ -45,12 +46,12 @@ func (m *memProc) removeShMap(lo, hi uint64, fs *dfs) {
 		}
 		ol, oh := max(lo, s.lo), min(hi, s.hi) // the covered part
 		if s.lo < ol {
-			kept = append(kept, shMap{s.lo, ol, s.sb})
+			kept = append(kept, shMap{s.lo, ol, s.off, s.sb})
 		}
 		if oh < s.hi {
-			kept = append(kept, shMap{oh, s.hi, s.sb})
+			kept = append(kept, shMap{oh, s.hi, s.off + int64(oh-s.lo), s.sb})
 		}
-		freed = append(freed, shMap{ol, oh, s.sb})
+		freed = append(freed, shMap{ol, oh, s.off + int64(ol-s.lo), s.sb})
 	}
 	m.shMaps = kept
 	for _, f := range freed {
@@ -58,15 +59,32 @@ func (m *memProc) removeShMap(lo, hi uint64, fs *dfs) {
 	}
 }
 
-// shMapAt returns the backing mapped at addr, or nil: used by mremap to carry a
-// shared mapping to its new address.
-func (m *memProc) shMapAt(addr uint64) *shBacking {
+// shMapAt returns the backing mapped at addr and the file offset there, or nil:
+// used by mremap to carry a shared mapping to its new address.
+func (m *memProc) shMapAt(addr uint64) (*shBacking, int64) {
 	for _, s := range m.shMaps {
 		if addr >= s.lo && addr < s.hi {
-			return s.sb
+			return s.sb, s.off + int64(addr-s.lo)
 		}
 	}
-	return nil
+	return nil, 0
+}
+
+// syncShMaps writes the part of each backing that [lo, hi) maps back to its
+// file and makes it durable, as msync(MS_SYNC) writes a range's dirty pages.
+func (m *memProc) syncShMaps(lo, hi uint64) error {
+	var first error
+	for _, s := range m.shMaps {
+		if s.hi <= lo || s.lo >= hi {
+			continue
+		}
+		ol, oh := max(lo, s.lo), min(hi, s.hi)
+		foff := s.off + int64(ol-s.lo)
+		if err := s.sb.syncRange(foff, foff+int64(oh-ol)); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
 }
 
 // dropShMaps releases every shared mapping of this address space (execve's

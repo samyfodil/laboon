@@ -1543,24 +1543,38 @@ fn markCode(lo: u64, hi: u64) void {
     for (ids[0..n]) |id| _ = root.hostCall(LC_CODEFILE, .{ id, 0, 0, 0, 0, 0 });
 }
 
-// syncFiles tells the supervisor to write each non-host file this stub maps
-// shared in [lo, hi) back to its backend. The stub has already flushed its own
-// pages to the host temp file (SYS_msync); the supervisor copies that to the
-// file. A non-host file shared mapping that the supervisor does not back is
-// ignored there, so host-file mappings in the range cost only the call.
-fn syncFiles(lo: u64, hi: u64) void {
-    var ids: [8]u64 = undefined;
-    var n: usize = 0;
-    lock.lock();
-    for (vmas.items) |e| {
-        if (e.kind != .file or !e.shared or e.hi <= lo or e.lo >= hi) continue;
-        if (std.mem.indexOfScalar(u64, ids[0..n], e.id) != null) continue;
-        if (n == ids.len) break;
-        ids[n] = e.id;
-        n += 1;
+// syncFiles tells the supervisor to write the part of each non-host file this
+// stub maps shared in [lo, hi) back to its backend, for msync(MS_SYNC); an
+// error is the first one it reports. The stub has already flushed its own pages
+// to the host temp file (SYS_msync); the supervisor copies that file range to
+// the file. A shared mapping the supervisor does not back is ignored there, so
+// host-file mappings in the range cost only the call.
+fn syncFiles(lo: u64, hi: u64) u64 {
+    const Part = struct { id: u64, lo: u64, hi: u64 };
+    var parts: [16]Part = undefined;
+    var next: usize = 0;
+    var res: u64 = 0;
+    while (true) {
+        var n: usize = 0;
+        lock.lock();
+        var i = next;
+        while (i < vmas.items.len and n < parts.len) : (i += 1) {
+            const e = vmas.items[i];
+            if (e.kind != .file or !e.shared or e.hi <= lo or e.lo >= hi) continue;
+            const a = @max(lo, e.lo);
+            const b = @min(hi, e.hi);
+            parts[n] = .{ .id = e.id, .lo = e.off + (a - e.lo), .hi = e.off + (b - e.lo) };
+            n += 1;
+        }
+        const more = i < vmas.items.len;
+        lock.unlock();
+        next = i;
+        for (parts[0..n]) |pt| {
+            const r = root.hostCall(LC_SYNCFILE, .{ pt.id, pt.lo, pt.hi, 0, 0, 0 });
+            if (isErr(r) and res == 0) res = r;
+        }
+        if (!more) return res;
     }
-    lock.unlock();
-    for (ids[0..n]) |id| _ = root.hostCall(LC_SYNCFILE, .{ id, 0, 0, 0, 0, 0 });
 }
 
 // sharedIds collects into ids the shared file ids [lo, hi) maps, returning how
@@ -2449,7 +2463,9 @@ fn msync(addr: u64, len: u64, flags: u64) u64 {
     // MS_INVALIDATE is a no-op on Linux's unified page cache; Darwin's would
     // throw away dirty private pages, so it is not passed on.
     const r = lx(sys(SYS_msync, addr, n, if (flags & MS_SYNC != 0) D_MS_SYNC else D_MS_ASYNC, 0, 0, 0));
-    if (!isErr(r)) syncFiles(addr, addr + n); // flush any non-host backing to its file
+    // MS_SYNC writes a non-host file's backing back to it; MS_ASYNC has nothing
+    // to do, the backing being every mapping's and every read's one copy.
+    if (!isErr(r) and flags & MS_SYNC != 0) return syncFiles(addr, addr + n);
     return r;
 }
 

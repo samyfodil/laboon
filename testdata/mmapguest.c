@@ -6,7 +6,10 @@
 // _exit(2): a static-PIE glibc binary's normal exit cleanup faults under
 // laboon's rewriter (the gate runs musl binaries), which would discard buffered
 // stdout and mask the result.
+#include <errno.h>
 #include <fcntl.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -123,8 +126,205 @@ static int forkshare(void) {
 	return 0;
 }
 
+// closefd closes the descriptor right after mapping: the mapping keeps the
+// file, and its stores still reach it when it is unmapped.
+static int closefd(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0) {
+		return 1;
+	}
+	char *p = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED) {
+		return 2;
+	}
+	close(fd);
+	memcpy(p, "CLOSED-FD", 9);
+	if (munmap(p, 4096) != 0) {
+		return 3;
+	}
+	say("MMAP-OK\n");
+	return 0;
+}
+
+// fsyncmap: fsync writes the file's shared-mapping stores back before it
+// syncs the file.
+static int fsyncmap(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0) {
+		return 1;
+	}
+	char *p = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED) {
+		return 2;
+	}
+	memcpy(p, "FSYNC-DATA", 10);
+	if (fsync(fd) != 0) {
+		say("FSYNC-FAIL\n");
+		return 3;
+	}
+	if (fdatasync(fd) != 0) {
+		say("FDATASYNC-FAIL\n");
+		return 4;
+	}
+	say("MMAP-OK\n");
+	return 0;
+}
+
+// msyncrange: msync covers only the range it names, MS_ASYNC writes nothing
+// back, bad flags are EINVAL and an unmapped page in the range ENOMEM.
+static int msyncrange(void) {
+	long pg = sysconf(_SC_PAGESIZE);
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0) {
+		return 1;
+	}
+	char *p = mmap(0, 3 * pg, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED) {
+		return 2;
+	}
+	p[0] = 'A';
+	p[pg] = 'B';
+	if (msync(p + pg, pg, MS_ASYNC) != 0) {
+		say("ASYNC-FAIL\n");
+		return 3;
+	}
+	if (msync(p + pg, pg, MS_SYNC) != 0) {
+		say("SYNC-FAIL\n");
+		return 4;
+	}
+	if (msync(p, pg, MS_SYNC | MS_ASYNC) != -1 || errno != EINVAL) {
+		say("FLAGS-NOT-EINVAL\n");
+		return 5;
+	}
+	if (munmap(p + 2 * pg, pg) != 0) {
+		return 6;
+	}
+	if (msync(p, 3 * pg, MS_ASYNC) != -1 || errno != ENOMEM) {
+		say("HOLE-NOT-ENOMEM\n");
+		return 7;
+	}
+	say("MMAP-OK\n");
+	return 0;
+}
+
+// msyncerr: a write-back the file refuses is EIO from msync(MS_SYNC) and fsync.
+static int msyncerr(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0) {
+		return 1;
+	}
+	char *p = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED) {
+		return 2;
+	}
+	memcpy(p, "LOST", 4);
+	if (msync(p, 4096, MS_SYNC) != -1 || errno != EIO) {
+		say("MSYNC-NOT-EIO\n");
+		return 3;
+	}
+	if (fsync(fd) != -1 || errno != EIO) {
+		say("FSYNC-NOT-EIO\n");
+		return 4;
+	}
+	say("MMAP-OK\n");
+	return 0;
+}
+
+static sigjmp_buf jb;
+static void onbus(int sig) { siglongjmp(jb, sig); }
+
+// faults reports whether reading (or writing, when w) p raises SIGBUS.
+static int faults(volatile char *p, int w) {
+	if (sigsetjmp(jb, 1) != 0) {
+		return 1;
+	}
+	if (w) {
+		*p = 'W';
+	} else {
+		(void)*p;
+	}
+	return 0;
+}
+
+// sigbus: a shared mapping past the end of a 100-byte file. The partial page is
+// accessible, a page wholly past the end raises SIGBUS, and ftruncate moves
+// which pages are valid: a page the file grows over reads zeros, and one it is
+// cut from faults again. Only the file's 100 bytes are written back.
+static int sigbus(void) {
+	long pg = sysconf(_SC_PAGESIZE);
+	struct sigaction sa;
+	memset(&sa, 0, sizeof sa);
+	sa.sa_handler = onbus;
+	sigaction(SIGBUS, &sa, 0);
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0) {
+		return 1;
+	}
+	char *p = mmap(0, 3 * pg, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED) {
+		return 2;
+	}
+	memcpy(p, "IN", 2);
+	if (faults(p + 200, 1)) {
+		say("TAIL-FAULTS\n");
+		return 3;
+	}
+	if (!faults(p + pg, 0) || !faults(p + 2 * pg + 8, 1)) {
+		say("PAST-EOF-NO-SIGBUS\n");
+		return 4;
+	}
+	if (ftruncate(fd, 2 * pg) != 0) {
+		return 5;
+	}
+	if (faults(p + pg, 0) || p[pg] != 0 || p[pg + 7] != 0) {
+		say("GROWN-PAGE-BAD\n");
+		return 6;
+	}
+	p[pg] = 'G';
+	if (!faults(p + 2 * pg, 0)) {
+		say("PAST-GROWN-NO-SIGBUS\n");
+		return 7;
+	}
+	if (ftruncate(fd, 100) != 0) {
+		return 8;
+	}
+	if (!faults(p + pg, 0)) {
+		say("CUT-PAGE-NO-SIGBUS\n");
+		return 9;
+	}
+	if (ftruncate(fd, pg + 10) != 0) {
+		return 10;
+	}
+	if (faults(p + pg, 0) || p[pg] != 0) {
+		say("REGROWN-NOT-ZERO\n");
+		return 11;
+	}
+	if (ftruncate(fd, 100) != 0) {
+		return 12;
+	}
+	munmap(p, 3 * pg);
+	close(fd);
+	say("MMAP-OK\n");
+	return 0;
+}
+
 int main(int argc, char **argv) {
 	const char *mode = argc > 1 ? argv[1] : "coherence";
+	if (strcmp(mode, "closefd") == 0) {
+		_exit(closefd());
+	}
+	if (strcmp(mode, "fsync") == 0) {
+		_exit(fsyncmap());
+	}
+	if (strcmp(mode, "msyncrange") == 0) {
+		_exit(msyncrange());
+	}
+	if (strcmp(mode, "msyncerr") == 0) {
+		_exit(msyncerr());
+	}
+	if (strcmp(mode, "sigbus") == 0) {
+		_exit(sigbus());
+	}
 	if (strcmp(mode, "reevict") == 0) {
 		_exit(reevict());
 	}

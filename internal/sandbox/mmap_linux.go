@@ -69,10 +69,16 @@ func (g *dguest) advise(nr uintptr, a [6]uint64) int64 {
 	if g.isReserved(a[0], a[1]) {
 		return sErr(lxENOMEM)
 	}
-	if nr == unix.SYS_MSYNC {
-		g.dfs.syncSharedMem() // flush a non-host file's shared mapping back to it
+	r := g.host(nr, a[0], a[1], a[2])
+	// The host validated the call. MS_SYNC writes the non-host files' shared
+	// mappings in the range back to them; MS_ASYNC and MS_INVALIDATE have nothing
+	// to do, the backing being every mapping's and every read's one copy.
+	if nr == unix.SYS_MSYNC && r == 0 && a[2]&unix.MS_SYNC != 0 {
+		if g.mp.syncShMaps(a[0], a[0]+alignUp(a[1])) != nil {
+			return sErr(lxEIO)
+		}
 	}
-	return g.host(nr, a[0], a[1], a[2])
+	return r
 }
 
 func (g *dguest) sysBrk(want uint64) int64 {
@@ -446,7 +452,7 @@ func (g *dguest) mremap(a [6]uint64) int64 {
 	if r < 0 {
 		return r
 	}
-	sb := g.mp.shMapAt(old) // a shared backing moving with the mapping, if any
+	sb, soff := g.mp.shMapAt(old) // a shared backing moving with the mapping, if any
 	if flags&unix.MREMAP_DONTUNMAP == 0 {
 		g.untrack(old, oldLen)
 	}
@@ -463,7 +469,7 @@ func (g *dguest) mremap(a [6]uint64) int64 {
 		if flags&unix.MREMAP_DONTUNMAP == 0 {
 			g.mp.removeShMap(old, old+alignUp(oldLen), g.dfs)
 		}
-		g.mp.addShMap(uint64(r), uint64(r)+alignUp(newLen), sb, g.dfs)
+		g.mp.addShMap(uint64(r), uint64(r)+alignUp(newLen), soff, sb, g.dfs)
 	}
 	if ro {
 		g.notePerm(uint64(r), newLen, unix.PROT_NONE) // one mapping moved: its protection with it
@@ -561,7 +567,7 @@ func (g *dguest) mmapVF(d *dfile, a [6]uint64) int64 {
 	}
 	if a[3]&unix.MAP_SHARED != 0 && d.vn != nil {
 		pages := int64(alignUp(a[1]) / pageSize)
-		sb, e := g.sharedBacking(d, int64(a[5])+int64(a[1]), pages)
+		sb, e := g.sharedBacking(d, pages)
 		if e != 0 {
 			return sErr(e)
 		}
@@ -570,7 +576,7 @@ func (g *dguest) mmapVF(d *dfile, a [6]uint64) int64 {
 			g.dfs.release(sb, pages) // the mapping did not take: undo the reservation
 			return r
 		}
-		g.mp.addShMap(uint64(r), uint64(r)+alignUp(a[1]), sb, g.dfs)
+		g.mp.addShMap(uint64(r), uint64(r)+alignUp(a[1]), int64(a[5]), sb, g.dfs)
 		return r
 	}
 	length := a[1]
@@ -595,21 +601,20 @@ func (g *dguest) mmapVF(d *dfile, a [6]uint64) int64 {
 
 // sharedBacking returns the one backing that every MAP_SHARED mapping of d's
 // vnode maps (a memfd here), creating it (filled from the file through ReadAt) on
-// first use and growing it to cover minEnd. It is keyed by vnode on the shared
-// dfs, so two independent opens and a fork child all map the same object, and it
-// reserves pages for the mapping about to be made so the backing stays live
-// until that mapping is released. The coherence, write-back and eviction logic
-// lives in sharedback.go. g.mp.mu held.
-func (g *dguest) sharedBacking(d *dfile, minEnd, pages int64) (*shBacking, lxErrno) {
+// first use. The memfd is as long as the file, so the host faults an access to a
+// page wholly past its end with SIGBUS and the partial last page has a zero tail,
+// as Linux's page cache does. It is keyed by vnode on the shared dfs, so two
+// independent opens and a fork child all map the same object, and it reserves
+// pages for the mapping about to be made so the backing stays live until that
+// mapping is released. The coherence, write-back and eviction logic lives in
+// sharedback.go. g.mp.mu held.
+func (g *dguest) sharedBacking(d *dfile, pages int64) (*shBacking, lxErrno) {
 	fs := g.dfs
 	id := d.vn.ID()
 	fs.shMu.Lock()
 	defer fs.shMu.Unlock()
 	if sb := fs.shared[id]; sb != nil {
-		sb.mu.Lock()
-		err := sb.growLocked(minEnd)
-		sb.mu.Unlock()
-		if err != nil {
+		if err := sb.mapFor(d); err != nil {
 			return nil, osErrno(err)
 		}
 		sb.reserve(pages)
@@ -619,13 +624,12 @@ func (g *dguest) sharedBacking(d *dfile, minEnd, pages int64) (*shBacking, lxErr
 	if err != nil {
 		return nil, osErrno(err)
 	}
-	size := max(at.Size, minEnd)
 	fd, err := unix.MemfdCreate("lc-shmem", unix.MFD_CLOEXEC)
 	if err != nil {
 		return nil, osErrno(err)
 	}
 	f := os.NewFile(uintptr(fd), "lc-shmem")
-	if err := f.Truncate(size); err != nil {
+	if err := f.Truncate(at.Size); err != nil {
 		f.Close()
 		return nil, osErrno(err)
 	}
@@ -635,7 +639,11 @@ func (g *dguest) sharedBacking(d *dfile, minEnd, pages int64) (*shBacking, lxErr
 		f.Close()
 		return nil, e
 	}
-	sb := &shBacking{f: f, vf: d.vf, size: size, eof: at.Size}
+	sb, err := newShBacking(d, f, at.Size, at.Size)
+	if err != nil {
+		f.Close()
+		return nil, osErrno(err)
+	}
 	sb.reserve(pages)
 	fs.putBacking(id, sb)
 	return sb, 0

@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"errors"
 	"io"
 	"os"
 	"sync"
@@ -15,40 +16,96 @@ import (
 // fork children map the same object and see each other's writes. While it exists
 // it is the authoritative copy of the file's data — reads, writes, size and
 // truncate for that vnode go through it — and its content is written back to the
-// core.File on msync and at teardown. The object is a plain *os.File, so the
-// coherence and write-back logic here is backend- and platform-independent; only
-// creating it (memfd vs temp file) and mapping it into the stub are per-platform.
+// core.File on msync(MS_SYNC), fsync and when it is evicted. The object is sized
+// to the file, so a page wholly past the end of the file faults as on Linux. It
+// is a plain *os.File, so the coherence and write-back logic here is backend-
+// and platform-independent; only creating it (memfd vs temp file) and mapping
+// it into the stub are per-platform.
 type shBacking struct {
-	id   core.NodeID
-	mu   sync.Mutex
-	f    *os.File     // the mapping-capable host object; the stub maps this
-	vf   core.File    // the backend the content is written back to
-	size int64        // the object's allocated length (>= eof)
-	eof  int64        // the file's logical size: reads stop here, write-back covers [0,eof)
-	maps atomic.Int64 // live mapped pages across all address spaces; evicted at zero
-	path string       // the backing file to delete on release (Windows, which cannot unlink an open file); empty when already unlinked
-	key  uint64       // the shared-futex key every mapping of this backing uses (Windows)
+	id    core.NodeID
+	mu    sync.Mutex
+	f     *os.File  // the mapping-capable host object; the stub maps this
+	vn    core.Node // the file, reopened for writing when a writer first uses the backing
+	vf    core.File // the backing's own handle on the file: written back to, closed with it
+	rw    bool      // vf is open for writing
+	size  int64     // the object's allocated length (>= eof)
+	eof   int64     // the file's logical size: reads stop here, write-back covers [0,eof)
+	gone  bool      // evicted: its content is in the file, which callers use instead
+	dirty atomic.Bool
+	maps  atomic.Int64 // live mapped pages across all address spaces; evicted at zero
+	path  string       // the backing file to delete on release (Windows, which cannot unlink an open file); empty when already unlinked
+	key   uint64       // the shared-futex key every mapping of this backing uses (Windows)
+}
+
+// errEvicted reports a backing evicted after the caller found it; the caller
+// goes to the file, which then holds the backing's content.
+var errEvicted = errors.New("shared backing evicted")
+
+// newShBacking makes the backing of d's vnode over host object f, already
+// filled with the file's eof bytes. It opens a handle of its own on the file, so
+// closing the descriptor that mapped it leaves the backing able to write back;
+// the handle is writable when d is, and a later writer reopens it so.
+func newShBacking(d *dfile, f *os.File, size, eof int64) (*shBacking, error) {
+	rw := d.writable()
+	flag := os.O_RDONLY
+	if rw {
+		flag = os.O_RDWR
+	}
+	vf, err := d.vn.Open(flag)
+	if err != nil {
+		return nil, err
+	}
+	return &shBacking{f: f, vn: d.vn, vf: vf, rw: rw, size: size, eof: eof}, nil
 }
 
 // fd is the raw descriptor the platform maps into the stub.
 func (sb *shBacking) fd() int { return int(sb.f.Fd()) }
+
+// writableLocked makes the backing's handle on the file writable, for a writer
+// using a backing a reader made. sb.mu held.
+func (sb *shBacking) writableLocked() error {
+	if sb.rw {
+		return nil
+	}
+	vf, err := sb.vn.Open(os.O_RDWR)
+	if err != nil {
+		return err
+	}
+	sb.vf.Close()
+	sb.vf, sb.rw = vf, true
+	return nil
+}
+
+// mapFor readies the backing for a mapping through d: a writable d may store
+// through it, so the handle the stores are written back through is made
+// writable. fs.shMu held, so it cannot race the eviction.
+func (sb *shBacking) mapFor(d *dfile) error {
+	if !d.writable() {
+		return nil
+	}
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	return sb.writableLocked()
+}
 
 // ReadAt reads the file's bytes from the backing, stopping at the logical end of
 // file (a short read there reports io.EOF, as a regular file does), so a read or
 // a fresh private mapping sees writes made through a shared mapping.
 func (sb *shBacking) ReadAt(p []byte, off int64) (int, error) {
 	sb.mu.Lock()
-	eof := sb.eof
-	sb.mu.Unlock()
-	if off >= eof {
+	defer sb.mu.Unlock()
+	if sb.gone {
+		return 0, errEvicted
+	}
+	if off >= sb.eof {
 		if len(p) == 0 {
 			return 0, nil
 		}
 		return 0, io.EOF
 	}
 	short := false
-	if int64(len(p)) > eof-off {
-		p = p[:eof-off]
+	if int64(len(p)) > sb.eof-off {
+		p = p[:sb.eof-off]
 		short = true
 	}
 	n, err := sb.f.ReadAt(p, off)
@@ -64,9 +121,30 @@ func (sb *shBacking) ReadAt(p []byte, off int64) (int, error) {
 func (sb *shBacking) writeAt(p []byte, off int64) (int, error) {
 	sb.mu.Lock()
 	defer sb.mu.Unlock()
+	return sb.writeAtLocked(p, off)
+}
+
+// appendAt writes p at the logical end and returns the new end, atomically
+// with every other use of the backing.
+func (sb *shBacking) appendAt(p []byte) (int, int64, error) {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	off := sb.eof
+	n, err := sb.writeAtLocked(p, off)
+	return n, off + int64(n), err
+}
+
+func (sb *shBacking) writeAtLocked(p []byte, off int64) (int, error) {
+	if sb.gone {
+		return 0, errEvicted
+	}
+	if err := sb.writableLocked(); err != nil {
+		return 0, err
+	}
 	if err := sb.growLocked(off + int64(len(p))); err != nil {
 		return 0, err
 	}
+	sb.dirty.Store(true)
 	n, err := sb.f.WriteAt(p, off)
 	if off+int64(n) > sb.eof {
 		sb.eof = off + int64(n)
@@ -75,11 +153,17 @@ func (sb *shBacking) writeAt(p []byte, off int64) (int, error) {
 }
 
 // truncate resizes the logical file: the backend is truncated now, the backing
-// object is grown or shrunk to match, and the logical end moves; a later
-// write-back then covers exactly [0, size).
+// object is resized to match (so the pages past the new end fault, and a grown
+// end reads zeros), and the logical end moves.
 func (sb *shBacking) truncate(size int64) error {
 	sb.mu.Lock()
 	defer sb.mu.Unlock()
+	if sb.gone {
+		return errEvicted
+	}
+	if err := sb.writableLocked(); err != nil {
+		return err
+	}
 	if err := sb.vf.Truncate(size); err != nil {
 		return err
 	}
@@ -90,7 +174,8 @@ func (sb *shBacking) truncate(size int64) error {
 	return nil
 }
 
-// size0 is the current logical size (for SEEK_END, O_APPEND and fstat).
+// size0 is the current logical size (for SEEK_END, O_APPEND and fstat). An
+// evicted backing's size is the file's: it was written back whole.
 func (sb *shBacking) size0() int64 {
 	sb.mu.Lock()
 	defer sb.mu.Unlock()
@@ -110,28 +195,62 @@ func (sb *shBacking) growLocked(n int64) error {
 }
 
 // writeBack copies the logical content out to the core.File, so the guest's
-// shared-mapping and write() stores reach the backend. Only [0, eof) is written:
-// a mapping may run past the end of the file, but those bytes are not part of it.
-// A write error is returned so eviction can keep a backing whose data did not
-// reach the backend.
+// shared-mapping and write() stores reach the backend.
 func (sb *shBacking) writeBack() error {
 	sb.mu.Lock()
 	defer sb.mu.Unlock()
-	buf := make([]byte, 1<<20)
-	for off := int64(0); off < sb.eof; {
-		n, rerr := sb.f.ReadAt(buf[:min(int64(len(buf)), sb.eof-off)], off)
+	if sb.gone {
+		return nil
+	}
+	return sb.writeBackLocked(0, sb.eof)
+}
+
+// writeBackLocked writes [lo, hi) of the content, clipped to the end of file,
+// back to the file: the zero tail of the last page is not part of it. Only a
+// whole write-back clears dirty. A backing no writer has used is the file's
+// content already. sb.mu held.
+func (sb *shBacking) writeBackLocked(lo, hi int64) error {
+	hi = min(hi, sb.eof)
+	if lo <= 0 && hi >= sb.eof {
+		sb.dirty.Store(false)
+	}
+	if lo >= hi || !sb.rw {
+		return nil
+	}
+	buf := make([]byte, min(hi-lo, 1<<20))
+	for off := lo; off < hi; {
+		n, rerr := sb.f.ReadAt(buf[:min(int64(len(buf)), hi-off)], off)
 		if n > 0 {
 			if _, werr := sb.vf.WriteAt(buf[:n], off); werr != nil {
+				sb.dirty.Store(true)
 				return werr
 			}
 			off += int64(n)
 		}
-		if rerr != nil || n == 0 {
-			if rerr == io.EOF {
-				return nil
-			}
+		if rerr == io.EOF {
+			return nil
+		}
+		if rerr != nil {
+			sb.dirty.Store(true)
 			return rerr
 		}
+	}
+	return nil
+}
+
+// syncRange writes [lo, hi) of the content back to the file and has the file
+// make it durable (msync MS_SYNC, fsync), reporting any failure.
+func (sb *shBacking) syncRange(lo, hi int64) error {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	if sb.gone {
+		return errEvicted
+	}
+	if err := sb.writeBackLocked(lo, hi); err != nil {
+		return err
+	}
+	if s, ok := sb.vf.(interface{ Sync() error }); ok && sb.rw {
+		return s.Sync()
 	}
 	return nil
 }
@@ -156,10 +275,12 @@ func fillFrom(w *os.File, r io.ReaderAt, size int64) error {
 	return nil
 }
 
-// closeFile releases the backing's host object, removing the backing file too
-// where it could not be unlinked while open (Windows).
+// closeFile releases the backing's host object and its handle on the file,
+// removing the backing file too where it could not be unlinked while open
+// (Windows).
 func (sb *shBacking) closeFile() {
 	sb.f.Close()
+	sb.vf.Close()
 	if sb.path != "" {
 		os.Remove(sb.path)
 	}
@@ -167,8 +288,12 @@ func (sb *shBacking) closeFile() {
 
 // reserve raises sb's mapped-page count for a mapping about to be made. It runs
 // under fs.shMu so it cannot race an eviction's zero check: once reserved, the
-// backing stays live until the mapping is released. fs.shMu held.
-func (sb *shBacking) reserve(pages int64) { sb.maps.Add(pages) }
+// backing stays live until the mapping is released. A mapping may store into the
+// backing, so it is dirty from here on. fs.shMu held.
+func (sb *shBacking) reserve(pages int64) {
+	sb.maps.Add(pages)
+	sb.dirty.Store(true)
+}
 
 // release lowers the mapped-page count when a mapping goes away and evicts the
 // backing once nothing maps it.
@@ -178,31 +303,37 @@ func (fs *dfs) release(sb *shBacking, pages int64) {
 	}
 }
 
-// evict writes a no-longer-mapped backing back to its file and releases it. A
-// failed write-back keeps the backing (and its data) in place so a later msync
-// or teardown retries, rather than losing the stores. The zero check is repeated
-// under fs.shMu, where reservations are made, so a mapping being made right now
-// keeps the backing.
+// evict writes a no-longer-mapped backing back to its file and releases it. The
+// backing stays the vnode's authoritative copy until its write-back is complete:
+// it is written back while still registered, so a read, write or new mapping in
+// the meantime goes through it, and it is dropped only if nothing mapped or
+// changed it since (else it is written back again, or a new mapping keeps it).
+// A failed write-back keeps the backing and its data in place, for a later sync
+// or the teardown to retry, rather than losing the stores.
 func (fs *dfs) evict(sb *shBacking) {
-	fs.shMu.Lock()
-	if sb.maps.Load() > 0 || fs.shared[sb.id] != sb {
-		fs.shMu.Unlock()
-		return
-	}
-	delete(fs.shared, sb.id)
-	fs.sharedN.Add(-1)
-	fs.shMu.Unlock()
-	if err := sb.writeBack(); err != nil {
-		fs.shMu.Lock()
-		if fs.shared == nil {
-			fs.shared = map[core.NodeID]*shBacking{}
+	for sb.maps.Load() <= 0 {
+		if sb.writeBack() != nil {
+			return
 		}
-		fs.shared[sb.id] = sb
-		fs.sharedN.Add(1)
+		fs.shMu.Lock()
+		sb.mu.Lock()
+		if sb.gone || sb.maps.Load() > 0 || fs.shared[sb.id] != sb {
+			sb.mu.Unlock()
+			fs.shMu.Unlock()
+			return
+		}
+		if !sb.dirty.Load() {
+			sb.gone = true
+			delete(fs.shared, sb.id)
+			fs.sharedN.Add(-1)
+			sb.mu.Unlock()
+			fs.shMu.Unlock()
+			sb.closeFile()
+			return
+		}
+		sb.mu.Unlock()
 		fs.shMu.Unlock()
-		return
 	}
-	sb.closeFile()
 }
 
 // backing returns the live shared backing of vnode id, or nil. The atomic count
@@ -227,21 +358,32 @@ func (fs *dfs) putBacking(id core.NodeID, sb *shBacking) {
 	fs.sharedN.Add(1)
 }
 
-// syncSharedMem writes every backing out to its file (an msync), keeping the
-// backing live.
-func (fs *dfs) syncSharedMem() {
-	if fs.sharedN.Load() == 0 {
-		return
+// sharedOf names the host object that holds node's content for a truncate: f's
+// own descriptor for a host file, the live shared backing's object for a
+// non-host file that is mapped shared (whose views Windows must let go of).
+func (fs *dfs) sharedOf(n core.Node, f core.File) func() (int, bool) {
+	return func() (int, bool) {
+		if fd, ok := hostFdOf(f); ok {
+			return fd, true
+		}
+		if sb := fs.backing(n.ID()); sb != nil {
+			return sb.fd(), true
+		}
+		return -1, false
 	}
-	fs.shMu.Lock()
-	sbs := make([]*shBacking, 0, len(fs.shared))
-	for _, sb := range fs.shared {
-		sbs = append(sbs, sb)
+}
+
+// truncateLive truncates node, opened as f, through its live shared backing if
+// it has one, so its mappings and the backing's size follow the file.
+func (fs *dfs) truncateLive(n core.Node, f core.File, size int64) error {
+	if _, ok := hostFdOf(f); !ok {
+		for sb := fs.backing(n.ID()); sb != nil; sb = fs.backing(n.ID()) {
+			if err := sb.truncate(size); err != errEvicted {
+				return err
+			}
+		}
 	}
-	fs.shMu.Unlock()
-	for _, sb := range sbs {
-		sb.writeBack()
-	}
+	return f.Truncate(size)
 }
 
 // flushSharedMem writes every backing out to its file and releases them, at
@@ -253,7 +395,10 @@ func (fs *dfs) flushSharedMem() {
 	fs.sharedN.Store(0)
 	fs.shMu.Unlock()
 	for _, sb := range sbs {
-		sb.writeBack()
+		sb.mu.Lock()
+		sb.writeBackLocked(0, sb.eof)
+		sb.gone = true
+		sb.mu.Unlock()
 		sb.closeFile()
 	}
 }
