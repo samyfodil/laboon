@@ -243,6 +243,19 @@ func Hold(n Node) (release func()) {
 	return func() {}
 }
 
+// A PathBound node reaches its object through the path it was found at, not
+// the object itself (a host filesystem that keeps no descriptor of it): an
+// operation on it acts on whatever that path names now.
+type PathBound interface {
+	PathBound() bool
+}
+
+// IsPathBound is whether n is a PathBound node bound to its path.
+func IsPathBound(n Node) bool {
+	b, ok := n.(PathBound)
+	return ok && b.PathBound()
+}
+
 // A Locator is a FileSystem that finds where a held directory is now, whoever
 // renamed it or a directory above it: its path below the filesystem's root
 // ("" for the root), false once it is removed or no longer below the root.

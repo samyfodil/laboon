@@ -601,6 +601,10 @@ func (f *HostDirFS) rename(fd *HostNode, from string, td *HostNode, to string, e
 
 func (n *HostNode) ID() core.NodeID { return n.id }
 
+// PathBound is whether n keeps no handle of its object (a filesystem with no
+// handle host), so its operations go by its path.
+func (n *HostNode) PathBound() bool { return n.ref == nil }
+
 // CloneNode is a copy of n, which nothing changes once made.
 func (n *HostNode) CloneNode() core.Node { c := *n; return &c }
 

@@ -760,6 +760,18 @@ func (n *overlayNode) Removexattr(name string) error {
 	return xn.Removexattr(name)
 }
 
+// PathBound is whether a layer reaches n's object only by its path.
+func (n *overlayNode) PathBound() bool {
+	n.fs.heldMu.Lock()
+	defer n.fs.heldMu.Unlock()
+	for _, b := range n.nodes {
+		if b != nil && IsPathBound(b) {
+			return true
+		}
+	}
+	return false
+}
+
 // ID is the node's lowest layer's identity, not the owner's: a copy-up adds a
 // top node but the lowest (origin) id never changes, so a consumer keying on it
 // (a file lock, a directory pin) sees one identity across copy-up and needs no

@@ -614,6 +614,14 @@ func (ns *Namespace) walkFrom(w Walk, o *walkOpts, start, p string, plain bool) 
 	}
 	from := w.From
 	from.Path = start
+	if IsPathBound(from.Node) {
+		// The node goes by its path, so the walk begins where the
+		// object is now.
+		if l, ok := ns.Locate(from); ok {
+			from = l
+			from.Path = strings.TrimSuffix(l.Path, "/")
+		}
+	}
 	if a, err := from.Node.Stat(); err == nil && a.Kind == Dir && a.Nlink == 0 {
 		// A removed directory: no name below it resolves, "." is the
 		// directory itself and ".." leaves it for the parent it had.
