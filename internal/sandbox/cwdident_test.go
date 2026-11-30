@@ -60,13 +60,20 @@ func TestCwdSwapRace(t *testing.T) {
 // host bind: while the guest waits with its working directory in o/p, the host
 // renames o to q, and the guest finds its working directory at q/p, as on
 // Linux.
-func TestCwdFollowsOutsideRename(t *testing.T) {
+func TestCwdFollowsOutsideRename(t *testing.T) { outsideRename(t, "outside") }
+
+// TestDirFdFollowsOutsideRename is TestCwdFollowsOutsideRename with
+// directory descriptions of o and o/p open across the rename: their links,
+// the names below them and ".." follow the directories.
+func TestDirFdFollowsOutsideRename(t *testing.T) { outsideRename(t, "outside-fd") }
+
+func outsideRename(t *testing.T, mode string) {
 	root, prog := guestRoot(t, "cwdident")
 	host := t.TempDir()
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	cfg := Config{
-		Args:   []string{"cwdident", "/bind", "outside"},
+		Args:   []string{"cwdident", "/bind", mode},
 		RootFS: HostRoot(root),
 		Mounts: []Mount{{Guest: "/bind", FS: hostfs.Dir(host)}},
 		Stdin:  inR,
