@@ -202,6 +202,59 @@ func epollExclusiveCheck(op int64, events uint32, epollTarget bool) lxErrno {
 	return 0
 }
 
+// epMaxNests is how many epolls deep a chain may go below the first, as
+// Linux's EP_MAX_NESTS.
+const epMaxNests = 4
+
+// epollNestCheck is Linux's ep_loop_check for adding epoll target (nil for
+// another kind) to ep: ELOOP for a loop or a chain deeper than epMaxNests.
+func epollNestCheck(op int64, ep, target *epoll) lxErrno {
+	if op != lxEpollCtlAdd || target == nil {
+		return 0
+	}
+	if target.reaches(ep) || ep.depthUp()+1+target.depthDown() > epMaxNests {
+		return lxELOOP
+	}
+	return 0
+}
+
+// reaches reports whether to is ep or an epoll registered below it.
+func (ep *epoll) reaches(to *epoll) bool {
+	if ep == to {
+		return true
+	}
+	for _, c := range ep.children() {
+		if c.reaches(to) {
+			return true
+		}
+	}
+	return false
+}
+
+// depthDown is how many epolls deep the chains below ep go.
+func (ep *epoll) depthDown() int {
+	n := 0
+	for _, c := range ep.children() {
+		n = max(n, 1+c.depthDown())
+	}
+	return n
+}
+
+// depthUp is how many epolls deep the chains above ep go.
+func (ep *epoll) depthUp() int {
+	ep.self.epw.mu.Lock()
+	ps := make([]*epoll, 0, len(ep.self.epw.eps))
+	for p := range ep.self.epw.eps {
+		ps = append(ps, p)
+	}
+	ep.self.epw.mu.Unlock()
+	n := 0
+	for _, p := range ps {
+		n = max(n, 1+p.depthUp())
+	}
+	return n
+}
+
 // epollInfo is one registration of an epoll, for its fdinfo.
 type epollInfo struct {
 	fd     int

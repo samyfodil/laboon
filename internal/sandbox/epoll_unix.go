@@ -49,10 +49,6 @@ type epItem struct {
 	seq    uint64 // wake-ups; ep.rmu
 }
 
-// epMaxNests is how many epolls deep a chain may go below the first, as
-// Linux's EP_MAX_NESTS.
-const epMaxNests = 4
-
 func (g *dguest) epollCreate1(flags int64) int64 {
 	if flags&^lxOCloexec != 0 {
 		return sErr(lxEINVAL)
@@ -142,8 +138,8 @@ func (g *dguest) epollCtl(epfd int64, op int64, fd int64, evAddr uint64) int64 {
 	if e := epollExclusiveCheck(op, events, d.ep != nil); e != 0 {
 		return sErr(e)
 	}
-	if op == lxEpollCtlAdd && d.ep != nil && (d.ep.reaches(ep) || ep.depthUp()+1+d.ep.depthDown() > epMaxNests) {
-		return sErr(lxELOOP)
+	if e := epollNestCheck(op, ep, d.ep); e != 0 {
+		return sErr(e)
 	}
 	ep.mu.Lock()
 	defer ep.mu.Unlock()
@@ -368,43 +364,6 @@ func (epOps) fdinfo(g *dguest, d *dfile) string {
 	}
 	ep.mu.Unlock()
 	return epollFdinfo(g, regs)
-}
-
-// reaches reports whether to is ep or an epoll registered below it.
-func (ep *epoll) reaches(to *epoll) bool {
-	if ep == to {
-		return true
-	}
-	for _, c := range ep.children() {
-		if c.reaches(to) {
-			return true
-		}
-	}
-	return false
-}
-
-// depthDown is how many epolls deep the chains below ep go.
-func (ep *epoll) depthDown() int {
-	n := 0
-	for _, c := range ep.children() {
-		n = max(n, 1+c.depthDown())
-	}
-	return n
-}
-
-// depthUp is how many epolls deep the chains above ep go.
-func (ep *epoll) depthUp() int {
-	ep.self.epw.mu.Lock()
-	ps := make([]*epoll, 0, len(ep.self.epw.eps))
-	for p := range ep.self.epw.eps {
-		ps = append(ps, p)
-	}
-	ep.self.epw.mu.Unlock()
-	n := 0
-	for _, p := range ps {
-		n = max(n, 1+p.depthUp())
-	}
-	return n
 }
 
 func (ep *epoll) children() []*epoll {

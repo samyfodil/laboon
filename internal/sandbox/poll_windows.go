@@ -460,8 +460,21 @@ func (g *dguest) eventfdWrite(d *dfile, vec [][2]uint64) int64 {
 // the description it was added with (so a closed and reused fd number is a
 // different file).
 type epoll struct {
+	self     *dfile // the epoll's own description: the epolls holding it are its epw
 	mu       sync.Mutex
 	interest map[int]*epollReg
+}
+
+func (ep *epoll) children() []*epoll {
+	ep.mu.Lock()
+	defer ep.mu.Unlock()
+	var cs []*epoll
+	for _, r := range ep.interest {
+		if r.d.ep != nil {
+			cs = append(cs, r.d.ep)
+		}
+	}
+	return cs
 }
 
 type epollReg struct {
@@ -498,7 +511,8 @@ func (g *dguest) epollCreate1(flags int64) int64 {
 		return sErr(e)
 	}
 	ep := &epoll{interest: map[int]*epollReg{}}
-	fd := g.ft.add(&dfile{f: f, gp: "anon_inode:[eventpoll]", stub: -1, ep: ep}, 0)
+	ep.self = &dfile{f: f, gp: "anon_inode:[eventpoll]", stub: -1, ep: ep}
+	fd := g.ft.add(ep.self, 0)
 	if fd >= 0 && flags&lxOCloexec != 0 {
 		g.ft.setCloexec(fd, true)
 	}
@@ -537,6 +551,9 @@ func (g *dguest) epollCtl(epfd, op, fd int64, evAddr uint64) int64 {
 		data = le64(b[epollEventSize-8:])
 	}
 	if e := epollExclusiveCheck(op, events, d.ep != nil); e != 0 {
+		return sErr(e)
+	}
+	if e := epollNestCheck(op, ed.ep, d.ep); e != 0 {
 		return sErr(e)
 	}
 	ep := ed.ep
