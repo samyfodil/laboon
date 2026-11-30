@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/samyfodil/laboon/core"
+	"golang.org/x/sys/unix"
 )
 
 // TestFileNodeOpensLookedUpObject checks that a regular file's node opens,
@@ -146,4 +147,26 @@ func statOf(t *testing.T, p string) os.FileInfo {
 		t.Fatal(err)
 	}
 	return fi
+}
+
+// TestOpenPastFifoImpostor checks that a file node whose name a fifo took
+// still opens its own file for writing rather than failing on the fifo.
+func TestOpenPastFifoImpostor(t *testing.T) {
+	root, f := handleTree(t)
+	mustWrite(t, filepath.Join(root, "f"), "first")
+	n, err := f.Lookup(f.Root(), "f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(filepath.Join(root, "p"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(root, "p"), filepath.Join(root, "f")); err != nil {
+		t.Fatal(err)
+	}
+	h, err := n.Open(os.O_WRONLY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Close()
 }

@@ -273,3 +273,53 @@ func TestFileSwapNeverActsOnImpostor(t *testing.T) {
 		}
 	}
 }
+
+// TestTruncatingOpenSparesImpostor checks that an O_TRUNC open of a file node
+// whose name another file took leaves that other file whole, and truncates
+// only the node's own file if it opens at all.
+func TestTruncatingOpenSparesImpostor(t *testing.T) {
+	root, f := handleTree(t)
+	mustWrite(t, filepath.Join(root, "f"), "first")
+	n, err := f.Lookup(f.Root(), "f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(root, "f"), filepath.Join(root, "keep")); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(root, "g"), "impostor")
+	if err := os.Rename(filepath.Join(root, "g"), filepath.Join(root, "f")); err != nil {
+		t.Fatal(err)
+	}
+	h, err := n.Open(os.O_WRONLY | os.O_TRUNC)
+	if err == nil {
+		h.Close()
+		if b, err := os.ReadFile(filepath.Join(root, "keep")); err != nil || len(b) != 0 {
+			t.Fatalf("own file after O_TRUNC open: %q, %v", b, err)
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "f")); err != nil || string(b) != "impostor" {
+		t.Fatalf("O_TRUNC open truncated the impostor: %q, %v", b, err)
+	}
+}
+
+// TestTruncatingOpen checks that an O_TRUNC open through a file node
+// truncates its file, read-only access included, as Linux does.
+func TestTruncatingOpen(t *testing.T) {
+	root, f := handleTree(t)
+	for _, acc := range []int{os.O_WRONLY, os.O_RDWR, os.O_RDONLY} {
+		mustWrite(t, filepath.Join(root, "f"), "content")
+		n, err := f.Lookup(f.Root(), "f")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := n.Open(acc | os.O_TRUNC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.Close()
+		if b, err := os.ReadFile(filepath.Join(root, "f")); err != nil || len(b) != 0 {
+			t.Fatalf("access %d: file after O_TRUNC open: %q, %v", acc, b, err)
+		}
+	}
+}

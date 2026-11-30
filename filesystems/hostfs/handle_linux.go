@@ -116,14 +116,18 @@ func (fs *LinuxFS) openH(h *hostHandle, flags int) (*os.File, error) {
 
 // openNamed opens h's name in its directory, ENOENT when the name reaches
 // another object. Anything but a fifo opens nonblocking first, so an
-// impostor fifo cannot hold the open, and gets its own flags back after.
+// impostor fifo cannot hold the open, and gets its own flags back after; a
+// truncation waits until the descriptor is known to be h's.
 func (fs *LinuxFS) openNamed(h *hostHandle, flags int, fifo bool) (int, error) {
-	of := flags
+	of := flags &^ unix.O_TRUNC
 	if !fifo {
 		of |= unix.O_NONBLOCK
 	}
 	fd, err := openBeneath(h.parent.fd, h.name, of)
 	if err != nil {
+		if id, ok := fs.idAt(h.parent, h.name); !ok || id != h.id {
+			err = unix.ENOENT
+		}
 		return -1, err
 	}
 	fi := &HostInfo{}
@@ -135,7 +139,7 @@ func (fs *LinuxFS) openNamed(h *hostHandle, flags int, fifo bool) (int, error) {
 		unix.Close(fd)
 		return -1, unix.ENOENT
 	}
-	if of != flags {
+	if of&unix.O_NONBLOCK != flags&unix.O_NONBLOCK {
 		fl, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
 		if err == nil {
 			_, err = unix.FcntlInt(uintptr(fd), unix.F_SETFL, fl&^unix.O_NONBLOCK)
@@ -145,7 +149,28 @@ func (fs *LinuxFS) openNamed(h *hostHandle, flags int, fifo bool) (int, error) {
 			return -1, err
 		}
 	}
+	if flags&unix.O_TRUNC != 0 && fi.st.Mode&unix.S_IFMT == unix.S_IFREG {
+		if err := fs.truncNamed(h, fd, flags); err != nil {
+			unix.Close(fd)
+			return -1, err
+		}
+	}
 	return fd, nil
+}
+
+// truncNamed empties h's file, opened as fd, as an O_TRUNC open does: through
+// fd when it was opened for writing, else through a checked writable open of
+// the same name, which needs the write access O_TRUNC does.
+func (fs *LinuxFS) truncNamed(h *hostHandle, fd, flags int) error {
+	if flags&unix.O_ACCMODE != unix.O_RDONLY {
+		return unix.Ftruncate(fd, 0)
+	}
+	w, err := fs.openNamed(h, unix.O_WRONLY|unix.O_CLOEXEC|unix.O_NOCTTY, false)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(w)
+	return unix.Ftruncate(w, 0)
 }
 
 // openProc reopens fd through its magic link; a host without that /proc
