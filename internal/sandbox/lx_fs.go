@@ -1439,14 +1439,8 @@ func (g *dguest) writeFile(fd int64, bufAddr uint64, n int64) int64 {
 	if n < 0 {
 		return sErr(lxEINVAL)
 	}
-	if d.pipe != nil && d.pipe.io != nil {
-		return g.pipeVector(d, [][2]uint64{{bufAddr, uint64(n)}}, true)
-	}
 	if d.ev != nil {
 		return g.eventfdWrite(d, bufAddr, n)
-	}
-	if d.sk != nil {
-		return g.sockWrite(d, [][2]uint64{{bufAddr, uint64(n)}})
 	}
 	if r, ok := g.termWrite(d, bufAddr, n); ok {
 		return r
@@ -1469,7 +1463,7 @@ func (g *dguest) writeFile(fd int64, bufAddr uint64, n int64) int64 {
 // takes a whole vector at once: not a special file writeFile serves itself.
 func (g *dguest) plainHost(fd int64, d *dfile) bool {
 	_, e := g.file(fd)
-	return e == 0 && (d.pipe == nil || d.pipe.io == nil) && d.ev == nil && d.sk == nil && d.pty == nil &&
+	return e == 0 && d.ev == nil && d.pty == nil &&
 		d.fx.in == nil && d.tfd == nil && d.pid == 0 && !d.full && !d.fx.memfd
 }
 
@@ -1583,9 +1577,6 @@ func (g *dguest) readAsking(fd int64, bufAddr uint64, n, ask int64) int64 {
 	if n < 0 {
 		return sErr(lxEINVAL)
 	}
-	if d.pipe != nil && d.pipe.io != nil {
-		return g.pipeVector(d, [][2]uint64{{bufAddr, uint64(n)}}, false)
-	}
 	want := n
 	n = min(n, ioChunk)
 	if d.sf != nil {
@@ -1596,9 +1587,6 @@ func (g *dguest) readAsking(fd int64, bufAddr uint64, n, ask int64) int64 {
 	}
 	if d.pid != 0 {
 		return sErr(lxEINVAL)
-	}
-	if d.sk != nil {
-		return g.sockRead(d, [][2]uint64{{bufAddr, uint64(n)}})
 	}
 	if r, ok := g.termRead(d, bufAddr, n); ok {
 		return r
@@ -1665,7 +1653,7 @@ func (g *dguest) readHost(d *dfile, v [][2]uint64, n int) int64 {
 // plainRead reports whether reads of d go straight to its host file, which
 // fills a whole vector at once: not a special file read serves itself.
 func (g *dguest) plainRead(d *dfile) bool {
-	return d.f != nil && (d.pipe == nil || d.pipe.io == nil) && d.sf == nil && d.ev == nil && d.pid == 0 && d.sk == nil &&
+	return d.f != nil && d.sf == nil && d.ev == nil && d.pid == 0 &&
 		d.pty == nil && d.fx.in == nil && d.tfd == nil && d.stub < 0 && !d.isDir && !d.tty && !d.fillsReads()
 }
 
@@ -1747,12 +1735,6 @@ func (g *dguest) writev(fd int64, iov uint64, cnt int64) int64 {
 	if d, ok := g.ft.get(int(fd)); ok && d.ops != nil {
 		return d.ops.write(g, d, v)
 	}
-	if d, ok := g.ft.get(int(fd)); ok && d.sk != nil {
-		return g.sockWrite(d, v) // one send: a datagram is the whole vector
-	}
-	if d, ok := g.ft.get(int(fd)); ok && d.pipe != nil && d.pipe.io != nil {
-		return g.pipeVector(d, v, true)
-	}
 	if d, ok := g.ft.get(int(fd)); ok && g.plainHost(fd, d) {
 		return g.writeHost(d, v, int64(iovTotal(v)))
 	}
@@ -1783,12 +1765,6 @@ func (g *dguest) readv(fd int64, iov uint64, cnt int64) int64 {
 	d, ok := g.ft.lookup(int(fd))
 	if ok && d.ops != nil {
 		return d.ops.read(g, d, v, int64(iovTotal(v)))
-	}
-	if ok && d.sk != nil {
-		return g.sockRead(d, v)
-	}
-	if ok && d.pipe != nil && d.pipe.io != nil {
-		return g.pipeVector(d, v, false)
 	}
 	if ok && g.plainRead(d) && iovTotal(v) <= ioChunk {
 		return g.readHost(d, v, iovTotal(v))
@@ -1833,7 +1809,7 @@ func (g *dguest) lseek(fd, off, whence int64) int64 {
 	if r, ok := g.memLseek(fd, off, whence); ok {
 		return r
 	}
-	if d.f == nil || d.ev != nil || d.ep != nil || d.fx.in != nil || d.name() == "pipe:" || d.served() {
+	if d.f == nil || d.ev != nil || d.ep != nil || d.fx.in != nil || d.served() {
 		return sErr(lxESPIPE)
 	}
 	if d.isDir {
@@ -2191,19 +2167,15 @@ func (g *dguest) fdStatOf(d *dfile) (lxStat, lxErrno) {
 		}
 		return lxStat{}, lxEBADF
 	}
-	fi, err := g.fileInfo(d)
-	if err != nil {
-		return lxStat{}, osErrno(err)
-	}
 	if d.ev != nil || d.ep != nil || d.fx.in != nil || d.pid != 0 || d.sf != nil {
+		fi, err := g.fileInfo(d)
+		if err != nil {
+			return lxStat{}, osErrno(err)
+		}
 		_, ino := HostDevIno(fi)
 		return anonStat(ino), 0
 	}
-	st := g.linuxStat(fi)
-	if p := d.perm().Load(); p&permSet != 0 {
-		st.mode = st.mode&^0o7777 | p&0o7777
-	}
-	return st, 0
+	return g.hostKindStat(d)
 }
 
 func (g *dguest) putMem(addr uint64, b []byte) int64 {

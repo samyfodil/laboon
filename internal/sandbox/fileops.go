@@ -16,8 +16,8 @@ import (
 // checked; read, write and seek act at the description's offset, pread and
 // pwrite at off without moving it.
 //
-// regOps (any regular file, every backend) and dirOps (a directory opened by
-// openat) implement it. A description of any other kind has no ops (nil): it
+// regOps (any regular file, every backend), dirOps (a directory opened by
+// openat), pipeOps (a pipe or FIFO end) and sockOps (a socket) implement it. A description of any other kind has no ops (nil): it
 // keeps its state in dfile's per-kind fields, and each handler's code after
 // its ops dispatch is the legacy per-kind path it runs through, until the kind
 // gets an implementation of its own.
@@ -108,6 +108,10 @@ func opsFor(d *dfile) fileOps {
 		return regOps{}
 	case d.isDir && d.dirIDok:
 		return dirOps{}
+	case d.pipe != nil, d.fifo != nil:
+		return pipeOps{}
+	case d.sk != nil:
+		return sockOps{}
 	}
 	return nil
 }
