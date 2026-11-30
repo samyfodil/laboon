@@ -72,30 +72,29 @@ func TestStdioTerminalUntouched(t *testing.T) {
 // the run takes the terminal over: output processing happens once, in the
 // caller's terminal when it is left as it is, in laboon's when it is raw.
 func TestStdioTerminalOutput(t *testing.T) {
-	m, s := hostPty(t)
+	prog := guestPath(t, "hello")
 	for _, take := range []bool{false, true} {
-		type result struct {
-			code int
-			err  error
-		}
-		done := make(chan result, 1)
+		m, s := hostPty(t)
+		read := make(chan []byte, 1)
 		go func() {
-			code, err := Run(context.Background(), guestPath(t, "hello"), Config{
-				Args: []string{"hello"}, Stdout: s, Stderr: s, HostTerminal: take,
-			})
-			done <- result{code, err}
-		}()
-		var out []byte
-		buf := make([]byte, 256)
-		for !bytes.HasSuffix(out, []byte("\n")) {
-			n, err := m.Read(buf)
-			if err != nil {
-				t.Fatalf("HostTerminal %v: output %q: %v", take, out, err)
+			var out []byte
+			buf := make([]byte, 256)
+			for {
+				n, err := m.Read(buf)
+				out = append(out, buf[:n]...)
+				if err != nil {
+					read <- out
+					return
+				}
 			}
-			out = append(out, buf[:n]...)
-		}
-		if r := <-done; r.err != nil || r.code != 7 {
-			t.Fatalf("HostTerminal %v: code %d err %v", take, r.code, r.err)
+		}()
+		code, err := Run(context.Background(), prog, Config{
+			Args: []string{"hello"}, Stdout: s, Stderr: s, HostTerminal: take,
+		})
+		s.Close() // the last slave descriptor: the master reads what is left, then fails
+		out := <-read
+		if err != nil || code != 7 {
+			t.Fatalf("HostTerminal %v: code %d err %v, output %q", take, code, err, out)
 		}
 		if !bytes.HasSuffix(out, []byte("(none)\r\n")) {
 			t.Fatalf("HostTerminal %v: output %q, want one CR LF", take, out)
