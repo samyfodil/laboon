@@ -97,3 +97,53 @@ func TestEmbedderUnionPersistsTop(t *testing.T) {
 		t.Errorf("the kept top reads f as %d:%d %v, want 1000:1001", a.Uid, a.Gid, err)
 	}
 }
+
+// A kept upper's sidecar never outlives the files it describes: a name the
+// guest deleted and made again reads as the new file's, not the deleted one's
+// owner.
+func TestKeptUpperSidecarNotStale(t *testing.T) {
+	root, upper := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "f"), []byte("lower"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run := func(op func(fs *dfs)) {
+		fs, err := newDfs(HostRoot(root), upper, nil, nil, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		op(fs)
+		fs.close()
+	}
+	resolve := func(fs *dfs, p string) core.Node {
+		loc, err := fs.ns.Resolve(p, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return loc.Node
+	}
+	run(func(fs *dfs) {
+		uid := uint32(1000)
+		if err := resolve(fs, "/f").SetAttr(core.AttrUpdate{Uid: &uid, Gid: &uid}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	run(func(fs *dfs) {
+		if err := fs.overlay.Remove(resolve(fs, "/"), "f", false); err != nil {
+			t.Fatal(err)
+		}
+	})
+	run(func(fs *dfs) {
+		if _, err := fs.overlay.Create(resolve(fs, "/"), "f", core.CreateSpec{Kind: core.Reg, Mode: 0o644}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	run(func(fs *dfs) {
+		a, err := resolve(fs, "/f").Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.Uid != 0 || a.Gid != 0 {
+			t.Errorf("the remade /f reads owned by %d:%d, the deleted file's owner", a.Uid, a.Gid)
+		}
+	})
+}

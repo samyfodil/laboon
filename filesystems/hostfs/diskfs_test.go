@@ -1,6 +1,8 @@
 package hostfs
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/samyfodil/laboon/core"
@@ -54,5 +56,36 @@ func TestDiskFSFaithfulMetadata(t *testing.T) {
 	}
 	if n2.Kind() != core.Chardev {
 		t.Fatalf("reloaded device kind = %v, want Chardev", n2.Kind())
+	}
+}
+
+// A saved DiskFS never keeps the guest metadata of a file it deleted: a file
+// made later at the name, after the tree is reloaded, is the new file's own.
+func TestDiskFSSaveDropsDeleted(t *testing.T) {
+	dir := t.TempDir()
+	d := NewDiskFS(dir)
+	if _, err := d.Create(d.Root(), "f", core.CreateSpec{Kind: core.Reg, Mode: 0o644, Uid: 1000, Gid: 1000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Save(); err != nil {
+		t.Fatal(err)
+	}
+	d = NewDiskFS(dir)
+	if err := d.Remove(d.Root(), "f", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "f"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d = NewDiskFS(dir)
+	n, err := d.Lookup(d.Root(), "f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, err := n.Stat(); err != nil || a.Uid != 0 || a.Gid != 0 {
+		t.Errorf("the new f reads owned by %d:%d %v, the deleted file's owner", a.Uid, a.Gid, err)
 	}
 }

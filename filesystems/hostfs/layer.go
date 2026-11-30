@@ -39,18 +39,13 @@ func NewLayer(dir string) (*Layer, error) {
 func (l *Layer) Dir() string { return l.dir }
 
 // SaveMeta writes the override map to the layer's sidecar file, so the guest
-// owner, mode and special-node metadata persist with the directory.
+// owner, mode and special-node metadata persist with the directory. A map that
+// records nothing removes the sidecar, whose entries would otherwise describe
+// files since deleted to any file later made at their names.
 func (l *Layer) SaveMeta() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.over) == 0 {
-		return nil
-	}
-	b := core.EncodeMeta(l.over)
-	if len(b) == 0 {
-		return nil
-	}
-	return writeMeta(l.dir, b)
+	return saveMeta(l.dir, core.EncodeMeta(l.over))
 }
 
 // SaveOverrides writes the metadata sidecar in dir from m (slash paths relative
@@ -63,6 +58,23 @@ func SaveOverrides(dir string, m map[string]*core.Override) error {
 		return nil
 	}
 	return writeMeta(dir, b)
+}
+
+// saveMeta makes b dir's sidecar, the whole of what dir's metadata records:
+// when b records nothing, dir keeps no sidecar.
+func saveMeta(dir string, b []byte) error {
+	if len(b) != 0 {
+		return writeMeta(dir, b)
+	}
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	if err := r.Remove(core.MetaFileName); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 // writeMeta writes dir's sidecar. An image's own entry of the sidecar's name,

@@ -42,11 +42,7 @@ func NewDiskFS(root string) *DiskFS {
 func (d *DiskFS) Save() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	b := core.EncodeMeta(d.over)
-	if len(b) == 0 {
-		return nil
-	}
-	return writeMeta(d.root, b)
+	return saveMeta(d.root, core.EncodeMeta(d.over))
 }
 
 // Persist is Save, so a union over a DiskFS top persists it.
