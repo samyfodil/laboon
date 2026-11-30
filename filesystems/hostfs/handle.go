@@ -74,6 +74,18 @@ type hostHandle struct {
 
 	kmu  sync.RWMutex
 	kids map[string]*hostHandle // the looked-up names in a directory, under kmu
+
+	// pin is, while pins holds of an object the host pins no descriptor of
+	// are kept, a descriptor of it opened through its checked name, so it is
+	// reached after its name is removed; under mu.
+	pin  *os.File
+	pins int
+}
+
+// A pinner is a handleHost where a held object needs a descriptor of its own.
+type pinner interface {
+	pinH(h *hostHandle)
+	unpinH(h *hostHandle)
 }
 
 // acquire references h for one use, reopening its object when its descriptor
@@ -566,8 +578,26 @@ func (n *HostNode) Hold() func() {
 	if err != nil {
 		return func() {}
 	}
+	p, _ := n.fs.hh.(pinner)
+	if p != nil {
+		p.pinH(h)
+	}
 	var once sync.Once
-	return func() { once.Do(h.unref) }
+	return func() {
+		once.Do(func() {
+			if p != nil {
+				p.unpinH(h)
+			}
+			h.unref()
+		})
+	}
+}
+
+// pinned is h's pin, nil without one.
+func (h *hostHandle) pinned() *os.File {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.pin
 }
 
 func (f *HostDirFS) rootHandle() (*hostHandle, bool) {

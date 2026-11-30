@@ -152,9 +152,9 @@ func TestNodeOfRemovedDirFails(t *testing.T) {
 	}
 }
 
-// TestHandlesStayWithinBudget checks that looking up and opening many files
-// leaves the pinned descriptors bounded by the budget and the process's open
-// descriptors where they were.
+// TestHandlesStayWithinBudget checks that looking up, holding and opening
+// many files leaves the pinned descriptors bounded by the budget and the
+// process's open descriptors where they were.
 func TestHandlesStayWithinBudget(t *testing.T) {
 	root, f := handleTree(t)
 	for i := range 64 {
@@ -174,11 +174,13 @@ func TestHandlesStayWithinBudget(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			release := core.Hold(nd)
 			h, err := nd.Open(os.O_RDONLY)
 			if err != nil {
 				t.Fatal(err)
 			}
 			h.Close()
+			release()
 		}
 	}
 	spin(handleBudget() * 2)

@@ -81,9 +81,88 @@ func withName(h *hostHandle, op func(dir int, name string, fi *HostInfo) error) 
 	return op(dir.fd, name, fi)
 }
 
+// pinH opens a held regular file through its checked name, read-write where
+// the host allows it, so the file is still reached once the name is removed.
+func (fs *DarwinFS) pinH(h *hostHandle) {
+	if h.kind != core.Reg {
+		return
+	}
+	h.mu.Lock()
+	h.pins++
+	have := h.pin != nil
+	h.mu.Unlock()
+	if have {
+		return
+	}
+	var fd int
+	err := withName(h, func(dir int, name string, _ *HostInfo) error {
+		var err error
+		for _, acc := range []int{unix.O_RDWR, unix.O_RDONLY} {
+			if fd, err = openAtRetry(dir, name, acc|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC); err == nil {
+				break
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if err = sameObject(fd, h.id); err != nil {
+			unix.Close(fd)
+		}
+		return err
+	})
+	if err != nil {
+		return
+	}
+	f := os.NewFile(uintptr(fd), "")
+	h.mu.Lock()
+	if h.pin == nil && h.pins > 0 {
+		h.pin, f = f, nil
+	}
+	h.mu.Unlock()
+	if f != nil {
+		f.Close()
+	}
+}
+
+func (fs *DarwinFS) unpinH(h *hostHandle) {
+	if h.kind != core.Reg {
+		return
+	}
+	h.mu.Lock()
+	h.pins--
+	var f *os.File
+	if h.pins == 0 {
+		f, h.pin = h.pin, nil
+	}
+	h.mu.Unlock()
+	if f != nil {
+		f.Close()
+	}
+}
+
+// openPin is a new descriptor of h's pin for an open with flags, which the
+// pin's own access must cover.
+func openPin(h *hostHandle, flags int) (int, error) {
+	pin := h.pinned()
+	if pin == nil {
+		return -1, unix.ENOENT
+	}
+	fl, err := unix.FcntlInt(pin.Fd(), unix.F_GETFL, 0)
+	if err != nil {
+		return -1, err
+	}
+	if flags&unix.O_ACCMODE != unix.O_RDONLY && fl&unix.O_ACCMODE != unix.O_RDWR {
+		return -1, unix.EACCES
+	}
+	return unix.Dup(int(pin.Fd()))
+}
+
 func (fs *DarwinFS) statH(h *hostHandle) (os.FileInfo, error) {
 	if h.fd >= 0 {
 		return darwinStatFd(h.fd)
+	}
+	if pin := h.pinned(); pin != nil {
+		return darwinStatFd(int(pin.Fd()))
 	}
 	var out *HostInfo
 	err := withName(h, func(_ int, _ string, fi *HostInfo) error {
@@ -152,6 +231,11 @@ func (fs *DarwinFS) openH(h *hostHandle, flags int) (*os.File, error) {
 			}
 			return err
 		})
+		if err == unix.ENOENT {
+			if pfd, perr := openPin(h, flags); perr == nil {
+				return os.NewFile(uintptr(pfd), ""), nil
+			}
+		}
 	}
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: "", Err: err}

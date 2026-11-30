@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
 	. "github.com/samyfodil/laboon/core"
 )
@@ -33,6 +34,11 @@ type overlay struct {
 	// so two threads in a CLONE_FILES group copying the same shared path up do not
 	// race to create it twice. One lock per path hash.
 	making [256]sync.RWMutex
+	// held are the nodes a keeper holds, by identity: a copy-up made through
+	// any node of the object reaches them, as every name of it on Linux shares
+	// one overlay inode.
+	heldMu sync.Mutex
+	held   map[NodeID][]*heldNode
 }
 
 // OverlayFS unions layers (lowest first, writable top last) into a copy-on-write
@@ -243,26 +249,32 @@ func (f *overlay) topDir(p string) (Node, error) {
 // copy changes what the path resolves to (its node gains a top layer), so only
 // that bumps the generation.
 func (f *overlay) copyUp(n *overlayNode) (Node, error) {
-	if tn := n.nodes[len(f.layers)-1]; tn != nil {
+	if tn := f.topOf(n); tn != nil {
 		return tn, nil // already in the top
 	}
-	defer f.changed(path.Dir(n.p))
+	p := n.p
+	if cur, err := f.resolve(p); err != nil || cur.ID() != n.ID() {
+		// The name no longer reaches the object (its lower name was removed or
+		// replaced), and the copy is made at the name: Linux fails it with
+		// EEXIST on the whiteout or object in its place.
+		return nil, &fs.PathError{Op: "copyup", Path: p, Err: syscall.EEXIST}
+	}
+	defer f.changed(path.Dir(p))
 	src := n.nodes[n.owner]
 	a, err := src.Stat()
 	if err != nil {
 		return nil, err
 	}
-	pdir, err := f.topDir(path.Dir(n.p))
+	pdir, err := f.topDir(path.Dir(p))
 	if err != nil {
 		return nil, err
 	}
-	base := path.Base(n.p)
-	l := f.makingLock(n.p)
+	base := path.Base(p)
+	l := f.makingLock(p)
 	l.Lock()
 	defer l.Unlock()
-	if tn, ok := layerNode(f.top(), n.p); ok {
-		n.nodes[len(f.layers)-1] = tn
-		n.owner = len(f.layers) - 1
+	if tn, ok := layerNode(f.top(), p); ok {
+		f.setTop(n, tn)
 		return tn, nil
 	}
 	var tn Node
@@ -284,9 +296,32 @@ func (f *overlay) copyUp(n *overlayNode) (Node, error) {
 	if a.Kind != Symlink && (a.Atime != 0 || a.Mtime != 0) {
 		tn.SetAttr(AttrUpdate{Atime: &a.Atime, Mtime: &a.Mtime})
 	}
-	n.nodes[len(f.layers)-1] = tn
-	n.owner = len(f.layers) - 1
+	f.setTop(n, tn)
 	return tn, nil
+}
+
+// topOf is n's node in the top layer, nil while it has none.
+func (f *overlay) topOf(n *overlayNode) Node {
+	f.heldMu.Lock()
+	defer f.heldMu.Unlock()
+	return n.nodes[len(f.layers)-1]
+}
+
+// setTop gives n, and every held node of the same object, its copy tn in the
+// top layer.
+func (f *overlay) setTop(n *overlayNode, tn Node) {
+	top := len(f.layers) - 1
+	f.heldMu.Lock()
+	defer f.heldMu.Unlock()
+	n.nodes[top], n.owner = tn, top
+	for _, h := range f.held[n.ID()] {
+		if h.n.nodes[top] == nil {
+			h.n.nodes[top], h.n.owner = tn, top
+			h.rel = append(h.rel, Hold(tn))
+		} else if h.n == n {
+			h.rel = append(h.rel, Hold(tn))
+		}
+	}
 }
 
 // copyUpReg copies a regular file up into the top layer, streaming its contents
@@ -724,19 +759,51 @@ func (n *overlayNode) InPlace() bool {
 	return n.owner == len(n.fs.layers)-1 && WritableInPlace(n.nodes[n.owner])
 }
 
-// Hold holds the object in each layer that backs n.
+// Hold holds the object in each layer that backs n, and keeps n current
+// with the object's copy-up and renames until the release.
 func (n *overlayNode) Hold() func() {
-	var rel []func()
+	f := n.fs
+	id := n.ID()
+	h := &heldNode{n: n}
+	f.heldMu.Lock()
 	for _, b := range n.nodes {
 		if b != nil {
-			rel = append(rel, Hold(b))
+			h.rel = append(h.rel, Hold(b))
 		}
 	}
+	if f.held == nil {
+		f.held = map[NodeID][]*heldNode{}
+	}
+	f.held[id] = append(f.held[id], h)
+	f.heldMu.Unlock()
+	var once sync.Once
 	return func() {
-		for _, r := range rel {
-			r()
-		}
+		once.Do(func() {
+			f.heldMu.Lock()
+			hs := f.held[id]
+			for i, x := range hs {
+				if x == h {
+					hs = append(hs[:i:i], hs[i+1:]...)
+					break
+				}
+			}
+			if len(hs) == 0 {
+				delete(f.held, id)
+			} else {
+				f.held[id] = hs
+			}
+			f.heldMu.Unlock()
+			for _, r := range h.rel {
+				r()
+			}
+		})
 	}
+}
+
+// heldNode is a held node and the releases of what it holds in its layers.
+type heldNode struct {
+	n   *overlayNode
+	rel []func()
 }
 
 // CloneNode returns an independent copy, so a resolver cache hit never shares a
