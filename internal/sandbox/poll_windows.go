@@ -503,8 +503,7 @@ func (g *dguest) epollCtl(epfd, op, fd int64, evAddr uint64) int64 {
 		if _, k := d.ops.poll(g, d, nil); k == pollFixed {
 			return sErr(lxEPERM)
 		}
-	}
-	if d.ep == nil && d.sk == nil && d.ev == nil && d.f != nil && !d.isPipe() && d.tfd == nil && d.sf == nil && d.fx.in == nil {
+	} else if d.ep == nil && d.ev == nil && d.f != nil && d.tfd == nil && d.sf == nil && d.fx.in == nil {
 		if mode, _, err := d.hostStat(); err == nil && (mode.IsRegular() || mode.IsDir()) {
 			return sErr(lxEPERM)
 		}
