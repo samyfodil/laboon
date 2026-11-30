@@ -539,7 +539,7 @@ func (w Walk) Loc(ns *Namespace, p string) (Loc, error) {
 	}
 	plain := !o.scoped && o.root == "" && !o.noSymlinks && !o.noMagic
 	if w.From.Node != nil && !path.IsAbs(p) {
-		return ns.walkFrom(w, o, start, p, plain)
+		return ns.walkFrom(w, o, start, p)
 	}
 	if plain && !path.IsAbs(p) {
 		// Unscoped and unchrooted, a relative walk is the walk of the joined
@@ -598,20 +598,10 @@ func absPath(p string) string {
 }
 
 // walkFrom is Loc for the relative p from the held directory w.From, whose
-// path is start. The cached resolution of the joined path answers when the
-// path still reaches w.From and nothing changed between the two lookups;
-// otherwise the walk begins at the node.
-func (ns *Namespace) walkFrom(w Walk, o *walkOpts, start, p string, plain bool) (Loc, error) {
-	if plain && ns.genOf != nil {
-		g := ns.genOf()
-		if ns.reaches(start, w.From, g) {
-			loc, err := ns.resolve(start+"/"+p, w.FollowLast, 0)
-			if err == nil && ns.genOf() == g {
-				loc.Path = absPath(loc.Path)
-				return loc, nil
-			}
-		}
-	}
+// path is start: the walk begins at the node. A resolution of the joined path
+// cannot stand in for it, since the directory may be renamed between the
+// lookup of start and that of the rest.
+func (ns *Namespace) walkFrom(w Walk, o *walkOpts, start, p string) (Loc, error) {
 	from := w.From
 	from.Path = start
 	if IsPathBound(from.Node) {
@@ -655,19 +645,6 @@ func (ns *Namespace) walkFrom(w Walk, o *walkOpts, start, p string, plain bool) 
 	}
 	loc.Path = absPath(loc.Path)
 	return loc, nil
-}
-
-// reaches is whether the path p reaches the held location l at generation g.
-func (ns *Namespace) reaches(p string, l Loc, g uint64) bool {
-	ns.cacheMu.Lock()
-	e := ns.cache.get(resolveKey{p: p}, g)
-	hit := e != nil && e.err == nil && sameLoc(e.loc, l)
-	ns.cacheMu.Unlock()
-	if e != nil {
-		return hit
-	}
-	r, err := ns.resolve(p, false, 0)
-	return err == nil && sameLoc(r, l)
 }
 
 func (ns *Namespace) walk(p string, followLast bool, hops int, st *walkState, floor string, o *walkOpts) (Loc, error) {
