@@ -46,7 +46,9 @@ type memProc struct {
 	fileCode   []fileCode
 	vm         vmaSet       // the guest's mappings: execve's teardown, the memory cap and placement
 	noWrite    vmaSet       // the mapped ranges the guest cannot write (mapped or protected without PROT_WRITE)
-	shMaps     []shMap      // this address space's MAP_SHARED mappings of non-host files, for eviction (shmaps_linux.go)
+	shMaps     []shMap      // this address space's mappings of non-host files (shmaps_linux.go, pager_linux.go)
+	hadLazy    atomic.Bool  // shMaps has held a lazy mapping
+	lazyOpens  uint64       // lazy pages opened so far: a fault taken before one opened may be stale (pager_linux.go)
 	special    []specialMap // the kernel's special mappings the guest has, in place or moved aside (vdso_linux.go)
 	lay        mmapLayout   // where mappings the guest leaves unplaced go
 	used       int64
@@ -338,7 +340,7 @@ func (g *dguest) rewriteInto(addr uint64, code []byte, inPlace bool, apply func(
 			}
 		}
 		if chunk != 0 {
-			if err := g.writeMem(chunk, w.Trampolines()); err != nil {
+			if err := g.mp.write(chunk, w.Trampolines()); err != nil {
 				return sErr(lxEFAULT)
 			}
 			if r := g.host(unix.SYS_MPROTECT, chunk, chunkSize, unix.PROT_READ|unix.PROT_EXEC); r < 0 {
@@ -347,7 +349,7 @@ func (g *dguest) rewriteInto(addr uint64, code []byte, inPlace bool, apply func(
 		}
 	}
 	if !inPlace {
-		if err := g.writeMem(addr, code); err != nil {
+		if err := g.mp.write(addr, code); err != nil {
 			return sErr(lxEFAULT)
 		}
 	}
@@ -548,5 +550,5 @@ func (g *dguest) hostMaps() ([]mapEnt, bool) {
 		}
 		out = split
 	}
-	return out, true
+	return g.lazyView(out), true
 }

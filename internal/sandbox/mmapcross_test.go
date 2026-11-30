@@ -49,8 +49,8 @@ func TestMmapMsyncWriteBack(t *testing.T) {
 	exe := mmapGuestBin(t)
 	cfs := newWBFS(4096)
 	runMmapGuest(t, exe, cfs, "MMAP-OK")
-	if n := cfs.file.writes.Load(); n < 2 {
-		t.Fatalf("vf write-backs = %d, want >= 2 (one for the msync, one at teardown)", n)
+	if n := cfs.file.writes.Load(); n < 1 || n > 2 || lazyBacking && n != 1 {
+		t.Fatalf("vf write-backs = %d, want 1 for the msync, which leaves no dirty page (plus one at teardown where the backing is filled whole)", n)
 	}
 	cfs.file.mu.Lock()
 	got := string(cfs.file.data[:14])
@@ -289,8 +289,10 @@ type wbNode struct {
 	mu     sync.Mutex
 	data   []byte
 	writes *atomic.Int64
-	fail   bool     // WriteAt fails, as a backend that cannot store does
-	synced [][]byte // the content at each Sync
+	fail   bool       // WriteAt fails, as a backend that cannot store does
+	synced [][]byte   // the content at each Sync
+	reads  [][2]int64 // each ReadAt's offset and length
+	wrote  [][2]int64 // each WriteAt's offset and length
 }
 
 func (n *wbNode) ID() core.NodeID { return n.id }
@@ -325,6 +327,7 @@ type wbFile struct {
 func (f *wbFile) ReadAt(p []byte, off int64) (int, error) {
 	f.n.mu.Lock()
 	defer f.n.mu.Unlock()
+	f.n.reads = append(f.n.reads, [2]int64{off, int64(len(p))})
 	if off >= int64(len(f.n.data)) {
 		return 0, io.EOF
 	}
@@ -344,6 +347,7 @@ func (f *wbFile) WriteAt(p []byte, off int64) (int, error) {
 	if f.n.fail {
 		return 0, syscall.EIO
 	}
+	f.n.wrote = append(f.n.wrote, [2]int64{off, int64(len(p))})
 	if end := off + int64(len(p)); end > int64(len(f.n.data)) {
 		f.n.data = append(f.n.data, make([]byte, end-int64(len(f.n.data)))...)
 	}

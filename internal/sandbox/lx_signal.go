@@ -87,6 +87,9 @@ const (
 	sigWINCH                  = 28
 	killStopMask       uint64 = 1<<(sigKILL-1) | 1<<(sigSTOP-1)
 	stopMask           uint64 = 1<<(sigSTOP-1) | 1<<(sigTSTP-1) | 1<<(sigTTIN-1) | 1<<(sigTTOU-1)
+	sigBUS                    = 7
+	sigSEGV                   = 11
+	busAdrerr                 = 2
 	syncMask           uint64 = 1<<(4-1) | 1<<(5-1) | 1<<(7-1) | 1<<(8-1) | 1<<(11-1) | 1<<(31-1) // ILL TRAP BUS FPE SEGV SYS
 )
 
@@ -1354,6 +1357,13 @@ func (g *dguest) sigCall(nr uint64, a [6]uint64) int64 {
 		sig := int(a[0])
 		if sig < 1 || sig > 64 {
 			return 0
+		}
+		if sig == sigSEGV {
+			if ok, bus := g.pagerFault(a[2]); ok {
+				return 0
+			} else if bus != 0 {
+				sig, a[3] = bus, busAdrerr
+			}
 		}
 		if g.cfg.Trace != nil {
 			fmt.Fprintf(g.cfg.Trace, "[pid %d] fault sig=%d addr=%#x code=%d pc=%#x\n", g.pid, sig, a[2], int32(a[3]), a[4])

@@ -36,6 +36,10 @@ type shBacking struct {
 	maps  atomic.Int64 // live mapped pages across all address spaces; evicted at zero
 	path  string       // the backing file to delete on release (Windows, which cannot unlink an open file); empty when already unlinked
 	key   uint64       // the shared-futex key every mapping of this backing uses (Windows)
+
+	lazy  bool            // filled on demand, page by page (pager.go); else filled whole when made
+	pg    []uint8         // per page: pgReady, pgDirty (lazy)
+	wopen map[int64]int32 // per page: the mappings holding it writable (lazy)
 }
 
 // errEvicted reports a backing evicted after the caller found it; the caller
@@ -104,6 +108,9 @@ func (sb *shBacking) ReadAt(p []byte, off int64) (int, error) {
 		}
 		return 0, io.EOF
 	}
+	if err := sb.fillLocked(off, off+int64(len(p))); err != nil {
+		return 0, err
+	}
 	short := false
 	if int64(len(p)) > sb.eof-off {
 		p = p[:sb.eof-off]
@@ -142,10 +149,13 @@ func (sb *shBacking) writeAtLocked(p []byte, off int64) (int, error) {
 	if err := sb.writableLocked(); err != nil {
 		return 0, err
 	}
+	if err := sb.fillLocked(off, off+int64(len(p))); err != nil {
+		return 0, err
+	}
 	if err := sb.growLocked(off + int64(len(p))); err != nil {
 		return 0, err
 	}
-	sb.dirty.Store(true)
+	sb.markDirtyLocked(off, off+int64(len(p)))
 	n, err := sb.f.WriteAt(p, off)
 	if off+int64(n) > sb.eof {
 		sb.eof = off + int64(n)
@@ -171,6 +181,7 @@ func (sb *shBacking) truncate(size int64) error {
 	if err := sb.f.Truncate(size); err != nil {
 		return err
 	}
+	sb.truncPagesLocked(size)
 	sb.size, sb.eof = size, size
 	return nil
 }
@@ -192,6 +203,9 @@ func (sb *shBacking) growLocked(n int64) error {
 		return err
 	}
 	sb.size = n
+	if sb.lazy {
+		sb.growPagesLocked(n)
+	}
 	return nil
 }
 
@@ -211,6 +225,12 @@ func (sb *shBacking) writeBack() error {
 // whole write-back clears dirty. A backing no writer has used is the file's
 // content already. sb.mu held.
 func (sb *shBacking) writeBackLocked(lo, hi int64) error {
+	if sb.lazy {
+		if !sb.rw {
+			return nil
+		}
+		return sb.writeBackPagesLocked(lo, hi)
+	}
 	hi = min(hi, sb.eof)
 	if lo <= 0 && hi >= sb.eof {
 		sb.dirty.Store(false)
@@ -296,7 +316,9 @@ func (sb *shBacking) closeFile() {
 // backing, so it is dirty from here on. fs.shMu held.
 func (sb *shBacking) reserve(pages int64) {
 	sb.maps.Add(pages)
-	sb.dirty.Store(true)
+	if !sb.lazy {
+		sb.dirty.Store(true)
+	}
 }
 
 // release lowers the mapped-page count when a mapping goes away and evicts the
