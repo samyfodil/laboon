@@ -360,7 +360,7 @@ func (g *dguest) cloneVMProc(r cloneReq, cfg Config) int {
 	child := g.child(cch, idx, gpid, ft)
 	child.pi = g.pi.forked()
 	if g.pfs != nil {
-		child.pfs = g.pfs.clone()
+		child.setPfs(g.pfs.clone())
 	}
 	child.mp = g.mp.share()
 
