@@ -2,6 +2,7 @@
 //   ttyraw kill ROWS COLS: stdio is a terminal of ROWS x COLS controlled by
 //     the guest; put it in raw mode, resize it, and die by SIGKILL.
 //   ttyraw input: read a line, then wait for SIGWINCH and ^C (SIGINT).
+//   ttyraw hold: say "held", read one key, and die by SIGKILL.
 //   ttyraw fill N: in raw mode, let the terminal's input buffer fill before
 //     reading, then read until a Z; the N bytes before it must all arrive.
 #include <fcntl.h>
@@ -111,7 +112,24 @@ static int fillmode(long want) {
 	return got == want ? 0 : 1;
 }
 
+static int holdmode(void) {
+	struct termios t;
+	if (tcgetattr(0, &t) != 0)
+		fail("tcgetattr");
+	cfmakeraw(&t);
+	if (tcsetattr(0, TCSANOW, &t) != 0)
+		fail("tcsetattr");
+	dprintf(1, "held\n");
+	char c;
+	if (read(0, &c, 1) != 1 || c != 'q')
+		fail("read");
+	kill(getpid(), SIGKILL);
+	return 1;
+}
+
 int main(int argc, char **argv) {
+	if (argc == 2 && strcmp(argv[1], "hold") == 0)
+		return holdmode();
 	if (argc == 4 && strcmp(argv[1], "kill") == 0)
 		return killmode(atoi(argv[2]), atoi(argv[3]));
 	if (argc == 2 && strcmp(argv[1], "input") == 0)

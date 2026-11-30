@@ -45,6 +45,7 @@ type dfs struct {
 	tmpDir    string          // the run's temp directory (newRunTmp)
 	feed      *stdinFeed      // the run's stdin, when it is a reader that is not a file
 	con       *console        // the run's terminal, when its stdio has one (unix)
+	stdReg    [3]*os.File     // the caller's stdio files that are regular files, which the stub does not hold (unix)
 	emptyOnce sync.Once
 	shmOnce   sync.Once
 	shm       core.FileSystem // the run's /dev/shm (shmFS)
@@ -929,7 +930,13 @@ func newDguest(fs *dfs, ch *hostChan, mem []byte, slot int, cfg Config) *dguest 
 	g := &dguest{dfs: fs, cfg: cfg, ch: ch, mem: mem, slot: slot, ft: newFtable(), pfs: newProcFs(), pi: fs.pst.boot}
 	for fd, f := range []any{cfg.Stdin, cfg.Stdout, cfg.Stderr} {
 		hf, _ := f.(*os.File)
-		d := stdioFile(hf, fd)
+		if r := fs.stdReg[fd]; r != nil {
+			hf = r
+		}
+		d := inheritedFile(hf)
+		if d == nil {
+			d = stdioFile(hf, fd)
+		}
 		if fd == 0 && fs.feed != nil && hf == fs.feed.in {
 			d.feed = fs.feed
 		}

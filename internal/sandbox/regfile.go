@@ -138,8 +138,18 @@ func (d *dfile) vfWriteAt(p []byte, off int64) (int, error) {
 	return d.vf.WriteAt(p, off)
 }
 
+// heldOffset is the open object that keeps d's file offset itself (a caller's
+// redirected stdio), or nil where laboon keeps it (fpos).
+func (d *dfile) heldOffset() core.OffsetHolder {
+	h, _ := d.vf.(core.OffsetHolder)
+	return h
+}
+
 // vfRead reads at the file offset and advances it (read(2)).
 func (d *dfile) vfRead(p []byte) (int, error) {
+	if h := d.heldOffset(); h != nil {
+		return noEOF(h.ReadSeq(p))
+	}
 	d.fmu.Lock()
 	defer d.fmu.Unlock()
 	n, err := noEOF(liveContent{d}.ReadAt(p, d.fpos))
@@ -159,6 +169,9 @@ func (d *dfile) vfWrite(p []byte) (int, error) {
 		}
 		return n, err
 	}
+	if h := d.heldOffset(); h != nil {
+		return h.WriteSeq(p)
+	}
 	n, err := d.vfWriteAt(p, d.fpos)
 	d.fpos += int64(n)
 	return n, err
@@ -166,6 +179,9 @@ func (d *dfile) vfWrite(p []byte) (int, error) {
 
 // tell is the file offset: laboon's for a regular file, else the host's.
 func (d *dfile) tell() (int64, error) {
+	if h := d.heldOffset(); h != nil {
+		return h.SeekSeq(0, io.SeekCurrent)
+	}
 	if d.vf != nil {
 		d.fmu.Lock()
 		defer d.fmu.Unlock()
@@ -194,6 +210,10 @@ func (d *dfile) seqRead(p []byte) (int, error) {
 func (d *dfile) vfSeek(off int64, whence int) (int64, error) {
 	d.fmu.Lock()
 	defer d.fmu.Unlock()
+	h := d.heldOffset()
+	if h != nil && whence <= 2 {
+		return h.SeekSeq(off, whence)
+	}
 	var base int64
 	switch whence {
 	case 0: // SEEK_SET
@@ -209,6 +229,9 @@ func (d *dfile) vfSeek(off int64, whence int) (int64, error) {
 		p, err := d.seekDataHole(off, whence == 4)
 		if err != nil {
 			return 0, err
+		}
+		if h != nil {
+			return h.SeekSeq(p, io.SeekStart)
 		}
 		d.fpos = p
 		return p, nil
@@ -344,10 +367,18 @@ func (g *dguest) regRead(d *dfile, v [][2]uint64, off int64) int64 {
 	}
 	n := iovTotal(v)
 	seq := off < 0
+	h := d.heldOffset()
 	if seq {
 		d.fmu.Lock()
 		defer d.fmu.Unlock()
 		off = d.fpos
+		if h != nil {
+			o, err := h.SeekSeq(0, io.SeekCurrent)
+			if err != nil {
+				return sErr(ioErrno(err))
+			}
+			off = o
+		}
 	}
 	if p := g.writableVecPrefix(v, n); p < n {
 		if p == 0 {
@@ -364,7 +395,13 @@ func (g *dguest) regRead(d *dfile, v [][2]uint64, off int64) int64 {
 		// Fresh each chunk: the last one's bytes may still wait in the window
 		// to be copied out, and ioBuf copies them first.
 		b := g.ioBuf(min(n-total, ioChunk))
-		m, err := d.vfReadAt(b, off+int64(total))
+		var m int
+		var err error
+		if seq && h != nil {
+			m, err = noEOF(h.ReadSeq(b))
+		} else {
+			m, err = d.vfReadAt(b, off+int64(total))
+		}
 		if m > 0 {
 			if g.scatter(v, total, b[:m]) != 0 {
 				break
@@ -378,7 +415,7 @@ func (g *dguest) regRead(d *dfile, v [][2]uint64, off int64) int64 {
 			break
 		}
 	}
-	if seq {
+	if seq && h == nil {
 		d.fpos = off + int64(total)
 	}
 	if total > 0 {
@@ -399,6 +436,7 @@ func (g *dguest) regWrite(d *dfile, v [][2]uint64, off int64) int64 {
 	n := iovTotal(v)
 	app := d.fx.oflags&lxOAppend != 0
 	seq := off < 0
+	h := d.heldOffset()
 	if seq || app {
 		d.fmu.Lock()
 		defer d.fmu.Unlock()
@@ -429,6 +467,8 @@ func (g *dguest) regWrite(d *dfile, v [][2]uint64, off int64) int64 {
 			if m, end, err = d.appendAt(b[:got]); m > 0 {
 				pos = end
 			}
+		} else if seq && h != nil {
+			m, err = h.WriteSeq(b[:got])
 		} else {
 			m, err = d.vfWriteAt(b[:got], pos)
 			pos += int64(m)
@@ -441,7 +481,7 @@ func (g *dguest) regWrite(d *dfile, v [][2]uint64, off int64) int64 {
 			break
 		}
 	}
-	if seq {
+	if seq && h == nil {
 		d.fpos = pos
 	}
 	if total > 0 {

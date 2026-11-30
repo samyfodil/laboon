@@ -60,6 +60,19 @@ type Appender interface {
 	Append(p []byte) (n int, end int64, err error)
 }
 
+// An OffsetHolder is a File whose file offset belongs to the open object, not
+// to the one holding it: a description handed in from outside the sandbox (the
+// caller's redirected stdio), which other processes hold and move as well. The
+// sandbox reads, writes and seeks at that offset instead of keeping one of its
+// own, so what it writes moves the offset everyone else sees, as a child's
+// write does on Linux. Each call is one operation on the object, atomic against
+// its other holders as read(2), write(2) and lseek(2) are.
+type OffsetHolder interface {
+	ReadSeq(p []byte) (int, error)
+	WriteSeq(p []byte) (int, error)
+	SeekSeq(off int64, whence int) (int64, error)
+}
+
 // Info is the result of File.Stat and the single shape a guest stat is built
 // from. It is an os.FileInfo, so code that only needs mode/size/modtime is
 // unchanged, and it carries the full backend-agnostic Attr and the object's

@@ -43,16 +43,24 @@ func sameWriter(a, b io.Writer) (same bool) {
 type Config struct {
 	Args []string // argv; Args[0] is the program name seen by the guest
 	Env  []string
-	// The guest's standard streams. An *os.File is handed to the guest
-	// as is, and any other reader or writer is joined to it through a pipe
-	// that the supervisor copies. A nil Stdin, and a nil or io.Discard
-	// Stdout or Stderr, is the null device, which the stub serves itself.
+	// The guest's standard streams. An *os.File that is a regular file is
+	// the guest's open file, its offset shared with the caller's; one that
+	// is a host terminal is laboon's own terminal; any other reader or
+	// writer is joined to the guest through a pipe that the supervisor
+	// copies. A nil Stdin, and a nil or io.Discard Stdout or Stderr, is the
+	// null device, which the stub serves itself.
 	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer
 	// Terminal, if set, runs the program on a pseudo-terminal bridged to it
 	// (see WithTerminal); it overrides Stdin, Stdout and Stderr.
 	Terminal Terminal
+	// HostTerminal lets the run take over a host terminal among its stdio
+	// files (see WithHostTerminal): while laboon is the terminal's
+	// foreground it is put in raw mode, its keystrokes and window size
+	// relayed to the guest, and its settings restored when the run ends.
+	// Without it the caller's terminal is never changed or read.
+	HostTerminal bool
 	// Trace, if set, receives one line per guest syscall.
 	Trace io.Writer
 	// RootFS is the guest's root filesystem ("/"), any core.FileSystem: a host

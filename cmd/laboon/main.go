@@ -172,14 +172,16 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
-	// The run puts the terminal in raw mode and gives it back as it ends;
-	// laboon makes sure of it however it leaves, a panic included.
+	// The run puts a terminal it is started on in raw mode (WithHostTerminal)
+	// and gives it back as it ends; laboon makes sure of it however it leaves,
+	// a panic included.
 	restoreTerminal = saveTerminal()
 	defer restoreTerminal()
 
 	plans := planCache()
 	opts := []laboon.Option{
 		laboon.WithStdio(os.Stdin, os.Stdout, os.Stderr),
+		laboon.WithHostTerminal(),
 		laboon.WithCache(plans),
 		laboon.WithAllowDomains(splitList(*allowDomains)...),
 		laboon.WithAllowCIDRs(splitList(*allowCIDRs)...),

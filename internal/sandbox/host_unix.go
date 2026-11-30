@@ -46,6 +46,26 @@ func dupFd(fd int, name string) (*os.File, lxErrno) {
 
 // hostFd returns the host fd behind f without the side effect of os.File.Fd,
 // which switches the file to blocking mode.
+// hostStatusFlags is the access mode and O_APPEND of f's open file description,
+// in Linux bits.
+func hostStatusFlags(f *os.File) (int64, bool) {
+	fl, err := unix.FcntlInt(uintptr(hostFd(f)), unix.F_GETFL, 0)
+	if err != nil {
+		return 0, false
+	}
+	var lx int64
+	switch fl & unix.O_ACCMODE {
+	case unix.O_WRONLY:
+		lx = lxOWronly
+	case unix.O_RDWR:
+		lx = lxORdwr
+	}
+	if fl&unix.O_APPEND != 0 {
+		lx |= lxOAppend
+	}
+	return lx, true
+}
+
 func hostFd(f *os.File) int {
 	fd := -1
 	if rc, err := f.SyscallConn(); err == nil {

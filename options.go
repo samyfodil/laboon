@@ -187,6 +187,18 @@ func WithTerminal(t sandbox.Terminal) Option {
 	return func(o *options) { o.cfg.Terminal = t }
 }
 
+// WithHostTerminal lets the run take over the caller's terminal when its stdio
+// (WithStdio) is one: while laboon is the terminal's foreground process group
+// it puts the terminal in raw mode, relays its keystrokes and window size to the
+// program, and restores the terminal's settings when the run ends, however it
+// ends. Without it the program still runs on laboon's own terminal, writing to
+// the caller's, but the caller's terminal is never put in raw mode nor read:
+// typeahead and ^C stay the caller's. On Windows a console is served the same
+// way with or without it.
+func WithHostTerminal() Option {
+	return func(o *options) { o.cfg.HostTerminal = true }
+}
+
 // Device and DeviceKind are re-exported from the internal sandbox package so a
 // caller using WithDevice can name them.
 type (
