@@ -26,10 +26,6 @@ import (
 // the guest's overlay filesystem; abstract names in a supervisor directory.
 // UDP datagrams to port 53 are answered by the egress DNS policy.
 
-// served reports whether d's IO is the supervisor's own rather than its host
-// file's; on darwin every description's f is the real host object.
-func (d *dfile) served() bool { return false }
-
 const dwSunPathMax = 104
 
 // dsock is the socket state of an open-file description (dfile.sk).

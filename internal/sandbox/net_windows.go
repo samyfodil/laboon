@@ -36,11 +36,6 @@ import (
 // UDP datagrams and TCP connections to port 53 are answered by the egress DNS
 // policy; other destinations are checked against the egress allowlist.
 
-// served reports whether d's IO is the supervisor's own (a socket or a
-// terminal) with a placeholder host file (NUL), which sendfile and splice
-// refuse.
-func (d *dfile) served() bool { return d.sk != nil || d.pty != nil }
-
 const (
 	sockRcvBuf    = 256 << 10 // receive queue bound, bytes
 	sockSndBuf    = 256 << 10 // a TCP socket's send queue bound

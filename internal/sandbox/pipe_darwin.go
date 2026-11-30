@@ -274,3 +274,22 @@ func ringQueued(d *dfile) (int, bool) {
 	defer p.mu.Unlock()
 	return p.used, true
 }
+
+// peek copies the bytes at the pipe's head without taking them.
+func (p *ringPipe) peek(b []byte) (int, lxErrno) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.used == 0 {
+		if p.writers == 0 {
+			return 0, 0
+		}
+		return 0, lxEAGAIN
+	}
+	take := min(len(b), p.used)
+	k := copy(b[:take], p.buf[p.head:min(p.head+take, len(p.buf))])
+	copy(b[k:take], p.buf[:take-k])
+	return take, 0
+}
+
+// hostTee: a host pipe here cannot be read without taking its bytes.
+func hostTee(*dfile, *dfile, int) (int, lxErrno) { return 0, lxEINVAL }

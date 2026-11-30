@@ -565,7 +565,7 @@ func (g *dguest) loopConnect(d *dfile, raw []byte) int64 {
 
 // loopSend sends one datagram, to dest or the connected peer. One to a port no
 // one bound, or past a full receive queue, is dropped, as the kernel drops it.
-func (g *dguest) loopSend(s *dsock, iovs [][2]uint64, total int, dest []byte) int64 {
+func (g *dguest) loopSend(s *dsock, src sendSrc, total int, dest []byte) int64 {
 	if total > udpMax {
 		return sErr(lxEMSGSIZE)
 	}
@@ -579,7 +579,7 @@ func (g *dguest) loopSend(s *dsock, iovs [][2]uint64, total int, dest []byte) in
 			return sErr(e)
 		}
 	}
-	buf, e := g.gather(iovs, 0, total)
+	buf, e := g.take(src, 0, total)
 	if e != 0 {
 		return sErr(e)
 	}

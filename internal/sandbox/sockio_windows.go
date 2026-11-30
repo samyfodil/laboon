@@ -255,8 +255,8 @@ func (n *dnet) dnsSend(s *dsock, q, ns []byte) {
 
 // netlinkSend answers the guest's netlink requests: each reply datagram is
 // queued on s as from the kernel before the send returns.
-func (g *dguest) netlinkSend(s *dsock, iovs [][2]uint64, total int) int64 {
-	req, e := g.gather(iovs, 0, min(total, 65536))
+func (g *dguest) netlinkSend(s *dsock, src sendSrc, total int) int64 {
+	req, e := g.take(src, 0, min(total, 65536))
 	if e != 0 {
 		return sErr(e)
 	}
@@ -290,14 +290,31 @@ func (g *dguest) netlinkReceived(s *dsock, n int) {
 
 // ---- send -----------------------------------------------------------------------
 
+// sendSrc is a send's bytes: the guest's iovecs, or the supervisor's own (a
+// splice or sendfile into the socket).
+type sendSrc struct {
+	iovs [][2]uint64
+	b    []byte
+}
+
+func (g *dguest) take(src sendSrc, off, n int) ([]byte, lxErrno) {
+	if src.b != nil {
+		return src.b[off : off+n], 0
+	}
+	return g.gather(src.iovs, off, n)
+}
+
 // sendIov sends the iovec list on a socket: to dest (a guest sockaddr) when
 // given, with the guest's control messages ctl (SCM_RIGHTS on AF_UNIX).
 func (g *dguest) sendIov(d *dfile, iovs [][2]uint64, dest, ctl []byte, flags uint32) int64 {
+	return g.send(d, sendSrc{iovs: iovs}, iovTotal(iovs), dest, ctl, flags)
+}
+
+func (g *dguest) send(d *dfile, src sendSrc, total int, dest, ctl []byte, flags uint32) int64 {
 	s := d.sk
-	total := iovTotal(iovs)
 	nb := d.nonblock.Load() || flags&lxMsgDontwait != 0
 	if s.family == lxAFNetlink {
-		return g.netlinkSend(s, iovs, total)
+		return g.netlinkSend(s, src, total)
 	}
 	if !s.local() {
 		if s.typ == lxSockDgram {
@@ -315,15 +332,15 @@ func (g *dguest) sendIov(d *dfile, iovs [][2]uint64, dest, ctl []byte, flags uin
 					if e != 0 {
 						return sErr(e)
 					}
-					return g.loopSend(s, iovs, total, dest)
+					return g.loopSend(s, src, total, dest)
 				}
 			}
-			return g.udpSend(s, iovs, total, dest)
+			return g.udpSend(s, src, total, dest)
 		}
-		return g.tcpSend(s, iovs, total, nb)
+		return g.tcpSend(s, src, total, nb)
 	}
 	if s.loop && s.typ == lxSockDgram {
-		return g.loopSend(s, iovs, total, dest)
+		return g.loopSend(s, src, total, dest)
 	}
 	if s.loop {
 		dest = nil // TCP ignores a send's address
@@ -335,7 +352,7 @@ func (g *dguest) sendIov(d *dfile, iovs [][2]uint64, dest, ctl []byte, flags uin
 			return sErr(e)
 		}
 	}
-	r := g.unixSend(s, iovs, total, dest, rights, g.sentCred(ctl), nb)
+	r := g.unixSend(s, src, total, dest, rights, g.sentCred(ctl), nb)
 	if r < 0 {
 		for _, f := range rights {
 			f.unref()
@@ -381,7 +398,7 @@ func (g *dguest) sendRights(ctl []byte) ([]*dfile, lxErrno) {
 
 // unixSend queues data on the peer: a connected stream's or seqpacket's pair,
 // or a datagram socket's destination.
-func (g *dguest) unixSend(s *dsock, iovs [][2]uint64, total int, dest []byte, rights []*dfile, cred ucred, nb bool) int64 {
+func (g *dguest) unixSend(s *dsock, src sendSrc, total int, dest []byte, rights []*dfile, cred ucred, nb bool) int64 {
 	n := s.n
 	var to *dsock
 	if dest != nil {
@@ -415,7 +432,7 @@ func (g *dguest) unixSend(s *dsock, iovs [][2]uint64, total int, dest []byte, ri
 	end := deadlineOf(s.sndTimeo)
 	sent := 0
 	for first := true; first || sent < total; first = false {
-		buf, e := g.gather(iovs, sent, min(total-sent, sockRcvBuf))
+		buf, e := g.take(src, sent, min(total-sent, sockRcvBuf))
 		if e != 0 {
 			return partial(sent, e)
 		}
@@ -499,12 +516,12 @@ func partial(sent int, e lxErrno) int64 {
 	return sErr(e)
 }
 
-func (g *dguest) tcpSend(s *dsock, iovs [][2]uint64, total int, nb bool) int64 {
+func (g *dguest) tcpSend(s *dsock, src sendSrc, total int, nb bool) int64 {
 	n := s.n
 	end := deadlineOf(s.sndTimeo)
 	sent := 0
 	for sent < total || total == 0 {
-		buf, e := g.gather(iovs, sent, min(total-sent, sockSndBuf))
+		buf, e := g.take(src, sent, min(total-sent, sockSndBuf))
 		if e != 0 {
 			return partial(sent, e)
 		}
@@ -553,7 +570,7 @@ func (g *dguest) tcpSend(s *dsock, iovs [][2]uint64, total int, nb bool) int64 {
 	return int64(sent)
 }
 
-func (g *dguest) udpSend(s *dsock, iovs [][2]uint64, total int, dest []byte) int64 {
+func (g *dguest) udpSend(s *dsock, src sendSrc, total int, dest []byte) int64 {
 	n := s.n
 	var ap netip.AddrPort
 	var ns []byte
@@ -574,7 +591,7 @@ func (g *dguest) udpSend(s *dsock, iovs [][2]uint64, total int, dest []byte) int
 	if total > udpMax {
 		return sErr(lxEMSGSIZE)
 	}
-	data, e := g.gather(iovs, 0, total)
+	data, e := g.take(src, 0, total)
 	if e != 0 {
 		return sErr(e)
 	}

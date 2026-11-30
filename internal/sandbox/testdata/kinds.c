@@ -15,6 +15,7 @@
 #include <sys/signalfd.h>
 #include <sys/timerfd.h>
 #include <sys/ioctl.h>
+#include <sys/sendfile.h>
 #include <sys/mman.h>
 #include <sys/sysmacros.h>
 #include <sys/socket.h>
@@ -373,7 +374,91 @@ static void splices(void) {
 	close(p[0]), close(p[1]), close(q[0]), close(q[1]), close(s[0]), close(s[1]);
 }
 
+/* tee duplicates a pipe's bytes into another pipe without taking them. It
+   waits, as splice does, for bytes in and room out; it moves nothing between
+   one pipe's ends or anything but pipes. */
+static volatile int pipes;
+static void onPipe(int sig) { (void)sig, pipes++; }
+
+static void tees(void) {
+	const char *what = "tee";
+	int p[2], q[2], s[2];
+	char b[8];
+	CHECK(pipe(p) == 0 && pipe(q) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, s) == 0);
+	errno = 0;
+	CHECK(tee(p[0], q[1], 4, SPLICE_F_NONBLOCK) == -1 && errno == EAGAIN);
+	CHECK(tee(p[0], q[1], 0, 0) == 0);
+	CHECK(write(p[1], "hello", 5) == 5);
+	CHECK(tee(p[0], q[1], 3, 0) == 3);
+	CHECK(read(q[0], b, sizeof b) == 3 && memcmp(b, "hel", 3) == 0);
+	CHECK(tee(p[0], q[1], 64, 0) == 5);
+	CHECK(read(q[0], b, sizeof b) == 5 && memcmp(b, "hello", 5) == 0);
+	CHECK(read(p[0], b, sizeof b) == 5 && memcmp(b, "hello", 5) == 0);
+	errno = 0;
+	CHECK(tee(p[0], p[1], 4, 0) == -1 && errno == EINVAL);
+	errno = 0;
+	CHECK(tee(s[0], q[1], 4, 0) == -1 && errno == EINVAL);
+	errno = 0;
+	CHECK(tee(p[0], s[0], 4, 0) == -1 && errno == EINVAL);
+	errno = 0;
+	CHECK(tee(p[1], q[1], 4, 0) == -1 && errno == EBADF);
+	errno = 0;
+	CHECK(tee(p[0], q[0], 4, 0) == -1 && errno == EBADF);
+	errno = 0;
+	CHECK(tee(p[0], q[1], 4, 0x10) == -1 && errno == EINVAL);
+	CHECK(fcntl(q[1], F_SETFL, O_NONBLOCK) == 0);
+	static char page[4096];
+	while (write(q[1], page, sizeof page) > 0) {
+	}
+	CHECK(fcntl(q[1], F_SETFL, 0) == 0);
+	CHECK(write(p[1], "x", 1) == 1);
+	errno = 0;
+	CHECK(tee(p[0], q[1], 1, SPLICE_F_NONBLOCK) == -1 && errno == EAGAIN);
+	struct sigaction sa = {.sa_handler = onAlarm}, old;
+	CHECK(sigaction(SIGALRM, &sa, &old) == 0);
+	struct itimerval it = {{0, 20000}, {0, 20000}}, off = {{0, 0}, {0, 0}};
+	CHECK(setitimer(ITIMER_REAL, &it, NULL) == 0);
+	errno = 0;
+	CHECK(tee(p[0], q[1], 1, 0) == -1 && errno == EINTR);
+	CHECK(setitimer(ITIMER_REAL, &off, NULL) == 0 && sigaction(SIGALRM, &old, NULL) == 0);
+	struct sigaction pa = {.sa_handler = onPipe}, pold;
+	CHECK(sigaction(SIGPIPE, &pa, &pold) == 0);
+	pipes = 0;
+	close(q[0]);
+	errno = 0;
+	CHECK(tee(p[0], q[1], 1, 0) == -1 && errno == EPIPE && pipes == 1);
+	close(p[1]);
+	CHECK(read(p[0], b, 1) == 1);
+	errno = 0;
+	CHECK(tee(p[0], q[1], 1, 0) == -1 && errno == EPIPE && pipes == 2);
+	close(q[1]);
+	CHECK(pipe(q) == 0);
+	CHECK(tee(p[0], q[1], 1, 0) == 0);
+	close(q[0]);
+	errno = 0;
+	CHECK(splice(p[0], NULL, q[1], NULL, 1, 0) == -1 && errno == EPIPE && pipes == 3);
+	int r[2];
+	CHECK(pipe(r) == 0 && write(r[1], "y", 1) == 1);
+	errno = 0;
+	CHECK(splice(r[0], NULL, q[1], NULL, 1, 0) == -1 && errno == EPIPE && pipes == 4);
+	CHECK(write(r[1], "y", 1) == 1);
+	close(s[0]);
+	errno = 0;
+	CHECK(splice(r[0], NULL, s[1], NULL, 1, 0) == -1 && errno == EPIPE && pipes == 5);
+	int f = open("/proc/self/exe", O_RDONLY);
+	errno = 0;
+	CHECK(f >= 0 && sendfile(q[1], f, NULL, 1) == -1 && errno == EPIPE && pipes == 6);
+	errno = 0;
+	CHECK(sendfile(s[1], f, NULL, 1) == -1 && errno == EPIPE && pipes == 7);
+	struct iovec iv = {"z", 1};
+	errno = 0;
+	CHECK(vmsplice(q[1], &iv, 1, 0) == -1 && errno == EPIPE && pipes == 8);
+	CHECK(sigaction(SIGPIPE, &pold, NULL) == 0);
+	close(f), close(p[0]), close(q[1]), close(r[0]), close(r[1]), close(s[1]);
+}
+
 int main(void) {
+	tees();
 	splices();
 	synth();
 	streams();

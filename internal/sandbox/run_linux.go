@@ -572,7 +572,7 @@ func serveGuest(dg *dguest) (code int, err error) {
 				r = sErr(lxENOSYS)
 			}
 			if r == sErr(lxEPIPE) && epipeRaises(gnr, ga) {
-				dg.raiseSelf(13) // SIGPIPE
+				dg.raiseSelf(sigPIPE)
 			}
 			r = dg.outResult(r)
 			pg.ret = uint64(r)
@@ -612,13 +612,4 @@ func epipeRaises(gnr uint64, a [6]uint64) bool {
 		return a[2]&msgNosignal == 0
 	}
 	return false
-}
-
-// raiseSelf makes sig pending for g's thread, for the stub to take on the
-// way out of the current call.
-func (g *dguest) raiseSelf(sig int) {
-	sr := g.sigs()
-	if t := sr.thread(g.pid); t != nil {
-		sr.queue(&t.q, sig, sigInfo{code: siUser, a: uint64(g.tgid)})
-	}
 }

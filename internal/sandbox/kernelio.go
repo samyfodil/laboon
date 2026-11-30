@@ -92,3 +92,51 @@ func (hostStreamOps) kread(g *dguest, d *dfile, b []byte, off int64, nonblock bo
 func (hostStreamOps) kwrite(g *dguest, d *dfile, b []byte, off int64, nonblock bool) (int, error) {
 	return hostKWrite(g, d, b, off, nonblock)
 }
+
+// teeIO is a pipe kind's part in tee(2): up to n of the bytes in holds,
+// duplicated into out without consuming them. It never waits (EAGAIN while in
+// is empty with a writer or out has no room); 0 is in's end of file.
+type teeIO interface {
+	ktee(g *dguest, in, out *dfile, n int) (int, lxErrno)
+}
+
+// pipePeek is a supervisor pipe's head: the bytes it holds, copied without
+// taking them, never waiting (EAGAIN); 0 is end of file.
+type pipePeek interface {
+	peek(b []byte) (int, lxErrno)
+}
+
+// ktee of a supervisor pipe peeks it and writes what it saw into out; of a
+// host pipe, it is the host's own tee.
+func (pipeOps) ktee(g *dguest, in, out *dfile, n int) (int, lxErrno) {
+	var pk pipePeek
+	if in.pipe != nil {
+		pk, _ = in.pipe.io.(pipePeek)
+	}
+	if pk == nil {
+		return hostTee(in, out, n)
+	}
+	buf := make([]byte, min(n, ioChunk))
+	r, e := pk.peek(buf)
+	if e != 0 {
+		return 0, e
+	}
+	if r == 0 {
+		switch m, _ := out.ops.poll(g, out, nil); {
+		case m&lxPollErr != 0:
+			return 0, lxEPIPE
+		case m&lxPollOut == 0:
+			return 0, lxEAGAIN
+		}
+		return 0, 0
+	}
+	w, err := g.kwrite(out, buf[:r], -1, true)
+	if err != nil {
+		return 0, ioErrno(err)
+	}
+	return w, 0
+}
+
+func (hostStreamOps) ktee(_ *dguest, in, out *dfile, n int) (int, lxErrno) {
+	return hostTee(in, out, n)
+}

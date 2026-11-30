@@ -23,6 +23,7 @@ const (
 	lxSendfile      = 71
 	lxVmsplice      = 75
 	lxSplice        = 76
+	lxTee           = 77
 	lxSync          = 81
 	lxFsync         = 82
 	lxFdatasync     = 83
@@ -51,14 +52,17 @@ func init() {
 	syscalls[lxPwritev2] = func(g *dguest, a [6]uint64) int64 {
 		return g.pwritev(int64(a[0]), a[1], int64(a[2]), int64(a[3]), a[5])
 	}
-	syscalls[lxSendfile] = func(g *dguest, a [6]uint64) int64 { return g.sendfile(int64(a[0]), int64(a[1]), a[2], int64(a[3])) }
+	syscalls[lxSendfile] = func(g *dguest, a [6]uint64) int64 {
+		return g.sigpipe(g.sendfile(int64(a[0]), int64(a[1]), a[2], int64(a[3])))
+	}
 	syscalls[lxCopyFileRange] = func(g *dguest, a [6]uint64) int64 {
 		return g.copyFileRange(int64(a[0]), a[1], int64(a[2]), a[3], int64(a[4]), a[5])
 	}
 	syscalls[lxSplice] = func(g *dguest, a [6]uint64) int64 {
-		return g.splice(int64(a[0]), a[1], int64(a[2]), a[3], int64(a[4]), a[5])
+		return g.sigpipe(g.splice(int64(a[0]), a[1], int64(a[2]), a[3], int64(a[4]), a[5]))
 	}
-	syscalls[lxVmsplice] = func(g *dguest, a [6]uint64) int64 { return g.vmsplice(int64(a[0]), a[1], int64(a[2])) }
+	syscalls[lxTee] = func(g *dguest, a [6]uint64) int64 { return g.sigpipe(g.tee(int64(a[0]), int64(a[1]), a[2], a[3])) }
+	syscalls[lxVmsplice] = func(g *dguest, a [6]uint64) int64 { return g.sigpipe(g.vmsplice(int64(a[0]), a[1], int64(a[2]))) }
 	syscalls[lxFallocate] = func(g *dguest, a [6]uint64) int64 {
 		return g.fallocate(int64(a[0]), int64(a[1]), int64(a[2]), int64(a[3]))
 	}
@@ -221,7 +225,7 @@ func (g *dguest) sendfile(outFd, inFd int64, offAddr uint64, count int64) int64 
 	}
 	// The source is a regular file (host or in-memory); the destination any
 	// writable, non-append fd.
-	if !in.positional() || !out.hasData() || out.fx.oflags&lxOAppend != 0 || out.served() {
+	if !in.positional() || !out.hasData() || out.fx.oflags&lxOAppend != 0 {
 		return sErr(lxEINVAL)
 	}
 	if count < 0 {
@@ -233,6 +237,9 @@ func (g *dguest) sendfile(outFd, inFd int64, offAddr uint64, count int64) int64 
 		if off, e = g.readOff(offAddr); e != 0 {
 			return sErr(e)
 		}
+	}
+	if count > 0 && g.readerGone(out) {
+		return sErr(lxEPIPE)
 	}
 	var total int64
 	buf := make([]byte, min(count, ioChunk))
@@ -387,7 +394,7 @@ func (g *dguest) splice(inFd int64, offInAddr uint64, outFd int64, offOutAddr ui
 	if !out.writable() || in.fx.hasFlags && in.fx.oflags&lxOAccmod == lxOWronly {
 		return sErr(lxEBADF)
 	}
-	if !in.hasData() || !out.hasData() || in.served() || out.served() {
+	if !in.hasData() || !out.hasData() {
 		return sErr(lxEINVAL)
 	}
 	inPipe, outPipe := in.isPipe(), out.isPipe()
@@ -413,6 +420,9 @@ func (g *dguest) splice(inFd int64, offInAddr uint64, outFd int64, offOutAddr ui
 			return sErr(e)
 		}
 	}
+	if !inPipe && g.readerGone(out) {
+		return sErr(lxEPIPE)
+	}
 	buf := make([]byte, min(n, ioChunk))
 	var r int
 	var err error
@@ -426,6 +436,9 @@ func (g *dguest) splice(inFd int64, offInAddr uint64, outFd int64, offOutAddr ui
 		return sErr(ioErrno(err))
 	}
 	if r == 0 {
+		if g.readerGone(out) {
+			return sErr(lxEPIPE)
+		}
 		return 0
 	}
 	var w int
@@ -450,6 +463,78 @@ func (g *dguest) splice(inFd int64, offInAddr uint64, outFd int64, offOutAddr ui
 		g.modified(out)
 	}
 	return int64(w)
+}
+
+// tee duplicates up to n of the bytes the pipe in holds into the pipe out,
+// without consuming them. It waits, unless SPLICE_F_NONBLOCK, for in to hold
+// bytes and for out to have room, as Linux's link_pipe.
+func (g *dguest) tee(inFd, outFd int64, n, flags uint64) int64 {
+	if flags&^0xf != 0 {
+		return sErr(lxEINVAL)
+	}
+	if n == 0 {
+		return 0
+	}
+	in, ok := g.ft.get(int(inFd))
+	out, ok2 := g.ft.get(int(outFd))
+	if !ok || !ok2 || in.fx.opath || out.fx.opath {
+		return sErr(lxEBADF)
+	}
+	if !out.writable() || in.fx.hasFlags && in.fx.oflags&lxOAccmod == lxOWronly {
+		return sErr(lxEBADF)
+	}
+	if !in.isPipe() || !out.isPipe() {
+		return sErr(lxEINVAL)
+	}
+	if g.samePipe(in, out) {
+		return sErr(lxEINVAL)
+	}
+	t, ok := in.ops.(teeIO)
+	if !ok {
+		return sErr(lxEINVAL)
+	}
+	for {
+		r, e := t.ktee(g, in, out, int(min(n, maxRW)))
+		if e != lxEAGAIN || flags&lxSpliceNonblock != 0 {
+			if e != 0 {
+				return sErr(e)
+			}
+			return int64(r)
+		}
+		ds := []*dfile{in, out}
+		if _, e := g.pollWait(ds, -1, func(m []uint16) bool { return m[0]&pollInSelect != 0 && m[1]&pollOutSelect != 0 }); e != 0 {
+			return sErr(e)
+		}
+	}
+}
+
+// sigpipe raises SIGPIPE in the caller's thread for an EPIPE result, as
+// Linux's pipe and socket writes do for sendfile, splice, tee and vmsplice.
+func (g *dguest) sigpipe(r int64) int64 {
+	if r == sErr(lxEPIPE) {
+		g.raiseSelf(sigPIPE)
+	}
+	return r
+}
+
+// readerGone reports whether out is a pipe no one reads, which splice and
+// sendfile refuse (EPIPE) before taking any bytes, and splice from a pipe at
+// its end of file too.
+func (g *dguest) readerGone(out *dfile) bool {
+	if !out.isPipe() {
+		return false
+	}
+	m, _ := out.ops.poll(g, out, nil)
+	return m&lxPollErr != 0
+}
+
+func (g *dguest) samePipe(a, b *dfile) bool {
+	if a.pipe != nil && b.pipe != nil {
+		return a.pipe == b.pipe
+	}
+	da, ia := g.ident(a)
+	db, ib := g.ident(b)
+	return da == db && ia == ib
 }
 
 // vmsplice on a pipe's write end is writev into it; on its read end, readv.
