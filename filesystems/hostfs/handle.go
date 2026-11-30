@@ -35,11 +35,16 @@ type handleHost interface {
 
 // hostHandle pins one host object for the HostNodes that name it.
 type hostHandle struct {
-	fd   int
-	id   core.NodeID
-	refs atomic.Int32 // holds plus operations in flight; -1 once closed
-	used atomic.Bool  // reached since the eviction sweep last passed it
-	idx  int          // position in handles.all, under handles.mu
+	fd int // the object's descriptor, or -1 where it is reached by parent and name
+	id core.NodeID
+	// parent and name reach an object the host can pin no descriptor of
+	// (darwin's non-directories): the name in its directory's handle, which
+	// this handle holds.
+	parent *hostHandle
+	name   string
+	refs   atomic.Int32 // holds plus operations in flight; -1 once closed
+	used   atomic.Bool  // reached since the eviction sweep last passed it
+	idx    int          // position in handles.all, under handles.mu
 }
 
 // acquire references h for one use; false once h is closed.
@@ -84,6 +89,18 @@ var handles handleTable
 // once, for the operation that made it.
 func newHandle(fd int, id core.NodeID) *hostHandle {
 	h := &hostHandle{fd: fd, id: id}
+	h.refs.Store(1)
+	h.used.Store(true)
+	handles.add(h)
+	return h
+}
+
+// newNamedHandle is a handle of the object id reached by name in the
+// directory handle parent, which the caller has referenced; the new handle
+// holds the directory for as long as it lives.
+func newNamedHandle(parent *hostHandle, name string, id core.NodeID) *hostHandle {
+	parent.refs.Add(1)
+	h := &hostHandle{fd: -1, id: id, parent: parent, name: name}
 	h.refs.Store(1)
 	h.used.Store(true)
 	handles.add(h)
@@ -141,7 +158,12 @@ func (t *handleTable) remove(h *hostHandle) {
 	} else {
 		t.byID[h.id] = same
 	}
-	closeHandleFd(h.fd)
+	if h.fd >= 0 {
+		closeHandleFd(h.fd)
+	}
+	if h.parent != nil {
+		h.parent.unref()
+	}
 }
 
 // unpinned closes the unreferenced handles of the object id, which lost a
@@ -170,6 +192,11 @@ func (t *handleTable) open() int {
 // descriptors and the plumbing.
 func handleBudget() int {
 	return min(max(nofileLimit()/4, 64), 1<<13)
+}
+
+func fileID(fi os.FileInfo) core.NodeID {
+	dev, ino := HostDevIno(fi)
+	return core.NodeID{Dev: dev, Ino: ino}
 }
 
 // nodeRef is the handle a HostNode and its clones reach their object by.

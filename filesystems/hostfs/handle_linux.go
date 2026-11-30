@@ -28,15 +28,15 @@ func (fs *LinuxFS) lookupH(dir *hostHandle, rel string) (*hostHandle, os.FileInf
 		unix.Close(fd)
 		return nil, nil, err
 	}
-	return newHandle(fd, core.NodeID{Dev: fi.st.Dev, Ino: fi.st.Ino}), fi, nil
+	return newHandle(fd, fileID(fi)), fi, nil
 }
 
 func (fs *LinuxFS) idAt(dir *hostHandle, name string) (core.NodeID, bool) {
-	var st unix.Stat_t
-	if unix.Fstatat(dir.fd, name, &st, unix.AT_SYMLINK_NOFOLLOW) != nil {
+	fi := &HostInfo{}
+	if unix.Fstatat(dir.fd, name, (*unix.Stat_t)(unsafe.Pointer(&fi.st)), unix.AT_SYMLINK_NOFOLLOW) != nil {
 		return core.NodeID{}, false
 	}
-	return core.NodeID{Dev: st.Dev, Ino: st.Ino}, true
+	return fileID(fi), true
 }
 
 func (fs *LinuxFS) statH(h *hostHandle) (os.FileInfo, error) {
