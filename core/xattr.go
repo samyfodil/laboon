@@ -16,3 +16,13 @@ type XattrNode interface {
 	Listxattr() ([]byte, error)
 	Removexattr(name string) error
 }
+
+// XattrFile is the optional capability of a File whose open object carries
+// extended attributes: the fd-level twin of XattrNode, acting on the handle
+// rather than a name.
+type XattrFile interface {
+	Getxattr(name string) ([]byte, error)
+	Setxattr(name string, value []byte, flags int) error
+	Listxattr() ([]byte, error)
+	Removexattr(name string) error
+}

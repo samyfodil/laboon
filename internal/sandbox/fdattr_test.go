@@ -1,0 +1,44 @@
+package sandbox
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/samyfodil/laboon/filesystems/hostfs"
+	"github.com/samyfodil/laboon/filesystems/readonly"
+)
+
+// fchmod, futimens, fstatfs and fsetxattr through a descriptor act on the open
+// object on a host bind, the overlay root and a tmpfs, for a directory, a file,
+// an O_TMPFILE and a memfd, and fail with EROFS through a read-only bind.
+func TestFdAttr(t *testing.T) {
+	root, exe := guestRoot(t, "fdattr")
+	w, ro := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(ro, "f"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	code, err := Run(ctx, exe, Config{
+		Args:   []string{exe},
+		RootFS: HostRoot(root),
+		Mounts: []Mount{
+			{Guest: "/w", FS: hostfs.Dir(w)},
+			{Guest: "/ro", FS: readonly.ReadOnly(hostfs.Dir(ro))},
+		},
+		Stdout: &out, Stderr: &out,
+	})
+	if err != nil || code != 0 || !strings.Contains(out.String(), "FDATTR-OK") {
+		t.Errorf("code=%d err=%v out=%q", code, err, out.String())
+	}
+	fi, err := os.Stat(filepath.Join(ro, "f"))
+	if err != nil || fi.Mode().Perm() != 0o644 {
+		t.Errorf("read-only file changed: %v %v", fi.Mode(), err)
+	}
+}

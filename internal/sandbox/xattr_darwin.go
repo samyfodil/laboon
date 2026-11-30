@@ -56,7 +56,7 @@ func (g *dguest) xattr(op, kind uint64, a [6]uint64) int64 {
 		if !ok || dd.fx.opath {
 			return sErr(lxEBADF)
 		}
-		if _, ok := dd.hostFd(); !ok {
+		if _, ok := dd.xattrFile(); !ok {
 			if op == 0 || op == 3 {
 				return sErr(lxEOPNOTSUPP)
 			}
@@ -99,13 +99,36 @@ func (g *dguest) xattr(op, kind uint64, a [6]uint64) int64 {
 	}
 }
 
-// inPlaceFd is the host descriptor an fd-level xattr change acts on, when the
-// change belongs on the open object itself (fdInPlace).
-func (g *dguest) inPlaceFd(d *dfile) (int, bool) {
-	if !g.fdInPlace(d) || d.vf == nil && d.sn != nil {
-		return -1, false
+// xattrFile is what an fd-level xattr call on d acts on: its open file's
+// handle, or the node of a directory or a special; false for an object of no
+// filesystem (a pipe, a socket, stub-served stdio).
+func (d *dfile) xattrFile() (core.XattrFile, bool) {
+	if h := d.metaFile(); h != nil {
+		x, ok := h.(core.XattrFile)
+		return x, ok
 	}
-	return d.hostFd()
+	if d.vf != nil {
+		x, ok := d.vf.(core.XattrFile)
+		return x, ok
+	}
+	if d.dn != nil {
+		x, ok := d.dn.(core.XattrNode)
+		return x, ok
+	}
+	if d.sn != nil {
+		x, ok := d.sn.(core.XattrNode)
+		return x, ok
+	}
+	return nil, false
+}
+
+// inPlaceXattr is xattrFile when a change belongs on the open object itself
+// (fdInPlace).
+func (g *dguest) inPlaceXattr(d *dfile) (core.XattrFile, bool) {
+	if !g.fdInPlace(d) || d.vf == nil && d.sn != nil {
+		return nil, false
+	}
+	return d.xattrFile()
 }
 
 func (g *dguest) getxattr(gp string, d *dfile, name string, buf uint64, size int64) int64 {
@@ -122,11 +145,11 @@ func (g *dguest) getxattr(gp string, d *dfile, name string, buf uint64, size int
 		if mode&os.ModeSymlink != 0 && strings.HasPrefix(name, "user.") {
 			return sErr(lxENODATA)
 		}
-		raw := make([]byte, xattrSizeMax)
-		var n int
-		fd, _ := d.hostFd()
-		n, err = unix.Fgetxattr(fd, name, raw)
-		val = raw[:n]
+		x, ok := d.xattrFile()
+		if !ok {
+			return sErr(lxEOPNOTSUPP)
+		}
+		val, err = x.Getxattr(name)
 	} else {
 		loc, e := g.vns().Resolve(gp, false)
 		if e != nil {
@@ -160,11 +183,11 @@ func (g *dguest) listxattr(gp string, d *dfile, buf uint64, size int64) int64 {
 	var raw []byte
 	var err error
 	if d != nil {
-		b := make([]byte, 1<<16)
-		var n int
-		fd, _ := d.hostFd()
-		n, err = unix.Flistxattr(fd, b)
-		raw = b[:n]
+		x, ok := d.xattrFile()
+		if !ok {
+			return 0
+		}
+		raw, err = x.Listxattr()
 	} else {
 		loc, e := g.vns().Resolve(gp, false)
 		if e != nil {
@@ -218,11 +241,8 @@ func (g *dguest) setxattr(gp string, d *dfile, name string, valAddr uint64, size
 	if flags&lxXattrReplace != 0 {
 		df |= unix.XATTR_REPLACE
 	}
-	if d != nil && d.roMount {
-		return sErr(lxEROFS)
-	}
 	user := strings.HasPrefix(name, "user.")
-	if fd, ok := g.inPlaceFd(d); ok {
+	if x, ok := g.inPlaceXattr(d); ok {
 		mode, _, serr := d.hostStat()
 		if serr != nil {
 			return sErr(osErrno(serr))
@@ -230,7 +250,7 @@ func (g *dguest) setxattr(gp string, d *dfile, name string, valAddr uint64, size
 		if user && !mode.IsRegular() && !mode.IsDir() {
 			return sErr(lxEPERM)
 		}
-		err = fsetxattr(fd, name, val, df)
+		err = x.Setxattr(name, val, df)
 	} else {
 		loc, e := g.vns().Resolve(gp, false)
 		if e != nil {
@@ -259,12 +279,9 @@ func (g *dguest) removexattr(gp string, d *dfile, name string) int64 {
 	if strings.HasPrefix(name, "system.") {
 		return sErr(lxENODATA)
 	}
-	if d != nil && d.roMount {
-		return sErr(lxEROFS)
-	}
 	var err error
-	if fd, ok := g.inPlaceFd(d); ok {
-		err = unix.Fremovexattr(fd, name)
+	if x, ok := g.inPlaceXattr(d); ok {
+		err = x.Removexattr(name)
 	} else {
 		loc, e := g.vns().Resolve(gp, false)
 		if e != nil {
@@ -284,19 +301,4 @@ func (g *dguest) removexattr(gp string, d *dfile, name string) int64 {
 	}
 	g.notify(gp, inAttrib, 0)
 	return 0
-}
-
-// fsetxattr is unix.Fsetxattr with its flags honored: x/sys drops them, so
-// XATTR_CREATE and XATTR_REPLACE are checked here first.
-func fsetxattr(fd int, name string, val []byte, flags int) error {
-	if flags&(unix.XATTR_CREATE|unix.XATTR_REPLACE) != 0 {
-		_, err := unix.Fgetxattr(fd, name, nil)
-		switch {
-		case err == nil && flags&unix.XATTR_CREATE != 0:
-			return unix.EEXIST
-		case err == unix.ENOATTR && flags&unix.XATTR_REPLACE != 0:
-			return unix.ENOATTR
-		}
-	}
-	return unix.Fsetxattr(fd, name, val, 0)
 }

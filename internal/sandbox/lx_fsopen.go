@@ -354,11 +354,7 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 		if e != 0 {
 			return sErr(e)
 		}
-		var vinfo core.Info
-		if da, de := loc.Node.Stat(); de == nil {
-			vinfo = core.FileInfo(path.Base(gp), da, loc.Node.ID())
-		}
-		d := &dfile{f: f, gp: gp, isDir: true, stub: -1, mem: mem, vinfo: vinfo, roMount: core.IsReadOnly(loc.FS)}
+		d := &dfile{f: f, gp: gp, isDir: true, stub: -1, mem: mem, dn: loc.Node, dfsys: loc.FS}
 		// Pin the directory's identity so getdents enumerates the directory that
 		// was opened, not whichever one later occupies this path: if the path is
 		// rmdir'd and remade, or another directory is renamed onto it, a fresh
@@ -591,18 +587,9 @@ func (g *dguest) openTmpfile(dir string, flags, mode int64) int64 {
 	if flags&lxOAccmod == lxORdonly {
 		return sErr(lxEINVAL)
 	}
-	f, err := hostfs.AnonFile(g.dfs.tmpDir, "lc-tmpfile-")
-	if err != nil {
-		return sErr(osErrno(err))
-	}
-	perm := g.createPerm(mode)
-	hostfs.FchmodOf(f, hostPerm(perm, false))
-	d := &dfile{f: f, gp: path.Join(dir, "#tmpfile"), stub: -1}
-	d.fx.unnamed = true
-	if hostPerm(perm, false) != perm {
-		if fi, err := f.Stat(); err == nil {
-			g.ov.update(inodeKey(fi), func(m *imeta) { m.mode, m.hasMode = perm, true })
-		}
+	d, e := g.anonDesc(path.Join(dir, "#tmpfile"), g.createPerm(mode))
+	if e != 0 {
+		return sErr(e)
 	}
 	return g.installD(d, flags)
 }
@@ -621,7 +608,7 @@ func (g *dguest) install(fsys core.FileSystem, node core.Node, nf core.File, gp 
 		nf.Close()
 		return sErr(osErrno(err))
 	}
-	d := &dfile{gp: gp, isDir: info.IsDir(), stub: -1, roMount: core.IsReadOnly(fsys)}
+	d := &dfile{gp: gp, isDir: info.IsDir(), stub: -1}
 	switch {
 	case info.Mode().IsRegular() || !host:
 		d.vf, d.vn, d.fs = nf, node, g.dfs
@@ -683,19 +670,7 @@ func (g *dguest) copyUpPinned(d *dfile) (*dfile, lxErrno) {
 	if err != nil {
 		return nil, osErrno(err)
 	}
-	fs := g.dfs
-	fs.copyOnce.Do(func() { fs.copyFS, fs.copyErr = fs.tmpLayer() })
-	if fs.copyErr != nil {
-		return nil, osErrno(fs.copyErr)
-	}
-	cf, root := fs.copyFS, fs.copyFS.Root()
-	name := "copy-" + strconv.FormatUint(fs.copySeq.Add(1), 10)
-	n, err := cf.Create(root, name, core.CreateSpec{Kind: core.Reg, Mode: a.Mode & 0o7777, Uid: a.Uid, Gid: a.Gid})
-	if err != nil {
-		return nil, osErrno(err)
-	}
-	f, err := n.Open(os.O_RDWR)
-	cf.Remove(root, name, false) // the open file keeps its content
+	n, f, err := g.dfs.anonFile(core.CreateSpec{Kind: core.Reg, Mode: a.Mode & 0o7777, Uid: a.Uid, Gid: a.Gid})
 	if err != nil {
 		return nil, osErrno(err)
 	}
@@ -703,13 +678,58 @@ func (g *dguest) copyUpPinned(d *dfile) (*dfile, lxErrno) {
 		f.Close()
 		return nil, osErrno(err)
 	}
-	c := &dfile{gp: src.gp, stub: -1, vf: f, vn: n, hf: f, fs: fs}
+	c := &dfile{gp: src.gp, stub: -1, vf: f, vn: n, hf: f, fs: g.dfs}
 	c.fx.oflags, c.fx.hasFlags = lxORdwr|lxOLargefile, true
 	c.refs.Store(1)
 	if !d.pinCopy.CompareAndSwap(nil, c) {
 		c.unref()
 	}
 	return d.pinCopy.Load(), 0
+}
+
+// anonFile is a regular file with no name, made on the run's private layer and
+// opened read-write: what an O_TMPFILE, a memfd and a private copy are on Linux
+// (an inode of an internal tmpfs). Its space goes with its last handle.
+func (fs *dfs) anonFile(spec core.CreateSpec) (core.Node, core.File, error) {
+	fs.anonOnce.Do(func() { fs.anonFS, fs.anonErr = fs.tmpLayer() })
+	if fs.anonErr != nil {
+		return nil, nil, fs.anonErr
+	}
+	af, root := fs.anonFS, fs.anonFS.Root()
+	name := "anon-" + strconv.FormatUint(fs.anonSeq.Add(1), 10)
+	n, err := af.Create(root, name, spec)
+	if err != nil {
+		return nil, nil, err
+	}
+	f, err := n.Open(os.O_RDWR)
+	if rerr := af.Remove(root, name, false); err == nil && rerr != nil {
+		f.Close()
+		err = rerr
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return n, f, nil
+}
+
+// anonDesc is a description of a new unnamed file with mode perm, owned by the
+// caller: its File for metadata, and a descriptor of it as its data plane.
+func (g *dguest) anonDesc(gp string, perm uint32) (*dfile, lxErrno) {
+	g.dfs.mu.Lock()
+	uid, gid := g.ps.cred.fsuid, g.ps.cred.fsgid
+	g.dfs.mu.Unlock()
+	_, nf, err := g.dfs.anonFile(core.CreateSpec{Kind: core.Reg, Mode: perm, Uid: uid, Gid: gid})
+	if err != nil {
+		return nil, osErrno(err)
+	}
+	f, ok := hostDupOf(nf, gp)
+	if !ok {
+		nf.Close()
+		return nil, lxEBADF
+	}
+	d := &dfile{f: f, hf: nf, gp: gp, stub: -1}
+	d.fx.unnamed = true
+	return d, 0
 }
 
 func (g *dguest) installD(d *dfile, flags int64) int64 {
@@ -743,17 +763,15 @@ func (g *dguest) memfdCreate(nameAddr uint64, flags uint32) int64 {
 	if len(name) > 249 {
 		return sErr(lxEINVAL)
 	}
-	f, err := hostfs.AnonFile(g.dfs.tmpDir, "lc-memfd-")
-	if err != nil {
-		return sErr(osErrno(err))
-	}
 	perm := uint32(0o777)
 	if flags&lxMfdNoexecSeal != 0 {
 		perm = 0o666
 	}
-	hostfs.FchmodOf(f, perm)
-	d := &dfile{f: f, gp: "/memfd:" + name + " (deleted)", stub: -1}
-	d.fx.unnamed, d.fx.memfd = true, true
+	d, e := g.anonDesc("/memfd:"+name+" (deleted)", perm)
+	if e != 0 {
+		return sErr(e)
+	}
+	d.fx.memfd = true
 	switch {
 	case flags&lxMfdNoexecSeal != 0:
 		d.fx.seals.Store(0x20) // F_SEAL_EXEC

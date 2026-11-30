@@ -46,6 +46,10 @@ type (
 	StatFS = core.StatFS
 	// StatFSer is the optional capability of a FileSystem that reports statfs.
 	StatFSer = core.StatFSer
+	// FileStatFSer is the optional capability of a File that reports fstatfs.
+	FileStatFSer = core.FileStatFSer
+	// XattrFile is the optional capability of a File carrying extended attributes.
+	XattrFile = core.XattrFile
 	// WriteFileSystem is a FileSystem whose file content can be written in bulk.
 	WriteFileSystem = core.WriteFileSystem
 )

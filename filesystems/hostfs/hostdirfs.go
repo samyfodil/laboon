@@ -657,6 +657,9 @@ func (h hostFile) Dup() (core.File, error) {
 	return hostFile{File: f, meta: h.meta, name: h.name}, nil
 }
 
+// StatFS is fstatfs on the open object's own descriptor.
+func (h hostFile) StatFS() (core.StatFS, error) { return FstatfsOf(h.File) }
+
 // HostFd is the host descriptor behind h, borrowed: h keeps owning it and closes
 // it on Close. It is for what only the host object can do (map it, poll it,
 // lend it to the stub); bytes and metadata go through the File interface.
