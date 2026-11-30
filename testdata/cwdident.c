@@ -153,6 +153,10 @@ static void moved_outside(void) {
 	CHECK(mkdir(at("o"), 0755) == 0, "mkdir o");
 	CHECK(mkdir(at("o/p"), 0755) == 0, "mkdir o/p");
 	CHECK(chdir(at("o/p")) == 0, "chdir o/p");
+	int dfd = open(at("o"), O_RDONLY | O_DIRECTORY);
+	CHECK(dfd >= 0, "open o");
+	int pfd = open(at("o/p"), O_RDONLY | O_DIRECTORY);
+	CHECK(pfd >= 0, "open o/p");
 	printf("ready\n");
 	fflush(stdout);
 	CHECK(read(0, &c, 1) == 1, "read the go-ahead");
@@ -164,6 +168,17 @@ static void moved_outside(void) {
 	struct stat q;
 	CHECK(stat("..", &st) == 0 && stat(at("q"), &q) == 0 && st.st_ino == q.st_ino, "stat .. of a cwd moved outside");
 	CHECK(chdir("..") == 0 && getcwd(buf, sizeof buf) && strcmp(buf, at("q")) == 0, "chdir .. of a cwd moved outside: %s", buf);
+	char link[64];
+	snprintf(link, sizeof link, "/proc/self/fd/%d", dfd);
+	ssize_t n = readlink(link, buf, sizeof buf - 1);
+	buf[n > 0 ? n : 0] = 0;
+	CHECK(strcmp(buf, at("q")) == 0, "fd link of a directory moved outside: %s", buf);
+	CHECK(fstatat(dfd, "p/f", &st, 0) == 0, "a name below a directory fd moved outside");
+	CHECK(fstatat(dfd, "../q/p/f", &st, 0) == 0, "../ from a directory fd moved outside");
+	struct stat pq;
+	CHECK(fstatat(pfd, "..", &st, 0) == 0 && stat(at("q"), &pq) == 0 && st.st_ino == pq.st_ino, "stat .. of a directory fd moved outside");
+	close(pfd);
+	close(dfd);
 	CHECK(chdir(base) == 0, "chdir base");
 }
 

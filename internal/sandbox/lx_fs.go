@@ -1221,7 +1221,11 @@ func (g *dguest) relStart(dirfd int64, p string) (string, namespace.Loc, string,
 			return "", namespace.Loc{}, "", lxEBADF
 		}
 		if d.dirNode != nil && d.dirFS != nil {
-			return d.name(), namespace.Loc{FS: d.dirFS, Node: d.dirNode, Path: d.name()}, p, 0
+			from := namespace.Loc{FS: d.dirFS, Node: d.dirNode, Path: d.name()}
+			if l, ok := g.vns().Locate(from); ok {
+				from.Path = l.Path // wherever anyone moved it
+			}
+			return from.Path, from, p, 0
 		}
 		return d.name(), namespace.Loc{}, p, 0
 	}
