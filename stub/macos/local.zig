@@ -84,7 +84,7 @@ pub fn handle(nr: u64, a: [*]const u64) ?u64 {
                 if (!sig.putTimespec(a[0], .{ @divTrunc(ns, std.time.ns_per_s), @divTrunc(@rem(ns, std.time.ns_per_s), 1000) })) break :blk neg(EFAULT);
             }
             var tz = [2]i32{ 0, 0 }; // UTC, no DST
-            if (a[1] != 0 and !sig.copyGuest(a[1], @intFromPtr(&tz), @sizeOf([2]i32))) break :blk neg(EFAULT);
+            if (a[1] != 0 and !sig.copyOut(a[1], @intFromPtr(&tz), @sizeOf([2]i32))) break :blk neg(EFAULT);
             break :blk 0;
         },
         NR_NANOSLEEP => sleep(DW_CLOCK_MONOTONIC, false, a[0], a[1]),
@@ -156,7 +156,7 @@ fn getrandom(addr: u64, len: u64) u64 {
         const n = @min(len - off, chunk.len);
         if (getentropy(&chunk, n) != 0) return neg(EFAULT);
         // Copied out as copy_to_user would: a bad buffer ends the call there.
-        if (!sig.copyGuest(addr + off, @intFromPtr(&chunk), n)) return if (off == 0) neg(EFAULT) else off;
+        if (!sig.copyOut(addr + off, @intFromPtr(&chunk), n)) return if (off == 0) neg(EFAULT) else off;
         off += n;
     }
     return len;

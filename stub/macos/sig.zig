@@ -1050,7 +1050,8 @@ extern fn lc_load32_fault() callconv(.C) void;
 // load32 reads the aligned guest word at addr in one load (a futex word), or
 // null when it faults: onFault resumes a fault in lc_load32 at lc_load32_fault.
 pub fn load32(addr: u64) ?u32 {
-    const v = lc_load32(addr);
+    var v = lc_load32(addr);
+    if (v > 0xffffffff and touch(addr, 4, false)) v = lc_load32(addr);
     return if (v > 0xffffffff) null else @truncate(v);
 }
 
@@ -1058,16 +1059,43 @@ pub fn copyGuest(dst: u64, src: u64, n: u64) bool {
     return lc_copy(dst, src, n) == 0;
 }
 
+// touch opens the lazy pages of [addr, addr+n) not filled yet that an access
+// the stub makes for the guest's call waits on, as Linux's own access faults
+// them in, and reports whether it opened any. Only a guest thread between
+// requests asks: the supervisor fills the pages.
+pub fn touch(addr: u64, n: u64, write: bool) bool {
+    if (!tl.ready or !mem.lazyAny()) return false;
+    var did = false;
+    var left = n / mem.PAGE + 2;
+    while (left > 0) : (left -= 1) {
+        const k = mem.lazyBlock(addr, n, write) orelse break;
+        const res = if (k.op == mem.PG_NONE) 0 else goCallArgs(mem.LC_PAGER, .{ k.id, k.off, k.op, mem.PAGE, 0, 0 });
+        if (!mem.lazyApply(k.page, res, write)) break;
+        did = true;
+    }
+    return did;
+}
+
+// copyIn and copyOut are copyGuest for a call the stub serves on the
+// guest's behalf: a lazy page the copy waits on is filled first.
+pub fn copyIn(dst: u64, src: u64, n: u64) bool {
+    return copyGuest(dst, src, n) or touch(src, n, false) and copyGuest(dst, src, n);
+}
+
+pub fn copyOut(dst: u64, src: u64, n: u64) bool {
+    return copyGuest(dst, src, n) or touch(dst, n, true) and copyGuest(dst, src, n);
+}
+
 // get and put access guest memory that may be bad, for syscalls that return
 // EFAULT rather than crash the stub.
 fn get(comptime T: type, addr: u64) ?T {
     var v: T = undefined;
-    if (!copyGuest(@intFromPtr(&v), addr, @sizeOf(T))) return null;
+    if (!copyIn(@intFromPtr(&v), addr, @sizeOf(T))) return null;
     return v;
 }
 
 fn put(comptime T: type, addr: u64, v: T) bool {
-    return copyGuest(addr, @intFromPtr(&v), @sizeOf(T));
+    return copyOut(addr, @intFromPtr(&v), @sizeOf(T));
 }
 
 pub fn getTimespec(addr: u64) ?[2]i64 {

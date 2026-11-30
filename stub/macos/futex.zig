@@ -394,6 +394,7 @@ fn wakeOp(uaddr: u64, n: u32, n2: u32, uaddr2: u64, enc: u32, shared: bool) u64 
     if ((enc >> 31) != 0) oparg = @as(u32, 1) << @intCast(oparg & 31); // FUTEX_OP_OPARG_SHIFT
     if (op > 4 or cmp > 5) return neg(ENOSYS);
     if (uaddr2 & 3 != 0) return neg(EINVAL);
+    _ = sig.touch(uaddr2, 4, true);
     if (sig.load32(uaddr2) == null) return neg(EFAULT);
     if (!shared) lock2(uaddr, uaddr2);
     const p = word(uaddr2);
