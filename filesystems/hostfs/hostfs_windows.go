@@ -124,11 +124,13 @@ func NewHostFS(rootAbs, upperAbs, workAbs string) HostFS {
 	}
 	if rootAbs != "" {
 		fs.lowerExact = !CaseSensitive(rootAbs)
-		loadLowerMeta(rootAbs)
 	}
 	fs.addAnchor(rootAbs, fs.lowerExact)
 	fs.addAnchor(upperAbs, fs.upperExact)
 	fs.addAnchor(workAbs, fs.upperExact)
+	if rootAbs != "" {
+		fs.loadLowerMeta()
+	}
 	return fs
 }
 
@@ -143,15 +145,10 @@ const fileFlagsReparseBackup = windows.FILE_FLAG_BACKUP_SEMANTICS | windows.FILE
 
 var extPath = ExtPath
 
-func openAttr(p string, access uint32) (windows.Handle, error) {
-	return windows.CreateFile(extPath(p), access,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-		nil, windows.OPEN_EXISTING, fileFlagsReparseBackup, 0)
-}
-
 // loadLowerMeta reads <root>.lcmeta (winfs.go): each entry's mode, and
 // its owner when it is not root's.
-func loadLowerMeta(root string) {
+func (fs *WinFS) loadLowerMeta() {
+	root := fs.rootAbs
 	winMeta.mu.Lock()
 	done := winMeta.loaded[root]
 	if winMeta.loaded == nil {
@@ -167,14 +164,17 @@ func loadLowerMeta(root string) {
 		return
 	}
 	defer f.Close()
-	rk, _, err := keyOf(root)
-	if err != nil {
+	var rk fileKey
+	if fs.openObj(root, 0, shareAll, windows.FILE_DIRECTORY_FILE, func(_ windows.Handle, fi *windows.ByHandleFileInformation, _ winPlace) error {
+		rk = handleKey(fi)
+		return nil
+	}) != nil {
 		return
 	}
 	cache := lowerMetaCache(root, f, rk)
 	ents, ok := readMetaCache(cache)
 	if !ok {
-		ents = scanLowerMeta(root, f)
+		ents = fs.scanLowerMeta(f)
 		writeMetaCache(cache, ents)
 	}
 	for _, e := range ents {
@@ -200,7 +200,7 @@ type metaEnt struct {
 // scanLowerMeta resolves the .lcmeta entries to file ids. One directory
 // listing per directory gives every entry's file id, far cheaper than
 // opening each file.
-func scanLowerMeta(root string, f *os.File) []metaEnt {
+func (fs *WinFS) scanLowerMeta(f *os.File) []metaEnt {
 	var out []metaEnt
 	dirs := map[string]map[string]dirEnt{}
 	sc := bufio.NewScanner(f)
@@ -212,7 +212,7 @@ func scanLowerMeta(root string, f *os.File) []metaEnt {
 		dir, name := path.Split("/" + e.Path)
 		ents, ok := dirs[dir]
 		if !ok {
-			_, ents = dirList(HostPath(root, dir))
+			ents = fs.dirList(HostPath(fs.rootAbs, dir))
 			dirs[dir] = ents
 		}
 		if de, ok := ents[EscapeName(name)]; ok {
@@ -283,25 +283,32 @@ type dirEnt struct {
 }
 
 // dirList maps the names in host directory dir to their file ids and
-// attributes, with dir's volume serial, which they share unless they are
-// reparse points.
-func dirList(dir string) (uint32, map[string]dirEnt) {
-	h, err := openAttr(dir, windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE)
-	if err != nil {
-		return 0, map[string]dirEnt{}
-	}
-	defer windows.CloseHandle(h)
-	var fi windows.ByHandleFileInformation
-	if windows.GetFileInformationByHandle(h, &fi) != nil {
-		return 0, map[string]dirEnt{}
-	}
-	ents, _ := listHandle(h)
-	return fi.VolumeSerialNumber, ents
+// attributes; an unreadable directory lists nothing.
+func (fs *WinFS) dirList(dir string) map[string]dirEnt {
+	ents := map[string]dirEnt{}
+	fs.openObj(dir, windows.FILE_LIST_DIRECTORY, shareAll, windows.FILE_DIRECTORY_FILE, func(h windows.Handle, fi *windows.ByHandleFileInformation, _ winPlace) error {
+		if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+			return lxELOOP
+		}
+		var err error
+		ents, err = listHandle(h)
+		return err
+	})
+	return ents
 }
 
 // listHandle maps the names in the directory h is open on to their file ids
 // and attributes.
 func listHandle(h windows.Handle) (map[string]dirEnt, error) {
+	return listDir(func(class uint32, buf []byte) error {
+		return windows.GetFileInformationByHandleEx(h, class, &buf[0], uint32(len(buf)))
+	})
+}
+
+// listDir runs a directory listing through query. A directory with no
+// entries at all, not even . and .., answers the first query with
+// ERROR_FILE_NOT_FOUND: that is an empty listing, as is the end of one.
+func listDir(query func(class uint32, buf []byte) error) (map[string]dirEnt, error) {
 	ents := map[string]dirEnt{}
 	// The entries are 8-byte aligned records, and a misaligned buffer fails
 	// the call (STATUS_DATATYPE_MISALIGNMENT): a []byte the compiler keeps on
@@ -310,8 +317,8 @@ func listHandle(h windows.Handle) (map[string]dirEnt, error) {
 	buf := unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), 8*len(words))
 	class := uint32(windows.FileIdBothDirectoryRestartInfo)
 	for {
-		if err := windows.GetFileInformationByHandleEx(h, class, &buf[0], uint32(len(buf))); err != nil {
-			if err == windows.ERROR_NO_MORE_FILES {
+		if err := query(class, buf); err != nil {
+			if err == windows.ERROR_NO_MORE_FILES || err == windows.ERROR_FILE_NOT_FOUND {
 				return ents, nil
 			}
 			return ents, err
@@ -337,19 +344,6 @@ func listHandle(h windows.Handle) (map[string]dirEnt, error) {
 			off += next
 		}
 	}
-}
-
-func keyOf(p string) (fileKey, *windows.ByHandleFileInformation, error) {
-	h, err := openAttr(p, windows.FILE_READ_ATTRIBUTES)
-	if err != nil {
-		return fileKey{}, nil, &os.PathError{Op: "lstat", Path: p, Err: err}
-	}
-	defer windows.CloseHandle(h)
-	var fi windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
-		return fileKey{}, nil, &os.PathError{Op: "lstat", Path: p, Err: err}
-	}
-	return handleKey(&fi), &fi, nil
 }
 
 func handleKey(fi *windows.ByHandleFileInformation) fileKey {
@@ -629,8 +623,11 @@ func isSockHandle(h windows.Handle) bool {
 // sunPathMax is the room Winsock's sockaddr_un has for a path and its NUL.
 const sunPathMax = 108
 
-// hReachSock hands op the host path of the AF_UNIX socket at p. Winsock takes
-// only a path, so op names the socket by p once the walk has found it there.
+// hReachSock hands op the host path of the AF_UNIX socket at p. Winsock
+// connects only by path, so op names the socket by p once the walk has found
+// a socket there (exception D in core/socket.go): the walk refuses a reparse
+// point on the way, and only a swap in the moment between it and the connect
+// could redirect it, to another socket the host user owns.
 func (fs *WinFS) hReachSock(p string, op func(addr string) error) error {
 	err := fs.openObj(p, 0, shareAll, 0, func(h windows.Handle, _ *windows.ByHandleFileInformation, _ winPlace) error {
 		if !isSockHandle(h) {
@@ -650,21 +647,70 @@ func (fs *WinFS) hReachSock(p string, op func(addr string) error) error {
 	return op(p)
 }
 
-// hBindSock has bind make the AF_UNIX socket at p, once a walk reaches its
-// directory.
+// hBindSock binds the AF_UNIX socket in a directory of its own that only the
+// supervisor knows, then renames it into place by handle, relative to p's
+// directory reached by the walk, refusing an existing name. Winsock binds
+// only by path, and a path through the guest's tree could be redirected by a
+// junction swapped in after a walk checked it; the private directory's path
+// has no component the guest can change.
 func (fs *WinFS) hBindSock(p string, bind func(addr string) error) error {
-	if err := fs.at(p, true, func(pl winPlace) error {
+	var berr error
+	err := fs.at(p, true, func(pl winPlace) error {
 		if pl.base == "" {
 			return windows.ERROR_ALREADY_EXISTS
 		}
+		priv, err := fs.sockDir(p)
+		if err != nil {
+			return err
+		}
+		defer os.Remove(priv)
+		tmp := filepath.Join(priv, "s")
+		if len(tmp) >= sunPathMax {
+			return lxENAMETOOLONG
+		}
+		if berr = bind(tmp); berr != nil {
+			return berr
+		}
+		h, err := windows.CreateFile(extPath(tmp), windows.DELETE|windows.FILE_READ_ATTRIBUTES, shareAll, nil, windows.OPEN_EXISTING, fileFlagsReparseBackup, 0)
+		if err != nil {
+			os.Remove(tmp)
+			return err
+		}
+		defer windows.CloseHandle(h)
+		if err := renameAt(h, pl, false); err != nil {
+			deleteHandle(h)
+			if err == windows.ERROR_ALREADY_EXISTS || err == windows.ERROR_FILE_EXISTS {
+				return lxEADDRINUSE
+			}
+			return err
+		}
 		return nil
-	}); err != nil {
+	})
+	if err != nil && err != berr && err != lxEADDRINUSE && err != lxENAMETOOLONG {
 		return &os.PathError{Op: "bind", Path: p, Err: err}
 	}
-	if len(p) >= sunPathMax {
-		return lxENAMETOOLONG
+	return err
+}
+
+// sockDir makes a directory of the supervisor's own on p's volume, for a
+// socket to be bound in and renamed out of: in the temp directory, the work
+// directory, or beside the layer directory p lies in, whichever is first on
+// that volume, since a rename cannot cross volumes.
+func (fs *WinFS) sockDir(p string) (string, error) {
+	bases := []string{os.TempDir(), fs.workAbs}
+	for _, a := range fs.anchors {
+		if strings.HasPrefix(p, a.path+`\`) {
+			bases = append(bases, filepath.Dir(a.path))
+			break
+		}
 	}
-	return bind(p)
+	vol := filepath.VolumeName(p)
+	for _, b := range bases {
+		if b != "" && strings.EqualFold(filepath.VolumeName(b), vol) {
+			return os.MkdirTemp(b, "lcs")
+		}
+	}
+	return "", windows.ERROR_NOT_SAME_DEVICE
 }
 
 func (fs *WinFS) hReadlink(p string) (string, error) {

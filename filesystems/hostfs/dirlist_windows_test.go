@@ -18,7 +18,7 @@ func TestDirListAlignment(t *testing.T) {
 		t.Fatal(err)
 	}
 	list := func(off int) error {
-		h, err := openAttr(dir, windows.FILE_LIST_DIRECTORY|windows.SYNCHRONIZE)
+		h, err := windows.CreateFile(extPath(dir), windows.FILE_LIST_DIRECTORY|windows.SYNCHRONIZE, shareAll, nil, windows.OPEN_EXISTING, fileFlagsReparseBackup, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -35,7 +35,9 @@ func TestDirListAlignment(t *testing.T) {
 			t.Errorf("offset %d: %v, want %v", off, err, windows.ERROR_NOACCESS)
 		}
 	}
-	if _, ents := dirList(dir); len(ents) != 3 {
+	fs := &WinFS{rootAbs: dir}
+	fs.addAnchor(dir, false)
+	if ents := fs.dirList(dir); len(ents) != 3 {
 		t.Errorf("dirList: %d names, want ., .. and f", len(ents))
 	}
 }

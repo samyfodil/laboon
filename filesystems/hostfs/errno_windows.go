@@ -15,5 +15,6 @@ const (
 	lxEINVAL       = core.Errno(22)
 	lxENXIO        = core.Errno(6)
 	lxENAMETOOLONG = core.Errno(36)
+	lxEADDRINUSE   = core.Errno(98)
 	lxECONNREFUSED = core.Errno(111)
 )

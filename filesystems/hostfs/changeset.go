@@ -53,27 +53,7 @@ func walkChanges(l *Layer, dir string, links map[uint64]string, fn func(Change, 
 		if !ok {
 			continue
 		}
-		ch := Change{Path: p, Attr: a}
-		var content io.Reader
-		if a.Kind == core.Reg {
-			f, err := l.open(p)
-			if err != nil {
-				return err
-			}
-			defer f.Close()
-			// Names that share an inode become a hardlink after the first.
-			if id, nlink, ok := fileIdentOf(f); ok && nlink > 1 {
-				if first, seen := links[id]; seen {
-					ch.LinkTo = first
-				} else {
-					links[id] = p
-				}
-			}
-			if ch.LinkTo == "" {
-				content = f
-			}
-		}
-		if err := fn(ch, content); err != nil {
+		if err := emitChange(l, p, a, links, fn); err != nil {
 			return err
 		}
 		if a.Kind == core.Dir {
@@ -83,4 +63,28 @@ func walkChanges(l *Layer, dir string, links map[uint64]string, fn func(Change, 
 		}
 	}
 	return nil
+}
+
+func emitChange(l *Layer, p string, a core.Attr, links map[uint64]string, fn func(Change, io.Reader) error) error {
+	ch := Change{Path: p, Attr: a}
+	if a.Kind != core.Reg {
+		return fn(ch, nil)
+	}
+	f, err := l.open(p)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	// Names that share an inode become a hardlink after the first.
+	if id, nlink, ok := fileIdentOf(f); ok && nlink > 1 {
+		if first, seen := links[id]; seen {
+			ch.LinkTo = first
+		} else {
+			links[id] = p
+		}
+	}
+	if ch.LinkTo != "" {
+		return fn(ch, nil)
+	}
+	return fn(ch, f)
 }

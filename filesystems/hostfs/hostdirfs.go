@@ -785,6 +785,8 @@ func ImageDir(fs core.FileSystem) (string, bool) {
 // tree, keyed by the file's identity, so a kept layer carries the guest owners,
 // modes and fifos past the run.
 func (l *Layer) Persist(store *core.MetaStore) error {
+	ids := newLayerIdents(l.dir)
+	defer ids.close()
 	return filepath.WalkDir(l.dir, func(hp string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -804,9 +806,9 @@ func (l *Layer) Persist(store *core.MetaStore) error {
 			return nil
 		}
 		gp := "/" + filepath.ToSlash(rel)
-		dev, ino := pathDevIno(hp, fi)
+		dev, ino := ids.pathDevIno(hp, fi)
 		o, ok := store.Get(core.NodeID{Dev: dev, Ino: ino})
-		if t, typed := hostTyped(hp); typed && !(ok && o.Special) {
+		if t, typed := ids.hostTyped(hp); typed && !(ok && o.Special) {
 			perm := t & 0o7777
 			if ok && o.HasMode {
 				perm = o.Mode

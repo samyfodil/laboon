@@ -169,6 +169,7 @@ const Region = struct {
     written: bool = false, // code: the guest made it writable since it was rewritten, so it runs only once rewritten again
     mkind: u8 = 0, // image: what /proc/<pid>/maps lists it as (sandbox/lx_procgen.go), 0 for nothing
     fh: HANDLE = 0, // a shared file mapping's (view or eof) file, for what past its end it grows to reach, and its views to map again (detachFile)
+    wmax: bool = false, // a view (or eof) the guest may make writable: its section is, and so was the descriptor it was mapped through
 };
 
 var regs: [MAXREG]Region = undefined;
@@ -489,11 +490,26 @@ fn allocAnon(i: usize, prot: u64) bool {
     return true;
 }
 
-fn mapView(i: usize, sec: HANDLE, off: u64, prot: u64, key: u64, size: u64) bool {
+// mapView maps region i as a view of sec. A view the guest may make writable
+// (wmax) is mapped writable and then given prot: Windows lets a view's
+// protection rise only to what it was mapped with.
+fn mapView(i: usize, sec: HANDLE, off: u64, prot: u64, key: u64, size: u64, wmax: bool) bool {
     var b: usize = regs[i].lo;
     var s: usize = @min(regs[i].hi - regs[i].lo, size - off);
     var o: i64 = @intCast(off);
-    if (NtMapViewOfSectionEx(sec, SELF, &b, &o, &s, MEM_REPLACE_PLACEHOLDER, viewProt(prot), null, 0) < 0) return false;
+    const want = viewProt(prot);
+    const at: u32 = if (wmax) PAGE_READWRITE else want;
+    if (NtMapViewOfSectionEx(sec, SELF, &b, &o, &s, MEM_REPLACE_PLACEHOLDER, at, null, 0) < 0) return false;
+    if (at != want) {
+        var pb = b;
+        var ps = s;
+        var old: u32 = 0;
+        if (NtProtectVirtualMemory(SELF, &pb, &ps, want, &old) < 0) {
+            _ = NtUnmapViewOfSectionEx(SELF, b, MEM_PRESERVE_PLACEHOLDER);
+            return false;
+        }
+    }
+    regs[i].wmax = wmax;
     regs[i].kind = .view;
     regs[i].file = false;
     regs[i].prot = prot;
@@ -529,7 +545,7 @@ fn release(i: usize, lo: u64, hi: u64) bool {
             var ok = true;
             if (r.lo < lo) {
                 if (carve(r.lo, lo)) |k| {
-                    ok = mapView(k, r.sec, r.off, r.prot, r.key, r.size) and ok;
+                    ok = mapView(k, r.sec, r.off, r.prot, r.key, r.size, r.wmax) and ok;
                     regs[k].file = r.file;
                     regs[k].shm = r.shm;
                     regs[k].fh = r.fh;
@@ -537,7 +553,7 @@ fn release(i: usize, lo: u64, hi: u64) bool {
             }
             if (hi < r.hi) {
                 if (carve(hi, r.hi)) |k| {
-                    ok = mapView(k, r.sec, r.off + (hi - r.lo), r.prot, r.key, r.size) and ok;
+                    ok = mapView(k, r.sec, r.off + (hi - r.lo), r.prot, r.key, r.size, r.wmax) and ok;
                     regs[k].file = r.file;
                     regs[k].shm = r.shm;
                     regs[k].fh = r.fh;
@@ -550,11 +566,12 @@ fn release(i: usize, lo: u64, hi: u64) bool {
 }
 
 // adoptFile keeps fh, the file of a shared mapping with key, unless a region
-// holds that file already: the one handle serves them all.
-fn adoptFile(key: u64, fh: HANDLE) HANDLE {
+// holds that file already with the same right to write it (wmax): the one
+// handle serves them all, and a reader's handle is read-only.
+fn adoptFile(key: u64, fh: HANDLE, wmax: bool) HANDLE {
     if (fh == 0) return 0;
     for (regs[0..nreg]) |r| {
-        if (r.fh != 0 and r.key == key) {
+        if (r.fh != 0 and r.key == key and r.wmax == wmax) {
             _ = NtClose(fh);
             return r.fh;
         }
@@ -586,6 +603,7 @@ fn toEof(k: usize, r: Region, off: u64) bool {
     regs[k].prot = r.prot;
     regs[k].file = true;
     regs[k].off = off;
+    regs[k].wmax = r.wmax;
     regs[k].key = r.key;
     regs[k].fh = r.fh;
     return true;
@@ -602,9 +620,11 @@ fn eofGrow(i: usize, page: u64) bool {
     const size = @min(end, r.off + (hi - r.lo));
     var sec: HANDLE = 0;
     var sz: i64 = @intCast(size);
+    var wmax = r.wmax;
     if (NtCreateSection(&sec, 0x7, null, &sz, PAGE_READWRITE, 0x8000000, r.fh) < 0) { // SECTION_QUERY|MAP_WRITE|MAP_READ, SEC_COMMIT
         sz = @intCast(size);
         if (NtCreateSection(&sec, 0x5, null, &sz, PAGE_READONLY, 0x8000000, r.fh) < 0) return false;
+        wmax = false;
     }
     if (!release(i, r.lo, hi)) {
         _ = NtClose(sec);
@@ -614,7 +634,7 @@ fn eofGrow(i: usize, page: u64) bool {
         _ = NtClose(sec);
         return false;
     };
-    if (!mapView(k, sec, r.off, r.prot, r.key, size)) {
+    if (!mapView(k, sec, r.off, r.prot, r.key, size, wmax)) {
         _ = NtClose(sec);
         _ = toEof(k, r, r.off);
         return false;
@@ -979,7 +999,8 @@ fn mmap(hint: u64, len0: u64, prot: u64, flags: u64, fd: u64, off: u64) u64 {
     }
     const key = root.slot().args[0];
     const size = root.slot().args[1];
-    const fh = adoptFile(key, root.slot().args[2]);
+    const wmax = root.slot().args[3] != 0;
+    const fh = adoptFile(key, root.slot().args[2], wmax);
     const voff = if (anon) 0 else off;
     const vlen = @min(len, up(size -| voff));
     if (vlen < len) {
@@ -996,11 +1017,12 @@ fn mmap(hint: u64, len0: u64, prot: u64, flags: u64, fd: u64, off: u64) u64 {
         regs[t].prot = prot;
         regs[t].file = true;
         regs[t].off = voff + vlen;
+        regs[t].wmax = wmax;
         regs[t].key = key;
         regs[t].fh = fh;
     }
     if (r == 0) return lo; // none of the file is in range
-    if (!mapView(i, r, voff, prot, key, size)) {
+    if (!mapView(i, r, voff, prot, key, size, wmax)) {
         _ = NtClose(r);
         _ = unmapRange(lo, lo + len);
         return neg(EACCES);
@@ -1083,6 +1105,7 @@ fn mprotect(addr: u64, len0: u64, prot: u64) u64 {
     if (hi == addr) return 0;
     if (prot & 6 == 6 and !rwxAllowed()) return neg(EACCES);
     if (prot & PROT_EXEC != 0 and !(inArea(addr, hi) and allMapped(addr, hi))) return neg(EACCES);
+    if (prot & PROT_WRITE != 0 and !viewsWritable(addr, hi)) return neg(EACCES);
     if (!inArea(addr, hi)) {
         // The image and the stack, which the supervisor allocated.
         var b: usize = addr;
@@ -1091,6 +1114,19 @@ fn mprotect(addr: u64, len0: u64, prot: u64) u64 {
         return if (NtProtectVirtualMemory(SELF, &b, &s, winProt(prot), &old) < 0) neg(ENOMEM) else 0;
     }
     return if (protect(addr, hi, prot)) 0 else neg(ENOMEM);
+}
+
+// viewsWritable reports whether every shared mapping in [lo, hi) may be made
+// writable: one of a section or descriptor that is not writable may not.
+fn viewsWritable(lo: u64, hi: u64) bool {
+    var a = lo;
+    while (a < hi) {
+        const i = find(a);
+        if (i == nreg or regs[i].kind == .free) return true;
+        if ((regs[i].kind == .view or regs[i].kind == .eof) and !regs[i].wmax) return false;
+        a = regs[i].hi;
+    }
+    return true;
 }
 
 fn munmap(addr: u64, len0: u64) u64 {
@@ -1202,7 +1238,7 @@ fn aliasView(old: u64, newlen: u64, flags: u64, newaddr: u64) u64 {
         lo = freeSpan(newlen + guard(newlen), PAGE) orelse newArea(newlen + guard(newlen)) orelse return neg(ENOMEM);
     }
     const k = carve(lo, lo + newlen) orelse return neg(ENOMEM);
-    if (!mapView(k, r.sec, r.off + (old - r.lo), r.prot, r.key, r.size)) {
+    if (!mapView(k, r.sec, r.off + (old - r.lo), r.prot, r.key, r.size, r.wmax)) {
         _ = release(k, lo, lo + newlen);
         return neg(ENOMEM);
     }
@@ -1570,7 +1606,7 @@ fn frozenAt(page: u64) ?usize {
 // mapPiece maps k, a free placeholder region, as the part of view r from its
 // section offset off.
 fn mapPiece(k: usize, r: Region, off: u64) bool {
-    if (!mapView(k, r.sec, off, r.prot, r.key, r.size)) return false;
+    if (!mapView(k, r.sec, off, r.prot, r.key, r.size, r.wmax)) return false;
     regs[k].file = r.file;
     regs[k].shm = r.shm;
     regs[k].fh = r.fh;
@@ -3036,7 +3072,7 @@ fn shmat(shmid: u64, addr_in: u64, flg: u64) u64 {
         _ = NtClose(sec);
         return neg(ENOMEM);
     };
-    if (!mapView(i, sec, 0, prot, key, n)) {
+    if (!mapView(i, sec, 0, prot, key, n, flg & SHM_RDONLY == 0)) {
         _ = NtClose(sec);
         return neg(EACCES);
     }

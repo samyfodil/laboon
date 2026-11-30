@@ -97,75 +97,71 @@ func (g *wguest) mapFill(dg *dguest, fd, off, n, addr uint64) int64 {
 // shared futexes on it are matched by, args[1] the section's size: a file
 // mapping may run past the end of the file, and the stub reserves the part
 // the section does not hold. With nothing of the file past off there is no
-// section, and the reply is 0.
+// section, and the reply is 0. args[3] is 1 when the guest may make the
+// mapping writable: the memory is anonymous or the descriptor writable, as
+// Linux allows mprotect(PROT_WRITE) of a shared mapping.
 func (g *wguest) mapSection(dg *dguest, fd, off, n, prot uint64) int64 {
 	var sec windows.Handle
 	var key, size uint64
 	var err error
-	dg.ch.page.args[2] = 0
+	dg.ch.page.args[2], dg.ch.page.args[3] = 0, 0
 	if fd == ^uint64(0) {
 		sec, err = windows.CreateFileMapping(windows.InvalidHandle, nil, windows.PAGE_READWRITE, uint32(n>>32), uint32(n), nil)
 		key, size = sectionKeys.Add(1), n
+		dg.ch.page.args[3] = 1
 	} else {
 		d, e := g.mapFile(dg, fd)
 		if e != 0 {
 			return sErr(e)
 		}
+		if prot&lxProtWrite != 0 && !d.writable() {
+			return sErr(lxEACCES)
+		}
+		page := uint32(windows.PAGE_READONLY)
+		if d.writable() {
+			page = windows.PAGE_READWRITE
+			dg.ch.page.args[3] = 1
+		}
 		if d.nonHost() {
 			// A non-host file (in-memory, user-defined, network): the guest never
-			// touches the real backing. A writable shared mapping maps the one
+			// touches the real backing. Every shared mapping maps the one
 			// per-vnode backing (sharedback.go) through a file-backed section, so
 			// every mapping and fork child is coherent and its stores are written
 			// back to the file; its views and the supervisor's reads of the file
-			// share the page cache. A read-only mapping maps an anonymous snapshot
-			// the supervisor fills (no stores to track). An executable mapping is
-			// rewritten elsewhere, so refuse it here.
+			// share the page cache. A reader's section is read-only. An executable
+			// mapping is rewritten elsewhere, so refuse it here.
 			if prot&lxProtExec != 0 {
 				return sErr(lxENODEV)
 			}
 			end := off + n
-			if prot&lxProtWrite != 0 {
-				sb, e := dg.sharedBackingWindows(d)
-				if e != 0 {
-					return sErr(e)
-				}
-				// The backing file is as long as the file, and the mapping is
-				// made as a host file's is: the section reaches only as far as
-				// the file, and the stub holds the backing file for the part past
-				// its end, which raises SIGBUS until the file grows to reach it
-				// (eofGrow) and lets its views go for a truncate (detachFile).
-				h := windows.Handle(sb.f.Fd())
-				if e := g.fileToStub(dg, h); e != 0 {
-					dg.dfs.release(sb, 1) // the mapping did not take: undo the reservation
-					return sErr(e)
-				}
-				dg.mp.recordBacking(sb) // so the stub's msync/munmap reach it (syncBacking/dropBacking)
-				fend := min(end, uint64(sb.size0()))
-				if fend <= off {
-					dg.ch.page.args[0], dg.ch.page.args[1] = sb.key, fend
-					return 0
-				}
-				sec, err = windows.CreateFileMapping(h, nil, windows.PAGE_READWRITE, uint32(fend>>32), uint32(fend), nil)
-				if err != nil {
-					dg.mp.unrecordBacking(sb) // the mapping did not take: undo the reservation
-					dg.dfs.release(sb, 1)
-					return sErr(osErrno(err))
-				}
-				key, size = sb.key, fend
-			} else {
-				if sec, err = windows.CreateFileMapping(windows.InvalidHandle, nil, windows.PAGE_READWRITE, uint32(end>>32), uint32(end), nil); err == nil {
-					err = g.fillSection(sec, d, off, n)
-				}
-				key, size = sectionKeys.Add(1), end
+			sb, e := dg.sharedBackingWindows(d)
+			if e != 0 {
+				return sErr(e)
 			}
+			// The backing file is as long as the file, and the mapping is
+			// made as a host file's is: the section reaches only as far as
+			// the file, and the stub holds the backing file for the part past
+			// its end, which raises SIGBUS until the file grows to reach it
+			// (eofGrow) and lets its views go for a truncate (detachFile).
+			h := windows.Handle(sb.f.Fd())
+			if e := g.fileToStub(dg, h, d.writable()); e != 0 {
+				dg.dfs.release(sb, 1) // the mapping did not take: undo the reservation
+				return sErr(e)
+			}
+			dg.mp.recordBacking(sb) // so the stub's msync/munmap reach it (syncBacking/dropBacking)
+			fend := min(end, uint64(sb.size0()))
+			if fend <= off {
+				dg.ch.page.args[0], dg.ch.page.args[1] = sb.key, fend
+				return 0
+			}
+			sec, err = windows.CreateFileMapping(h, nil, page, uint32(fend>>32), uint32(fend), nil)
+			if err != nil {
+				dg.mp.unrecordBacking(sb) // the mapping did not take: undo the reservation
+				dg.dfs.release(sb, 1)
+				return sErr(osErrno(err))
+			}
+			key, size = sb.key, fend
 		} else {
-			page := uint32(windows.PAGE_READONLY)
-			if prot&lxProtWrite != 0 {
-				if !d.writable() {
-					return sErr(lxEACCES)
-				}
-				page = windows.PAGE_READWRITE
-			}
 			// The section reaches only as far into the file as the view does:
 			// one spanning the whole of a large sparse file is beyond the kernel
 			// (.NET maps slices of a 2 TiB memfd), and one longer than the file
@@ -180,7 +176,7 @@ func (g *wguest) mapSection(dg *dguest, fd, off, n, prot uint64) int64 {
 			// The stub holds the file too: the part of the mapping past the
 			// file's end maps once the file reaches it, and the views go
 			// for a truncate (detachFile).
-			if e := g.fileToStub(dg, h); e != 0 {
+			if e := g.fileToStub(dg, h, true); e != 0 {
 				return sErr(e)
 			}
 			sec, err = windows.CreateFileMapping(h, nil, page, uint32(end>>32), uint32(end), nil)
@@ -219,8 +215,8 @@ func (g *wguest) mapSection(dg *dguest, fd, off, n, prot uint64) int64 {
 	return int64(h)
 }
 
-// sharedBackingWindows returns the one host object every writable MAP_SHARED
-// mapping of d's vnode maps: a temp file holding the whole content, filled from
+// sharedBackingWindows returns the one host object every MAP_SHARED mapping
+// of d's vnode maps: a temp file holding the whole content, filled from
 // the file. A file-backed section over it is coherent across opens and fork
 // children, and sharedback.go writes its stores back to the file. Windows cannot
 // unlink an open file, so the path is kept and removed on release. Every mapping
@@ -365,32 +361,6 @@ func sectionSize(sec windows.Handle) (uint64, error) {
 		return 0, ntErr("query section", st)
 	}
 	return uint64(info.size), nil
-}
-
-// fillSection fills the anonymous section sec, at the mapping's own offsets, from
-// the file through its ReadAt — the supervisor's copy into the section the guest
-// will map, so an in-memory or network file maps like a host file. Bytes past the
-// content stay zero, as the pagefile-backed section is zero to begin with.
-func (g *wguest) fillSection(sec windows.Handle, d *dfile, off, n uint64) error {
-	base, err := windows.MapViewOfFile(sec, windows.FILE_MAP_WRITE, 0, 0, uintptr(off+n))
-	if err != nil {
-		return err
-	}
-	defer windows.UnmapViewOfFile(base)
-	view := unsafe.Slice((*byte)(unsafe.Pointer(base)), off+n)
-	for done := uint64(0); done < n; {
-		k, e := d.readAt(view[off+done:off+n], int64(off+done))
-		if k > 0 {
-			done += uint64(k)
-		}
-		if e == io.EOF || k == 0 {
-			break
-		}
-		if e != nil {
-			return e
-		}
-	}
-	return nil
 }
 
 // codeImage is the ELF behind d for rewriting: the host file, or a non-host
@@ -581,10 +551,11 @@ func (g *wguest) mapCode(dg *dguest, fd, off, n, addr, count uint64) int64 {
 
 // fileToStub duplicates host file h into g's stub as args[2] of the reply,
 // inheritable so a fork child keeps it, and marks the file as one the stub
-// maps shared.
-func (g *wguest) fileToStub(dg *dguest, h windows.Handle) lxErrno {
-	var sh windows.Handle
-	if err := windows.DuplicateHandle(windows.CurrentProcess(), h, g.sp.proc, &sh, 0, true, windows.DUPLICATE_SAME_ACCESS); err != nil {
+// maps shared. The guest can use whatever the stub holds, so the handle is
+// read-only unless write is set.
+func (g *wguest) fileToStub(dg *dguest, h windows.Handle, write bool) lxErrno {
+	sh, err := dupStubFile(g.sp.proc, h, write)
+	if err != nil {
 		return osErrno(err)
 	}
 	dg.ch.page.args[2] = uint64(sh)
@@ -592,4 +563,16 @@ func (g *wguest) fileToStub(dg *dguest, h windows.Handle) lxErrno {
 		w.run.code.mark(dg.ps.ospid, [2]uint64{futexFileKey(h), mappedShared})
 	}
 	return 0
+}
+
+// dupStubFile duplicates file h into process proc, inheritable, with h's own
+// access when write is set and read access only otherwise.
+func dupStubFile(proc, h windows.Handle, write bool) (windows.Handle, error) {
+	var sh windows.Handle
+	access, opts := uint32(windows.FILE_GENERIC_READ), uint32(0)
+	if write {
+		access, opts = 0, windows.DUPLICATE_SAME_ACCESS
+	}
+	err := windows.DuplicateHandle(windows.CurrentProcess(), h, proc, &sh, access, true, opts)
+	return sh, err
 }

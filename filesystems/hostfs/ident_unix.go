@@ -8,16 +8,22 @@ import (
 	"github.com/samyfodil/laboon/core"
 )
 
+// layerIdents reads the identity of the files under a layer directory. A
+// POSIX os.FileInfo carries it all, so the paths are unused.
+type layerIdents struct{}
+
+func newLayerIdents(string) layerIdents { return layerIdents{} }
+
+func (layerIdents) close() {}
+
 // fileIdent is a file's inode id and link count, for spotting the names that
-// share an inode (a hardlink group). A POSIX os.FileInfo carries both, so the
-// path is unused.
-func fileIdent(_ string, fi os.FileInfo) (id uint64, nlink uint64, ok bool) {
+// share an inode (a hardlink group).
+func (layerIdents) fileIdent(_ string, fi os.FileInfo) (id uint64, nlink uint64, ok bool) {
 	return core.FileID(fi)
 }
 
-// pathDevIno is the identity a node of the file at hp reports, which a POSIX
-// os.FileInfo carries.
-func pathDevIno(_ string, fi os.FileInfo) (dev, ino uint64) {
+// pathDevIno is the identity a node of the file at hp reports.
+func (layerIdents) pathDevIno(_ string, fi os.FileInfo) (dev, ino uint64) {
 	return HostDevIno(fi)
 }
 
@@ -35,7 +41,7 @@ func guestLink(t string) string { return t }
 
 // hostTyped is the guest mode, type bits included, the host keeps for hp
 // beside the file itself; a unix host file carries its own.
-func hostTyped(string) (uint32, bool) { return 0, false }
+func (layerIdents) hostTyped(string) (uint32, bool) { return 0, false }
 
 // fileIdentOf is fileIdent for an open file.
 func fileIdentOf(f *os.File) (id uint64, nlink uint64, ok bool) {

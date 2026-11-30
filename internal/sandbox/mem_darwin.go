@@ -52,7 +52,9 @@ const (
 )
 
 func init() {
-	syscalls[lcMmapFd] = func(g *dguest, a [6]uint64) int64 { return g.mmapFd(int64(int32(a[0])), a[1] != 0, a[2] != 0) }
+	syscalls[lcMmapFd] = func(g *dguest, a [6]uint64) int64 {
+		return g.mmapFd(int64(int32(a[0])), a[3] != 0, a[1] != 0, a[2] != 0)
+	}
 	syscalls[lcCodeFile] = func(g *dguest, a [6]uint64) int64 {
 		g.mp.mu.Lock()
 		fn, ok := g.mp.names[a[0]]
@@ -113,8 +115,9 @@ func init() {
 }
 
 // mmapFd resolves a guest fd for mmap and returns the stub's copy of it.
-// wshared is a writable shared mapping, which an append-only file refuses.
-func (g *dguest) mmapFd(fd int64, wshared, code bool) int64 {
+// shared is a MAP_SHARED mapping, wshared a writable one, which an append-only
+// file refuses.
+func (g *dguest) mmapFd(fd int64, shared, wshared, code bool) int64 {
 	d, ok := g.ft.get(int(fd))
 	if !ok {
 		return sErr(lxEBADF)
@@ -124,24 +127,26 @@ func (g *dguest) mmapFd(fd int64, wshared, code bool) int64 {
 	}
 	if d.nonHost() {
 		// A non-host file (in-memory, user-defined, network): the guest never
-		// touches the real backing. A writable shared mapping maps the one
-		// per-vnode shared backing (sharedback.go), so every mapping and fork
-		// child is coherent and its stores are written back to the file; a shared
-		// executable mapping would have to be rewritten per process, which a
-		// shared file cannot be, so refuse it. Any other mapping maps a private
-		// snapshot the stub copies on write, materialized through the file's
-		// ReadAt. A private executable mapping is rewritten in place afterwards
-		// (lcRewrite -> libSites reads the materialized file).
+		// touches the real backing. A shared mapping maps the one per-vnode
+		// shared backing (sharedback.go), so every mapping and fork child is
+		// coherent and its stores are written back to the file; one through a
+		// descriptor not open for writing maps the backing read-only, so it
+		// cannot be made writable. A shared executable mapping would have to
+		// be rewritten per process, which a shared file cannot be, so refuse
+		// it. A private mapping maps a snapshot the stub copies on write,
+		// materialized through the file's ReadAt. A private executable mapping
+		// is rewritten in place afterwards (lcRewrite -> libSites reads the
+		// materialized file).
 		if code {
 			return sErr(lxENODEV)
 		}
-		if wshared {
+		if shared {
 			// Under the hypervisor the guest's memory is VM RAM the stub fills
-			// from the fd (a copy), not a shared mapping of the host file, so its
-			// stores would never reach the backing. Writing them back needs
-			// dirty-page tracking in VM RAM, which is not done yet; refuse rather
-			// than silently drop writes. The rewriter backend maps the backing
-			// directly, so it is coherent there.
+			// from the fd (a copy), not a shared mapping of the host file: its
+			// stores would never reach the backing and later writes would not
+			// show through it. Keeping it coherent needs dirty-page tracking in
+			// VM RAM, which is not done yet; refuse rather than map a snapshot.
+			// The rewriter backend maps the backing directly.
 			if g.ps.hvf {
 				return sErr(lxENODEV)
 			}
@@ -149,7 +154,11 @@ func (g *dguest) mmapFd(fd int64, wshared, code bool) int64 {
 			if e != 0 {
 				return sErr(e)
 			}
-			sfd, e := g.mp.stubFdOf(g, d, sb.f) // the mapping is coherent at the inode, across opens
+			obj := sb.f
+			if !d.writable() {
+				obj = sb.ro
+			}
+			sfd, e := g.mp.stubFdOf(g, d, obj) // the mapping is coherent at the inode, across opens
 			if e != 0 {
 				return sErr(e)
 			}
@@ -243,9 +252,10 @@ func (g *dguest) materializeMapf(d *dfile) lxErrno {
 	return 0
 }
 
-// sharedBackingDarwin returns the one host object every writable MAP_SHARED
-// mapping of d's vnode maps: an unlinked temp file holding the whole content,
-// filled through the file's ReadAt. All opens and fork children map the same
+// sharedBackingDarwin returns the one host object every MAP_SHARED mapping of
+// d's vnode maps: an unlinked temp file holding the whole content, filled
+// through the file's ReadAt, with a read-only description of it opened before
+// the unlink for the mappings of readers. All opens and fork children map the same
 // inode, so the mapping is coherent, and sharedback.go writes its stores back to
 // the file at teardown. mmapFd carries no offset or length, so the backing is the
 // whole file.
@@ -269,22 +279,30 @@ func (g *dguest) sharedBackingDarwin(d *dfile) (*shBacking, lxErrno) {
 	if err != nil {
 		return nil, osErrno(err)
 	}
-	os.Remove(tf.Name()) // unlink; the fd keeps it alive
-	if a.Size > 0 {
-		if err := tf.Truncate(a.Size); err != nil {
-			tf.Close()
-			return nil, osErrno(err)
-		}
-		if e := g.fillFile(tf, d.vf, a.Size); e != 0 {
-			tf.Close()
-			return nil, e
-		}
-	}
-	sb, err := newShBacking(d, tf, a.Size, a.Size)
+	ro, err := os.Open(tf.Name())
+	os.Remove(tf.Name()) // unlink; the fds keep it alive
 	if err != nil {
 		tf.Close()
 		return nil, osErrno(err)
 	}
+	fail := func(e lxErrno) (*shBacking, lxErrno) {
+		tf.Close()
+		ro.Close()
+		return nil, e
+	}
+	if a.Size > 0 {
+		if err := tf.Truncate(a.Size); err != nil {
+			return fail(osErrno(err))
+		}
+		if e := g.fillFile(tf, d.vf, a.Size); e != 0 {
+			return fail(e)
+		}
+	}
+	sb, err := newShBacking(d, tf, a.Size, a.Size)
+	if err != nil {
+		return fail(osErrno(err))
+	}
+	sb.ro = ro
 	sb.reserve(1) // as above
 	fs.putBacking(id, sb)
 	return sb, 0

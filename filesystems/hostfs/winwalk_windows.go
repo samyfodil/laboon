@@ -89,6 +89,17 @@ func (a *winAnchor) handle() (*os.File, error) {
 	return f, nil
 }
 
+// closeAnchors closes the anchors' held handles.
+func (fs *WinFS) closeAnchors() {
+	for _, a := range fs.anchors {
+		a.mu.Lock()
+		if f := a.f.Swap(nil); f != nil {
+			f.Close()
+		}
+		a.mu.Unlock()
+	}
+}
+
 // addAnchor adds the layer directory dir to fs's walk starts, keeping the
 // longest first so a path is walked from the innermost one it lies in.
 func (fs *WinFS) addAnchor(dir string, exact bool) {

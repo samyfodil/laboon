@@ -9,6 +9,7 @@ import (
 	"os"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -571,7 +572,15 @@ func (g *dguest) mmapVF(d *dfile, a [6]uint64) int64 {
 		if e != 0 {
 			return sErr(e)
 		}
-		r := g.mmapShared(sb.fd(), a) // the whole-file memfd; a[5] is the file offset into it
+		fd := sb.fd()
+		if !d.writable() {
+			var err error
+			if fd, err = sb.readOnlyFd(); err != nil {
+				g.dfs.release(sb, pages)
+				return sErr(osErrno(err))
+			}
+		}
+		r := g.mmapShared(fd, a) // the whole-file memfd; a[5] is the file offset into it
 		if r < 0 {
 			g.dfs.release(sb, pages) // the mapping did not take: undo the reservation
 			return r
@@ -647,6 +656,22 @@ func (g *dguest) sharedBacking(d *dfile, pages int64) (*shBacking, lxErrno) {
 	sb.reserve(pages)
 	fs.putBacking(id, sb)
 	return sb, 0
+}
+
+// readOnlyFd is a read-only descriptor on the backing's memfd, which a mapping
+// through a descriptor not open for writing maps, so the kernel refuses to
+// make that mapping writable (mprotect EACCES), as for the file itself.
+func (sb *shBacking) readOnlyFd() (int, error) {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	if sb.ro == nil {
+		f, err := os.OpenFile("/proc/self/fd/"+strconv.Itoa(sb.fd()), os.O_RDONLY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return -1, err
+		}
+		sb.ro = f
+	}
+	return int(sb.ro.Fd()), nil
 }
 
 // mmapVFExec maps an executable region of a non-host file. Executable code must

@@ -2298,7 +2298,11 @@ func (g *dguest) statLoc(loc namespace.Loc) (lxStat, lxErrno) {
 	if err != nil {
 		return lxStat{}, osErrno(err)
 	}
-	return nodeStat(a, loc.Node.ID()), 0
+	st := nodeStat(a, loc.Node.ID())
+	if a.Kind == core.Reg {
+		g.liveSize(loc.Node.ID(), &st)
+	}
+	return st, 0
 }
 
 // HostDevIno returns the file's device (a Linux dev_t) and inode numbers. They must be
