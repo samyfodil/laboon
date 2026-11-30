@@ -25,6 +25,10 @@ type anonOps struct {
 // anon_inodefs's inode (EACCES).
 func (anonOps) reopen(*dguest, *dfile, int64) (*dfile, lxErrno) { return nil, lxEACCES }
 
+// anonInode marks anon_inodefs's kinds: its inode is private and the initial
+// namespace root's.
+func (anonOps) anonInode() {}
+
 // anonIno is the one anon_inodefs inode every anonymous file shares, as on
 // Linux.
 const anonIno = 1

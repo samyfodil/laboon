@@ -117,6 +117,11 @@ func (sockOps) write(g *dguest, d *dfile, v [][2]uint64) int64 {
 	return g.sockWrite(d, v)
 }
 
+// protoName is the socket's protocol's name, sockfs's system.sockprotoname.
+func (sockOps) protoName(d *dfile) string {
+	return sockProtoName(d.sk.family, d.sk.typ, d.sk.proto)
+}
+
 func (sockOps) release(d *dfile) {
 	d.releaseAll()
 	d.closeHost()

@@ -23,6 +23,7 @@
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 static int fails;
@@ -256,6 +257,71 @@ static void nameless(void) {
 	CHECK(nul >= 0 && fstat(nul, &st) == 0 && st.st_mtime != 0 && st.st_ctime != 0);
 	CHECK(stat("/proc/self/status", &st) == 0 && st.st_mtime != 0);
 	unlink("/tmp/kinds-ra");
+}
+
+/* Attributes of inodes that keep none: Linux's xattr_permission (user.* only
+   on regular files and directories, trusted.* only for the initial
+   namespace's root), the capability rule for security.*, anon_inodefs's
+   permission refusal, and sockfs's system.sockprotoname. Checked as root of a
+   user namespace. */
+static void xattrIs(const char *what, int fd, int user, int sec, int other) {
+	char b[32];
+	errno = 0;
+	CHECK(fgetxattr(fd, "user.a", b, sizeof b) == -1 && errno == ENODATA);
+	errno = 0;
+	CHECK(fsetxattr(fd, "user.a", "v", 1, 0) == -1 && errno == user);
+	errno = 0;
+	CHECK(fremovexattr(fd, "trusted.a") == -1 && errno == EPERM);
+	errno = 0;
+	CHECK(fgetxattr(fd, "trusted.a", b, sizeof b) == -1 && errno == ENODATA);
+	errno = 0;
+	CHECK(fgetxattr(fd, "security.a", b, sizeof b) == -1 && errno == EOPNOTSUPP);
+	errno = 0;
+	CHECK(fsetxattr(fd, "security.a", "v", 1, 0) == -1 && errno == sec);
+	errno = 0;
+	CHECK(fgetxattr(fd, "system.a", b, sizeof b) == -1 && errno == EOPNOTSUPP);
+	errno = 0;
+	CHECK(fgetxattr(fd, "foo.a", b, sizeof b) == -1 && errno == other);
+	errno = 0;
+	CHECK(fsetxattr(fd, "foo.a", "v", 1, 0) == -1 && errno == other);
+	errno = 0;
+	CHECK(fsetxattr(fd, "user.a", "v", 1, 8) == -1 && errno == EINVAL);
+	errno = 0;
+	CHECK(fgetxattr(fd, "", b, sizeof b) == -1 && errno == ERANGE);
+}
+
+static void xattrs(void) {
+	const char *what = "xattr";
+	int p[2], s[2], d[2];
+	char b[64];
+	CHECK(pipe(p) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, s) == 0 && socketpair(AF_UNIX, SOCK_DGRAM, 0, d) == 0);
+	int ev = eventfd(0, 0);
+	xattrIs("xattr-pipe", p[0], EPERM, EPERM, EOPNOTSUPP);
+	xattrIs("xattr-sock", s[0], EPERM, EPERM, EOPNOTSUPP);
+	xattrIs("xattr-ev", ev, EPERM, EOPNOTSUPP, EACCES);
+	CHECK(flistxattr(p[0], b, sizeof b) == 0 && flistxattr(ev, NULL, 0) == 0);
+	CHECK(flistxattr(s[0], NULL, 0) == 21 && flistxattr(s[0], b, sizeof b) == 21 && strcmp(b, "system.sockprotoname") == 0);
+	errno = 0;
+	CHECK(flistxattr(s[0], b, 4) == -1 && errno == ERANGE);
+	CHECK(fgetxattr(s[0], "system.sockprotoname", b, sizeof b) == 12 && strcmp(b, "UNIX-STREAM") == 0);
+	CHECK(fgetxattr(d[0], "system.sockprotoname", b, sizeof b) == 5 && strcmp(b, "UNIX") == 0);
+	errno = 0;
+	CHECK(fgetxattr(s[0], "system.sockprotoname", b, 4) == -1 && errno == ERANGE);
+	errno = 0;
+	CHECK(fsetxattr(s[0], "system.sockprotoname", "v", 1, 0) == -1 && errno == EOPNOTSUPP);
+	errno = 0;
+	CHECK(fgetxattr(p[0], "system.sockprotoname", b, sizeof b) == -1 && errno == EOPNOTSUPP);
+	int t = socket(AF_INET, SOCK_STREAM, 0), u = socket(AF_INET6, SOCK_DGRAM, 0);
+	CHECK(t >= 0 && fgetxattr(t, "system.sockprotoname", b, 4) == 4 && strcmp(b, "TCP") == 0);
+	CHECK(u >= 0 && fgetxattr(u, "system.sockprotoname", b, sizeof b) == 6 && strcmp(b, "UDPv6") == 0);
+	errno = 0;
+	CHECK(getxattr("/dev/null", "user.a", b, sizeof b) == -1 && errno == ENODATA);
+	errno = 0;
+	CHECK(setxattr("/dev/null", "user.a", "v", 1, 0) == -1 && errno == EPERM);
+	errno = 0;
+	CHECK(getxattr("/dev/null", "foo.a", b, sizeof b) == -1 && errno == EOPNOTSUPP);
+	CHECK(listxattr("/dev/null", NULL, 0) == 0);
+	close(p[0]), close(p[1]), close(s[0]), close(s[1]), close(d[0]), close(d[1]), close(ev), close(t), close(u);
 }
 
 static int fdinfo(int fd, char *b, int n) {
@@ -514,6 +580,7 @@ int main(void) {
 	unnamed();
 	nameless();
 	fdinfos();
+	xattrs();
 	printf("kinds fails=%d\n", fails);
 	return fails != 0;
 }

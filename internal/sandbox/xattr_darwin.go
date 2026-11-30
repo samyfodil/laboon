@@ -15,13 +15,6 @@ import (
 // exposed, so the host's own com.apple.* attributes stay invisible. There are
 // no POSIX ACLs: system.* reads as absent and cannot be set.
 
-const (
-	lxXattrCreate  = 1
-	lxXattrReplace = 2
-	xattrNameMax   = 255
-	xattrSizeMax   = 65536
-)
-
 func init() {
 	for nr := uint64(5); nr <= 16; nr++ {
 		op, kind := (nr-5)/3, (nr-5)%3 // set/get/list/remove x path/lpath/fd
@@ -48,6 +41,9 @@ func darwinXattrErr(err error) lxErrno {
 // xattr serves the twelve xattr syscalls: op 0 set, 1 get, 2 list, 3 remove;
 // kind 0 follows symlinks, 1 does not (l*), 2 takes a fd (f*).
 func (g *dguest) xattr(op, kind uint64, a [6]uint64) int64 {
+	if op == xattrSet && a[4]&^(lxXattrCreate|lxXattrReplace) != 0 {
+		return sErr(lxEINVAL)
+	}
 	var gp string
 	var d *dfile
 	if kind == 2 {
@@ -56,13 +52,15 @@ func (g *dguest) xattr(op, kind uint64, a [6]uint64) int64 {
 			return sErr(lxEBADF)
 		}
 		if _, ok := g.xattrFile(dd); !ok {
-			if op == 0 || op == 3 {
-				return sErr(lxEOPNOTSUPP)
+			x := g.fdXattrInode(dd)
+			if op == xattrList {
+				return g.noXattr(x, op, "", a[1], int64(a[2]))
 			}
-			if op == 2 {
-				return 0
+			name, e := g.xattrName(a[1])
+			if e != 0 {
+				return sErr(e)
 			}
-			return sErr(lxENODATA)
+			return g.noXattr(x, op, name, a[2], int64(a[3]))
 		}
 		gp, d = dd.name(), dd
 	} else {
@@ -71,6 +69,23 @@ func (g *dguest) xattr(op, kind uint64, a [6]uint64) int64 {
 			return sErr(e)
 		}
 		gp = p
+		if loc, err := g.vns().Resolve(gp, false); err == nil {
+			if _, ok := loc.Node.(core.XattrNode); !ok {
+				fi, e := g.lstatGuest(gp)
+				if e != 0 {
+					return sErr(e)
+				}
+				x := xattrInode{mode: lxModeOf(fi)}
+				if op == xattrList {
+					return g.noXattr(x, op, "", a[1], int64(a[2]))
+				}
+				name, e := g.xattrName(a[1])
+				if e != 0 {
+					return sErr(e)
+				}
+				return g.noXattr(x, op, name, a[2], int64(a[3]))
+			}
+		}
 	}
 	var name string
 	if op != 2 {
