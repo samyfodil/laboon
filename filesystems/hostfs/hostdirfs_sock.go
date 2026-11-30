@@ -19,7 +19,7 @@ func (f *HostDirFS) BindSocket(dir core.Node, name string, bind func(addr string
 		return nil, core.ErrSocketUnsupported
 	}
 	dn := dir.(*HostNode)
-	defer f.changed(dn)
+	defer f.changing(dn)()
 	at, ok := dn.at()
 	if !ok {
 		return nil, core.NotExist("bind", path.Join(dn.p, name))

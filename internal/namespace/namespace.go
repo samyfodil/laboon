@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io/fs"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 
@@ -659,12 +660,19 @@ func absPath(p string) string {
 func (ns *Namespace) walkFrom(w Walk, o *walkOpts, start, p string) (Loc, error) {
 	from := w.From
 	from.Path = start
-	if IsPathBound(from.Node) {
+	bound := IsPathBound(from.Node)
+	if bound {
 		// The node goes by its path, so the walk begins where the
 		// object is now.
 		if l, ok := ns.Locate(from); ok {
 			from = l
 			from.Path = strings.TrimSuffix(l.Path, "/")
+		}
+	}
+	if !o.scoped && o.root == "" && !o.noSymlinks && !o.noMagic && !bound {
+		if loc, ok := ns.heldFast(from, start, p, w.FollowLast); ok {
+			loc.Path = absPath(loc.Path)
+			return loc, nil
 		}
 	}
 	if a, err := from.Node.Stat(); err == nil && a.Kind == Dir && a.Nlink == 0 {
@@ -700,6 +708,68 @@ func (ns *Namespace) walkFrom(w Walk, o *walkOpts, start, p string) (Loc, error)
 	}
 	loc.Path = absPath(loc.Path)
 	return loc, nil
+}
+
+// heldFast is the cached resolution of the joined path start/p, when it can
+// stand for the walk of p from the held directory from: the cached walk of
+// start reached from's object, and the walk of start/p saw every directory on
+// the way to start at the versions that walk did, so it went through the same
+// object, and its answer has not moved since. Only an existing object is
+// answered; a miss, or a joined walk that cannot be cached, takes the walk
+// from the node.
+func (ns *Namespace) heldFast(from Loc, start, p string, followLast bool) (Loc, bool) {
+	if ns.genOf == nil {
+		return Loc{}, false
+	}
+	joined := start + "/" + p
+	if loc, ok := ns.heldHit(from, start, joined, followLast); ok {
+		return loc, true
+	}
+	if _, err := ns.resolve(start, false, 0); err != nil {
+		return Loc{}, false
+	}
+	if _, err := ns.resolve(joined, followLast, 0); err != nil {
+		return Loc{}, false
+	}
+	return ns.heldHit(from, start, joined, followLast)
+}
+
+func (ns *Namespace) heldHit(from Loc, start, joined string, followLast bool) (Loc, bool) {
+	g := ns.genOf()
+	ns.cacheMu.Lock()
+	defer ns.cacheMu.Unlock()
+	// start's entry need not be fresh: the joined entry is, and holds its
+	// versions.
+	se := ns.cache.m[resolveKey{p: start}]
+	if se == nil || se.gen != g || se.err != nil || !sameLoc(se.loc, from) {
+		return Loc{}, false
+	}
+	je := ns.cache.get(resolveKey{p: joined}, g)
+	if je != nil && followLast && je.err == nil && je.loc.Node.Kind() == Symlink {
+		je = nil
+	}
+	if je == nil && followLast {
+		je = ns.cache.get(resolveKey{p: joined, followLast: true}, g)
+	}
+	if je == nil || je.err != nil || !covers(je.stamps, se.stamps) {
+		return Loc{}, false
+	}
+	loc := je.loc
+	loc.Node = cloneNode(loc.Node)
+	return loc, true
+}
+
+// covers is whether every version in sub is in all, at the same value.
+func covers(all, sub []dirStamp) bool {
+	if len(sub) <= len(all) && slices.Equal(all[:len(sub)], sub) {
+		return true
+	}
+	for _, s := range sub {
+		if !slices.Contains(all, s) {
+			return false
+		}
+	}
+	return true
 }
 
 func (ns *Namespace) walk(p string, followLast bool, hops int, st *walkState, floor string, o *walkOpts) (Loc, error) {

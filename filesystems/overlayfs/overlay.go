@@ -139,6 +139,14 @@ func (f *overlay) child(d *overlayNode, name string) (Node, error) {
 	return f.resolve(join(d.path(), name))
 }
 
+// changing records a change to the names in the directories ds before it is
+// made, and returns the call that records it made: a walk that ran while it
+// was under way holds neither version.
+func (f *overlay) changing(ds ...*overlayNode) func() {
+	f.changedIn(ds...)
+	return func() { f.changedIn(ds...) }
+}
+
 // changedIn is changed for the directories ds where they are now.
 func (f *overlay) changedIn(ds ...*overlayNode) {
 	for _, d := range ds {
@@ -459,7 +467,7 @@ func (f *overlay) unwhiteout(topDir Node, name string) {
 
 func (f *overlay) Create(dir Node, name string, spec CreateSpec) (Node, error) {
 	d := dir.(*overlayNode)
-	defer f.changedIn(d)
+	defer f.changing(d)()
 	topDir, err := f.dirTop(d)
 	if err != nil {
 		return nil, err
@@ -490,7 +498,7 @@ func (f *overlay) Create(dir Node, name string, spec CreateSpec) (Node, error) {
 
 func (f *overlay) WriteFile(dir Node, name string, spec CreateSpec, data []byte) (Node, error) {
 	d := dir.(*overlayNode)
-	defer f.changedIn(d)
+	defer f.changing(d)()
 	topDir, err := f.dirTop(d)
 	if err != nil {
 		return nil, err
@@ -514,7 +522,7 @@ func (f *overlay) Link(dir Node, name string, target Node) (Node, error) {
 	if !ok || !okd {
 		return nil, ErrCrossDevice // a node from another filesystem (a mount)
 	}
-	defer f.changedIn(d)
+	defer f.changing(d)()
 	tn, err := f.copyUp(t)
 	if err != nil {
 		return nil, err
@@ -532,7 +540,7 @@ func (f *overlay) Link(dir Node, name string, target Node) (Node, error) {
 
 func (f *overlay) Remove(dir Node, name string, isDir bool) error {
 	d := dir.(*overlayNode)
-	defer f.changedIn(d)
+	defer f.changing(d)()
 	child, err := f.Lookup(dir, name)
 	if err != nil {
 		return err
@@ -620,7 +628,7 @@ func (f *overlay) deepCopyUp(n *overlayNode) error {
 
 func (f *overlay) Rename(fromDir Node, from string, toDir Node, to string) error {
 	fd, td := fromDir.(*overlayNode), toDir.(*overlayNode)
-	defer f.changedIn(fd, td)
+	defer f.changing(fd, td)()
 	src, err := f.Lookup(fromDir, from)
 	if err != nil {
 		return err
@@ -657,7 +665,7 @@ func (f *overlay) Rename(fromDir Node, from string, toDir Node, to string) error
 // its lower.
 func (f *overlay) RenameExchange(fromDir Node, from string, toDir Node, to string) error {
 	fd, td := fromDir.(*overlayNode), toDir.(*overlayNode)
-	defer f.changedIn(fd, td)
+	defer f.changing(fd, td)()
 	src, err := f.Lookup(fromDir, from)
 	if err != nil {
 		return err

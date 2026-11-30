@@ -14,7 +14,7 @@ func (f *overlay) BindSocket(dir Node, name string, bind func(addr string) error
 		return nil, ErrSocketUnsupported
 	}
 	d := dir.(*overlayNode)
-	defer f.changedIn(d)
+	defer f.changing(d)()
 	topDir, err := f.dirTop(d)
 	if err != nil {
 		return nil, err

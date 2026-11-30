@@ -2,11 +2,65 @@ package namespace
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	. "github.com/samyfodil/laboon/core"
+	"github.com/samyfodil/laboon/filesystems/hostfs"
 	"github.com/samyfodil/laboon/filesystems/memfs"
 )
+
+// TestWalkHeldCached walks from a held directory of a versioned filesystem
+// whose answers are cached, before and after the directory trades places
+// with a sibling and is renamed: the walk answers from the held directory each time.
+func TestWalkHeldCached(t *testing.T) {
+	dir := t.TempDir()
+	for _, d := range []string{"a", "b"} {
+		if err := os.MkdirAll(filepath.Join(dir, "top", d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "top", d, "f"), []byte(d), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ofs := hostfs.NewOwnedDir(dir)
+	ns := NewNamespace(ofs)
+	held, err := ns.Resolve("/top/a", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := ns.Resolve("/top/a/f", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rename := func(from, to string) {
+		t.Helper()
+		top, err := ns.Resolve("/top", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ofs.Rename(top.Node, from, top.Node, to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(when string) {
+		t.Helper()
+		for range 2 {
+			loc, err := Walk{From: held}.Loc(ns, "f")
+			if err != nil || loc.Node == nil || loc.Node.ID() != want.Node.ID() {
+				t.Fatalf("%s: f = %+v %v, want the held directory's", when, loc, err)
+			}
+		}
+	}
+	check("in place")
+	for _, r := range [][2]string{{"a", "x"}, {"b", "a"}, {"x", "b"}} {
+		rename(r[0], r[1])
+	}
+	check("after exchange")
+	rename("b", "c")
+	check("after rename")
+}
 
 // TestWalkParent checks that a Parent walk reports the directory it looked the
 // final name up in, for a name that exists, one that is missing, and one below
