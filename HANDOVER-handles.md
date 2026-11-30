@@ -27,10 +27,13 @@ Base: wf/vfs-complete (2c72341).
     a name closes the idle handles of that object (`handles.unpinned`), so a
     deleted file's storage is freed. The match is by dev/ino, and it is safe
     because a handle's object cannot be reused while the handle is open.
-  - An evicted unheld node rebinds by its path, which is a fresh lookup. It
-    never matches an inode. This is the deliberate ceiling: only held nodes
-    are guaranteed identity past the eviction horizon. The upgrade path is
-    Namespace walks/caches that Hold/Release nodes (a dcache).
+  - An evicted unheld node rebinds by its path, which is a fresh lookup. If
+    that lookup reaches another object (a different dev/ino from the node's),
+    the operation fails ENOENT instead of acting on it; a match is never taken
+    as proof of identity beyond what a fresh lookup gives. This is the
+    deliberate ceiling: only held nodes keep their object past the eviction
+    horizon. The upgrade path is Namespace walks/caches that Hold/Release
+    nodes (a dcache).
 - cmd/laboon RLIMIT_NOFILE: no code was added. Go's `syscall` package init
   already raises the soft limit to the hard limit (minus 1) in every Go
   binary on Linux and darwin (`$GOROOT/src/syscall/rlimit.go`), so the
@@ -42,8 +45,8 @@ Base: wf/vfs-complete (2c72341).
     - fork, unshare and the non-CLONE_FS clone call `setPfs(clone)`.
     - CLONE_FS calls `setPfs(share)`.
     - `release()` calls `setPfs(nil)`.
-    - closeRange(UNSHARE) calls `release()` on a live guest, so it keeps its
-      own reference to the context.
+    - closeRange(UNSHARE) drops only the old descriptor table
+      (`dropFtable`), keeping the context, vcpu and address space.
   - `moveCwds` moves the cwd and the root with CompareAndSwap.
   - `removedDir` marks a cwd/root gone on rmdir, and on a rename that
     replaces a directory.
@@ -129,8 +132,10 @@ Logs:
    a stale hash. Today no held node is passed as a directory to
    Create/Remove/Rename (the sandbox resolves the parent fresh), but keep
    this in mind when Walk starts taking held nodes.
-6. Pre-existing, not touched: `closeRange(UNSHARE)` calls `g.release()`,
-   which also drops the vcpu and the mm reference of a live guest.
+6. Fixed in review: `closeRange(UNSHARE)` used to call `g.release()`, which
+   also dropped the vcpu and the mm reference of a live guest (System V
+   attaches detached; on darwin the memory socket closed). cwdident.c now
+   checks shm_nattch and a shared file mapping after the unshare.
 
 ## Decisions
 
@@ -138,5 +143,5 @@ Logs:
   CachedFS (the overlay lower, which is immutable) stays path based.
 - Regular open files do not hold their node: the open host file already
   pins the object, and holding would cost a second descriptor per open file.
-- An evicted unheld node rebinds by its path (a fresh lookup), with no inode
-  matching.
+- An evicted unheld node rebinds by its path (a fresh lookup) and fails if
+  that reaches another object (`TestEvictedNodeNeverReachesSwappedObject`).
