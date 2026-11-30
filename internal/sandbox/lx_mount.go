@@ -52,18 +52,11 @@ func (g *dguest) pivotRoot(newAddr uint64) int64 {
 	if !g.capableFs(capSysAdmin) {
 		return sErr(lxEPERM)
 	}
-	gp, e := g.lookup(lxAtFdcwd, newAddr, true)
+	loc, e := g.enterable(newAddr)
 	if e != 0 {
 		return sErr(e)
 	}
-	fi, se := g.lstatGuest(gp)
-	if se != 0 {
-		return sErr(se)
-	}
-	if !fi.IsDir() {
-		return sErr(lxENOTDIR)
-	}
-	g.setRoot(gp)
+	g.setRoot(loc.Path, loc.Node)
 	g.pfs.pivoted.Store(true) // the old root is now stacked here, awaiting one umount
 	return 0
 }

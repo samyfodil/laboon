@@ -4,6 +4,7 @@ package hostfs
 
 import (
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -231,5 +232,94 @@ func TestEvictedNodeNeverReachesSwappedObject(t *testing.T) {
 	}
 	if fi, err := os.Stat(filepath.Join(root, "a")); err != nil || fi.Mode().Perm() != 0o755 {
 		t.Fatalf("swapped-in dir changed: %v %v", fi.Mode(), err)
+	}
+}
+
+// TestFileSwapNeverActsOnImpostor checks that a file node whose name another
+// file took between the lookup and the operation never reads, changes or
+// links that other file.
+func TestFileSwapNeverActsOnImpostor(t *testing.T) {
+	root, f := handleTree(t)
+	mustWrite(t, filepath.Join(root, "f"), "first")
+	n, err := f.Lookup(f.Root(), "f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(root, "g"), "impostor")
+	if err := os.Rename(filepath.Join(root, "g"), filepath.Join(root, "f")); err != nil {
+		t.Fatal(err)
+	}
+	if h, err := n.Open(os.O_RDONLY); err == nil {
+		b, err := io.ReadAll(h.(io.Reader))
+		h.Close()
+		if err != nil || string(b) != "first" {
+			t.Fatalf("open reached the impostor: %q, %v", b, err)
+		}
+	}
+	if a, err := n.Stat(); err == nil && a.Size != int64(len("first")) {
+		t.Fatalf("stat reached the impostor: size %d", a.Size)
+	}
+	mode := uint32(0o600)
+	if err := n.SetAttr(core.AttrUpdate{Mode: &mode}); err == nil && runtime.GOOS == "darwin" {
+		t.Fatal("chmod of a file with no name left succeeded")
+	}
+	if fi, err := os.Lstat(filepath.Join(root, "f")); err != nil || fi.Mode().Perm() != 0o644 {
+		t.Fatalf("chmod reached the impostor: %v %v", fi.Mode(), err)
+	}
+	if _, err := f.Link(f.Root(), "l", n); err == nil {
+		b, err := os.ReadFile(filepath.Join(root, "l"))
+		if err != nil || string(b) != "first" {
+			t.Fatalf("link named the impostor: %q, %v", b, err)
+		}
+	}
+}
+
+// TestTruncatingOpenSparesImpostor checks that an O_TRUNC open of a file node
+// whose name another file took leaves that other file whole, and truncates
+// only the node's own file if it opens at all.
+func TestTruncatingOpenSparesImpostor(t *testing.T) {
+	root, f := handleTree(t)
+	mustWrite(t, filepath.Join(root, "f"), "first")
+	n, err := f.Lookup(f.Root(), "f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(root, "f"), filepath.Join(root, "keep")); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(root, "g"), "impostor")
+	if err := os.Rename(filepath.Join(root, "g"), filepath.Join(root, "f")); err != nil {
+		t.Fatal(err)
+	}
+	h, err := n.Open(os.O_WRONLY | os.O_TRUNC)
+	if err == nil {
+		h.Close()
+		if b, err := os.ReadFile(filepath.Join(root, "keep")); err != nil || len(b) != 0 {
+			t.Fatalf("own file after O_TRUNC open: %q, %v", b, err)
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "f")); err != nil || string(b) != "impostor" {
+		t.Fatalf("O_TRUNC open truncated the impostor: %q, %v", b, err)
+	}
+}
+
+// TestTruncatingOpen checks that an O_TRUNC open through a file node
+// truncates its file, read-only access included, as Linux does.
+func TestTruncatingOpen(t *testing.T) {
+	root, f := handleTree(t)
+	for _, acc := range []int{os.O_WRONLY, os.O_RDWR, os.O_RDONLY} {
+		mustWrite(t, filepath.Join(root, "f"), "content")
+		n, err := f.Lookup(f.Root(), "f")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := n.Open(acc | os.O_TRUNC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.Close()
+		if b, err := os.ReadFile(filepath.Join(root, "f")); err != nil || len(b) != 0 {
+			t.Fatalf("access %d: file after O_TRUNC open: %q, %v", acc, b, err)
+		}
 	}
 }

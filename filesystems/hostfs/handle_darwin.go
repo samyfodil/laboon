@@ -58,7 +58,7 @@ func (fs *DarwinFS) lookupH(dir *hostHandle, rel string) (*hostHandle, os.FileIn
 		return nil, nil, &os.PathError{Op: "lookup", Path: rel, Err: err}
 	}
 	if HostKind(fi) != core.Dir {
-		return newNamedHandle(dir, rel, fileID(fi)), fi, nil
+		return newNamedHandle(-1, dir, rel, fileID(fi)), fi, nil
 	}
 	fd, err := unix.Openat(dir.fd, rel, darwinDirOpen, 0)
 	if err != nil {
@@ -82,12 +82,29 @@ func (fs *DarwinFS) statH(h *hostHandle) (os.FileInfo, error) {
 	if h.fd >= 0 {
 		return darwinStatFd(h.fd)
 	}
-	return darwinStatAt(h.parent.fd, h.name)
+	return named(h)
+}
+
+// named stats the name h's object is reached by, ENOENT once the name
+// reaches another object: a non-directory has no descriptor to pin it, so
+// each operation checks the object it reaches is the one the lookup found.
+func named(h *hostHandle) (*HostInfo, error) {
+	fi, err := darwinStatAt(h.parent.fd, h.name)
+	if err != nil {
+		return nil, err
+	}
+	if fileID(fi) != h.id {
+		return nil, unix.ENOENT
+	}
+	return fi, nil
 }
 
 func (fs *DarwinFS) readlinkH(h *hostHandle) (string, error) {
 	if h.fd >= 0 {
 		return "", unix.EINVAL
+	}
+	if _, err := named(h); err != nil {
+		return "", err
 	}
 	for n := 256; ; n *= 2 {
 		b := make([]byte, n)
@@ -103,19 +120,44 @@ func (fs *DarwinFS) readlinkH(h *hostHandle) (string, error) {
 
 func (fs *DarwinFS) openH(h *hostHandle, flags int) (*os.File, error) {
 	d, name := h.fd, "."
+	flags &^= unix.O_CREAT | unix.O_EXCL
+	of := flags &^ os.O_APPEND
+	trunc := false
 	if d < 0 {
 		d, name = h.parent.fd, h.name
+		fi, err := named(h)
+		if err != nil {
+			return nil, &os.PathError{Op: "open", Path: h.name, Err: err}
+		}
+		if HostKind(fi) != core.Fifo {
+			of |= unix.O_NONBLOCK
+		}
+		// A truncation waits until the descriptor is known to be h's.
+		trunc = flags&unix.O_TRUNC != 0 && HostKind(fi) == core.Reg
+		of &^= unix.O_TRUNC
 	}
-	flags &^= unix.O_CREAT | unix.O_EXCL
 	var fd int
 	var err error
 	for {
-		if fd, err = unix.Openat(d, name, flags&^os.O_APPEND|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0); err != unix.EINTR {
+		if fd, err = unix.Openat(d, name, of|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NOCTTY, 0); err != unix.EINTR {
 			break
 		}
 	}
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: h.name, Err: err}
+	}
+	if h.fd < 0 {
+		err = sameObject(fd, h.id)
+		if err == nil && of&unix.O_NONBLOCK != flags&unix.O_NONBLOCK {
+			err = unix.SetNonblock(fd, false)
+		}
+		if err == nil && trunc {
+			err = fs.truncNamed(h, fd, flags)
+		}
+		if err != nil {
+			unix.Close(fd)
+			return nil, &os.PathError{Op: "open", Path: h.name, Err: err}
+		}
 	}
 	if err := openedAs(fd, flags); err != nil {
 		unix.Close(fd)
@@ -124,9 +166,39 @@ func (fs *DarwinFS) openH(h *hostHandle, flags int) (*os.File, error) {
 	return os.NewFile(uintptr(fd), h.name), nil
 }
 
+// truncNamed empties h's file, opened as fd, as an O_TRUNC open does: through
+// fd when it was opened for writing, else through a checked writable open of
+// the same name, which needs the write access O_TRUNC does.
+func (fs *DarwinFS) truncNamed(h *hostHandle, fd, flags int) error {
+	if flags&unix.O_ACCMODE != unix.O_RDONLY {
+		return unix.Ftruncate(fd, 0)
+	}
+	w, err := fs.openH(h, unix.O_WRONLY)
+	if err != nil {
+		return err
+	}
+	defer w.Close()
+	return unix.Ftruncate(int(w.Fd()), 0)
+}
+
+// sameObject fails ENOENT when the descriptor fd is not of the object id.
+func sameObject(fd int, id core.NodeID) error {
+	fi, err := darwinStatFd(fd)
+	if err != nil {
+		return err
+	}
+	if fileID(fi) != id {
+		return unix.ENOENT
+	}
+	return nil
+}
+
 func (fs *DarwinFS) chmodH(h *hostHandle, mode uint32) error {
 	if h.fd >= 0 {
 		return unix.Fchmodat(h.fd, ".", mode, 0)
+	}
+	if _, err := named(h); err != nil {
+		return err
 	}
 	return unix.Fchmodat(h.parent.fd, h.name, mode, unix.AT_SYMLINK_NOFOLLOW)
 }
@@ -135,6 +207,9 @@ func (fs *DarwinFS) utimesH(h *hostHandle, atime, mtime syscall.Timespec) error 
 	ts := []unix.Timespec{unix.Timespec(atime), unix.Timespec(mtime)}
 	if h.fd >= 0 {
 		return unix.UtimesNanoAt(h.fd, ".", ts, 0)
+	}
+	if _, err := named(h); err != nil {
+		return err
 	}
 	return unix.UtimesNanoAt(h.parent.fd, h.name, ts, unix.AT_SYMLINK_NOFOLLOW)
 }
@@ -231,7 +306,17 @@ func (fs *DarwinFS) linkAt(target, dir *hostHandle, name string) error {
 	if target.fd >= 0 {
 		return unix.EPERM
 	}
-	return unix.Linkat(target.parent.fd, target.name, dir.fd, name, 0)
+	if _, err := named(target); err != nil {
+		return err
+	}
+	if err := unix.Linkat(target.parent.fd, target.name, dir.fd, name, 0); err != nil {
+		return err
+	}
+	if id, ok := fs.idAt(dir, name); !ok || id != target.id {
+		unix.Unlinkat(dir.fd, name, 0)
+		return unix.ENOENT
+	}
+	return nil
 }
 
 func (fs *DarwinFS) idAt(dir *hostHandle, name string) (core.NodeID, bool) {

@@ -703,6 +703,7 @@ type dfile struct {
 	epw      epWatch     // the epolls this description is registered in
 	fx       fileX       // status flags, O_PATH, memfd seals, inotify, locks
 	pathFD   *os.File    // O_PATH: a confined host O_PATH handle pinning the object (f stays nil), so it survives its name being removed and can be re-opened for exec/stat
+	dirNode  core.Node   // a directory's node as its open found it, which fchdir enters
 	pinned   *dfile      // O_PATH where the host has no such handle: the regular file held open for reading, for the same
 	tfd      *timerfd    // set for a timerfd (f is its readiness pipe's read end)
 	pty      *ptmx       // set for any end of a supervisor terminal (tty.go)
@@ -2260,18 +2261,18 @@ func (g *dguest) applyInitDir(cfg Config) error {
 	if cfg.Dir == "" {
 		return nil
 	}
-	dir, se := g.resolve(path.Clean("/"+cfg.Dir), true)
-	if se != 0 {
-		return fmt.Errorf("working directory %q: %w", cfg.Dir, lxErr(se))
+	loc, err := g.vns().Resolve(path.Clean("/"+cfg.Dir), true)
+	if err != nil {
+		return fmt.Errorf("working directory %q: %w", cfg.Dir, lxErr(osErrno(err)))
 	}
-	fi, se := g.lstatGuest(dir)
-	if se != 0 {
-		return fmt.Errorf("working directory %q: %w", cfg.Dir, lxErr(se))
-	}
-	if !fi.IsDir() {
+	if loc.Node.Kind() != core.Dir {
 		return fmt.Errorf("working directory %q: %w", cfg.Dir, lxErr(lxENOTDIR))
 	}
-	g.setCwd(dir)
+	gp := loc.Path
+	if gp == "" {
+		gp = "/"
+	}
+	g.setCwd(gp, loc.Node)
 	return nil
 }
 
@@ -2580,19 +2581,27 @@ func (g *dguest) uname(addr uint64) int64 {
 }
 
 func (g *dguest) chdir(pathAddr uint64) int64 {
-	gp, errno := g.lookup(lxAtFdcwd, pathAddr, true)
-	if errno != 0 {
-		return sErr(errno)
+	loc, e := g.enterable(pathAddr)
+	if e != 0 {
+		return sErr(e)
 	}
-	fi, se := g.lstatGuest(gp)
-	if se != 0 {
-		return sErr(se)
-	}
-	if !fi.IsDir() {
-		return sErr(lxENOTDIR)
-	}
-	g.setCwd(gp)
+	g.setCwd(loc.Path, loc.Node)
 	return 0
+}
+
+// enterable is the directory pathAddr names, for chdir, chroot and pivot_root:
+// its path and the node the walk reached, the one the caller enters.
+func (g *dguest) enterable(pathAddr uint64) (namespace.Loc, lxErrno) {
+	loc, e := g.lookupLoc(lxAtFdcwd, pathAddr, true)
+	switch {
+	case e != 0:
+		return namespace.Loc{}, e
+	case loc.Node == nil:
+		return namespace.Loc{}, lxENOENT
+	case loc.Node.Kind() != core.Dir:
+		return namespace.Loc{}, lxENOTDIR
+	}
+	return loc, 0
 }
 
 func (g *dguest) fchdir(fd int64) int64 {
@@ -2603,7 +2612,11 @@ func (g *dguest) fchdir(fd int64) int64 {
 	if !d.isDir {
 		return sErr(lxENOTDIR)
 	}
-	g.setCwd(d.name())
+	n := d.dirNode
+	if n == nil {
+		n = g.pinPath(d.name())
+	}
+	g.setCwd(d.name(), n)
 	return 0
 }
 
