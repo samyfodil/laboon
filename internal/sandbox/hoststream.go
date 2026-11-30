@@ -249,10 +249,57 @@ func (hostStreamOps) setPipeSize(d *dfile, n int64) lxErrno {
 	return setHostPipeSize(hostFd(d.f), int(n))
 }
 
-// seek moves a regular file's offset, which the host descriptor keeps;
-// a pipe, socket or terminal has none.
+// positional reports a host stream with a file offset: a regular file or a
+// device handed in as stdio (the null device of discarded stdio), not a
+// pipe, FIFO or socket. The host refuses an offset where its object has none
+// (a terminal).
+func (o hostStreamOps) positional(d *dfile) bool {
+	return d.f != nil && o.hostMode(d)&(os.ModeNamedPipe|os.ModeSocket) == 0
+}
+
+// pread and pwrite of a host stream with an offset are its descriptor's, as
+// Linux's for a file opened with FMODE_PREAD and FMODE_PWRITE.
+func (o hostStreamOps) pread(g *dguest, d *dfile, v [][2]uint64, off int64) int64 {
+	if off < 0 || !o.positional(d) {
+		return o.streamOps.pread(g, d, v, off)
+	}
+	if badLen(v) {
+		return sErr(lxEINVAL)
+	}
+	buf := g.ioBuf(int(min(iovTotal(v), ioChunk)))
+	m, err := noEOF(d.f.ReadAt(buf, off))
+	if err != nil && m == 0 {
+		return sErr(osErrno(err))
+	}
+	if e := g.scatter(v, 0, buf[:m]); e != 0 {
+		return sErr(e)
+	}
+	return int64(m)
+}
+
+func (o hostStreamOps) pwrite(g *dguest, d *dfile, v [][2]uint64, off int64) int64 {
+	if off < 0 || !o.positional(d) {
+		return o.streamOps.pwrite(g, d, v, off)
+	}
+	if badLen(v) {
+		return sErr(lxEINVAL)
+	}
+	buf := g.ioBuf(int(min(iovTotal(v), ioChunk)))
+	got := g.gatherPrefix(v, 0, buf)
+	if got == 0 && len(buf) > 0 {
+		return sErr(lxEFAULT)
+	}
+	m, err := hostKWrite(g, d, buf[:got], off, false)
+	if err != nil && m == 0 {
+		return sErr(osErrno(err))
+	}
+	return int64(m)
+}
+
+// seek moves the offset the host descriptor keeps; a pipe or socket has
+// none.
 func (o hostStreamOps) seek(_ *dguest, d *dfile, off, whence int64) int64 {
-	if !o.regular(d) {
+	if !o.positional(d) {
 		return sErr(lxESPIPE)
 	}
 	if whence > 4 { // SEEK_DATA and SEEK_HOLE are the host's too

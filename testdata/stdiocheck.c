@@ -47,6 +47,7 @@ int main(int argc, char **argv) {
 	CHECK(writev(1, iov, 3) == 5010);
 	CHECK(read(0, buf, sizeof buf) == 0);
 	CHECK(pwrite(1, buf, 9, 100) == 9);
+	CHECK(pread(0, buf, 9, 100) == 0);
 
 	struct pollfd p[2] = {{1, POLLOUT, 0}, {0, POLLIN, 0}};
 	CHECK(poll(p, 2, 0) == 2 && (p[0].revents & POLLOUT) && (p[1].revents & POLLIN));
