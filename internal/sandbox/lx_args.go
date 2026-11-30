@@ -18,6 +18,7 @@ func (g *dguest) argRead(addr uint64, n int) ([]byte, error) {
 // writing its own call's results uses it, and only for writes that may land as
 // the call returns.
 func (g *dguest) putOut(addr uint64, b []byte) error {
+	g.pageInOut(addr, uint64(len(b)))
 	if g.deferOut(addr, b) {
 		return nil
 	}

@@ -36,10 +36,19 @@ const strPage = 4096
 
 func (g *dguest) readMem(addr uint64, n int) ([]byte, error) {
 	b := make([]byte, n)
-	return b, g.mp.read(addr, b)
+	return b, g.getBuf(addr, b)
 }
 
-func (g *dguest) writeMem(addr uint64, data []byte) error { return g.mp.write(addr, data) }
+// writeMem copies data into guest memory. A copy that stops at a lazy
+// mapping's page not yet read (pager_linux.go) has the page filled and is
+// made again: a copy has no side effect to repeat.
+func (g *dguest) writeMem(addr uint64, data []byte) error {
+	err := g.mp.write(addr, data)
+	if err != nil && g.pageIn(addr, addr+uint64(len(data)), true) {
+		err = g.mp.write(addr, data)
+	}
+	return err
+}
 
 // writeMemCross is writeMem into another process's memory.
 func (g *dguest) writeMemCross(addr uint64, data []byte) error { return g.writeMem(addr, data) }
@@ -53,7 +62,13 @@ func (g *dguest) ioBuf(n int) []byte {
 
 func (g *dguest) putBuf(addr uint64, b []byte) error { return g.writeMem(addr, b) }
 
-func (g *dguest) getBuf(addr uint64, b []byte) error { return g.mp.read(addr, b) }
+func (g *dguest) getBuf(addr uint64, b []byte) error {
+	err := g.mp.read(addr, b)
+	if err != nil && g.pageIn(addr, addr+uint64(len(b)), false) {
+		err = g.mp.read(addr, b)
+	}
+	return err
+}
 
 // ended is false: a Linux stub's end closes the channel's stop (dead).
 func (c *channel) ended() bool { return false }

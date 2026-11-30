@@ -607,7 +607,9 @@ fn once(ch: *Chan, n: u64, a: [6]u64, f: *arch.Frame, site: u64, resume_at: u64,
     // Fast path: stdio read/write/writev served in-process. The buffer and
     // iovecs are in our address space, and we hold the real fd, so this is
     // a single native syscall with no supervisor round trip or copy. A
-    // broken pipe goes the slow way, for the supervisor to raise SIGPIPE.
+    // broken pipe goes the slow way, for the supervisor to raise SIGPIPE, and
+    // so does a buffer the host cannot reach (EFAULT, nothing moved): it may
+    // be a lazy file mapping's page not yet read, which the supervisor fills.
     // The stdio word allows writes on fd i with bit i and reads with bit 8+i
     // (a terminal is never read here: see sandbox/stdiofd_unix.go).
     const rd = n == nr(.read);
@@ -617,7 +619,7 @@ fn once(ch: *Chan, n: u64, a: [6]u64, f: *arch.Frame, site: u64, resume_at: u64,
         // It may block (a pipe), so a signal must be able to cut it short.
         const r = sig.waitSys(n, .{ a[0], a[1], a[2], 0, 0, 0 });
         if (r == sig.EINTR) return sig.ERESTARTSYS;
-        if (r != @as(u64, @bitCast(@as(i64, -32)))) return r;
+        if (r != @as(u64, @bitCast(@as(i64, -32))) and r != @as(u64, @bitCast(@as(i64, -14)))) return r;
     }
     // Clocks and the CPU, as the vDSO serves them: the stub thread is the
     // guest's thread, so even the CPU-time clocks read the right one. A

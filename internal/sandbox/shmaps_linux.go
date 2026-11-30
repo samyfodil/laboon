@@ -17,6 +17,20 @@ type shMap struct {
 	lo, hi uint64
 	off    int64 // the file offset mapped at lo
 	sb     *shBacking
+	prot   uint64  // the guest's protection of a lazy mapping (pager_linux.go)
+	priv   bool    // MAP_PRIVATE: copy-on-write over the backing
+	ro     bool    // mapped through a descriptor not open for writing
+	st     []uint8 // a lazy mapping's pages: mpClosed, mpRead, mpFull; nil when filled whole
+}
+
+// piece is s cut to [lo, hi), which it covers.
+func (s shMap) piece(lo, hi uint64) shMap {
+	p := s
+	p.lo, p.hi, p.off = lo, hi, s.off+int64(lo-s.lo)
+	if s.st != nil {
+		p.st = s.st[(lo-s.lo)/pageSize : (hi-s.lo)/pageSize]
+	}
+	return p
 }
 
 // addShMap records [lo, hi) as mapping sb, after dropping any shared mapping the
@@ -27,18 +41,23 @@ func (m *memProc) addShMap(lo, hi uint64, off int64, sb *shBacking, fs *dfs) {
 		return
 	}
 	m.removeShMap(lo, hi, fs)
-	m.shMaps = append(m.shMaps, shMap{lo, hi, off, sb})
+	m.shMaps = append(m.shMaps, shMap{lo: lo, hi: hi, off: off, sb: sb})
 }
 
 // removeShMap drops [lo, hi) from the shared mappings, releasing the pages each
 // overlapped mapping loses (splitting one that is only partly covered); a
 // backing that loses its last mapped page is written back and released.
 func (m *memProc) removeShMap(lo, hi uint64, fs *dfs) {
+	m.releaseShMaps(m.takeShMaps(lo, hi), fs)
+}
+
+// takeShMaps takes the parts of the mappings in [lo, hi) out of the table,
+// for the caller to release once their range is gone, or put back.
+func (m *memProc) takeShMaps(lo, hi uint64) []shMap {
 	if lo >= hi || len(m.shMaps) == 0 {
-		return
+		return nil
 	}
-	kept := m.shMaps[:0]
-	var freed []shMap // released after the slice is rebuilt, so a re-map during eviction is consistent
+	var kept, taken []shMap
 	for _, s := range m.shMaps {
 		if s.hi <= lo || s.lo >= hi { // no overlap
 			kept = append(kept, s)
@@ -46,15 +65,22 @@ func (m *memProc) removeShMap(lo, hi uint64, fs *dfs) {
 		}
 		ol, oh := max(lo, s.lo), min(hi, s.hi) // the covered part
 		if s.lo < ol {
-			kept = append(kept, shMap{s.lo, ol, s.off, s.sb})
+			kept = append(kept, s.piece(s.lo, ol))
 		}
 		if oh < s.hi {
-			kept = append(kept, shMap{oh, s.hi, s.off + int64(oh-s.lo), s.sb})
+			kept = append(kept, s.piece(oh, s.hi))
 		}
-		freed = append(freed, shMap{ol, oh, s.off + int64(ol-s.lo), s.sb})
+		taken = append(taken, s.piece(ol, oh))
 	}
 	m.shMaps = kept
-	for _, f := range freed {
+	return taken
+}
+
+// releaseShMaps lets go of mappings taken out of the table: each backing that
+// loses its last mapped page is written back and released.
+func (m *memProc) releaseShMaps(taken []shMap, fs *dfs) {
+	for _, f := range taken {
+		f.dropWritable()
 		fs.release(f.sb, int64((f.hi-f.lo)/pageSize))
 	}
 }
@@ -70,23 +96,6 @@ func (m *memProc) shMapAt(addr uint64) (*shBacking, int64) {
 	return nil, 0
 }
 
-// syncShMaps writes the part of each backing that [lo, hi) maps back to its
-// file and makes it durable, as msync(MS_SYNC) writes a range's dirty pages.
-func (m *memProc) syncShMaps(lo, hi uint64) error {
-	var first error
-	for _, s := range m.shMaps {
-		if s.hi <= lo || s.lo >= hi {
-			continue
-		}
-		ol, oh := max(lo, s.lo), min(hi, s.hi)
-		foff := s.off + int64(ol-s.lo)
-		if err := s.sb.syncRange(foff, foff+int64(oh-ol)); err != nil && first == nil {
-			first = err
-		}
-	}
-	return first
-}
-
 // dropShMaps releases every shared mapping of this address space (execve's
 // teardown and process exit), evicting each backing that nothing else maps.
 func (m *memProc) dropShMaps(fs *dfs) {
@@ -96,6 +105,7 @@ func (m *memProc) dropShMaps(fs *dfs) {
 	freed := m.shMaps
 	m.shMaps = nil
 	for _, s := range freed {
+		s.dropWritable()
 		fs.release(s.sb, int64((s.hi-s.lo)/pageSize))
 	}
 }
@@ -111,8 +121,12 @@ func (c *memProc) forkShMaps(parent *memProc, fs *dfs) {
 	}
 	c.shMaps = append([]shMap(nil), parent.shMaps...)
 	fs.shMu.Lock()
-	for _, s := range c.shMaps {
+	for i, s := range c.shMaps {
 		s.sb.reserve(int64((s.hi - s.lo) / pageSize))
+		if s.st != nil {
+			c.shMaps[i].st = append([]uint8(nil), s.st...)
+			s.holdWritable()
+		}
 	}
 	fs.shMu.Unlock()
 }

@@ -21,7 +21,13 @@ var faultPage = sync.OnceValue(func() []byte {
 // readPrefix reads as much of b from guest memory at addr as is readable:
 // the bytes before the first page that is not, where a kernel copy from
 // guest memory stops.
-func (g *dguest) readPrefix(addr uint64, b []byte) int { return g.mp.readPrefix(addr, b) }
+func (g *dguest) readPrefix(addr uint64, b []byte) int {
+	n := g.mp.readPrefix(addr, b)
+	if n < len(b) && g.pageIn(addr+uint64(n), addr+uint64(len(b)), false) {
+		n += g.mp.readPrefix(addr+uint64(n), b[n:])
+	}
+	return n
+}
 
 // writeFaulting writes buf to f followed by tail bytes that cannot be read,
 // as the guest's buffer has them: one host writev whose last vector is the

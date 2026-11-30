@@ -75,7 +75,7 @@ func (g *dguest) advise(nr uintptr, a [6]uint64) int64 {
 	// mappings in the range back to them; MS_ASYNC and MS_INVALIDATE have nothing
 	// to do, the backing being every mapping's and every read's one copy.
 	if nr == unix.SYS_MSYNC && r == 0 && a[2]&unix.MS_SYNC != 0 {
-		if g.mp.syncShMaps(a[0], a[0]+alignUp(a[1])) != nil {
+		if g.syncShMaps(a[0], a[0]+alignUp(a[1])) != nil {
 			return sErr(lxEIO)
 		}
 	}
@@ -139,6 +139,17 @@ func (g *dguest) mmap(a [6]uint64) (r int64) {
 	}
 	if flags&unix.MAP_FIXED != 0 {
 		g.parkSpecial(addr, addr+alignUp(length))
+		// The file mappings a fixed mapping replaces leave the table first and
+		// are released once it took, or come back if it did not.
+		if old := g.mp.takeShMaps(addr, addr+alignUp(length)); old != nil {
+			defer func() {
+				if r >= 0 {
+					g.mp.releaseShMaps(old, g.dfs)
+				} else {
+					g.mp.shMaps = append(g.mp.shMaps, old...)
+				}
+			}()
+		}
 	}
 	if flags&unix.MAP_ANONYMOUS == 0 {
 		return g.mmapFile(a)
@@ -255,6 +266,11 @@ func (g *dguest) mprotect(addr, length, prot uint64) (r int64) {
 	if g.isReserved(addr, length) || addr%pageSize != 0 {
 		return sErr(lxEINVAL)
 	}
+	if g.mp.hasLazy(addr, addr+alignUp(length)) {
+		if r := g.reprotLazy(addr, addr+alignUp(length), prot); r < 0 || prot&unix.PROT_EXEC == 0 {
+			return r
+		}
+	}
 	if prot&unix.PROT_EXEC == 0 {
 		return g.host(unix.SYS_MPROTECT, addr, length, prot)
 	}
@@ -289,7 +305,8 @@ const codeWindow = 64 << 20
 // guest never wrote: they hold only zeros, so no syscall.
 func (g *dguest) installRange(addr, length, prot uint64) int64 {
 	if length <= codeWindow {
-		code, err := g.readMem(addr, int(length))
+		code := make([]byte, length)
+		err := g.mp.read(addr, code)
 		if err != nil {
 			return sErr(lxEFAULT)
 		}
@@ -444,6 +461,12 @@ func (g *dguest) mremap(a [6]uint64) int64 {
 	}
 	v, _ := g.mp.vm.at(old)
 	ro := !g.mp.writable(old, old+max(oldLen, 1))
+	lz := g.mp.lazyAt(old)
+	var lzMap shMap
+	if lz >= 0 {
+		lzMap = g.mp.shMaps[lz]
+		g.closeLazy(old, old+alignUp(max(oldLen, 1)))
+	}
 	var r int64
 	if flags&unix.MREMAP_MAYMOVE != 0 && flags&(unix.MREMAP_FIXED|unix.MREMAP_DONTUNMAP) == 0 && alignUp(newLen) > alignUp(oldLen) {
 		r = g.mremapMove(old, oldLen, newLen, flags, v.anon)
@@ -462,6 +485,9 @@ func (g *dguest) mremap(a [6]uint64) int64 {
 		return r
 	}
 	g.trackAs(uint64(r), newLen, v.anon)
+	if flags&unix.MREMAP_FIXED != 0 {
+		g.mp.removeShMap(uint64(r), uint64(r)+alignUp(newLen), g.dfs) // the file mappings the move replaced
+	}
 	if sb != nil {
 		// Carry the shared mapping to its new address: reserve the new pages
 		// before releasing the old, so our own mapping keeps the backing live
@@ -470,7 +496,12 @@ func (g *dguest) mremap(a [6]uint64) int64 {
 		if flags&unix.MREMAP_DONTUNMAP == 0 {
 			g.mp.removeShMap(old, old+alignUp(oldLen), g.dfs)
 		}
-		g.mp.addShMap(uint64(r), uint64(r)+alignUp(newLen), soff, sb, g.dfs)
+		if lz >= 0 {
+			lzMap.off = soff
+			g.mp.addLazyMap(uint64(r), uint64(r)+alignUp(newLen), g.dfs, lzMap)
+		} else {
+			g.mp.addShMap(uint64(r), uint64(r)+alignUp(newLen), soff, sb, g.dfs)
+		}
 	}
 	if ro {
 		g.notePerm(uint64(r), newLen, unix.PROT_NONE) // one mapping moved: its protection with it
@@ -555,18 +586,18 @@ func (g *dguest) mmapFile(a [6]uint64) int64 {
 }
 
 // mmapVF maps a non-host regular file (in-memory, user-defined, network-backed)
-// into the guest. The guest never touches the real backing: the supervisor reads
-// the content into a memfd of its own through the file's ReadAt and has the stub
-// map that memfd. A MAP_SHARED mapping maps the one shared backing the file's
-// vnode keeps (sharedBacking), so every mapping — across processes and fork
-// children — is coherent and the writes are flushed back to the file; a
-// MAP_PRIVATE mapping is a private copy-on-write of the range. An executable
-// mapping is rewritten first (mmapVFExec). Any backing is mappable the same way.
+// into the guest. The guest never touches the real backing: every mapping of
+// the file's vnode, shared or private, across processes and fork children,
+// maps the one backing the vnode keeps (sharedBacking), filled page by page as
+// the guest touches it (pager_linux.go). A shared mapping's stores are written
+// back to the file; a private one is the host's copy-on-write over the
+// backing, so until a page is written it sees the file's current bytes, as on
+// Linux. An executable mapping is rewritten first (mmapVFExec).
 func (g *dguest) mmapVF(d *dfile, a [6]uint64) int64 {
 	if a[2]&unix.PROT_EXEC != 0 {
 		return g.mmapVFExec(d, a)
 	}
-	if a[3]&unix.MAP_SHARED != 0 && d.vn != nil {
+	if d.vn != nil {
 		pages := int64(alignUp(a[1]) / pageSize)
 		sb, e := g.sharedBacking(d, pages)
 		if e != 0 {
@@ -580,12 +611,17 @@ func (g *dguest) mmapVF(d *dfile, a [6]uint64) int64 {
 				return sErr(osErrno(err))
 			}
 		}
-		r := g.mmapShared(fd, a) // the whole-file memfd; a[5] is the file offset into it
+		b := a
+		b[2] = unix.PROT_NONE
+		if a[3]&unix.MAP_SHARED != 0 && a[2]&unix.PROT_WRITE != 0 && !d.writable() {
+			b[2] = unix.PROT_WRITE // the host refuses it as Linux does (EACCES)
+		}
+		r := g.mmapShared(fd, b) // a[5] is the file offset into the backing
 		if r < 0 {
 			g.dfs.release(sb, pages) // the mapping did not take: undo the reservation
 			return r
 		}
-		g.mp.addShMap(uint64(r), uint64(r)+alignUp(a[1]), int64(a[5]), sb, g.dfs)
+		g.mp.addLazyMap(uint64(r), uint64(r)+alignUp(a[1]), g.dfs, shMap{off: int64(a[5]), sb: sb, prot: a[2], priv: a[3]&unix.MAP_SHARED == 0, ro: !d.writable()})
 		return r
 	}
 	length := a[1]
@@ -642,17 +678,12 @@ func (g *dguest) sharedBacking(d *dfile, pages int64) (*shBacking, lxErrno) {
 		f.Close()
 		return nil, osErrno(err)
 	}
-	// Fill from the backend directly: the backing is being created, so content()
-	// would just return the backend anyway, and reading it avoids any recursion.
-	if e := g.fillMemfd(fd, d.vf, 0, at.Size); e != 0 {
-		f.Close()
-		return nil, e
-	}
 	sb, err := newShBacking(d, f, at.Size, at.Size)
 	if err != nil {
 		f.Close()
 		return nil, osErrno(err)
 	}
+	sb.lazy = true
 	sb.reserve(pages)
 	fs.putBacking(id, sb)
 	return sb, 0
@@ -826,7 +857,7 @@ func (g *dguest) mmapHostFd(fd int, f io.ReaderAt, a [6]uint64) (r int64) {
 		}
 		return r
 	}
-	if err := g.writeMem(uint64(r), data); err != nil {
+	if err := g.mp.write(uint64(r), data); err != nil {
 		return sErr(lxEFAULT)
 	}
 	if res := g.host(unix.SYS_MPROTECT, uint64(r), alignUp(length), prot); res < 0 {
