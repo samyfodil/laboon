@@ -279,6 +279,15 @@ static void fdinfos(void) {
 	snprintf(want, sizeof want, "ino:\t%lu\n", (unsigned long)st.st_ino);
 	CHECK(strstr(b, "pos:\t0\nflags:\t02\n") != NULL && strstr(b, want) != NULL);
 	CHECK(strstr(b, "eventfd-count:                3\n") && strstr(b, "eventfd-id: ") && strstr(b, "eventfd-semaphore: 1\n"));
+	/* eventfd ids are the lowest free, as the kernel's ida hands them out:
+	   a closed eventfd's id goes to the next one */
+	int e1 = eventfd(0, 0), e2 = eventfd(0, 0), id1 = -1, id2 = -2, id3 = -3;
+	CHECK(fdinfo(e1, b, sizeof b) > 0 && sscanf(strstr(b, "eventfd-id: "), "eventfd-id: %d", &id1) == 1);
+	CHECK(fdinfo(e2, b, sizeof b) > 0 && sscanf(strstr(b, "eventfd-id: "), "eventfd-id: %d", &id2) == 1 && id2 != id1);
+	close(e1);
+	e1 = eventfd(0, 0);
+	CHECK(fdinfo(e1, b, sizeof b) > 0 && sscanf(strstr(b, "eventfd-id: "), "eventfd-id: %d", &id3) == 1 && id3 == id1);
+	close(e1), close(e2);
 	sigset_t m;
 	sigemptyset(&m);
 	sigaddset(&m, SIGUSR1);

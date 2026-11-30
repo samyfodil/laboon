@@ -42,7 +42,7 @@ func (g *dguest) eventfd2(initval uint64, flags int64) int64 {
 	if flags&^(lxEfdSemaphore|lxONonblock|lxOCloexec) != 0 {
 		return sErr(lxEINVAL)
 	}
-	ev := &eventfd{pollNote: g.pollNote(), n: initval, sem: flags&lxEfdSemaphore != 0, id: eventfdIDs.Add(1) - 1}
+	ev := &eventfd{pollNote: g.pollNote(), n: initval, sem: flags&lxEfdSemaphore != 0, id: eventfdIDs.get()}
 	ev.cond = sync.NewCond(&ev.mu)
 	d := &dfile{gp: "anon_inode:[eventfd]", stub: -1, ev: ev}
 	d.nonblock.Store(flags&lxONonblock != 0)

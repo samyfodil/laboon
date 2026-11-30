@@ -5,9 +5,10 @@ package sandbox
 import (
 	"fmt"
 	"io"
+	"math/bits"
 	"slices"
 	"strings"
-	"sync/atomic"
+	"sync"
 
 	"github.com/samyfodil/laboon/core"
 )
@@ -301,7 +302,38 @@ type fdinfoer interface {
 }
 
 // eventfdIDs numbers eventfds, as Linux's eventfd_ida.
-var eventfdIDs atomic.Int64
+var eventfdIDs ida
+
+// ida hands out the lowest number not in use, as Linux's ida_alloc.
+type ida struct {
+	mu   sync.Mutex
+	used []uint64
+}
+
+func (a *ida) get() int64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for i, w := range a.used {
+		if w != ^uint64(0) {
+			b := bits.TrailingZeros64(^w)
+			a.used[i] |= 1 << b
+			return int64(i*64 + b)
+		}
+	}
+	a.used = append(a.used, 1)
+	return int64(len(a.used)-1) * 64
+}
+
+func (a *ida) put(id int64) {
+	a.mu.Lock()
+	a.used[id/64] &^= 1 << (id % 64)
+	a.mu.Unlock()
+}
+
+func (evOps) release(d *dfile) {
+	eventfdIDs.put(d.ev.id)
+	d.releaseAll()
+}
 
 func eventfdInfo(n uint64, id int64, sem bool) string {
 	s := 0
