@@ -1,133 +1,126 @@
-# wf/vfs4-exec handover (round 1)
+# wf/vfs4-exec handover (round 2)
 
 Track: exec loading through the vfs on all three OSes, HostFd() gone,
 Allocator/HoleSeeker everywhere, Windows SEM_UNDO ordering.
 Base wf/vfs-complete 164ff8e. Branch wf/vfs4-exec.
 
-## Done (commits on the branch)
+## Done
 
-- e5a2ebd hostfs: `hostfile_caps_darwin.go` Allocate (F_PREALLOCATE past EOF,
-  ftruncate unless keep-size) + PunchHole (F_PUNCHHOLE on whole blocks, zeros
-  for the partial head/tail and when the fs refuses; clamped to EOF);
-  `hostfile_caps_windows.go` Allocate (truncate up, FileAllocationInfo for a
-  non-sparse file, never shrinking), PunchHole (FSCTL_SET_SPARSE +
-  FSCTL_SET_ZERO_DATA, zero writes as fallback), SeekData/SeekHole
-  (FSCTL_QUERY_ALLOCATED_RANGES walk, ERROR_MORE_DATA paging, all-data
-  fallback, ENXIO at/after EOF as core.Errno 6). `inheritedFile`
-  SeekData/SeekHole run on `reopenOwn` (new description; linux /proc/self/fd,
-  darwin F_GETPATH + identity check), all-data when it will not reopen, so the
-  caller's shared offset never moves. `reopenOf` = `reopenOwn` else dup.
-  sandbox `seekDataHole` maps ENXIO through osErrno (core.Errno on Windows).
-  Windows `endWinProcess`: detachAll/undoSems/dropBackings before childDone
-  (sp.close after). `exitNotifyHook` (lx_fork.go endProcess, nil in
-  production) lets TestSysVUndoBeforeExitNotify assert no process reports its
-  exit holding SEM_UNDO adjustments. TestHostMap: host_writer case (guest maps
-  /w/h shared, prints MAPPED; the test checks the guest's store is in the host
-  file, writes 'H' from the host, answers on stdin; the guest sees it) and
-  TestHostMapReadOnlyMount (namespace over readonly.ReadOnly(hostfs.Dir):
-  O_RDWR EROFS, WithMapping(true) EACCES without lending, read lends).
-- 4c5e76d errno_windows: Go's invented EACCES/ENXIO map to their Linux errnos.
-- 365711b exec through the vfs: `lx_progfile.go` `progOpen` {core.File, node,
-  stable, own, hold *dfile}; `openProg(gp)` (Namespace Resolve + Node.Open,
-  kind check, stable = Mapper && (RO fs || union lower)); `descProg(d)`
-  (O_PATH pin reopened -> hostfs.Adopt, d.vf held by ref, d.f dup ->
-  hostfs.Adopt). `descExec` returns progOpen; execTarget threads it; t.drop
-  releases t.src. Linux `progFile` embeds progOpen: view = MAP_PRIVATE mmap
-  inside WithMapping else ReadAt into a buffer (short read = errTruncated);
-  mapSegments passFd inside WithMapping else the copy path; prepared-image
-  cache only with an identity (infoIdentity). /proc/<pid>/exe: `exePin(t,
-  node)` pins the opened node (pinOpen by handle) or the execveat
-  description (now also an O_PATH or supervisor-owned one). Windows
-  `readImage(*execSrc)` reads through the File (stable from openProg,
-  identity from infoIdentity). darwin `execSrc` is a named string,
-  `execSource(gp, progOpen)` -> `fexecHost(core.File)` -> `copyProg`
-  (clone inside WithMapping, else read through the File). Deleted:
-  openFile, openRead, spillToHost, exePinOf, markSrcOwn, execSrcRead.
-  hostfs.Adopt(*os.File) core.File added. Tests: TestExecSources (static
-  non-PIE `hello_nopie`, static-PIE `hello`, dynamic dynroot hello, #! script
-  x path/execveat/procfd/memfd x host root/memfs root = 32 subtests; guest
-  internal/sandbox/testdata/execsrc.c, testdata/hello_nopie.c),
-  TestOpenProgMapper (was TestOpenReadMapper), imgstore stable test on
-  openProg.
+Round 1 (e5a2ebd, 4c5e76d, 365711b; details in git log):
+- Exec through the vfs: `lx_progfile.go` progOpen/openProg/descProg; Linux
+  progFile maps inside WithMapping else ReadAt; Windows readImage reads the
+  File; darwin execSource -> fexecHost -> copyProg (APFS clone inside
+  WithMapping, else bytes read through the File into a run temp file).
+- hostfs Allocate/PunchHole/SeekData/SeekHole on darwin and Windows;
+  inheritedFile SeekData/SeekHole never move the shared offset.
+- Windows endWinProcess settles SEM_UNDO/detach before childDone
+  (TestSysVUndoBeforeExitNotify, exitNotifyHook seam).
+- TestHostMap host_writer case, TestHostMapReadOnlyMount, TestExecSources
+  (32 subtests), hostfs TestFileAllocateHoles/TestInheritedSeekKeepsOffset.
 
-## Gates (this round)
+Round 2 (6cc8b3e):
+- openDir: every directory description is the run's empty directory
+  (openEmpty); listing, stat, setattr already go through readDirNS, dirHandle
+  and the node. The backend's open still gates the open (EACCES etc.).
+- Opening a socket or block device is ENXIO (Linux sock_no_open, no block
+  driver); `install` now takes regular files only (a non-regular one raced in
+  -> ENXIO). The in-place host-special open + dup is gone.
+- Windows FIFO: d.f is a `hostless("fifo:")` placeholder, d.hf/d.sn the
+  node's handle; `pipeOps.stat` answers a FIFO end from metaFile (node
+  identity, fchmod'd mode) else hostKindStat.
+- `hostBacked(f)` = f implements core.Mapper (no descriptor involved).
+- Test: TestSpecialOpen (internal/sandbox/testdata/specialopen.c, checked
+  natively on Linux 6.8 except the block mknod, which needs root natively).
 
-- linux/amd64: full sandbox package green (226 s under load 30;
-  /dev/shm/wfv4-exec/linux-full.log). Use a SHORT TMPDIR (/tmp/wfv4-exec-tmp):
-  a long scratchpad TMPDIR breaks TestMountSocket/TestUnixAddrContained
-  (sun_path), and TMPDIR under /dev breaks every host-path program (the
-  guest's /dev is devfs).
-- darwin/arm64, darwin/amd64, windows/amd64, windows/arm64: TestExecSources
-  32/32, TestHostMap, TestHostMapReadOnlyMount, TestSysVUndoBeforeExitNotify,
-  *Exec*, TestProcExe, TestOpenProgMapper, TestImgStore*, MemFS*, hostfs
-  TestFileAllocateHoles + TestInheritedSeekKeepsOffset: all pass.
-  TestSysVIPC 20/20 on windows/amd64 and windows/arm64.
-  TestSysVUndoBeforeExitNotify fails 3/3 on windows/amd64 with the old
-  proc_windows.go (go test -overlay), passes with the fix.
-- FULL sandbox suites at 365711b: darwin/arm64 305 pass, darwin/amd64 303,
-  windows/amd64 280, windows/arm64 275; each fails only TestMmapLazy{Private,
-  Sigbus,Fork} (pager track, known since wf/vfs-complete) and TestNode (the
-  binary ran outside the repo tree, so ../../testdata/node is missing; run
-  it from internal/sandbox to cover it).
-- go vet six GOOS/GOARCH on ./... ./cmd/laboon/...: clean (except the known
-  mem_windows.go unsafe.Pointer warning).
-- linux/arm64: not run this round.
+## Gates (round 2, at 6cc8b3e)
+
+- linux/amd64 full `go test ./internal/sandbox/` green (218 s, load ~50;
+  /dev/shm/wfv4-exec/linux-full2.log).
+- darwin/arm64 + darwin/amd64: TestSpecialOpen, TestMemDev, TestFifo*,
+  TestMknod*, TestMemFS*, TestOPath*, TestExecSources, TestHostMap*,
+  TestProcExe + hostfs allocate/seek tests: 14/14 pass each.
+- windows/arm64: same set + TestSysV*: 17/17 pass (32 subtests), TestSysVIPC
+  20/20. windows/amd64: the same set 16/17 + TestSysVIPC 20/20; the one
+  failure is TestFifoReuse hitting its 120 s context (homelab .11 at load
+  17-25). It never opens a FIFO (300 mkfifo/unlink/create rounds), and the
+  round-1 binary (4ebf50a) on the same VM took 105 s once and timed out
+  once, so it is the VM's speed, not this change. Rerun it on a quiet host.
+- go vet six GOOS/GOARCH on ./... ./cmd/laboon/...: clean.
 
 ## Not done: next steps
 
-1. HostFd() still on hostfs.hostFile (hostdirfs.go ~956) and forwarded by
-   readonly roHostFile/roMapHostFile (node.go 175-200). Users, all through
-   sandbox/hostfile.go `hostDupOf`/`hostStreamer`/`hostBacked`:
-   fifo_unix.go:106 (host FIFO data plane), fifo_windows.go:42 (dup only kept
-   as d.f), lx_fsopen.go install (host specials: device/socket nodes stream
-   through a dup), anonDesc (O_TMPFILE/memfd data plane), pinOpen + install
-   `d.hf = nf` (hostBacked), fileops.go:402, lx_fs.go openDir (directory dup
-   for getdents/fchdir), opath_linux.go pinPathFD. Plan (decision 2a): give
-   each kind's File the capability its fileOps needs instead of a raw fd —
-   e.g. a hostfs FIFO/device File with nonblocking ReadSeq/WriteSeq + a
-   core Poller (arm its own fd inside hostfs), directories read through
-   ReadDir only (getdents already lists through the namespace for non-host),
-   O_PATH pins as node handles (handles track), anon files as Mapper +
-   ReadAt/WriteAt (no dup). `hostBacked` becomes "has core.Mapper" for
-   regular files. CHECK the wf/vfs4-kinds and wf/vfs4-handles branches
-   first: they own those kinds and may already have removed most users;
-   rebase onto them, or coordinate through the integrator, rather than
-   redoing their work.
-2. darwin non-host programs are still copied to a host temp file
-   (run_darwin.go copyProg -> privateCopy(dir, -1, ...)), because the darwin
-   stubs (stub.zig loadAndEnter, hvf_stub.zig loadGuestAt, Rosetta x64 stub)
-   open the program by path. To stop the spill: hand the stub an anonymous
-   object instead of a path (shm_open object filled by the supervisor, or
-   a pipe of the bytes, passed over the fdlink with SCM_RIGHTS, and the
-   loaders mmap MAP_PRIVATE from the fd), and have guestIsX64/needsHvf/
-   resolveInterp/writeExecSites read the core.File instead of the host path.
-   The host-backed path (APFS clone inside WithMapping) is the loader-image
-   exception and may stay.
-3. Exec of a non-host program on Linux copies the segments eagerly
-   (writeMem); the lazy pager could serve them (pager track decision 1b) —
-   optional, measure first.
-4. Run TestExecSources + TestHostMap + hostfs tests on linux/arm64 (VM via
-   scratchpad/a64ssh.sh).
+1. HostFd still exists. Remaining users (grep `hostDupOf(`):
+   - fifo_unix.go openFifoHost: the unix FIFO data plane is a dup of the host
+     FIFO. Fix belongs with the kinds track's step 2 (per-run host poller,
+     decision 2a): either hostfs serves the FIFO stream and arms its own fd,
+     or a FIFO becomes a supervisor pipe object keyed by node id as on
+     Windows (Linux's pipe_inode_info is the inode's; pipefifo_fops are not
+     the filesystem's). Note wf/vfs4-handles 510b637 rewrote openFifo.
+   - opath_linux.go pinPathFD: the Linux O_PATH pin. The handles track's
+     step 2 replaces pathFD/pinned/pinUp with a held pathNode + opathOps and
+     reopen through pathNode.Open; HostFd's last user goes with it.
+   - lx_fsopen.go anonDesc: already gone on wf/vfs4-kinds (9dd4da0, memfd/
+     O_TMPFILE are vf+vn+hf regOps); it disappears at the merge.
+   Once those land: delete hostDupOf/hostStreamer (hostfile.go), HostFd on
+   hostfs.hostFile (hostdirfs.go ~956) and roHostFile/roMapHostFile in
+   readonly/node.go (wrapFile keeps roMapFile/roFile). Also rename
+   mmap_linux.go `mmapHostFd` and msg_unix.go `adoptHostFd` (supervisor-owned
+   fds, not HostFd, but the done grep matches them; adoptHostFd is touched by
+   wf/vfs4-kinds 9dd4da0, so rename after that merge).
+2. darwin: a program with no host file is still copied to a run temp file
+   (run_darwin.go copyProg -> privateCopy(dir, -1, ...)). Design found this
+   round, no stub change made yet:
+   - The stub's loader already takes an `ElfSrc` union (stub.zig ~1994):
+     `.file` (pread + MAP_PRIVATE congruent segments) or `.mem` (bytes; every
+     segment read in, as the vDSO is loaded). A non-host image can be `.mem`.
+   - Hand the stub the bytes through a supervisor-owned pipe (no shm, no
+     file): the image string slot carries `pipe:<fd>:<size>`; the stub mmaps
+     anon `size` bytes, reads the pipe to EOF into it, loads with `.mem`,
+     munmaps. The supervisor writes the File's bytes (ReadAt) into the pipe
+     from a goroutine and closes it.
+     - Initial spawn (run_darwin.go stubArgv ~410) and respawn
+       (execRespawn): the read end goes in cmd.ExtraFiles at a fixed number.
+     - In-place exec (exec_darwin.go packStrings -> stub lcExec): send the
+       read end over the fdlink (fdlink.zig OP_INSTALL + REP_FDSYNC, as an
+       mmap'd file is sent) and reference it by id, `fdid:<id>:<size>`.
+     - hvf_stub.zig loadGuestAt (~116) reads by path: give it the same
+       pipe/.mem path (it copies PT_LOADs into guest RAM already).
+     - The x86-64 (Rosetta) stub is stub.zig built for x86_64: same code.
+   - Go side reads through the File, not a path: resolveInterp,
+     needsHvf, guestIsX64, computeSites (use computeSitesFile with the
+     File + its Stat), execHead (mode/exec bit from the File's Stat).
+   - The host-backed path (APFS clone inside WithMapping) is the loader-image
+     exception and may stay.
+   - Test: TestExecSources' memfs-root and memfd cases already cover
+     non-host programs; add an assertion that no `lc-exec-*` file appears in
+     the run temp dir for a memfs-root exec (darwin only; the run's tmp dir
+     is Config-visible to the test through the TMPDIR it sets).
+3. Optional: Linux non-host program segments are copied eagerly (writeMem);
+   the lazy pager could serve them. Measure first.
+4. linux/arm64 (TCG VM, scratchpad/a64ssh.sh): TestExecSources, TestHostMap,
+   TestSpecialOpen, hostfs tests not run yet.
 
 ## Logs / files
 
-- Local: /dev/shm/wfv4-exec/{linux-full.log,mac*.log,w*full.log} (RAM, gone
-  on reboot), gocache /dev/shm/wfv4-exec/gocache (delete when done),
-  /tmp/wfv4-exec-tmp (test TMPDIR). Scripts: scratchpad/wfv4/{build.sh,
-  mac.sh, macfull.sh, w.sh, r2.ps1, full.ps1, link.ps1}; staged guests
-  scratchpad/wfv4/{gx64,ga64} (hardlinked g3 + execsrc, hello_nopie,
-  hostmap rebuilt).
-- Remote (remove when the track is done): mac:~/wfv4-exec (ga64, gx64,
-  darwin-*/ binaries + logs), C:\Users\samy\wfv4-exec on both Windows VMs
-  (arm64 ga64 = hardlinks of wfv-final\g plus the three new guests).
-- The local root disk ran full mid-round (other jobs); build with
-  GOCACHE=/dev/shm/wfv4-exec/gocache as build.sh does.
+- Local: /dev/shm/wfv4-exec/{linux-full2.log, wa64-r3.log, out/} (RAM),
+  gocache /dev/shm/wfv4-exec/gocache (delete when done), TMPDIR
+  /tmp/wfv4-exec-tmp (a short path: a long one breaks sun_path tests, one
+  under /dev breaks host-path programs).
+- Scripts: scratchpad/wfv4/{build.sh (worktree path now -8), mac.sh RUNREGEX,
+  w.sh x64|a64, r2.ps1 -G gx64|ga64 -Run REGEX (also TestSysVIPC x20),
+  peek.ps1}. Guests: scratchpad/wfv4/{ga64,gx64} (+ specialopen); arm64
+  guests build with /tmp/zig-linux-x86_64-0.13.0/zig cc -target
+  aarch64-linux-musl -fPIE -static-pie.
+- Remote (remove when the track is done): mac:~/wfv4-exec (~420 MB),
+  C:\Users\samy\wfv4-exec on both Windows VMs.
 
 ## Decisions
 
 - An exec source is a `progOpen`; a descriptor's File is borrowed with a
   dfile reference, never re-opened by path.
-- exitNotifyHook is a nil-by-default test seam at the one place an exit
-  becomes visible; it asserts ordering, it does not delay anything.
-- Windows Allocate never sets FileAllocationInfo on a sparse file (it would
-  truncate a file whose allocation is below EOF).
+- A directory description holds no host descriptor of its directory; the
+  placeholder only keeps `d.f != nil` checks working until the kinds track
+  deletes the legacy d.f paths.
+- Sockets and block devices are never opened in place on the host: Linux
+  gives ENXIO for both, and devices are served by the supervisor.
+- Windows Allocate never sets FileAllocationInfo on a sparse file.
