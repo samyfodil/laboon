@@ -51,7 +51,8 @@ done criteria; this file says where the work stands. HANDOVER-kind-io/-event/
   flake.
 - Scripts: scratchpad/r7/{vet.sh,darwin.sh,upwx.sh,upwa.sh,run.ps1,fails*.ps1}.
   Windows dir C:\Users\samy\wfv4-kinds-rev (both VMs, guests in g\). Mac dir
-  ~/wfv4-kinds (194 MB; remove when the track is done). Guests r7/gx64,
+  ~/wfv4-kinds removed; to re-stage: mkdir ~/wfv4-kinds/g, rsync g3a64/ then
+  r7/ga64/ into it, copy the darwin test binary, codesign -s - -f. Guests r7/gx64,
   r7/ga64 (kinds); the rest from g3a64/g3x64. zig 0.13
   /tmp/zig-linux-x86_64-0.13.0/zig.
 
