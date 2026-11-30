@@ -23,11 +23,13 @@ const (
 	lxSendfile      = 71
 	lxVmsplice      = 75
 	lxSplice        = 76
+	lxTee           = 77
 	lxSync          = 81
 	lxFsync         = 82
 	lxFdatasync     = 83
 	lxSyncFileRange = 84
 	lxFadvise64     = 223
+	lxReadahead     = 213
 	lxSyncfs        = 267
 	lxCopyFileRange = 285
 	lxPreadv2       = 286
@@ -50,14 +52,17 @@ func init() {
 	syscalls[lxPwritev2] = func(g *dguest, a [6]uint64) int64 {
 		return g.pwritev(int64(a[0]), a[1], int64(a[2]), int64(a[3]), a[5])
 	}
-	syscalls[lxSendfile] = func(g *dguest, a [6]uint64) int64 { return g.sendfile(int64(a[0]), int64(a[1]), a[2], int64(a[3])) }
+	syscalls[lxSendfile] = func(g *dguest, a [6]uint64) int64 {
+		return g.sigpipe(g.sendfile(int64(a[0]), int64(a[1]), a[2], int64(a[3])))
+	}
 	syscalls[lxCopyFileRange] = func(g *dguest, a [6]uint64) int64 {
 		return g.copyFileRange(int64(a[0]), a[1], int64(a[2]), a[3], int64(a[4]), a[5])
 	}
 	syscalls[lxSplice] = func(g *dguest, a [6]uint64) int64 {
-		return g.splice(int64(a[0]), a[1], int64(a[2]), a[3], int64(a[4]), a[5])
+		return g.sigpipe(g.splice(int64(a[0]), a[1], int64(a[2]), a[3], int64(a[4]), a[5]))
 	}
-	syscalls[lxVmsplice] = func(g *dguest, a [6]uint64) int64 { return g.vmsplice(int64(a[0]), a[1], int64(a[2])) }
+	syscalls[lxTee] = func(g *dguest, a [6]uint64) int64 { return g.sigpipe(g.tee(int64(a[0]), int64(a[1]), a[2], a[3])) }
+	syscalls[lxVmsplice] = func(g *dguest, a [6]uint64) int64 { return g.sigpipe(g.vmsplice(int64(a[0]), a[1], int64(a[2]))) }
 	syscalls[lxFallocate] = func(g *dguest, a [6]uint64) int64 {
 		return g.fallocate(int64(a[0]), int64(a[1]), int64(a[2]), int64(a[3]))
 	}
@@ -65,6 +70,7 @@ func init() {
 	syscalls[lxFdatasync] = func(g *dguest, a [6]uint64) int64 { return g.fsync(int64(a[0]), true) }
 	syscalls[lxSync] = func(g *dguest, a [6]uint64) int64 { return 0 }
 	syscalls[lxFadvise64] = func(g *dguest, a [6]uint64) int64 { return g.fadvise(int64(a[0]), int64(a[2]), a[3]) }
+	syscalls[lxReadahead] = func(g *dguest, a [6]uint64) int64 { return g.readahead(int64(a[0]), int64(a[2])) }
 	syscalls[lxSyncfs] = func(g *dguest, a [6]uint64) int64 {
 		if _, ok := g.ft.get(int(a[0])); !ok {
 			return sErr(lxEBADF)
@@ -82,19 +88,6 @@ func init() {
 	}
 }
 
-// ioFile returns fd's open file for data I/O: EBADF for unknown fds, O_PATH
-// descriptions and stub-served stdio, EISDIR for a directory.
-func (g *dguest) ioFile(fd int64) (*dfile, lxErrno) {
-	d, ok := g.ft.get(int(fd))
-	if !ok || d.f == nil || d.fx.opath {
-		return nil, lxEBADF
-	}
-	if d.isDir {
-		return nil, lxEISDIR
-	}
-	return d, 0
-}
-
 func ioErrno(err error) lxErrno {
 	if err == errSigIntr {
 		return errRestart
@@ -103,82 +96,6 @@ func ioErrno(err error) lxErrno {
 		return lxEBADF
 	}
 	return osErrno(err)
-}
-
-// readAt reads at off without moving the file offset; EOF is a short count.
-func (d *dfile) readAt(buf []byte, off int64) (int, error) {
-	if d.pipe != nil && d.pipe.io != nil {
-		return 0, lxErr(lxESPIPE)
-	}
-	if d.vf != nil {
-		return d.vfReadAt(buf, off)
-	}
-	if k := d.kio(); k != nil {
-		return k.kread(buf)
-	}
-	n, err := d.f.ReadAt(buf, off)
-	if err == io.EOF {
-		err = nil
-	}
-	return n, err
-}
-
-// writeAt writes at off without moving the file offset. An O_APPEND
-// description appends regardless, as Linux's pwrite does.
-func (d *dfile) writeAt(buf []byte, off int64) (int, error) {
-	if d.pipe != nil && d.pipe.io != nil {
-		return 0, lxErr(lxESPIPE)
-	}
-	if k := d.kio(); k != nil {
-		return k.kwrite(buf)
-	}
-	if d.vf != nil {
-		if d.fx.oflags&lxOAppend != 0 {
-			return d.vfWrite(buf)
-		}
-		return d.vfWriteAt(buf, off)
-	}
-	if d.fx.oflags&lxOAppend != 0 {
-		return d.f.Write(buf)
-	}
-	return d.f.WriteAt(buf, off)
-}
-
-// readSome reads once at the current offset (a pipe read returns what is there).
-func (g *dguest) readSome(d *dfile, buf []byte, nonblock bool) (int, error) {
-	if d.vf != nil {
-		return d.vfRead(buf)
-	}
-	if k := d.kio(); k != nil {
-		return k.kread(buf)
-	}
-	if d.pipe != nil && d.pipe.io != nil {
-		return d.pipe.io.read(g, d, buf, nonblock || d.nonblock.Load(), false)
-	}
-	if nonblock || d.nonblock.Load() {
-		return readNonblock(d.f, buf)
-	}
-	n, err := d.f.Read(buf)
-	if err == io.EOF {
-		err = nil
-	}
-	return n, err
-}
-
-func (g *dguest) writeAll(d *dfile, buf []byte, nonblock bool) (int, error) {
-	if d.vf != nil {
-		return d.vfWrite(buf)
-	}
-	if d.pipe != nil && d.pipe.io != nil {
-		return d.pipe.io.write(g, d, buf, nonblock || d.nonblock.Load())
-	}
-	if k := d.kio(); k != nil {
-		return k.kwrite(buf)
-	}
-	if nonblock || d.nonblock.Load() {
-		return writeNonblock(d.f, buf)
-	}
-	return d.f.Write(buf)
 }
 
 func (d *dfile) sealCheckWrite(off int64, n int) lxErrno {
@@ -197,91 +114,19 @@ func (d *dfile) sealCheckWrite(off int64, n int) lxErrno {
 }
 
 func (g *dguest) pread(fd int64, bufAddr uint64, n, off int64) int64 {
-	if d, ok := g.ft.get(int(fd)); ok && d.ops != nil {
-		return d.ops.pread(g, d, oneVec(bufAddr, n), off)
+	d, ok := g.ft.get(int(fd))
+	if !ok || d.ops == nil {
+		return sErr(lxEBADF)
 	}
-	d, e := g.ioFile(fd)
-	if e != 0 {
-		if r, ok := g.memPread(fd, bufAddr, n, off); ok {
-			return r
-		}
-		return sErr(e)
-	}
-	if d.served() {
-		return sErr(lxESPIPE)
-	}
-	if n < 0 || off < 0 {
-		return sErr(lxEINVAL)
-	}
-	if n > ioChunk && d.fillsReads() {
-		return g.readFull(d, bufAddr, n, off)
-	}
-	buf := g.ioBuf(int(min(n, ioChunk)))
-	m, err := d.readAt(buf, off)
-	if err != nil && m == 0 {
-		return sErr(ioErrno(err))
-	}
-	// A positional read takes nothing from the file: the guest gets what fits
-	// before its buffer stops being writable, as Linux's copy stops there.
-	if p := int(g.writablePrefix(bufAddr, uint64(m))); p < m {
-		if p == 0 {
-			return sErr(lxEFAULT)
-		}
-		m = p
-	}
-	if err := g.putOut(bufAddr, buf[:m]); err != nil {
-		return sErr(lxEFAULT)
-	}
-	if m > 0 {
-		g.notifyFd(d, inAccess)
-	}
-	return int64(m)
+	return d.ops.pread(g, d, oneVec(bufAddr, n), off)
 }
 
 func (g *dguest) pwrite(fd int64, bufAddr uint64, n, off int64) int64 {
-	if d, ok := g.ft.get(int(fd)); ok && d.ops != nil {
-		return d.ops.pwrite(g, d, oneVec(bufAddr, n), off)
+	d, ok := g.ft.get(int(fd))
+	if !ok || d.ops == nil {
+		return sErr(lxEBADF)
 	}
-	if r, ok := g.memPwrite(fd, bufAddr, n, off); ok {
-		return r
-	}
-	d, e := g.ioFile(fd)
-	if e != 0 {
-		return sErr(e)
-	}
-	if d.served() {
-		return sErr(lxESPIPE)
-	}
-	if n < 0 || off < 0 {
-		return sErr(lxEINVAL)
-	}
-	if e := d.sealCheckWrite(off, int(n)); e != 0 {
-		return sErr(e)
-	}
-	// A chunk at a time, so a large write does not stage all of it here.
-	var total int64
-	for total < n || n == 0 {
-		buf := g.ioBuf(int(min(n-total, ioChunk)))
-		if err := g.argGet(bufAddr+uint64(total), buf); err != nil {
-			if total == 0 {
-				return sErr(lxEFAULT)
-			}
-			break
-		}
-		m, err := d.writeAt(buf, off+total)
-		if err != nil && m <= 0 {
-			if total == 0 {
-				return sErr(ioErrno(err))
-			}
-			break
-		}
-		total += int64(m)
-		if m < len(buf) || n == 0 {
-			break
-		}
-	}
-	g.modified(d)
-	return total
+	return d.ops.pwrite(g, d, oneVec(bufAddr, n), off)
 }
 
 // rwfKnown are the RWF_* flags preadv2/pwritev2 accept (all advisory here).
@@ -298,27 +143,11 @@ func (g *dguest) preadv(fd int64, iov uint64, cnt, off int64, rwf uint64) int64 
 	if e != 0 {
 		return sErr(e)
 	}
-	if d, ok := g.ft.get(int(fd)); ok && d.ops != nil {
-		return d.ops.pread(g, d, v, off)
+	d, ok := g.ft.get(int(fd))
+	if !ok || d.ops == nil {
+		return sErr(lxEBADF)
 	}
-	var total int64
-	for _, x := range v {
-		if x[1] == 0 {
-			continue
-		}
-		r := g.pread(fd, x[0], int64(x[1]), off+total)
-		if r < 0 {
-			if total > 0 {
-				return total
-			}
-			return r
-		}
-		total += r
-		if r < int64(x[1]) {
-			break
-		}
-	}
-	return total
+	return d.ops.pread(g, d, v, off)
 }
 
 func (g *dguest) pwritev(fd int64, iov uint64, cnt, off int64, rwf uint64) int64 {
@@ -332,52 +161,35 @@ func (g *dguest) pwritev(fd int64, iov uint64, cnt, off int64, rwf uint64) int64
 	if e != 0 {
 		return sErr(e)
 	}
-	if d, ok := g.ft.get(int(fd)); ok && d.ops != nil {
-		if off >= 0 && iovTotal(v) == 0 && d.accessOK(true) {
-			return 0
-		}
-		return d.ops.pwrite(g, d, v, off)
+	d, ok := g.ft.get(int(fd))
+	if !ok || d.ops == nil {
+		return sErr(lxEBADF)
 	}
-	var total int64
-	for _, x := range v {
-		if x[1] == 0 {
-			continue
-		}
-		r := g.pwrite(fd, x[0], int64(x[1]), off+total)
-		if r < 0 {
-			if total > 0 {
-				return total
-			}
-			return r
-		}
-		total += r
-		if r < int64(x[1]) {
-			break
-		}
+	if off >= 0 && iovTotal(v) == 0 && d.accessOK(true) {
+		return 0
 	}
-	return total
+	return d.ops.pwrite(g, d, v, off)
 }
 
 func (d *dfile) isRegular() bool {
 	if d.vf != nil {
 		return true
 	}
-	if d.f == nil || d.isDir || d.fx.opath {
-		return false
-	}
-	mode, _, err := d.hostStat()
-	return err == nil && mode.IsRegular()
+	r, ok := d.ops.(interface{ regular(*dfile) bool })
+	return ok && r.regular(d)
 }
 
 func (d *dfile) isPipe() bool {
-	if d.f == nil || d.ev != nil || d.ep != nil || d.fx.in != nil || d.pty != nil {
-		return false
-	}
-	if d.name() == "pipe:" {
-		return true
-	}
-	mode, _, err := d.hostStat()
-	return err == nil && mode&os.ModeNamedPipe != 0
+	p, ok := d.ops.(pipeKind)
+	return ok && p.isPipe(d)
+}
+
+// pipeKind is a kind that may be a pipe, Linux's get_pipe_info: F_GETPIPE_SZ,
+// F_SETPIPE_SZ, splice, tee and vmsplice act on one.
+type pipeKind interface {
+	isPipe(d *dfile) bool
+	// setPipeSize sets the capacity of the pipe behind d to n bytes.
+	setPipeSize(d *dfile, n int64) lxErrno
 }
 
 func (g *dguest) readOff(addr uint64) (int64, lxErrno) {
@@ -413,7 +225,7 @@ func (g *dguest) sendfile(outFd, inFd int64, offAddr uint64, count int64) int64 
 	}
 	// The source is a regular file (host or in-memory); the destination any
 	// writable, non-append fd.
-	if !in.isRegular() && in.kio() == nil || !out.hasData() || out.fx.oflags&lxOAppend != 0 || out.served() {
+	if !in.positional() || !out.hasData() || out.fx.oflags&lxOAppend != 0 {
 		return sErr(lxEINVAL)
 	}
 	if count < 0 {
@@ -426,6 +238,9 @@ func (g *dguest) sendfile(outFd, inFd int64, offAddr uint64, count int64) int64 
 			return sErr(e)
 		}
 	}
+	if count > 0 && g.readerGone(out) {
+		return sErr(lxEPIPE)
+	}
 	var total int64
 	buf := make([]byte, min(count, ioChunk))
 	for total < count {
@@ -433,9 +248,9 @@ func (g *dguest) sendfile(outFd, inFd int64, offAddr uint64, count int64) int64 
 		var n int
 		var err error
 		if off >= 0 {
-			n, err = in.readAt(chunk, off+total)
+			n, err = g.kread(in, chunk, off+total, false)
 		} else {
-			n, err = in.seqRead(chunk)
+			n, err = g.kread(in, chunk, -1, false)
 		}
 		if err != nil && n == 0 {
 			if total > 0 {
@@ -446,9 +261,9 @@ func (g *dguest) sendfile(outFd, inFd int64, offAddr uint64, count int64) int64 
 		if n == 0 {
 			break
 		}
-		w, werr := g.writeAll(out, chunk[:n], false)
+		w, werr := g.kwrite(out, chunk[:n], -1, false)
 		if w < n && off < 0 { // give back what was not written
-			in.seek(int64(max(w, 0)-n), io.SeekCurrent)
+			in.ops.seek(g, in, int64(max(w, 0)-n), io.SeekCurrent)
 		}
 		total += int64(max(w, 0))
 		if werr != nil || w < n {
@@ -495,9 +310,9 @@ func (g *dguest) copyFileRange(inFd int64, offInAddr uint64, outFd int64, offOut
 		if addr != 0 {
 			return g.readOff(addr)
 		}
-		p, err := d.tell()
-		if err != nil {
-			return 0, osErrno(err)
+		p := d.ops.seek(g, d, 0, io.SeekCurrent)
+		if p < 0 {
+			return 0, lxErrno(-p)
 		}
 		return p, 0
 	}
@@ -509,9 +324,15 @@ func (g *dguest) copyFileRange(inFd int64, offInAddr uint64, outFd int64, offOut
 	if e != 0 {
 		return sErr(e)
 	}
-	idev, iino := in.hostDevIno()
-	odev, oino := out.hostDevIno()
-	if (idev != 0 || iino != 0) && idev == odev && iino == oino && ioff < ooff+n && ooff < ioff+n {
+	ist, e := in.ops.stat(g, in)
+	if e != 0 {
+		return sErr(e)
+	}
+	ost, e := out.ops.stat(g, out)
+	if e != 0 {
+		return sErr(e)
+	}
+	if ist.dev == ost.dev && ist.ino == ost.ino && ioff < ooff+n && ooff < ioff+n {
 		return sErr(lxEINVAL)
 	}
 	if e := out.sealCheckWrite(ooff, int(n)); e != 0 {
@@ -521,7 +342,7 @@ func (g *dguest) copyFileRange(inFd int64, offInAddr uint64, outFd int64, offOut
 	buf := make([]byte, min(n, ioChunk))
 	for total < n {
 		chunk := buf[:min(int64(len(buf)), n-total)]
-		r, err := in.readAt(chunk, ioff+total)
+		r, err := g.kread(in, chunk, ioff+total, false)
 		if err != nil && r == 0 {
 			if total > 0 {
 				break
@@ -531,7 +352,7 @@ func (g *dguest) copyFileRange(inFd int64, offInAddr uint64, outFd int64, offOut
 		if r == 0 {
 			break
 		}
-		w, err := out.writeAt(chunk[:r], ooff+total)
+		w, err := g.kwrite(out, chunk[:r], ooff+total, false)
 		total += int64(w)
 		if err != nil {
 			if total == 0 {
@@ -544,9 +365,8 @@ func (g *dguest) copyFileRange(inFd int64, offInAddr uint64, outFd int64, offOut
 		if addr != 0 {
 			return g.writeOff(addr, base+total)
 		}
-		_, err := d.seek(base+total, io.SeekStart)
-		if err != nil {
-			return osErrno(err)
+		if r := d.ops.seek(g, d, base+total, io.SeekStart); r < 0 {
+			return lxErrno(-r)
 		}
 		return 0
 	}
@@ -574,7 +394,7 @@ func (g *dguest) splice(inFd int64, offInAddr uint64, outFd int64, offOutAddr ui
 	if !out.writable() || in.fx.hasFlags && in.fx.oflags&lxOAccmod == lxOWronly {
 		return sErr(lxEBADF)
 	}
-	if !in.hasData() || !out.hasData() || in.served() || out.served() {
+	if !in.hasData() || !out.hasData() {
 		return sErr(lxEINVAL)
 	}
 	inPipe, outPipe := in.isPipe(), out.isPipe()
@@ -584,10 +404,23 @@ func (g *dguest) splice(inFd int64, offInAddr uint64, outFd int64, offOutAddr ui
 	if inPipe && offInAddr != 0 || outPipe && offOutAddr != 0 {
 		return sErr(lxESPIPE)
 	}
+	if inPipe && outPipe && g.samePipe(in, out) {
+		return sErr(lxEINVAL)
+	}
 	if n <= 0 {
 		return 0
 	}
+	// The O_NONBLOCK of the side that is not a pipe makes the splice
+	// nonblocking, or of either when both are, as Linux's do_splice.
 	nb := flags&lxSpliceNonblock != 0
+	switch {
+	case inPipe && outPipe:
+		nb = nb || in.nonblock.Load() || out.nonblock.Load()
+	case inPipe:
+		nb = nb || out.nonblock.Load()
+	default:
+		nb = nb || in.nonblock.Load()
+	}
 	var ioff, ooff int64 = -1, -1
 	var e lxErrno
 	if offInAddr != 0 {
@@ -600,54 +433,228 @@ func (g *dguest) splice(inFd int64, offInAddr uint64, outFd int64, offOutAddr ui
 			return sErr(e)
 		}
 	}
+	if !inPipe && g.readerGone(out) {
+		return sErr(lxEPIPE)
+	}
 	buf := make([]byte, min(n, ioChunk))
-	var r int
+	for {
+		w, again, e := g.spliceOnce(in, out, buf, ioff, ooff, nb)
+		if again {
+			continue
+		}
+		if e != 0 {
+			return sErr(e)
+		}
+		if ioff >= 0 {
+			g.writeOff(offInAddr, ioff+int64(w))
+		}
+		if ooff >= 0 {
+			g.writeOff(offOutAddr, ooff+int64(w))
+		}
+		if w > 0 && !out.isPipe() {
+			g.modified(out)
+		}
+		return int64(w)
+	}
+}
+
+// spliceOnce moves up to len(buf) bytes from in to out, one of them a pipe,
+// as Linux's splice: a pipe read from first holds bytes (or is at its end of
+// file), a pipe written to has room, and only what out took is taken from a
+// pipe in. again is set, after a wait for out to take bytes, when a pipe out
+// with room by its count took none.
+func (g *dguest) spliceOnce(in, out *dfile, buf []byte, ioff, ooff int64, nb bool) (n int, again bool, e lxErrno) {
+	inPipe, outPipe := in.isPipe(), out.isPipe()
+	r, peeked := 0, false
+	if inPipe {
+		if r, peeked, e = g.pipeHeadWait(in, buf, nb); e != 0 {
+			return 0, false, e
+		}
+	}
+	room, known := len(buf), false
+	if outPipe {
+		k, e := g.pipeSpace(out, nb)
+		if e != 0 {
+			return 0, false, e
+		}
+		if known = k >= 0; known {
+			room = min(room, k)
+		}
+	}
 	var err error
 	switch {
+	case peeked:
+		if r == 0 {
+			return 0, false, 0
+		}
+		r = min(r, room)
 	case ioff >= 0:
-		r, err = in.readAt(buf, ioff)
-	case inPipe:
-		r, err = g.readSome(in, buf, nb)
+		r, err = g.kread(in, buf[:room], ioff, false)
 	default:
-		r, err = in.seqRead(buf)
+		r, err = g.kread(in, buf[:room], -1, nb)
 	}
 	if err != nil && r == 0 {
-		return sErr(ioErrno(err))
+		return 0, false, ioErrno(err)
 	}
 	if r == 0 {
-		return 0
+		if g.readerGone(out) {
+			return 0, false, lxEPIPE
+		}
+		return 0, false, 0
 	}
 	var w int
 	if ooff >= 0 {
-		w, err = out.writeAt(buf[:r], ooff)
+		w, err = g.kwrite(out, buf[:r], ooff, false)
 	} else {
-		w, err = g.writeAll(out, buf[:r], nb && outPipe)
+		w, err = g.kwrite(out, buf[:r], -1, outPipe && (nb || known || peeked))
 	}
-	if w < r && !inPipe && ioff < 0 {
-		in.seek(int64(max(w, 0)-r), io.SeekCurrent)
+	w = max(w, 0)
+	if w == 0 && outPipe && !nb && ioErrno(err) == lxEAGAIN {
+		if !peeked && !inPipe && ioff < 0 {
+			in.ops.seek(g, in, int64(-r), io.SeekCurrent)
+		}
+		if _, e := g.pollWait([]*dfile{out}, -1, func(m []uint16) bool { return m[0]&pollOutSelect != 0 }); e != 0 {
+			return 0, false, e
+		}
+		return 0, true, 0
 	}
-	if err != nil && w <= 0 {
-		return sErr(ioErrno(err))
+	switch {
+	case peeked && w > 0:
+		g.kread(in, buf[:w], -1, true)
+	case !inPipe && ioff < 0 && w < r:
+		in.ops.seek(g, in, int64(w-r), io.SeekCurrent)
 	}
-	if ioff >= 0 {
-		g.writeOff(offInAddr, ioff+int64(w))
+	if w == 0 && err != nil {
+		return 0, false, ioErrno(err)
 	}
-	if ooff >= 0 {
-		g.writeOff(offOutAddr, ooff+int64(w))
+	return w, false, 0
+}
+
+// pipeHeadWait copies the bytes at the head of the pipe in into buf without
+// taking them, waiting, unless nb, for it to hold some or reach its end of
+// file. peeked is false for a pipe that cannot be read without taking its
+// bytes, which the caller then reads.
+func (g *dguest) pipeHeadWait(in *dfile, buf []byte, nb bool) (n int, peeked bool, e lxErrno) {
+	ps, ok := in.ops.(pipeSplice)
+	if !ok {
+		return 0, false, 0
 	}
-	if !outPipe {
-		g.modified(out)
+	for {
+		n, e, ok := ps.head(in, buf)
+		if !ok {
+			return 0, false, 0
+		}
+		if e != lxEAGAIN || nb {
+			return n, true, e
+		}
+		if _, e := g.pollWait([]*dfile{in}, -1, func(m []uint16) bool { return m[0]&pollInSelect != 0 }); e != 0 {
+			return 0, true, e
+		}
 	}
-	return int64(w)
+}
+
+// pipeSpace waits, unless nb, for the pipe out to have room, and returns it;
+// -1 for a pipe that does not tell. EPIPE once no one reads it.
+func (g *dguest) pipeSpace(out *dfile, nb bool) (int, lxErrno) {
+	ps, ok := out.ops.(pipeSplice)
+	for {
+		if g.readerGone(out) {
+			return 0, lxEPIPE
+		}
+		if !ok {
+			return -1, 0
+		}
+		k, known := ps.room(out)
+		switch {
+		case !known:
+			return -1, 0
+		case k > 0:
+			return k, 0
+		case nb:
+			return 0, lxEAGAIN
+		}
+		if _, e := g.pollWait([]*dfile{out}, -1, func(m []uint16) bool { return m[0]&pollOutSelect != 0 }); e != 0 {
+			return 0, e
+		}
+	}
+}
+
+// tee duplicates up to n of the bytes the pipe in holds into the pipe out,
+// without consuming them. It waits, unless SPLICE_F_NONBLOCK, for in to hold
+// bytes and for out to have room, as Linux's link_pipe.
+func (g *dguest) tee(inFd, outFd int64, n, flags uint64) int64 {
+	if flags&^0xf != 0 {
+		return sErr(lxEINVAL)
+	}
+	if n == 0 {
+		return 0
+	}
+	in, ok := g.ft.get(int(inFd))
+	out, ok2 := g.ft.get(int(outFd))
+	if !ok || !ok2 || in.fx.opath || out.fx.opath {
+		return sErr(lxEBADF)
+	}
+	if !out.writable() || in.fx.hasFlags && in.fx.oflags&lxOAccmod == lxOWronly {
+		return sErr(lxEBADF)
+	}
+	if !in.isPipe() || !out.isPipe() {
+		return sErr(lxEINVAL)
+	}
+	if g.samePipe(in, out) {
+		return sErr(lxEINVAL)
+	}
+	t, ok := in.ops.(teeIO)
+	if !ok {
+		return sErr(lxEINVAL)
+	}
+	for {
+		r, e := t.ktee(g, in, out, int(min(n, maxRW)))
+		if e != lxEAGAIN || flags&lxSpliceNonblock != 0 {
+			if e != 0 {
+				return sErr(e)
+			}
+			return int64(r)
+		}
+		ds := []*dfile{in, out}
+		if _, e := g.pollWait(ds, -1, func(m []uint16) bool { return m[0]&pollInSelect != 0 && m[1]&pollOutSelect != 0 }); e != 0 {
+			return sErr(e)
+		}
+	}
+}
+
+// sigpipe raises SIGPIPE in the caller's thread for an EPIPE result, as
+// Linux's pipe and socket writes do for sendfile, splice, tee and vmsplice.
+func (g *dguest) sigpipe(r int64) int64 {
+	if r == sErr(lxEPIPE) {
+		g.raiseSelf(sigPIPE)
+	}
+	return r
+}
+
+// readerGone reports whether out is a pipe no one reads, which splice and
+// sendfile refuse (EPIPE) before taking any bytes, and splice from a pipe at
+// its end of file too.
+func (g *dguest) readerGone(out *dfile) bool {
+	if !out.isPipe() {
+		return false
+	}
+	m, _ := out.ops.poll(g, out, nil)
+	return m&lxPollErr != 0
+}
+
+func (g *dguest) samePipe(a, b *dfile) bool {
+	if a.pipe != nil && b.pipe != nil {
+		return a.pipe == b.pipe
+	}
+	da, ia := g.ident(a)
+	db, ib := g.ident(b)
+	return da == db && ia == ib
 }
 
 // vmsplice on a pipe's write end is writev into it; on its read end, readv.
 func (g *dguest) vmsplice(fd int64, iov uint64, cnt int64) int64 {
 	d, ok := g.ft.get(int(fd))
-	if !ok || d.f == nil {
-		return sErr(lxEBADF)
-	}
-	if !d.isPipe() {
+	if !ok || !d.isPipe() {
 		return sErr(lxEBADF)
 	}
 	if d.writable() && d.fx.oflags&lxOAccmod == lxOWronly {
@@ -658,7 +665,7 @@ func (g *dguest) vmsplice(fd int64, iov uint64, cnt int64) int64 {
 
 func (g *dguest) fallocate(fd, mode, off, n int64) int64 {
 	d, ok := g.ft.get(int(fd))
-	if !ok || d.fx.opath || !d.writable() {
+	if !ok || d.ops == nil || !d.writable() {
 		return sErr(lxEBADF)
 	}
 	if off < 0 || n <= 0 {
@@ -667,37 +674,7 @@ func (g *dguest) fallocate(fd, mode, off, n int64) int64 {
 	if mode&lxFallocPunchHole != 0 && mode&lxFallocKeepSize == 0 {
 		return sErr(lxEOPNOTSUPP)
 	}
-	if d.ops != nil {
-		return d.ops.fallocate(g, d, mode, off, n)
-	}
-	if d.isDir {
-		return sErr(lxEISDIR)
-	}
-	if d.isPipe() {
-		return sErr(lxESPIPE)
-	}
-	if d.nonHost() {
-		return g.vfFallocate(d, mode, off, n)
-	}
-	if !d.held() {
-		return sErr(lxEBADF)
-	}
-	if !d.isRegular() {
-		return sErr(lxENODEV)
-	}
-	return g.fallocateFile(d, mode, off, n)
-}
-
-// editable is a host-backed regular file's content for in-place edits: its
-// File, or a supervisor-owned file (O_TMPFILE, memfd) itself.
-func (d *dfile) editable() interface {
-	io.WriterAt
-	Truncate(int64) error
-} {
-	if d.vf != nil {
-		return d.vf
-	}
-	return d.f
+	return d.ops.fallocate(g, d, mode, off, n)
 }
 
 // fallocateFile services fallocate on a host-backed regular file, under the
@@ -755,7 +732,7 @@ func (g *dguest) fallocateFile(d *dfile, mode, off, n int64) int64 {
 			return sErr(e)
 		}
 		if end > size {
-			if err := d.editable().Truncate(end); err != nil {
+			if err := d.vf.Truncate(end); err != nil {
 				return sErr(osErrno(err))
 			}
 		}
@@ -770,7 +747,7 @@ func (g *dguest) fallocateFile(d *dfile, mode, off, n int64) int64 {
 	if e := d.checkSeals(size, off+n, false); e != 0 {
 		return sErr(e)
 	}
-	if err := d.editable().Truncate(off + n); err != nil {
+	if err := d.vf.Truncate(off + n); err != nil {
 		return sErr(osErrno(err))
 	}
 	g.modified(d)
@@ -784,7 +761,7 @@ func (d *dfile) zeroRange(off, end int64) lxErrno {
 	}
 	z := make([]byte, min(end-off, ioChunk))
 	for off < end {
-		n, err := d.editable().WriteAt(z[:min(int64(len(z)), end-off)], off)
+		n, err := d.vf.WriteAt(z[:min(int64(len(z)), end-off)], off)
 		if err != nil {
 			return osErrno(err)
 		}
@@ -796,17 +773,26 @@ func (d *dfile) zeroRange(off, end int64) lxErrno {
 // fsync flushes fd's file, its data alone for fdatasync.
 func (g *dguest) fsync(fd int64, data bool) int64 {
 	d, ok := g.ft.get(int(fd))
-	if !ok || d.fx.opath {
+	if !ok || d.ops == nil {
 		return sErr(lxEBADF)
 	}
-	if d.ops != nil {
-		return d.ops.fsync(g, d, data)
+	return d.ops.fsync(g, d, data)
+}
+
+// readahead checks a readahead(2) as Linux does: a readable description of a
+// regular file or block device, and a count that is not negative as a file
+// offset; the read-ahead itself is the host page cache's.
+func (g *dguest) readahead(fd, n int64) int64 {
+	d, ok := g.ft.get(int(fd))
+	if !ok || d.fx.opath || !d.accessOK(false) {
+		return sErr(lxEBADF)
 	}
-	if d.f == nil || d.ev != nil || d.ep != nil || d.fx.in != nil || d.isPipe() {
+	st, e := d.ops.stat(g, d)
+	if e != 0 {
+		return sErr(e)
+	}
+	if t := st.mode & lxSIFMT; t != lxSIFREG && t != lxSIFBLK || n < 0 {
 		return sErr(lxEINVAL)
-	}
-	if err := d.f.Sync(); err != nil && !d.isDir {
-		return sErr(osErrno(err))
 	}
 	return 0
 }
@@ -819,7 +805,7 @@ func (g *dguest) fadvise(fd, n int64, advice uint64) int64 {
 	switch {
 	case !ok:
 		return sErr(lxEBADF)
-	case d.sk != nil || d.isPipe():
+	case d.isPipe():
 		return sErr(lxESPIPE)
 	case n < 0 || advice > noreuse:
 		return sErr(lxEINVAL)

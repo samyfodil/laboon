@@ -5,6 +5,7 @@ package sandbox
 import (
 	"io/fs"
 	"path"
+	"time"
 
 	"github.com/samyfodil/laboon/core"
 )
@@ -22,10 +23,11 @@ type pnodeFS struct {
 	dev   uint64 // the mount's device number (devProc/devSys/devDevtmp)
 	base  string // the mount's guest path ("/proc"), for inode hashing
 	magic uint64 // f_type statfs reports (PROC_SUPER_MAGIC, ...)
+	born  int64  // when it was made: its nodes' times, as an inode's are its instantiation's
 }
 
 func newPnodeFS(root *pnode, dev, magic uint64, base string) *pnodeFS {
-	return &pnodeFS{root: root, dev: dev, base: base, magic: magic}
+	return &pnodeFS{root: root, dev: dev, base: base, magic: magic, born: time.Now().UnixNano()}
 }
 
 // statfs f_type of the synthetic and volatile filesystems.
@@ -116,25 +118,43 @@ func (n *pnodeNode) ID() core.NodeID { return core.NodeID{Dev: n.n.dev, Ino: n.n
 func (n *pnodeNode) Kind() core.Kind { return pkindToVfs(n.n.kind) }
 
 func (n *pnodeNode) Stat() (core.Attr, error) {
-	a := core.Attr{
-		Kind:  pkindToVfs(n.n.kind),
-		Mode:  n.n.perm & 0o7777,
-		Nlink: 1,
-		Rdev:  n.n.rdev,
+	var born int64
+	if n.fs != nil {
+		born = n.fs.born
 	}
-	if n.n.kind == pDir && n.n.nlink != nil {
-		a.Nlink = uint64(n.n.nlink())
-	}
-	if n.n.kind == pLink || n.n.kind == pFdObj {
-		a.Target = n.n.target
-		a.Size = int64(len(n.n.target))
-	}
-	return a, nil
+	return pnodeAttr(n.n, born), nil
 }
 
-func (n *pnodeNode) SetAttr(core.AttrUpdate) error { return pseudoROFS("setattr") }
-func (n *pnodeNode) Readlink() (string, error)     { return n.n.target, nil }
-func (n *pnodeNode) Open(int) (core.File, error)   { return nil, errPseudoOpen }
+// pnodeAttr is n's attributes; its times are born.
+func pnodeAttr(n *pnode, born int64) core.Attr {
+	a := core.Attr{
+		Kind:  pkindToVfs(n.kind),
+		Mode:  n.perm & 0o7777,
+		Nlink: 1,
+		Rdev:  n.rdev,
+		Atime: born, Mtime: born, Ctime: born,
+	}
+	if n.kind == pDir && n.nlink != nil {
+		a.Nlink = uint64(n.nlink())
+	}
+	if n.kind == pLink || n.kind == pFdObj {
+		a.Target = n.target
+		a.Size = int64(len(n.target))
+	}
+	return a
+}
+
+// SetAttr refuses a mode change, as proc_setattr does; an owner or time
+// change is accepted and not kept.
+func (n *pnodeNode) SetAttr(u core.AttrUpdate) error {
+	if u.Mode != nil {
+		return lxErr(lxEPERM)
+	}
+	return nil
+}
+
+func (n *pnodeNode) Readlink() (string, error)   { return n.n.target, nil }
+func (n *pnodeNode) Open(int) (core.File, error) { return nil, errPseudoOpen }
 
 // MagicLink makes procfs's links magic: an fd object or a "net:[id]" token
 // resolves to the link itself, an absolute target names its object by its full
@@ -153,6 +173,7 @@ type devFS struct {
 	ovFS  core.FileSystem // the overlay, for Lookup/ReadDir/Create under /dev
 	ovDev core.Node       // the overlay's own /dev node (nil if it has none)
 	dev   uint64          // devDevtmp, for synthetic node identity
+	born  int64           // when it was made: its synthetic nodes' times
 }
 
 type devNodeU struct {
@@ -285,7 +306,7 @@ func (n *devNodeU) Kind() core.Kind {
 }
 func (n *devNodeU) Stat() (core.Attr, error) {
 	if n.syn != nil {
-		return (&pnodeNode{n: n.syn}).Stat()
+		return pnodeAttr(n.syn, n.fs.born), nil
 	}
 	return n.ov.Stat()
 }

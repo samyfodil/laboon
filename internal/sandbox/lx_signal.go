@@ -74,6 +74,7 @@ const (
 	sigHUP, sigINT            = 1, 2
 	sigQUIT                   = 3
 	sigKILL                   = 9
+	sigPIPE                   = 13
 	sigALRM                   = 14
 	sigTERM                   = 15
 	sigCHLD                   = 17
@@ -564,7 +565,6 @@ func (g *dguest) sigFork(child *dguest) {
 	sr.threads[child.pid] = t
 	sr.countProcs()
 	sr.mu.Unlock()
-	sr.sigFileFork(child)
 }
 
 // clearAltstack disables a child's sigaltstack. A CLONE_VM child does not
@@ -1244,6 +1244,15 @@ func (g *dguest) readIntr(f *os.File, buf []byte, k readKind) (int, error) {
 			return 0, errSigIntr // the process is gone (a SIGKILL queues no signal)
 		}
 		f.SetReadDeadline(time.Time{})
+	}
+}
+
+// raiseSelf makes sig pending for g's thread, for the stub to take on the
+// way out of the current call.
+func (g *dguest) raiseSelf(sig int) {
+	sr := g.sigs()
+	if t := sr.thread(g.pid); t != nil {
+		sr.queue(&t.q, sig, sigInfo{code: siUser, a: uint64(g.tgid)})
 	}
 }
 

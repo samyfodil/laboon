@@ -460,12 +460,6 @@ func FileStat(f *os.File) (os.FileInfo, error) {
 	case windows.FILE_TYPE_PIPE:
 		return &winInfo{name: name, st: HostStat{mode: lxSIFIFO | 0o600, nlink: 1, blksize: 4096, ino: uint64(h)}}, nil
 	case windows.FILE_TYPE_CHAR:
-		if f.Name() == "pipe:" {
-			return &winInfo{name: name, st: HostStat{mode: lxSIFIFO | 0o600, nlink: 1, blksize: 4096, ino: uint64(h)}}, nil
-		}
-		if strings.HasPrefix(f.Name(), "socket:") {
-			return &winInfo{name: name, st: HostStat{mode: lxSIFSCK | 0o777, nlink: 1, blksize: 4096, ino: uint64(h)}}, nil
-		}
 		return &winInfo{name: name, st: HostStat{mode: lxSIFCHR | 0o620, nlink: 1, blksize: 4096, ino: uint64(h)}}, nil
 	}
 	var fi windows.ByHandleFileInformation
@@ -1227,13 +1221,6 @@ func AnonFile(dir, prefix string) (*os.File, error) {
 		return nil, &os.PathError{Op: "open", Path: p, Err: err}
 	}
 	return os.NewFile(uintptr(h), p), nil
-}
-
-// modeless reports whether the host keeps no permission bits for f's object:
-// a socket, pipe or console, which fstat describes from the description.
-func Modeless(f *os.File) bool {
-	t, _ := windows.GetFileType(windows.Handle(f.Fd()))
-	return t != windows.FILE_TYPE_DISK
 }
 
 // LowerOwners returns the lower layer's non-root owners from the shared sidecar,

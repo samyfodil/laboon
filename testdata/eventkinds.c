@@ -155,14 +155,17 @@ static int timerfds(void) {
 	struct timespec now;
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	struct itimerspec its = { .it_value = now };
+	its.it_value.tv_sec += 3600;
+	CHECK(timerfd_settime(t, TFD_TIMER_ABSTIME, &its, NULL) == 0);
+	uint64_t n;
+	CHECK(read(t, &n, 8) < 0 && errno == EAGAIN);
+	its.it_value = now;
 	its.it_value.tv_nsec += 20000000;
 	if (its.it_value.tv_nsec >= 1000000000) {
 		its.it_value.tv_sec++;
 		its.it_value.tv_nsec -= 1000000000;
 	}
 	CHECK(timerfd_settime(t, TFD_TIMER_ABSTIME, &its, NULL) == 0);
-	uint64_t n;
-	CHECK(read(t, &n, 8) < 0 && errno == EAGAIN);
 	int ep = epoll_create1(0);
 	struct epoll_event ev = { .events = EPOLLIN | EPOLLET }, out;
 	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, t, &ev) == 0);
@@ -390,6 +393,16 @@ static int vectors(void) {
 	CHECK(readv(in, i2, 2) == -1 && errno == EINVAL);
 	struct iovec i3[2] = { { b, 200 }, { b + 200, 50 } };
 	CHECK(readv(in, i3, 2) == 32);
+	errno = 0;
+	CHECK(write(in, b, 1) == -1 && errno == EBADF); // opened for reading only
+	errno = 0;
+	CHECK(writev(in, i3, 2) == -1 && errno == EBADF);
+	errno = 0;
+	CHECK(pwrite(in, b, 1, 0) == -1 && errno == ESPIPE);
+	errno = 0;
+	CHECK(write(t, b, 8) == -1 && errno == EINVAL); // opened read-write, with no write
+	errno = 0;
+	CHECK(write(s, b, 8) == -1 && errno == EINVAL);
 	unlink("/tmp/ekvec/x");
 	rmdir("/tmp/ekvec");
 	close(in);
@@ -449,11 +462,50 @@ static int child(char **argv) {
 	return 0;
 }
 
+// Epolls holding epolls: an inner epoll stops being readable the moment its
+// last ready file is drained, also after an outer one reported it (level);
+// chains nest at most five epolls deep and never in a loop.
+static int epolls(void) {
+	int e = eventfd(0, EFD_NONBLOCK), inner = epoll_create1(0), outer = epoll_create1(0);
+	CHECK(e >= 0 && inner >= 0 && outer >= 0);
+	struct epoll_event ev = {.events = EPOLLIN}, out;
+	CHECK(epoll_ctl(inner, EPOLL_CTL_ADD, e, &ev) == 0 && epoll_ctl(outer, EPOLL_CTL_ADD, inner, &ev) == 0);
+	uint64_t v = 1;
+	CHECK(write(e, &v, 8) == 8);
+	CHECK(waitone(outer, 0, &out) == 1 && pollone(inner, POLLIN, 0) == POLLIN);
+	CHECK(read(e, &v, 8) == 8);
+	CHECK(pollone(inner, POLLIN, 0) == 0);
+	CHECK(waitone(outer, 0, &out) == 0 && pollone(outer, POLLIN, 0) == 0);
+	CHECK(write(e, &v, 8) == 8);
+	CHECK(pollone(outer, POLLIN, 0) == POLLIN && waitone(outer, 0, &out) == 1);
+	CHECK(epoll_ctl(inner, EPOLL_CTL_ADD, inner, &ev) < 0 && errno == EINVAL);
+	CHECK(epoll_ctl(inner, EPOLL_CTL_ADD, outer, &ev) < 0 && errno == ELOOP);
+	close(outer);
+	close(inner);
+	close(e);
+
+	CHECK(epoll_create1(1) < 0 && errno == EINVAL);
+	int c[8];
+	for (int i = 0; i < 8; i++)
+		CHECK((c[i] = epoll_create1(0)) >= 0);
+	for (int i = 0; i < 4; i++)
+		CHECK(epoll_ctl(c[i], EPOLL_CTL_ADD, c[i + 1], &ev) == 0);
+	CHECK(epoll_ctl(c[4], EPOLL_CTL_ADD, c[5], &ev) < 0 && errno == ELOOP);
+	CHECK(epoll_ctl(c[5], EPOLL_CTL_ADD, c[0], &ev) < 0 && errno == ELOOP);
+	CHECK(epoll_ctl(c[6], EPOLL_CTL_ADD, c[7], &ev) == 0 && epoll_ctl(c[5], EPOLL_CTL_ADD, c[6], &ev) == 0);
+	CHECK(epoll_ctl(c[4], EPOLL_CTL_ADD, c[6], &ev) < 0 && errno == ELOOP);
+	CHECK(epoll_ctl(c[3], EPOLL_CTL_ADD, c[6], &ev) < 0 && errno == ELOOP);
+	CHECK(epoll_ctl(c[2], EPOLL_CTL_ADD, c[6], &ev) == 0);
+	for (int i = 0; i < 8; i++)
+		close(c[i]);
+	return 0;
+}
+
 int main(int argc, char **argv) {
 	if (argc > 5 && strcmp(argv[1], "child") == 0)
 		return child(argv);
 	int r;
-	if ((r = eventfds()) || (r = timerfds()) || (r = signalfds()) || (r = pidfds()) || (r = inotifys()) || (r = fdops()) || (r = vectors()))
+	if ((r = eventfds()) || (r = timerfds()) || (r = signalfds()) || (r = pidfds()) || (r = inotifys()) || (r = fdops()) || (r = vectors()) || (r = epolls()))
 		return r;
 	if ((r = execs("/proc/self/exe")))
 		return r;

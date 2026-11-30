@@ -68,7 +68,7 @@ func (g *wguest) mapFile(dg *dguest, fd uint64) (*dfile, lxErrno) {
 	if !d.held() {
 		return nil, lxEBADF
 	}
-	if d.isDir || d.pipe != nil || !d.isRegular() {
+	if d.vf == nil {
 		return nil, lxENODEV
 	}
 	return d, 0
@@ -84,7 +84,7 @@ func (g *wguest) mapFill(dg *dguest, fd, off, n, addr uint64) int64 {
 	}
 	buf := make([]byte, min(n, 1<<20))
 	for done := uint64(0); done < n; {
-		k, err := d.readAt(buf[:min(uint64(len(buf)), n-done)], int64(off+done))
+		k, err := dg.kread(d, buf[:min(uint64(len(buf)), n-done)], int64(off+done), false)
 		if k > 0 {
 			if g.sp.writeMem(addr+done, buf[:k]) != nil {
 				return sErr(lxEFAULT)
@@ -412,9 +412,6 @@ func sectionSize(sec windows.Handle) (uint64, error) {
 // host file keeps its identity so the plan cache finds it again; a non-host
 // file has none and is analyzed by its content instead.
 func (g *wguest) codeImage(d *dfile) (imageSrc, error) {
-	if d.f != nil {
-		return imageSrc{f: d.f}, nil
-	}
 	if !d.nonHost() {
 		info, err := d.vf.Stat()
 		if err != nil {
@@ -524,7 +521,7 @@ func codeView(d *dfile, off, n uint64) ([]byte, func(), error) {
 	release := func() { windows.UnmapViewOfFile(base) }
 	view := unsafe.Slice((*byte)(unsafe.Pointer(base)), n)
 	for done := uint64(0); done < n; {
-		k, err := d.readAt(view[done:], int64(off+done))
+		k, err := d.kio().kread(nil, d, view[done:], int64(off+done), false) // a regular file's, which needs no guest
 		done += uint64(k)
 		if err == io.EOF || k == 0 {
 			break

@@ -6,7 +6,6 @@ import (
 	"os"
 
 	"github.com/samyfodil/laboon/core"
-	"github.com/samyfodil/laboon/filesystems/hostfs"
 	"github.com/samyfodil/laboon/internal/namespace"
 )
 
@@ -88,12 +87,6 @@ func (g *dguest) descProg(d *dfile) (progOpen, lxErrno) {
 			f = g.dfs.liveProg(f, d.vn)
 		}
 		return progOpen{f: f, hold: d}, 0
-	case d.f != nil:
-		f, e := dupFile(d.f)
-		if e != 0 {
-			return progOpen{}, e
-		}
-		return progOpen{f: hostfs.Adopt(f), own: true}, 0
 	}
 	return progOpen{}, lxEACCES
 }

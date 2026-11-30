@@ -2,7 +2,28 @@
 
 package sandbox
 
-import "os"
+import (
+	"os"
+	"sync/atomic"
+	"time"
+)
+
+var pipeInos atomic.Uint64
+
+// newPipeObj is a new pipe over io.
+func newPipeObj(io pipeIO) *pipeObj {
+	return &pipeObj{io: io, ino: pipeInos.Add(1), born: time.Now().UnixNano()}
+}
+
+// newPipe is a new pipe over io that g's thread creates, and owns.
+func (g *dguest) newPipe(io pipeIO) *pipeObj {
+	po := newPipeObj(io)
+	g.withCreds(func(c *creds) int64 {
+		po.uid, po.gid = c.fsuid, c.fsgid
+		return 0
+	})
+	return po
+}
 
 // pipeVector makes a vector one operation, rather than waiting separately on
 // its elements. In particular a <= PIPE_BUF writev is indivisible.
@@ -61,6 +82,9 @@ func pipeIOFile(io pipeIO, d *dfile, acc int64) (*os.File, lxErrno) {
 	}); ok {
 		return f.file(acc)
 	}
+	if d.f == nil {
+		return nil, 0
+	}
 	return dupFile(d.f)
 }
 
@@ -76,4 +100,54 @@ func holdPipe(d *dfile) bool {
 			return true
 		}
 	}
+}
+
+func (pipeOps) isPipe(*dfile) bool { return true }
+
+func (pipeOps) setPipeSize(d *dfile, n int64) lxErrno {
+	if d.pipe != nil && d.pipe.io != nil {
+		d.pipe.mu.Lock()
+		defer d.pipe.mu.Unlock()
+		return d.pipe.io.resize(int32(n))
+	}
+	return setHostPipeSize(hostFd(d.f), int(n))
+}
+
+// reopen of a pipe end opens the pipe anew with the access asked for, as
+// Linux's fifo_open on the pipe's inode; a FIFO's is its host descriptor's.
+func (pipeOps) reopen(g *dguest, d *dfile, flags int64) (*dfile, lxErrno) {
+	p := d.pipe
+	if p == nil {
+		return g.reopenHost(d, flags)
+	}
+	acc := flags & lxOAccmod
+	if p.io != nil {
+		f, e := pipeIOFile(p.io, d, acc)
+		if e != 0 {
+			return nil, e
+		}
+		p.io.open(acc)
+		nd := &dfile{f: f, gp: d.gp, stub: -1, pipe: p}
+		nd.fx.oflags, nd.fx.hasFlags = acc, true
+		return nd, 0
+	}
+	w, src := 0, d
+	switch acc {
+	case lxORdonly:
+		src = p.end(0)
+	case lxOWronly:
+		w, src = 1, p.end(1)
+	}
+	if src == nil {
+		return nil, lxENXIO
+	}
+	f, e := dupFile(src.f)
+	if e != 0 {
+		return nil, lxENXIO
+	}
+	nd := &dfile{f: f, gp: "pipe:", stub: -1, pipe: p}
+	if acc != lxORdwr {
+		p.keep(w, nd)
+	}
+	return nd, 0
 }

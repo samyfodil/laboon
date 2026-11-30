@@ -5,14 +5,12 @@ package sandbox
 import (
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 )
 
-// signalfd and pidfd, anonymous files with readiness of their own (sfOps,
-// pidOps): a signalfd is readable for a thread while a signal in its mask is
-// pending for that thread or its process, a pidfd once its process has exited.
-// armed is a signalfd's readiness for any holder, which Windows waits on.
+// signalfd, an anonymous file with readiness of its own (sfOps): readable for
+// a thread while a signal in its mask is pending for that thread or its
+// process.
 
 const (
 	sfdNonblock   = 0x800
@@ -22,36 +20,17 @@ const (
 
 type sigFile struct {
 	pollNote
-	sr    *sigRun
-	pidfd bool
-	mask  atomic.Uint64
-	tgid  int // pidfd: the process it names
-
-	holders map[int]bool // signalfd: tgids that may hold it; guarded by sr.mu
-
-	mu    sync.Mutex
-	armed bool
+	sr   *sigRun
+	mask atomic.Uint64
 }
 
 func init() {
 	syscalls[lxSignalfd4] = sysSignalfd4
 }
 
-func (sr *sigRun) fileList() []*sigFile {
-	out := make([]*sigFile, 0, len(sr.files))
-	for sf := range sr.files {
-		out = append(out, sf)
-	}
-	return out
-}
-
-func (sr *sigRun) newSigFile(g *dguest, gp string, pidfd bool, tgid int, nonblock, cloexec bool) (int64, *sigFile) {
-	f, e := anonFile(gp)
-	if e != 0 {
-		return sErr(e), nil
-	}
-	sf := &sigFile{pollNote: g.pollNote(), sr: sr, pidfd: pidfd, tgid: tgid, holders: map[int]bool{g.tgid: true}}
-	d := &dfile{f: f, gp: gp, stub: -1, sf: sf}
+func (sr *sigRun) newSigFile(g *dguest, gp string, nonblock, cloexec bool) (int64, *sigFile) {
+	sf := &sigFile{pollNote: g.pollNote(), sr: sr}
+	d := &dfile{gp: gp, stub: -1, sf: sf}
 	d.nonblock.Store(nonblock)
 	fd := g.ft.add(d, 0)
 	if cloexec {
@@ -70,79 +49,30 @@ func (sf *sigFile) close() {
 	sf.sr.mu.Unlock()
 }
 
-func (sf *sigFile) setArmed(on bool) {
-	sf.mu.Lock()
-	defer sf.mu.Unlock()
-	sf.armed = on
-	sf.touch()
-}
-
 // pendingFor reports whether a signal in mask is pending for g's thread or
 // its process.
 func (sr *sigRun) pendingFor(g *dguest, mask uint64) bool {
 	return (sr.ld(tOff(g.slot)+stPending)|sr.ld(pOff(g.procSlot())+spPending))&mask != 0
 }
 
-// refreshFiles re-evaluates every signalfd's readiness after a pending set
-// changed, and ends the waits on pendingChanged.
+// refreshFiles wakes every signalfd's waiters after a pending set changed, as
+// Linux's signalfd_notify wakes the sighand's signalfd_wqh on every signal;
+// each asks again for its own thread (sfOps.poll). It also ends the waits on
+// pendingChanged.
 func (sr *sigRun) refreshFiles() {
 	sr.mu.Lock()
 	if sr.changed != nil {
 		close(sr.changed)
 		sr.changed = nil
 	}
-	if len(sr.files) == 0 {
-		sr.mu.Unlock()
-		return
-	}
-	type want struct {
-		sf   *sigFile
-		recs []int // pending-set offsets of every holder process and thread
-	}
-	var ws []want
+	fs := make([]*sigFile, 0, len(sr.files))
 	for sf := range sr.files {
-		if sf.pidfd {
-			continue
-		}
-		w := want{sf: sf}
-		for tgid := range sf.holders {
-			p := sr.procs[tgid]
-			if p == nil {
-				delete(sf.holders, tgid)
-				continue
-			}
-			w.recs = append(w.recs, pOff(p.slot)+spPending)
-			for _, t := range p.threads {
-				w.recs = append(w.recs, tOff(t.slot)+stPending)
-			}
-		}
-		ws = append(ws, w)
+		fs = append(fs, sf)
 	}
 	sr.mu.Unlock()
-	for _, w := range ws {
-		var pend uint64
-		for _, o := range w.recs {
-			pend |= sr.ld(o)
-		}
-		w.sf.setArmed(pend&w.sf.mask.Load() != 0)
-	}
-}
-
-// sigFileFork records that a forked child holds its parent's signalfds.
-func (sr *sigRun) sigFileFork(child *dguest) {
-	var fs []*sigFile
-	child.ft.mu.Lock()
-	for _, d := range child.ft.fds {
-		if d.sf != nil && !d.sf.pidfd {
-			fs = append(fs, d.sf)
-		}
-	}
-	child.ft.mu.Unlock()
-	sr.mu.Lock()
 	for _, sf := range fs {
-		sf.holders[child.pid] = true
+		sf.touchKey(lxPollIn)
 	}
-	sr.mu.Unlock()
 }
 
 func sysSignalfd4(g *dguest, a [6]uint64) int64 {
@@ -161,14 +91,14 @@ func sysSignalfd4(g *dguest, a [6]uint64) int64 {
 		if !ok {
 			return sErr(lxEBADF)
 		}
-		if d.sf == nil || d.sf.pidfd {
+		if d.sf == nil {
 			return sErr(lxEINVAL)
 		}
 		d.sf.mask.Store(mask)
 		sr.refreshFiles()
 		return fd
 	}
-	nfd, sf := sr.newSigFile(g, "anon_inode:[signalfd]", false, g.tgid, flags&sfdNonblock != 0, flags&sfdCloexec != 0)
+	nfd, sf := sr.newSigFile(g, "anon_inode:[signalfd]", flags&sfdNonblock != 0, flags&sfdCloexec != 0)
 	if sf != nil {
 		sf.mask.Store(mask)
 		sr.refreshFiles()
@@ -178,11 +108,11 @@ func sysSignalfd4(g *dguest, a [6]uint64) int64 {
 
 // sigFileRead reads a signalfd: as many signalfd_siginfo records as fit, each
 // dequeuing a pending signal in the mask (the reading thread's own first, as
-// Linux does). A pidfd is not readable.
+// Linux does).
 func (g *dguest) sigFileRead(d *dfile, v [][2]uint64) int64 {
 	sf := d.sf
 	n := int64(iovTotal(v))
-	if sf.pidfd || n < sigfdInfoSize {
+	if n < sigfdInfoSize {
 		return sErr(lxEINVAL)
 	}
 	sr := g.sigs()

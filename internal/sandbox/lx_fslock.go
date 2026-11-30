@@ -7,8 +7,6 @@ import (
 	"math"
 	"sync"
 	"sync/atomic"
-
-	"github.com/samyfodil/laboon/filesystems/hostfs"
 )
 
 // Advisory file locks, kept by the supervisor: every guest process's host
@@ -75,7 +73,7 @@ type lkey struct {
 }
 
 func (g *dguest) lockKey(d *dfile) (lkey, lxErrno) {
-	if !d.held() && d.ops == nil || d.fx.opath {
+	if d.fx.opath {
 		return lkey{}, lxEBADF
 	}
 	if h := d.fsFile(); h != nil { // a filesystem object: its vfs identity, kept across copy-up
@@ -86,24 +84,15 @@ func (g *dguest) lockKey(d *dfile) (lkey, lxErrno) {
 		id := info.ID()
 		return lkey{g.dfs, g.ov.originOf(ikey{id.Dev, id.Ino})}, 0
 	}
-	if d.f == nil && d.sn != nil { // a device the supervisor serves: its guest object
+	if d.sn != nil { // a device: its guest object
 		id := d.sn.ID()
 		return lkey{g.dfs, g.ov.originOf(ikey{id.Dev, id.Ino})}, 0
 	}
-	if d.ops != nil { // the inode its implementation reports, as every anonymous file shares one
-		st, e := d.ops.stat(g, d)
-		if e != 0 {
-			return lkey{}, e
-		}
-		return lkey{g.dfs, ikey{st.dev, st.ino}}, 0
+	st, e := d.ops.stat(g, d) // the inode its implementation reports, as every anonymous file shares one
+	if e != 0 {
+		return lkey{}, e
 	}
-	// A supervisor-owned object (memfd) has no vfs handle; its own
-	// descriptor's identity keys the lock.
-	fi, err := hostfs.FileStat(d.f)
-	if err != nil {
-		return lkey{}, osErrno(err)
-	}
-	return lkey{g.dfs, g.ov.originOf(inodeKey(fi))}, 0
+	return lkey{g.dfs, ikey{st.dev, st.ino}}, 0
 }
 
 // locksChanged wakes every waiter; the caller holds locks.mu.
@@ -169,9 +158,6 @@ func (g *dguest) flock(fd, op int64) int64 {
 	if !ok || d.fx.opath {
 		return sErr(lxEBADF)
 	}
-	if !d.held() && d.ops == nil {
-		return 0 // stub-served stdio
-	}
 	nb := op&lxLockNb != 0
 	op &^= lxLockNb
 	if op != lxLockSh && op != lxLockEx && op != lxLockUn {
@@ -226,7 +212,7 @@ func (g *dguest) flock(fd, op int64) int64 {
 // fcntlLock serves F_GETLK/F_SETLK/F_SETLKW and their F_OFD_* forms. The arm64
 // struct flock is {s16 type, s16 whence, pad, s64 start, s64 len, s32 pid, pad}.
 func (g *dguest) fcntlLock(d *dfile, cmd int64, addr uint64) int64 {
-	if d.fx.opath || !d.held() && d.ops == nil {
+	if d.fx.opath {
 		return sErr(lxEBADF)
 	}
 	b, err := g.readMem(addr, 32)
@@ -248,17 +234,13 @@ func (g *dguest) fcntlLock(d *dfile, cmd int64, addr uint64) int64 {
 	switch whence {
 	case io.SeekStart:
 	case io.SeekCurrent:
-		p, err := d.tell()
-		if err != nil {
-			return sErr(osErrno(err))
-		}
-		base = p
+		base = max(d.ops.seek(g, d, 0, io.SeekCurrent), 0) // a stream's f_pos stays 0
 	case io.SeekEnd:
-		_, size, err := d.hostStat()
-		if err != nil {
-			return sErr(osErrno(err))
+		st, e := d.ops.stat(g, d)
+		if e != 0 {
+			return sErr(e)
 		}
-		base = size
+		base = st.size
 	default:
 		return sErr(lxEINVAL)
 	}

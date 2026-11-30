@@ -67,9 +67,10 @@ type inotify struct {
 }
 
 type iwatch struct {
-	wd   int32
-	gp   string
-	mask uint32
+	wd       int32
+	gp       string
+	mask     uint32
+	ino, dev uint64 // the watched inode's, for fdinfo
 }
 
 func init() {
@@ -84,13 +85,9 @@ func (g *dguest) inotifyInit(flags int64) int64 {
 	if flags&^(lxOCloexec|lxONonblock) != 0 {
 		return sErr(lxEINVAL)
 	}
-	f, e := anonFile("anon_inode:inotify")
-	if e != 0 {
-		return sErr(e)
-	}
 	in := &inotify{pollNote: g.pollNote(), watch: map[int32]*iwatch{}, fs: g.dfs, next: 1}
 	in.cond = sync.NewCond(&in.mu)
-	d := &dfile{f: f, gp: "anon_inode:inotify", stub: -1}
+	d := &dfile{gp: "anon_inode:inotify", stub: -1}
 	d.fx.in = in
 	g.ov.inotifyMu.Lock()
 	n := 0
@@ -101,14 +98,17 @@ func (g *dguest) inotifyInit(flags int64) int64 {
 	}
 	if n >= inMaxInstances {
 		g.ov.inotifyMu.Unlock()
-		if f != nil {
-			f.Close()
-		}
 		return sErr(lxEMFILE)
 	}
 	g.ov.watchers = append(g.ov.watchers, in)
 	g.ov.inotifyMu.Unlock()
-	return g.installD(d, flags|lxORdonly)
+	d.fx.oflags, d.fx.hasFlags = lxORdonly, true
+	d.nonblock.Store(flags&lxONonblock != 0)
+	fd := g.ft.add(d, 0)
+	if flags&lxOCloexec != 0 {
+		g.ft.setCloexec(fd, true)
+	}
+	return int64(fd)
 }
 
 func (g *dguest) inotifyOf(fd int64) (*inotify, lxErrno) {
@@ -138,6 +138,10 @@ func (g *dguest) inotifyAddWatch(fd int64, pathAddr uint64, mask uint32) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
+	st, e := g.statGuest(gp)
+	if e != 0 {
+		return sErr(e)
+	}
 	if mask&inOnlydir != 0 && !fi.IsDir() {
 		return sErr(lxENOTDIR)
 	}
@@ -161,7 +165,7 @@ func (g *dguest) inotifyAddWatch(fd int64, pathAddr uint64, mask uint32) int64 {
 		g.ov.nwatch.Add(-1)
 		return sErr(lxENOSPC)
 	}
-	w := &iwatch{wd: in.next, gp: gp, mask: events}
+	w := &iwatch{wd: in.next, gp: gp, mask: events, ino: st.ino, dev: st.dev}
 	in.next++
 	in.watch[w.wd] = w
 	return int64(w.wd)

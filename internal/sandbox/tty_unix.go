@@ -8,84 +8,25 @@ import (
 	"strconv"
 	"sync"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 // A guest pty (/dev/ptmx, /dev/pts/N) and the run's stdio terminal are
 // supervisor terminals (tty.go, console_unix.go); no host terminal is ever a
 // guest's.
 
-// ttyHub is a terminal's lock, the channel its next change closes, and the
-// host pipes its sides' readiness is mirrored on, so the host poll and epoll
-// behind the guest's wait on them.
+// ttyHub is a terminal's lock, the channel its next change closes, and its
+// sides' wait queues, which poll, select and epoll wait on.
 type ttyHub struct {
-	mu   sync.Mutex
-	bus  chan struct{}
-	side [2]ttyReady // master, slave
+	mu  sync.Mutex
+	bus chan struct{}
+	q   [2]waitQueue // master, slave
 }
 
 func (h *ttyHub) mutex() *sync.Mutex { return &h.mu }
 
-// ttyReady mirrors one side's poll mask on two host pipes: in holds a byte
-// while the side is readable (or hung up), out is filled while it is not
-// writable. A description's host file is a dup of in's read end; out's write
-// end is what is watched for writability.
-type ttyReady struct {
-	inR, inW, outR, outW *os.File
-	in, full             bool
-}
+func newTTYHub() (*ttyHub, lxErrno) { return &ttyHub{bus: make(chan struct{})}, 0 }
 
-func (r *ttyReady) set(mask uint16) {
-	in := mask&(pollInSet|lxPollHup|lxPollErr) != 0
-	full := mask&(pollOutSet|lxPollHup|lxPollErr) == 0
-	if in != r.in {
-		if in {
-			r.inW.Write([]byte{1})
-		} else {
-			drainPipe(r.inR)
-		}
-		r.in = in
-	}
-	if full != r.full {
-		if full {
-			fillPipe(r.outW)
-		} else {
-			drainPipe(r.outR)
-		}
-		r.full = full
-	}
-}
-
-func (r *ttyReady) close() {
-	for _, f := range []*os.File{r.inR, r.inW, r.outR, r.outW} {
-		if f != nil {
-			f.Close()
-		}
-	}
-}
-
-func newTTYHub() (*ttyHub, lxErrno) {
-	h := &ttyHub{bus: make(chan struct{})}
-	for i := range h.side {
-		r := &h.side[i]
-		var err error
-		if r.inR, r.inW, err = os.Pipe(); err == nil {
-			r.outR, r.outW, err = os.Pipe()
-		}
-		if err != nil {
-			h.free()
-			return nil, osErrno(err)
-		}
-	}
-	return h, 0
-}
-
-func (h *ttyHub) free() {
-	for i := range h.side {
-		h.side[i].close()
-	}
-}
+func (h *ttyHub) free() {}
 
 // termState is a run's terminal state; it lives on the dfs so it dies with
 // the run: its terminals by index.
@@ -94,13 +35,12 @@ type termState struct {
 	devs map[int]*ttyDev
 }
 
-// touch wakes every waiter on d and mirrors its new readiness. d.mu is held.
+// touch wakes every waiter on d, its pollers with its new readiness. d.mu is held.
 func (d *ttyDev) touch() {
-	d.stamp++
 	close(d.bus)
 	d.bus = make(chan struct{})
-	d.side[0].set(d.mask(true))
-	d.side[1].set(d.mask(false))
+	d.q[0].wakeAll(d.mask(true))
+	d.q[1].wakeAll(d.mask(false))
 }
 
 // ttyWait parks until the next change on d, a signal, the deadline or
@@ -169,29 +109,6 @@ func (g *dguest) newTTY() (*ttyDev, lxErrno) {
 	d.touch()
 	d.mu.Unlock()
 	return d, 0
-}
-
-// sideFile is the host file behind a description of d's master or slave
-// side: its own dup of the side's readiness pipe.
-func (d *ttyDev) sideFile(master bool, gp string) (*os.File, lxErrno) {
-	r := &d.side[1]
-	if master {
-		r = &d.side[0]
-	}
-	fd, err := unix.Dup(hostFd(r.inR))
-	if err != nil {
-		return nil, osErrno(err)
-	}
-	unix.CloseOnExec(fd)
-	return os.NewFile(uintptr(fd), gp), 0
-}
-
-// readyOut is the host fd whose writability is the description's.
-func (p *ptmx) readyOut() int {
-	if p.master {
-		return hostFd(p.dev.side[0].outW)
-	}
-	return hostFd(p.dev.side[1].outW)
 }
 
 func (g *dguest) ttyLstat(gp string) (os.FileInfo, lxErrno, bool) { return nil, 0, false }

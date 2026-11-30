@@ -162,8 +162,8 @@ int main(void) {
 		CHECK(m == n && memcmp(got, want, n) == 0, "readv %s %zd", names[i], m);
 	}
 
-	static const int queued[] = {STREAM, DGRAM, UDP};
-	for (int k = 0; k < 3; k++) {
+	static const int queued[] = {STREAM, DGRAM, SEQ, UDP};
+	for (int k = 0; k < 4; k++) {
 		int i = queued[k];
 		CHECK(write(peer[i], "ab", 2) == 2 && write(peer[i], "cde", 3) == 3, "two writes %s", names[i]);
 		struct pollfd w = {.fd = fd[i], .events = POLLIN};

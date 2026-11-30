@@ -12,3 +12,12 @@ func sockInq(fd int, stream bool) (int, error) {
 	}
 	return unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_NREAD)
 }
+
+// nextRecord is the length of the datagram a receive on fd takes next.
+func nextRecord(fd int) int {
+	n, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_NREAD)
+	if err != nil {
+		return 0
+	}
+	return n
+}

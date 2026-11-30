@@ -2,12 +2,23 @@
 
 package sandbox
 
-import "github.com/samyfodil/laboon/core"
+import (
+	"os"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/samyfodil/laboon/core"
+	"github.com/samyfodil/laboon/filesystems/hostfs"
+)
 
 // streamOps is what pipes and sockets share: no file offset (lseek, pread and
 // pwrite fail with ESPIPE, as without FMODE_PREAD), no directory listing, no
 // truncate, allocation or flush, and a stat and statfs of their own inode.
-type streamOps struct{}
+type streamOps struct {
+	noXattrs
+	noMap
+}
 
 func (streamOps) pread(_ *dguest, _ *dfile, _ [][2]uint64, off int64) int64 {
 	if off < 0 {
@@ -29,12 +40,12 @@ func (streamOps) truncate(*dguest, *dfile, int64) int64                { return 
 func (streamOps) fallocate(*dguest, *dfile, int64, int64, int64) int64 { return sErr(lxESPIPE) }
 func (streamOps) fsync(*dguest, *dfile, bool) int64                    { return sErr(lxEINVAL) }
 func (streamOps) setFlags(*dguest, *dfile, int64)                      {}
-func (streamOps) poll(*dguest, *dfile, *waiter) (uint16, pollKind)     { return 0, pollHost }
 func (streamOps) stat(g *dguest, d *dfile) (lxStat, lxErrno)           { return g.hostKindStat(d) }
 func (streamOps) statfs(g *dguest, d *dfile) (core.StatFS, error)      { return g.statfsOf(d) }
 
-func (streamOps) setattr(g *dguest, d *dfile, u core.AttrUpdate) lxErrno {
-	return g.handleSetAttr(d, u)
+func (streamOps) setattr(_ *dguest, d *dfile, u core.AttrUpdate) lxErrno {
+	d.attrs().set(u)
+	return 0
 }
 
 func (streamOps) ioctl(g *dguest, d *dfile, req, arg uint64) int64 {
@@ -49,6 +60,11 @@ func (streamOps) ioctl(g *dguest, d *dfile, req, arg uint64) int64 {
 // semantics. A vector is one pipe operation, so a writev of at most PIPE_BUF
 // is indivisible and a readv fills from one read.
 type pipeOps struct{ streamOps }
+
+// xattrs of a FIFO is its node's; an anonymous pipe has none.
+func (pipeOps) xattrs(g *dguest, d *dfile) (core.XattrFile, bool) {
+	return fsXattrs{}.xattrs(g, d)
+}
 
 func (pipeOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 {
 	if badLen(v) {
@@ -75,7 +91,7 @@ func (pipeOps) write(g *dguest, d *dfile, v [][2]uint64) int64 {
 func (pipeOps) stat(g *dguest, d *dfile) (lxStat, lxErrno) {
 	h := d.metaFile()
 	if h == nil {
-		return g.hostKindStat(d)
+		return g.pipeStat(d)
 	}
 	info, err := h.Stat()
 	if err != nil {
@@ -85,11 +101,17 @@ func (pipeOps) stat(g *dguest, d *dfile) (lxStat, lxErrno) {
 	if d.sn != nil {
 		id = d.sn.ID()
 	}
-	st := nodeStat(info.Attr(), id)
-	if p := d.perm().Load(); p&permSet != 0 {
-		st.mode = st.mode&^0o7777 | p&0o7777
+	return nodeStat(info.Attr(), id), 0
+}
+
+// setattr of a FIFO end changes its node; an anonymous pipe's, its pipefs
+// inode.
+func (pipeOps) setattr(g *dguest, d *dfile, u core.AttrUpdate) lxErrno {
+	if d.metaFile() != nil {
+		return g.handleSetAttr(d, u)
 	}
-	return st, 0
+	d.attrs().set(u)
+	return 0
 }
 
 // release closes the end, so its peer sees end of file or EPIPE once no
@@ -102,6 +124,7 @@ func (pipeOps) release(d *dfile) {
 		d.fifo.drop(d.fx.oflags & lxOAccmod)
 	}
 	d.releaseAll()
+	d.closeHost()
 }
 
 // sockOps is a socket of any family: read and write are recv and send with no
@@ -122,7 +145,15 @@ func (sockOps) write(g *dguest, d *dfile, v [][2]uint64) int64 {
 	return g.sockWrite(d, v)
 }
 
-func (sockOps) release(d *dfile) { d.releaseAll() }
+// protoName is the socket's protocol's name, sockfs's system.sockprotoname.
+func (sockOps) protoName(d *dfile) string {
+	return sockProtoName(d.sk.family, d.sk.typ, d.sk.proto)
+}
+
+func (sockOps) release(d *dfile) {
+	d.releaseAll()
+	d.closeHost()
+}
 
 // hostKindStat is fstat of an object with no filesystem node of its own
 // behind the description: its host object's identity, with the mode fchmod
@@ -136,8 +167,91 @@ func (g *dguest) hostKindStat(d *dfile) (lxStat, lxErrno) {
 		return lxStat{}, osErrno(err)
 	}
 	st := g.linuxStat(fi)
-	if p := d.perm().Load(); p&permSet != 0 {
-		st.mode = st.mode&^0o7777 | p&0o7777
-	}
+	d.attrs().over(&st)
 	return st, 0
+}
+
+// nodeAttrs are the attributes fchmod, fchown and futimens gave an object no
+// filesystem the guest names holds (the pipefs or sockfs inode of a pipe or
+// socket): its stat reports them over the host's, and a change sets ctime.
+type nodeAttrs struct {
+	mu                  sync.Mutex
+	has                 uint8
+	mode, uid, gid      uint32
+	atime, mtime, ctime int64
+}
+
+const (
+	attrMode = 1 << iota
+	attrUid
+	attrGid
+	attrAtime
+	attrMtime
+	attrCtime
+)
+
+func (a *nodeAttrs) set(u core.AttrUpdate) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if u.Mode != nil {
+		a.mode, a.has = *u.Mode&0o7777, a.has|attrMode
+	}
+	if u.Uid != nil {
+		a.uid, a.has = *u.Uid, a.has|attrUid
+	}
+	if u.Gid != nil {
+		a.gid, a.has = *u.Gid, a.has|attrGid
+	}
+	if u.Atime != nil {
+		a.atime, a.has = *u.Atime, a.has|attrAtime
+	}
+	if u.Mtime != nil {
+		a.mtime, a.has = *u.Mtime, a.has|attrMtime
+	}
+	a.ctime, a.has = time.Now().UnixNano(), a.has|attrCtime
+}
+
+// over puts the attributes that were set into st.
+func (a *nodeAttrs) over(st *lxStat) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.has == 0 {
+		return
+	}
+	if a.has&attrMode != 0 {
+		st.mode = st.mode&^0o7777 | a.mode
+	}
+	if a.has&attrUid != 0 {
+		st.uid = a.uid
+	}
+	if a.has&attrGid != 0 {
+		st.gid = a.gid
+	}
+	if a.has&attrAtime != 0 {
+		st.atime = syscall.NsecToTimespec(a.atime)
+	}
+	if a.has&attrMtime != 0 {
+		st.mtime = syscall.NsecToTimespec(a.mtime)
+	}
+	if a.has&attrCtime != 0 {
+		st.ctime = syscall.NsecToTimespec(a.ctime)
+	}
+}
+
+// reopen of a stream with no inode to open anew keeps the description.
+func (streamOps) reopen(_ *dguest, d *dfile, _ int64) (*dfile, lxErrno) { return d, 0 }
+
+// reopen of a socket: Linux's sockfs has no open.
+func (sockOps) reopen(*dguest, *dfile, int64) (*dfile, lxErrno) { return nil, lxENXIO }
+
+// fileInfo is fstat's view of an open file: a pseudo file reports its node
+// (procfs files are size 0, devices are character devices), anything else the
+// host file.
+func (g *dguest) fileInfo(d *dfile) (os.FileInfo, error) {
+	if d.pty == nil && g.pseudoMount(d.gp) {
+		if fi, e, ok := g.pseudoStat(d.gp); ok && e == 0 {
+			return fi, nil
+		}
+	}
+	return hostfs.FileStat(d.f)
 }

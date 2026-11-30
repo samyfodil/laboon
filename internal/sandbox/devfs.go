@@ -37,7 +37,7 @@ func memDevOf(rdev uint64) (memDev, bool) {
 // n (a synthetic /dev node or one made by mknod), which answers its fstat and
 // attribute changes.
 func (g *dguest) openMemDev(m memDev, n core.Node, gp string) *dfile {
-	d := &dfile{gp: gp, stub: -1, ops: devOps{m}}
+	d := &dfile{gp: gp, stub: -1, ops: devOps{m: m}}
 	d.holdNode(n)
 	return d
 }
@@ -48,24 +48,13 @@ func (d *dfile) isZeroDev() bool {
 	return ok && dv.m == devZero
 }
 
-// kernelIO is a description's data plane for the copies the supervisor makes
-// itself (sendfile, splice), Linux's kernel_read and kernel_write.
-type kernelIO interface {
-	kread(b []byte) (int, error)
-	kwrite(b []byte) (int, error)
-}
-
-// hasData reports whether d has a data plane the supervisor's copies can use.
-func (d *dfile) hasData() bool { return d.f != nil || d.vf != nil || d.kio() != nil }
-
-func (d *dfile) kio() kernelIO {
-	k, _ := d.ops.(kernelIO)
-	return k
-}
-
 // devOps is an open memory device, Linux's null_fops, zero_fops, full_fops and
 // the random devices' fops.
-type devOps struct{ m memDev }
+type devOps struct {
+	fsXattrs
+	noMap
+	m memDev
+}
 
 func (o devOps) fill(b []byte) {
 	switch o.m {
@@ -76,7 +65,7 @@ func (o devOps) fill(b []byte) {
 	}
 }
 
-func (o devOps) kread(b []byte) (int, error) {
+func (o devOps) kread(_ *dguest, _ *dfile, b []byte, _ int64, _ bool) (int, error) {
 	if o.m == devNull {
 		return 0, nil
 	}
@@ -84,7 +73,7 @@ func (o devOps) kread(b []byte) (int, error) {
 	return len(b), nil
 }
 
-func (o devOps) kwrite(b []byte) (int, error) {
+func (o devOps) kwrite(_ *dguest, _ *dfile, b []byte, _ int64, _ bool) (int, error) {
 	if o.m == devFull {
 		return 0, lxErr(lxENOSPC)
 	}
@@ -162,23 +151,42 @@ func (devOps) seek(*dguest, *dfile, int64, int64) int64 { return 0 }
 
 func (devOps) getdents(*dguest, *dfile, uint64, int64) int64 { return sErr(lxENOTDIR) }
 
-const lxRndGetEntCnt = 0x80045200
+// The random devices' ioctls (linux/random.h).
+const (
+	lxRndGetEntCnt   = 0x80045200
+	lxRndAddToEntCnt = 0x40045201
+	lxRndAddEntropy  = 0x40085203
+	lxRndZapEntCnt   = 0x5204
+	lxRndClearPool   = 0x5206
+	lxRndReseedCrng  = 0x5207
+)
 
 // ioctl: the memory devices have none; the random devices answer
-// RNDGETENTCNT with a full pool.
+// RNDGETENTCNT with a full pool and refuse the ones that change the pool,
+// which need CAP_SYS_ADMIN in the initial namespace, as random_ioctl.
 func (o devOps) ioctl(g *dguest, d *dfile, req, arg uint64) int64 {
 	if o.m != devRandom && o.m != devURandom {
 		return sErr(lxENOTTY)
 	}
-	if req != lxRndGetEntCnt {
-		return sErr(lxEINVAL)
+	switch req {
+	case lxRndGetEntCnt:
+		var b [4]byte
+		put32(b[:], 256)
+		return g.putMem(arg, b[:])
+	case lxRndAddToEntCnt, lxRndAddEntropy, lxRndZapEntCnt, lxRndClearPool, lxRndReseedCrng:
+		return sErr(lxEPERM)
 	}
-	var b [4]byte
-	put32(b[:], 256)
-	return g.putMem(arg, b[:])
+	return sErr(lxEINVAL)
 }
 
-func (devOps) poll(*dguest, *dfile, *waiter) (uint16, pollKind) { return pollDefaultMask, pollFixed }
+// poll: /dev/random is readable once the pool is, which it always is here
+// (random_poll); the others have no poll of their own.
+func (o devOps) poll(*dguest, *dfile, *waiter) (uint16, pollKind) {
+	if o.m == devRandom {
+		return lxPollIn | lxPollRdnorm, pollQueue
+	}
+	return pollDefaultMask, pollFixed
+}
 
 func (devOps) stat(g *dguest, d *dfile) (lxStat, lxErrno) {
 	var a core.Attr
@@ -195,9 +203,7 @@ func (devOps) stat(g *dguest, d *dfile) (lxStat, lxErrno) {
 		}
 	}
 	st := nodeStat(a, d.sn.ID())
-	if p := d.perm().Load(); p&permSet != 0 {
-		st.mode = st.mode&^0o7777 | p&0o7777
-	}
+	d.attrs().over(&st)
 	return st, 0
 }
 
@@ -244,4 +250,19 @@ func (g *dguest) openTTY(gp string, flags int64) (int64, bool) {
 		return 0, false
 	}
 	return g.openTermDev(n.rdev, flags)
+}
+
+// reopen of a device: a new description of the same device and guest object,
+// with a handle of its own on the object, which still reaches it unlinked.
+func (o devOps) reopen(g *dguest, d *dfile, _ int64) (*dfile, lxErrno) {
+	nd := &dfile{gp: d.gp, stub: -1, ops: o, sn: d.sn}
+	if du, ok := d.metaFile().(interface{ Dup() (core.File, error) }); ok {
+		nf, err := du.Dup()
+		if err != nil {
+			return nil, osErrno(err)
+		}
+		nd.hf = nf
+		g.ov.trackFile(nd)
+	}
+	return nd, 0
 }

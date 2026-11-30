@@ -1057,11 +1057,7 @@ func (g *dguest) newPidfd(p *pstate, nonblock bool) int64 {
 	if p.exit == nil {
 		p.exit = &pidExit{pollNote: g.pollNote(), done: p.zombie}
 	}
-	f, e := anonFile("anon_inode:[pidfd]")
-	if e != 0 {
-		return sErr(e)
-	}
-	d := &dfile{f: f, gp: "anon_inode:[pidfd]", stub: -1, pid: p.tgid, px: p.exit}
+	d := &dfile{gp: "anon_inode:[pidfd]", stub: -1, pid: p.tgid, px: p.exit}
 	d.nonblock.Store(nonblock)
 	fd := g.ft.add(d, 0)
 	if fd < 0 {
@@ -1084,6 +1080,12 @@ func (x *pidExit) end() {
 	x.done = true
 	x.touch()
 	x.mu.Unlock()
+}
+
+func (x *pidExit) ended() bool {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.done
 }
 
 // pidfdPid returns the process a pidfd refers to.

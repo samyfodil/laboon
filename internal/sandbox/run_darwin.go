@@ -128,9 +128,6 @@ func libFile(d *dfile) (io.ReaderAt, os.FileInfo, bool) {
 	var fi os.FileInfo
 	var err error
 	switch {
-	case d.f != nil:
-		ef = d.f
-		fi, err = hostfs.FileStat(d.f)
 	case d.mapf != nil:
 		ef = d.mapf
 		fi, err = hostfs.FileStat(d.mapf)

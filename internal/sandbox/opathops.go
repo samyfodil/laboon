@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"errors"
+	"io"
 
 	"github.com/samyfodil/laboon/core"
 )
@@ -24,6 +25,15 @@ func (opathOps) fallocate(*dguest, *dfile, int64, int64, int64) int64 { return s
 func (opathOps) fsync(*dguest, *dfile, bool) int64                    { return sErr(lxEBADF) }
 func (opathOps) setFlags(*dguest, *dfile, int64)                      {}
 func (opathOps) release(d *dfile)                                     { d.releaseAll() }
+func (opathOps) xattrs(*dguest, *dfile) (core.XattrFile, bool)        { return nil, false }
+
+func (opathOps) mapObject(*dfile, bool, func(int, io.ReaderAt) error) (bool, error) {
+	return false, nil
+}
+
+func (opathOps) reopen(g *dguest, d *dfile, flags int64) (*dfile, lxErrno) {
+	return g.reopenPath(d, flags)
+}
 
 func (opathOps) poll(*dguest, *dfile, *waiter) (uint16, pollKind) {
 	return pollDefaultMask, pollFixed

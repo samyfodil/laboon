@@ -20,3 +20,14 @@ func TestKindIO(t *testing.T) {
 		t.Fatalf("code %d err %v\n%s", code, err, out.String())
 	}
 }
+
+// TestKinds checks the kinds of open file not covered elsewhere against
+// Linux's behaviour (testdata/kinds.c).
+func TestKinds(t *testing.T) {
+	root, bin := guestRoot(t, "kinds")
+	var out bytes.Buffer
+	code, err := Run(context.Background(), bin, Config{Args: []string{"kinds"}, Stdout: &out, Stderr: &out, RootFS: HostRoot(root)})
+	if err != nil || code != 0 || !strings.Contains(out.String(), "kinds fails=0") {
+		t.Fatalf("code %d err %v\n%s", code, err, out.String())
+	}
+}

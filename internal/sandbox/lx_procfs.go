@@ -268,7 +268,7 @@ func (g *dguest) noteMmap(ret int64, length, prot, flags uint64, d *dfile) {
 	if d != nil {
 		v.path = d.gp
 		if d.held() {
-			_, v.ino = d.guestDevIno()
+			_, v.ino = g.ident(d)
 		}
 	}
 	pi := g.pi
@@ -467,18 +467,6 @@ func (g *dguest) pseudoStat(gp string) (os.FileInfo, lxErrno, bool) {
 	return pfi{name: path.Base(gp), n: n}, 0, true
 }
 
-// fileInfo is fstat's view of an open file: a pseudo file reports its node
-// (procfs files are size 0, devices are character devices), anything else the
-// host file.
-func (g *dguest) fileInfo(d *dfile) (os.FileInfo, error) {
-	if !d.tty && g.pseudoMount(d.gp) {
-		if fi, e, ok := g.pseudoStat(d.gp); ok && e == 0 {
-			return fi, nil
-		}
-	}
-	return hostfs.FileStat(d.f)
-}
-
 // pseudoChange answers mkdir (create) or unlink of a synthetic path, which
 // procfs and sysfs refuse; handled is false for overlay paths.
 func (g *dguest) pseudoChange(gp string, create bool) (int64, bool) {
@@ -512,21 +500,26 @@ type pipeIO interface {
 // pipeObj links a pipe's two ends so either can be reopened through the other
 // (open of /proc/<pid>/fd/<n> with the other access mode).
 type pipeObj struct {
-	io   pipeIO
-	mu   sync.Mutex
-	ends [2]*dfile     // a live description of the read and the write end
-	sz   atomic.Int32  // F_SETPIPE_SZ capacity, 0 for the default
-	perm atomic.Uint32 // permSet | the mode fchmod gave the pipe's inode, which both ends share
+	io    pipeIO
+	mu    sync.Mutex
+	ends  [2]*dfile    // a live description of the read and the write end
+	sz    atomic.Int32 // F_SETPIPE_SZ capacity, 0 for the default
+	attrs nodeAttrs    // the pipe's inode's, which both ends share
+	// The pipe's inode where no host pipe has one: its number, creator and
+	// creation time.
+	ino      uint64
+	uid, gid uint32
+	born     int64
 }
 
-// perm is where the mode fchmod gave d's object lives when the host keeps
-// none for it: a pipe's on the pipe, which both ends share as their inode,
-// anything else's on the description.
-func (d *dfile) perm() *atomic.Uint32 {
+// attrs is where the attributes fchmod, fchown and futimens gave d's object
+// live when no filesystem the guest names keeps them: a pipe's on the pipe,
+// which both ends share as their inode, anything else's on the description.
+func (d *dfile) attrs() *nodeAttrs {
 	if d.pipe != nil {
-		return &d.pipe.perm
+		return &d.pipe.attrs
 	}
-	return &d.fx.perm
+	return &d.fx.attrs
 }
 
 // pipeSize is the capacity F_GETPIPE_SZ reports, shared by both ends of a
@@ -585,121 +578,28 @@ func (g *dguest) reopen(d *dfile, flags int64) (*dfile, lxErrno) {
 			return g.openMemDev(devNull, loc.Node, "/dev/null"), 0
 		}
 		if f, e := dupMode(h, acc); e == 0 {
-			return &dfile{f: f, stub: -1}, 0
+			return &dfile{f: f, stub: -1, ops: hostStreamOps{}}, 0
 		}
 		hf := goOpenFlags(flags)
 		if flags&lxONonblock != 0 {
 			hf |= hostfs.HostONonblock
 		}
 		if f, e := reopenMode(h, hf); e == 0 {
-			return &dfile{f: f, stub: -1}, 0
+			return &dfile{f: f, stub: -1, ops: hostStreamOps{}}, 0
 		}
 		return nil, lxENXIO
 	}
 	if d.path.Node != nil {
 		return g.reopenPath(d, flags)
 	}
-	if d.vf != nil {
-		// A regular file: a new description of the same open file, with an offset
-		// of its own, through a second handle on it.
-		if own := d.fx.oflags & lxOAccmod; d.fx.hasFlags && own != lxORdwr && own != acc {
-			return nil, lxEACCES
-		}
-		du, ok := d.vf.(interface{ Dup() (core.File, error) })
-		if !ok {
-			return d, 0 // a backing with no second handle: the description itself
-		}
-		nf, err := du.Dup()
-		if err != nil {
-			return nil, osErrno(err)
-		}
-		nd := &dfile{gp: d.gp, stub: -1, vf: nf, vn: d.vn, fs: d.fs}
-		if d.hf != nil {
-			nd.hf = nf
-		}
-		return nd, 0
+	ops := d.ops
+	if ops == nil && !d.fx.opath {
+		ops = opsFor(d) // an object no descriptor holds (the exec'd image)
 	}
-	if dv, ok := d.ops.(devOps); ok {
-		// A new description of the same device and guest object, with a
-		// handle of its own on the object, which still reaches it unlinked.
-		nd := &dfile{gp: d.gp, stub: -1, ops: dv, sn: d.sn}
-		if du, ok := d.metaFile().(interface{ Dup() (core.File, error) }); ok {
-			nf, err := du.Dup()
-			if err != nil {
-				return nil, osErrno(err)
-			}
-			nd.hf = nf
-			g.ov.trackFile(nd)
-		}
-		return nd, 0
-	}
-	if d.f == nil || d.ev != nil || d.ep != nil {
+	if ops == nil {
 		return d, 0
 	}
-	if p := d.pipe; p != nil {
-		if p.io != nil {
-			f, e := pipeIOFile(p.io, d, acc)
-			if e != 0 {
-				return nil, e
-			}
-			p.io.open(acc)
-			nd := &dfile{f: f, gp: d.gp, stub: -1, pipe: p}
-			nd.fx.oflags, nd.fx.hasFlags = acc, true
-			return nd, 0
-		}
-		w, src := 0, d
-		switch acc {
-		case lxORdonly:
-			src = p.end(0)
-		case lxOWronly:
-			w, src = 1, p.end(1)
-		}
-		if src == nil {
-			return nil, lxENXIO
-		}
-		f, e := dupFile(src.f)
-		if e != 0 {
-			return nil, lxENXIO
-		}
-		nd := &dfile{f: f, gp: "pipe:", stub: -1, pipe: p}
-		if acc != lxORdwr {
-			p.keep(w, nd)
-		}
-		return nd, 0
-	}
-	st, err := hostfs.FstatOf(d.f)
-	if err != nil {
-		return nil, lxEBADF
-	}
-	if st.Mode()&lxSIFMT == lxSIFSCK {
-		return nil, lxENXIO
-	}
-	f, e := dupMode(d.f, acc)
-	if e != 0 {
-		return nil, e
-	}
-	nd := &dfile{f: f, gp: d.name(), isDir: d.isDir, stub: -1, dinfo: d.dinfo, dirID: d.dirID, dirIDok: d.dirIDok}
-	if d.dirIDok && strings.HasPrefix(nd.gp, "/") {
-		g.ov.trackFile(nd)
-	}
-	if d.sn != nil {
-		// A special (a device served by a host one): the new description is of
-		// the same guest object, so it keeps its node and a handle of its own on
-		// it.
-		nd.sn = d.sn
-		if du, ok := d.metaFile().(interface{ Dup() (core.File, error) }); ok {
-			nf, err := du.Dup()
-			if err != nil {
-				f.Close()
-				return nil, osErrno(err)
-			}
-			nd.hf = nf
-		}
-		if strings.HasPrefix(nd.gp, "/") {
-			g.ov.trackFile(nd)
-		}
-	}
-	return nd, 0
+	return ops.reopen(g, d, flags)
 }
 
 // dupMode is dupFile when f's host access mode allows acc, EACCES otherwise.
@@ -736,11 +636,20 @@ func (g *dguest) pseudoOpen(gp string, flags int64) (int64, bool) {
 		if wr {
 			return sErr(lxEISDIR), true
 		}
+		loc, err := g.vns().Resolve(gp, false)
+		if err != nil {
+			return sErr(osErrno(err)), true
+		}
+		info, err := loc.Node.Stat()
+		if err != nil {
+			return sErr(osErrno(err)), true
+		}
 		f, err := g.dfs.openEmpty()
 		if err != nil {
 			return sErr(osErrno(err)), true
 		}
-		d = &dfile{f: f, gp: gp, isDir: true, stub: -1}
+		d = &dfile{f: f, gp: gp, isDir: true, stub: -1, dirNode: loc.Node, dinfo: core.FileInfo(path.Base(gp), info, loc.Node.ID())}
+		d.dirID, d.dirIDok = g.ov.canon(loc.Node.ID()), true
 	case pFile:
 		if wr && !n.write {
 			return sErr(lxEACCES), true
@@ -819,9 +728,8 @@ func (fs *dfs) openEmpty() (*os.File, error) {
 	return os.Open(fs.emptyPath)
 }
 
-// memFile is an open non-host file: it has no host file (dfile.f is nil), so
-// generic fd code treats it as a non-host fd and read, write, lseek and fstat ask
-// memOf. It serves two kinds. A synthetic file (/proc, /sys) generates its bytes
+// memFile is an open non-host file: it has no host file (dfile.f is nil); its
+// I/O is memOps (memops.go). It serves two kinds. A synthetic file (/proc, /sys) generates its bytes
 // on demand from a pnode (n). An in-memory backend file (tmpfs, WithMount) reads and
 // writes real content through a core.File handle (vf) over a core.Node (vn).
 type memFile struct {
@@ -848,13 +756,6 @@ func (m *memFile) accmode() uint64 {
 	return lxORdonly
 }
 
-func (g *dguest) memOf(fd int64) *memFile {
-	if d, ok := g.ft.lookup(int(fd)); ok {
-		return d.mem
-	}
-	return nil
-}
-
 // nsHandle reports whether m is an open namespace link (/proc/<pid>/ns/*),
 // which has no content: Linux fails read on it with EINVAL.
 func (m *memFile) nsHandle() bool { return m.n != nil && m.n.kind == pLink }
@@ -870,103 +771,6 @@ func (m *memFile) readAt(r *dguest, n, off int64) []byte {
 		return nil
 	}
 	return m.data[off:min(off+n, int64(len(m.data)))]
-}
-
-// memRead serves read(2) on a synthetic file; ok is false for any other fd.
-func (g *dguest) memRead(fd int64, bufAddr uint64, n int64) (int64, bool) {
-	m := g.memOf(fd)
-	if m == nil {
-		return 0, false
-	}
-	if !m.rd {
-		return sErr(lxEBADF), true
-	}
-	if n < 0 || m.nsHandle() {
-		return sErr(lxEINVAL), true
-	}
-	m.mu.Lock()
-	if m.memory != nil {
-		r := g.procMemIO(m, bufAddr, n, m.pos, false)
-		if r > 0 {
-			m.pos += r
-		}
-		m.mu.Unlock()
-		return r, true
-	}
-	b := m.readAt(g, n, m.pos)
-	m.pos += int64(len(b))
-	m.mu.Unlock()
-	if err := g.writeMem(bufAddr, b); err != nil {
-		return sErr(lxEFAULT), true
-	}
-	return int64(len(b)), true
-}
-
-// memPread is pread64 on a synthetic file: the caller's offset, the
-// description's left alone.
-func (g *dguest) memPread(fd int64, bufAddr uint64, n, off int64) (int64, bool) {
-	m := g.memOf(fd)
-	if m == nil {
-		return 0, false
-	}
-	if !m.rd {
-		return sErr(lxEBADF), true
-	}
-	if n < 0 || off < 0 || m.nsHandle() {
-		return sErr(lxEINVAL), true
-	}
-	if m.memory != nil {
-		return g.procMemIO(m, bufAddr, n, off, false), true
-	}
-	m.mu.Lock()
-	b := m.readAt(g, n, off)
-	m.mu.Unlock()
-	if err := g.writeMem(bufAddr, b); err != nil {
-		return sErr(lxEFAULT), true
-	}
-	return int64(len(b)), true
-}
-
-// memWrite accepts writes to a writable synthetic file (a tunable such as
-// oom_score_adj) and drops them.
-func (g *dguest) memWrite(fd int64, bufAddr uint64, n int64) (int64, bool) {
-	m := g.memOf(fd)
-	if m == nil {
-		return 0, false
-	}
-	if !m.wr {
-		return sErr(lxEBADF), true
-	}
-	if m.memory != nil {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		r := g.procMemIO(m, bufAddr, n, m.pos, true)
-		if r > 0 {
-			m.pos += r
-		}
-		return r, true
-	}
-	if m.n.put != nil {
-		b, err := g.readMem(bufAddr, int(min(n, 4096)))
-		if err != nil {
-			return sErr(lxEFAULT), true
-		}
-		if e := m.n.put(g, b); e != 0 {
-			return sErr(e), true
-		}
-	}
-	return n, true
-}
-
-func (g *dguest) memPwrite(fd int64, addr uint64, n, off int64) (int64, bool) {
-	m := g.memOf(fd)
-	if m == nil {
-		return 0, false
-	}
-	if m.memory == nil {
-		return 0, false
-	}
-	return g.procMemIO(m, addr, n, off, true), true
 }
 
 func (g *dguest) procMemIO(m *memFile, addr uint64, n, off int64, write bool) int64 {
@@ -1002,37 +806,6 @@ func (g *dguest) procMemIO(m *memFile, addr uint64, n, off int64, write bool) in
 		total += int64(len(b))
 	}
 	return total
-}
-
-func (g *dguest) memLseek(fd, off, whence int64) (int64, bool) {
-	m := g.memOf(fd)
-	if m == nil {
-		return 0, false
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var base int64
-	switch whence {
-	case 0: // SEEK_SET
-	case 1: // SEEK_CUR
-		base = m.pos
-	default: // a synthetic seq_file has no SEEK_END
-		return sErr(lxEINVAL), true
-	}
-	if base+off < 0 {
-		return sErr(lxEINVAL), true
-	}
-	m.pos = base + off
-	return m.pos, true
-}
-
-// memStat is fstat's view of a synthetic file.
-func (g *dguest) memStat(fd int64) (os.FileInfo, bool) {
-	m := g.memOf(fd)
-	if m == nil {
-		return nil, false
-	}
-	return pfi{name: m.name, n: m.n}, true
 }
 
 // ---- /dev --------------------------------------------------------------------
@@ -1213,35 +986,29 @@ func (g *dguest) fdLinkStat(gp string) (lxStat, lxErrno, bool) {
 	return s, se, true
 }
 
-func (fs *dfs) fdTarget(d *dfile) string {
-	var f *os.File
-	switch {
-	case d.f != nil:
-		f = d.f
-	case d.stub >= 0 && d.stub < 3:
-		f = fs.pst.stdio[d.stub]
-	}
+func (g *dguest) fdTarget(d *dfile) string {
 	if strings.HasPrefix(d.gp, "anon_inode:") || d.pty != nil && strings.HasPrefix(d.gp, "/dev/") {
 		return d.gp
 	}
-	if f == nil && d.vf == nil {
+	if d.ops == nil && d.vf == nil {
 		return "/dev/null"
 	}
-	if f != nil {
-		st, err := hostfs.FstatOf(f)
-		if err != nil {
+	if d.vf == nil {
+		st, e := d.ops.stat(g, d)
+		if e != 0 {
 			return "/dev/null"
 		}
-		switch st.Mode() & lxSIFMT {
+		switch st.mode & lxSIFMT {
 		case lxSIFIFO:
-			return "pipe:[" + strconv.FormatUint(st.Ino()&0xffffffff, 10) + "]"
-		case lxSIFSCK:
-			return "socket:[" + strconv.FormatUint(st.Ino()&0xffffffff, 10) + "]"
-		case lxSIFCHR:
-			if hostIsTTY(f) {
-				return "/dev/pts/0"
+			if !strings.HasPrefix(d.gp, "/") {
+				return "pipe:[" + strconv.FormatUint(st.ino, 10) + "]"
 			}
-			return "/dev/null"
+		case lxSIFSCK:
+			return "socket:[" + strconv.FormatUint(st.ino, 10) + "]"
+		case lxSIFCHR:
+			if !strings.HasPrefix(d.gp, "/") {
+				return "/dev/null"
+			}
 		}
 	}
 	if d.gp != "" && !strings.HasSuffix(d.gp, ":") {

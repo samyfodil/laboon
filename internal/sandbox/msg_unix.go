@@ -159,7 +159,13 @@ func (g *dguest) sendIov(d *dfile, iovs [][2]uint64, dest, ctl []byte, flags uin
 					})
 					return err
 				}
+				if sk.sp != nil {
+					sk.sp.queue(1-sk.side, len(buf))
+				}
 				n, err = unix.SendmsgN(h, buf[off:], oob, to, dwFlags)
+				if err != nil && sk.sp != nil {
+					sk.sp.queue(1-sk.side, -len(buf))
+				}
 				return err
 			})
 			if err != nil {
@@ -469,6 +475,7 @@ func (g *dguest) recv(d *dfile, n, oobCap int, flags uint32) (recvResult, lxErrn
 	}
 	r.full = got
 	if sk.sp != nil && flags&lxMsgPeek == 0 {
+		sk.sp.queue(sk.side, -got)
 		sk.sp.received(sk.side, got == 0)
 	}
 	if got > n {
@@ -643,10 +650,17 @@ func adoptRecvFd(fd int) *dfile {
 	case unix.S_IFIFO:
 		unix.CloseOnExec(fd)
 		unix.SetNonblock(fd, true)
-		return &dfile{f: os.NewFile(uintptr(fd), "pipe:"), gp: "pipe:", stub: -1}
+		return &dfile{f: os.NewFile(uintptr(fd), "pipe:"), gp: "pipe:", stub: -1, ops: hostStreamOps{}}
 	}
 	unix.CloseOnExec(fd)
-	return &dfile{f: os.NewFile(uintptr(fd), "file:"), gp: "/", isDir: st.Mode&unix.S_IFMT == unix.S_IFDIR, stub: -1}
+	f := os.NewFile(uintptr(fd), "file:")
+	if st.Mode&unix.S_IFMT == unix.S_IFREG {
+		if d := inheritedFile(f); d != nil {
+			f.Close()
+			return d
+		}
+	}
+	return &dfile{f: f, gp: "file:", stub: -1, ops: hostStreamOps{}}
 }
 
 // ---- syscalls ------------------------------------------------------------------

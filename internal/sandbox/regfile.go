@@ -3,10 +3,10 @@ package sandbox
 import (
 	"io"
 	"math"
+	"os"
 	"syscall"
 
 	"github.com/samyfodil/laboon/core"
-	"github.com/samyfodil/laboon/filesystems/hostfs"
 )
 
 // This file is laboon's file layer: the operations the kernel's fd/file code
@@ -85,12 +85,8 @@ func (d *dfile) size0() (int64, error) {
 	if sb := d.shared(); sb != nil {
 		return sb.size0(), nil
 	}
-	if d.vf == nil && d.f != nil {
-		fi, err := hostfs.FileStat(d.f)
-		if err != nil {
-			return 0, err
-		}
-		return fi.Size(), nil
+	if d.vf == nil {
+		return 0, os.ErrInvalid
 	}
 	info, err := d.vf.Stat()
 	if err != nil {
@@ -177,42 +173,6 @@ func (d *dfile) vfWrite(p []byte) (int, error) {
 	return n, err
 }
 
-// tell is the file offset: laboon's for a regular file, else the host's.
-func (d *dfile) tell() (int64, error) {
-	if h := d.heldOffset(); h != nil {
-		return h.SeekSeq(0, io.SeekCurrent)
-	}
-	if d.vf != nil {
-		d.fmu.Lock()
-		defer d.fmu.Unlock()
-		return d.fpos, nil
-	}
-	return d.f.Seek(0, io.SeekCurrent)
-}
-
-// seek moves the file offset: laboon's for a regular file, else the host's.
-func (d *dfile) seek(off int64, whence int) (int64, error) {
-	if d.vf != nil {
-		return d.vfSeek(off, whence)
-	}
-	if d.kio() != nil {
-		return 0, nil
-	}
-	return d.f.Seek(off, whence)
-}
-
-// seqRead reads at the file offset and advances it; end of file is a short
-// count.
-func (d *dfile) seqRead(p []byte) (int, error) {
-	if d.vf != nil {
-		return d.vfRead(p)
-	}
-	if k := d.kio(); k != nil {
-		return k.kread(p)
-	}
-	return noEOF(d.f.Read(p))
-}
-
 func (d *dfile) vfSeek(off int64, whence int) (int64, error) {
 	d.fmu.Lock()
 	defer d.fmu.Unlock()
@@ -269,13 +229,6 @@ func (d *dfile) seekDataHole(off int64, hole bool) (int64, error) {
 				return 0, lxErr(lxENXIO)
 			}
 			return 0, lxErr(lxEINVAL)
-		}
-		return p, nil
-	}
-	if d.f != nil && hostHoles && d.fsFile() == nil {
-		p, e := seekDataHole(hostFd(d.f), off, hole)
-		if e != 0 {
-			return 0, lxErr(e)
 		}
 		return p, nil
 	}
@@ -351,9 +304,7 @@ func (g *dguest) vfFstat(d *dfile) (lxStat, lxErrno) {
 	if d.shared() != nil {
 		d.fs.liveSize(d.vn.ID(), &st)
 	}
-	if p := d.perm().Load(); p&permSet != 0 {
-		st.mode = st.mode&^0o7777 | p&0o7777
-	}
+	d.attrs().over(&st)
 	return st, 0
 }
 

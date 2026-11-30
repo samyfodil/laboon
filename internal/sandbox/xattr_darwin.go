@@ -4,7 +4,6 @@ package sandbox
 
 import (
 	"errors"
-	"os"
 	"strings"
 
 	"github.com/samyfodil/laboon/core"
@@ -15,13 +14,6 @@ import (
 // file up first) and read through the overlay. Only Linux-namespaced names are
 // exposed, so the host's own com.apple.* attributes stay invisible. There are
 // no POSIX ACLs: system.* reads as absent and cannot be set.
-
-const (
-	lxXattrCreate  = 1
-	lxXattrReplace = 2
-	xattrNameMax   = 255
-	xattrSizeMax   = 65536
-)
 
 func init() {
 	for nr := uint64(5); nr <= 16; nr++ {
@@ -49,6 +41,9 @@ func darwinXattrErr(err error) lxErrno {
 // xattr serves the twelve xattr syscalls: op 0 set, 1 get, 2 list, 3 remove;
 // kind 0 follows symlinks, 1 does not (l*), 2 takes a fd (f*).
 func (g *dguest) xattr(op, kind uint64, a [6]uint64) int64 {
+	if op == xattrSet && a[4]&^(lxXattrCreate|lxXattrReplace) != 0 {
+		return sErr(lxEINVAL)
+	}
 	var gp string
 	var d *dfile
 	if kind == 2 {
@@ -57,13 +52,15 @@ func (g *dguest) xattr(op, kind uint64, a [6]uint64) int64 {
 			return sErr(lxEBADF)
 		}
 		if _, ok := g.xattrFile(dd); !ok {
-			if op == 0 || op == 3 {
-				return sErr(lxEOPNOTSUPP)
+			x := g.fdXattrInode(dd)
+			if op == xattrList {
+				return g.noXattr(x, op, "", a[1], int64(a[2]))
 			}
-			if op == 2 {
-				return 0
+			name, e := g.xattrName(a[1])
+			if e != 0 {
+				return sErr(e)
 			}
-			return sErr(lxENODATA)
+			return g.noXattr(x, op, name, a[2], int64(a[3]))
 		}
 		gp, d = dd.name(), dd
 	} else {
@@ -72,6 +69,23 @@ func (g *dguest) xattr(op, kind uint64, a [6]uint64) int64 {
 			return sErr(e)
 		}
 		gp = p
+		if loc, err := g.vns().Resolve(gp, false); err == nil {
+			if _, ok := loc.Node.(core.XattrNode); !ok {
+				fi, e := g.lstatGuest(gp)
+				if e != 0 {
+					return sErr(e)
+				}
+				x := xattrInode{mode: lxModeOf(fi)}
+				if op == xattrList {
+					return g.noXattr(x, op, "", a[1], int64(a[2]))
+				}
+				name, e := g.xattrName(a[1])
+				if e != 0 {
+					return sErr(e)
+				}
+				return g.noXattr(x, op, name, a[2], int64(a[3]))
+			}
+		}
 	}
 	var name string
 	if op != 2 {
@@ -103,23 +117,10 @@ func (g *dguest) xattr(op, kind uint64, a [6]uint64) int64 {
 // handle, or the node of a directory or a special; false for an object of no
 // filesystem (a pipe, a socket, stub-served stdio).
 func (g *dguest) xattrFile(d *dfile) (core.XattrFile, bool) {
-	if h := d.metaFile(); h != nil {
-		x, ok := h.(core.XattrFile)
-		return x, ok
+	if d.ops == nil {
+		return nil, false
 	}
-	if d.vf != nil {
-		x, ok := d.vf.(core.XattrFile)
-		return x, ok
-	}
-	if _, n, ok := g.dirAt(d); ok {
-		x, ok := n.(core.XattrNode)
-		return x, ok
-	}
-	if d.sn != nil {
-		x, ok := d.sn.(core.XattrNode)
-		return x, ok
-	}
-	return nil, false
+	return d.ops.xattrs(g, d)
 }
 
 // inPlaceXattr is xattrFile when a change belongs on the open object itself
@@ -138,11 +139,11 @@ func (g *dguest) getxattr(gp string, d *dfile, name string, buf uint64, size int
 	var val []byte
 	var err error
 	if d != nil {
-		mode, _, serr := d.hostStat()
-		if serr != nil {
-			return sErr(osErrno(serr))
+		st, se := d.ops.stat(g, d)
+		if se != 0 {
+			return sErr(se)
 		}
-		if mode&os.ModeSymlink != 0 && strings.HasPrefix(name, "user.") {
+		if st.mode&lxSIFMT == lxSIFLNK && strings.HasPrefix(name, "user.") {
 			return sErr(lxENODATA)
 		}
 		x, ok := g.xattrFile(d)
@@ -243,11 +244,11 @@ func (g *dguest) setxattr(gp string, d *dfile, name string, valAddr uint64, size
 	}
 	user := strings.HasPrefix(name, "user.")
 	if x, ok := g.inPlaceXattr(d); ok {
-		mode, _, serr := d.hostStat()
-		if serr != nil {
-			return sErr(osErrno(serr))
+		st, se := d.ops.stat(g, d)
+		if se != 0 {
+			return sErr(se)
 		}
-		if user && !mode.IsRegular() && !mode.IsDir() {
+		if t := st.mode & lxSIFMT; user && t != lxSIFREG && t != lxSIFDIR {
 			return sErr(lxEPERM)
 		}
 		err = x.Setxattr(name, val, df)

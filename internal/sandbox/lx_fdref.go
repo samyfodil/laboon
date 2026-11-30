@@ -18,14 +18,13 @@ func (d *dfile) unref() {
 }
 
 // releaseAll drops everything the description holds, once its last reference
-// is gone.
+// is gone, but the host file of a kind served by one, which that kind's release
+// closes after it (closeHost).
 func (d *dfile) releaseAll() {
 	d.epollRelease()
 	stubFiles.closed(d)
 	d.releaseFx()
-	if d.f != nil {
-		d.f.Close()
-	}
+	d.unwatchHost()
 	if h := d.fsFile(); h != nil {
 		h.Close() // the File the Namespace opened it through
 	}
@@ -63,7 +62,7 @@ func (d *dfile) releaseAll() {
 
 func (g *dguest) ioctl(fd int64, req, arg uint64) int64 {
 	d, ok := g.ft.lookup(int(fd))
-	if !ok {
+	if !ok || d.fx.opath {
 		return sErr(lxEBADF)
 	}
 	if d.feed != nil && (req == lxFIONREAD || req == lxFioasync) {
@@ -97,13 +96,7 @@ func (g *dguest) ioctl(fd int64, req, arg uint64) int64 {
 		}
 		return 0
 	}
-	if d.ops != nil {
-		return d.ops.ioctl(g, d, uint64(uint32(req)), arg) // the kernel takes an unsigned int; musl's sign-extends
-	}
-	if r, ok := g.sockIoctl(d, req, arg); ok {
-		return r
-	}
-	return g.ttyIoctl(d, req, arg)
+	return d.ops.ioctl(g, d, uint64(uint32(req)), arg) // the kernel takes an unsigned int; musl's sign-extends
 }
 
 // Linux ioctl requests on a descriptor's flags.

@@ -3,7 +3,6 @@
 package sandbox
 
 import (
-	"errors"
 	"os"
 	"time"
 
@@ -131,19 +130,6 @@ func blockingFd(fd int) bool {
 	return err == nil && fl&unix.O_NONBLOCK == 0
 }
 
-// readKind is d's host file's, asked of the host once: its kind never changes.
-func (d *dfile) readKind() readKind {
-	if k := readKind(d.rkind.Load()); k != kindUnknown {
-		return k
-	}
-	k := kindNoBlock
-	if pollableBlocking(hostFd(d.f)) {
-		k = kindMayBlock
-	}
-	d.rkind.Store(uint32(k))
-	return k
-}
-
 // pollableBlocking reports whether fd is a kind that can actually block on a
 // read -- a FIFO or a socket -- so a readiness poll is worth doing.
 func pollableBlocking(fd int) bool {
@@ -180,41 +166,6 @@ func hostAccMode(f *os.File) (acc int64, appendMode bool, err error) {
 	}
 	// Darwin's O_ACCMODE values are Linux's.
 	return int64(fl & unix.O_ACCMODE), fl&unix.O_APPEND != 0, nil
-}
-
-// setHostAppend turns f's host append mode on or off.
-func setHostAppend(hfd int, on bool) {
-	if hfd < 0 {
-		return
-	}
-	fl, err := unix.FcntlInt(uintptr(hfd), unix.F_GETFL, 0)
-	if err != nil {
-		return
-	}
-	fl &^= unix.O_APPEND
-	if on {
-		fl |= unix.O_APPEND
-	}
-	unix.FcntlInt(uintptr(hfd), unix.F_SETFL, fl)
-}
-
-// seekDataHole is lseek SEEK_DATA (hole false) or SEEK_HOLE on f.
-// hostHoles reports whether the host reports a file's holes.
-const hostHoles = true
-
-func seekDataHole(fd int, off int64, hole bool) (int64, lxErrno) {
-	whence := unix.SEEK_DATA
-	if hole {
-		whence = unix.SEEK_HOLE
-	}
-	pos, err := unix.Seek(fd, off, whence)
-	if err != nil {
-		if errors.Is(err, unix.ENXIO) || errors.Is(err, unix.ESPIPE) {
-			return 0, hostErrno(err.(unix.Errno))
-		}
-		return 0, lxEINVAL
-	}
-	return pos, 0
 }
 
 func hostPipe(uint32) (r, w *os.File, err error) { return os.Pipe() }

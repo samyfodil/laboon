@@ -10,10 +10,13 @@ import (
 	"time"
 )
 
-// A Windows terminal's hub is the run's socket state: its lock and readiness
-// bus, so reads, writes, poll, select and epoll on a terminal wait as they do
-// on a socket.
-type ttyHub struct{ n *dnet }
+// A Windows terminal's hub is the run's socket state: its lock and bus, so
+// blocked reads and writes on a terminal wait as they do on a socket; its
+// pollers wait on q.
+type ttyHub struct {
+	n *dnet
+	q [2]waitQueue // master, slave
+}
 
 func (h *ttyHub) mutex() *sync.Mutex { return &h.n.mu }
 
@@ -23,11 +26,11 @@ type termState struct {
 	devs map[int]*ttyDev
 }
 
-// touch records a readiness change and wakes every waiter. d.mu is held.
+// touch wakes every waiter on d, its pollers with its new readiness. d.mu is held.
 func (d *ttyDev) touch() {
-	d.n.seq++
-	d.stamp = d.n.seq
 	d.n.notify()
+	d.q[0].wakeAll(d.mask(true))
+	d.q[1].wakeAll(d.mask(false))
 }
 
 func (d *ttyDev) free() {}
@@ -40,12 +43,6 @@ func (g *dguest) ttyWait(d *ttyDev, deadline time.Time) lxErrno {
 
 func (g *dguest) newTTY() (*ttyDev, lxErrno) {
 	return g.term.newDev(g.dfs, &ttyHub{n: g.netState()}, -1), 0
-}
-
-// sideFile is the host file behind a terminal description: a placeholder,
-// since the device is served from the supervisor.
-func (d *ttyDev) sideFile(master bool, gp string) (*os.File, lxErrno) {
-	return hostless(gp)
 }
 
 // ptsDir is a devpts instance: ptmx and the run's terminals.
@@ -87,8 +84,19 @@ func (g *dguest) ttyLstat(gp string) (os.FileInfo, lxErrno, bool) { return nil, 
 func ttyRdev(fi os.FileInfo) (uint64, bool) { return 0, false }
 
 func (g *dguest) ttyIoctl(df *dfile, req, arg uint64) int64 {
-	if df.pty == nil {
+	if df.pty != nil {
+		return g.ptyIoctl(df, req, arg)
+	}
+	q, ok := df.ops.(interface{ fionread(*dfile) (int, error) })
+	if uint32(req) != lxFionread || !ok {
 		return sErr(lxENOTTY)
 	}
-	return g.ptyIoctl(df, req, arg)
+	n, err := q.fionread(df)
+	if err != nil {
+		return sErr(osErrno(err))
+	}
+	if err := g.writeMem(arg, i32bytes(n)); err != nil {
+		return sErr(lxEFAULT)
+	}
+	return 0
 }

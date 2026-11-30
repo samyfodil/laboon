@@ -17,6 +17,7 @@ type eventfd struct {
 	cond *sync.Cond
 	n    uint64
 	sem  bool
+	id   int64
 }
 
 const eventfdMax = ^uint64(0) - 1
@@ -41,7 +42,7 @@ func (g *dguest) eventfd2(initval uint64, flags int64) int64 {
 	if flags&^(lxEfdSemaphore|lxONonblock|lxOCloexec) != 0 {
 		return sErr(lxEINVAL)
 	}
-	ev := &eventfd{pollNote: g.pollNote(), n: initval, sem: flags&lxEfdSemaphore != 0}
+	ev := &eventfd{pollNote: g.pollNote(), n: initval, sem: flags&lxEfdSemaphore != 0, id: eventfdIDs.get()}
 	ev.cond = sync.NewCond(&ev.mu)
 	d := &dfile{gp: "anon_inode:[eventfd]", stub: -1, ev: ev}
 	d.nonblock.Store(flags&lxONonblock != 0)
@@ -137,8 +138,6 @@ func (evOps) poll(_ *dguest, d *dfile, w *waiter) (uint16, pollKind) {
 }
 
 // anonFile is the host file of an anonymous-inode description: none.
-func anonFile(string) (*os.File, lxErrno) { return nil, 0 }
-
 func fillPipe(f *os.File) {
 	rc, err := f.SyscallConn()
 	if err != nil {
@@ -167,4 +166,11 @@ func drainPipe(f *os.File) {
 			}
 		}
 	})
+}
+
+func (evOps) fdinfo(_ *dguest, d *dfile) string {
+	ev := d.ev
+	ev.mu.Lock()
+	defer ev.mu.Unlock()
+	return eventfdInfo(ev.n, ev.id, ev.sem)
 }

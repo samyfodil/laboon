@@ -13,11 +13,9 @@ import (
 // A guest pipe on darwin is the supervisor's, as on windows: a host pipe has
 // no capacity the guest can set (F_SETPIPE_SZ), and its atomicity and
 // readiness follow Darwin's buffer sizing, not Linux's. ringPipe holds the
-// bytes. Its readiness is mirrored on two host pipes, as a terminal's is
-// (tty_unix.go), so the host poll and kqueue behind a guest's wait see it: in
-// holds bytes while the read end is readable or its writers are gone, out is
-// filled while the write end has no room. A read end's description is a dup
-// of in's read end, a write end's of out's write end.
+// bytes, and its wait queue signals its readiness (ringPoll). A read end's
+// description is a dup of a host pipe's read end, a write end's of another's
+// write end, which give the ends their host identity.
 type ringPipe struct {
 	mu               sync.Mutex
 	bus              chan struct{}
@@ -26,12 +24,8 @@ type ringPipe struct {
 	readers, writers int
 	inR, inW         *os.File
 	outR, outW       *os.File
-	in, full         bool
-	edges            int // bytes in inR: one more for each write, so each is an edge
+	rq, wq           waitQueue // the read ends' pollers, the write ends'
 }
-
-// ringEdgeMax bounds the bytes in inR: past it, they are drained to one.
-const ringEdgeMax = 512
 
 func (g *dguest) pipeFiles() (*os.File, *os.File, pipeIO, error) {
 	p := &ringPipe{bus: make(chan struct{}), buf: make([]byte, lxPipeDefSize), readers: 1, writers: 1}
@@ -81,34 +75,20 @@ func (p *ringPipe) free() {
 	}
 }
 
-// touch wakes the waiters and mirrors the readiness now; wrote is whether
-// bytes went in, which is a new read edge. Called with p.mu held.
-func (p *ringPipe) touch(wrote bool) {
+// touch wakes the waiters blocked in a read or write, and those polling the
+// read ends (rd: bytes came in) or the write ends (wr: room was made), as
+// Linux's rd_wait and wr_wait. Called with p.mu held.
+func (p *ringPipe) touch(rd, wr bool) {
 	close(p.bus)
 	p.bus = make(chan struct{})
-	in := p.used > 0 || p.writers == 0
-	full := p.used == len(p.buf) && p.readers > 0
 	switch {
-	case in && (!p.in || wrote):
-		if p.edges >= ringEdgeMax {
-			drainPipe(p.inR)
-			p.edges = 0
-		}
-		if n, _ := p.inW.Write([]byte{1}); n == 1 {
-			p.edges++
-		}
-	case !in && p.in:
-		drainPipe(p.inR)
-		p.edges = 0
-	}
-	p.in = in
-	if full != p.full {
-		if full {
-			fillPipe(p.outW)
-		} else {
-			drainPipe(p.outR)
-		}
-		p.full = full
+	case rd && wr:
+		p.rq.wakeAll(^uint16(0))
+		p.wq.wakeAll(^uint16(0))
+	case rd:
+		p.rq.wakeAll(lxPollIn | lxPollRdnorm)
+	case wr:
+		p.wq.wakeAll(lxPollOut | lxPollWrnorm)
 	}
 }
 
@@ -129,7 +109,7 @@ func (p *ringPipe) open(mode int64) {
 	if mode != lxORdonly {
 		p.writers++
 	}
-	p.touch(false)
+	p.touch(true, true)
 }
 
 func (p *ringPipe) close(mode int64) {
@@ -145,7 +125,7 @@ func (p *ringPipe) close(mode int64) {
 		p.free()
 		return
 	}
-	p.touch(false)
+	p.touch(true, true)
 }
 
 func (p *ringPipe) resize(size int32) lxErrno {
@@ -158,7 +138,7 @@ func (p *ringPipe) resize(size int32) lxErrno {
 	k := copy(b, p.buf[p.head:min(p.head+p.used, len(p.buf))])
 	copy(b[k:], p.buf[:p.used-k])
 	p.buf, p.head = b, 0
-	p.touch(false)
+	p.touch(true, true)
 	return 0
 }
 
@@ -194,7 +174,7 @@ func (p *ringPipe) read(g *dguest, d *dfile, b []byte, nb, whole bool) (int, err
 	copy(b[k:take], p.buf[:take-k])
 	p.head = (p.head + take) % len(p.buf)
 	p.used -= take
-	p.touch(false)
+	p.touch(false, true)
 	return take, nil
 }
 
@@ -224,7 +204,7 @@ func (p *ringPipe) write(g *dguest, d *dfile, b []byte, nb bool) (int, error) {
 			k := copy(p.buf[tail:], b[:take])
 			copy(p.buf, b[k:take])
 			p.used += take
-			p.touch(true)
+			p.touch(true, false)
 			return take, nil
 		}
 		if nb {
@@ -236,27 +216,27 @@ func (p *ringPipe) write(g *dguest, d *dfile, b []byte, nb bool) (int, error) {
 	}
 }
 
-func (p *ringPipe) poll(mode int64) pollState {
+func (p *ringPipe) poll(mode int64) uint16 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	var st pollState
+	var m uint16
 	if mode != lxOWronly {
 		if p.used > 0 || p.writers == 0 {
-			st.mask |= pollInSet
+			m |= pollInSet
 		}
 		if p.writers == 0 {
-			st.mask |= lxPollHup
+			m |= lxPollHup
 		}
 	}
 	if mode != lxORdonly {
 		if p.used < len(p.buf) || p.readers == 0 {
-			st.mask |= pollOutSet
+			m |= pollOutSet
 		}
 		if p.readers == 0 {
-			st.mask |= lxPollErr
+			m |= lxPollErr
 		}
 	}
-	return st
+	return m
 }
 
 func ringOf(d *dfile) (*ringPipe, bool) {
@@ -267,26 +247,21 @@ func ringOf(d *dfile) (*ringPipe, bool) {
 	return p, ok
 }
 
-// ringPollState is a supervisor pipe end's poll mask.
-func ringPollState(d *dfile) (pollState, bool) {
+// ringPoll is a supervisor pipe end's poll mask, with w queued for the
+// pipe's next change.
+func ringPoll(d *dfile, w *waiter) (uint16, bool) {
 	p, ok := ringOf(d)
 	if !ok {
-		return pollState{}, false
+		return 0, false
 	}
-	return p.poll(d.fx.oflags & lxOAccmod), true
-}
-
-// ringFds are the host fds whose readiness mirrors a supervisor pipe end's.
-func ringFds(d *dfile) (rfd, wfd int, ok bool) {
-	p, ok := ringOf(d)
-	if !ok {
-		return 0, 0, false
+	mode := d.fx.oflags & lxOAccmod
+	if mode != lxOWronly {
+		queue(&p.rq, w)
 	}
-	fd := hostFd(d.f)
-	if d.fx.oflags&lxOAccmod == lxORdwr {
-		return fd, hostFd(p.outW), true
+	if mode != lxORdonly {
+		queue(&p.wq, w)
 	}
-	return fd, fd, true
+	return p.poll(mode), true
 }
 
 // ringQueued is what a supervisor pipe holds (FIONREAD).
@@ -299,3 +274,34 @@ func ringQueued(d *dfile) (int, bool) {
 	defer p.mu.Unlock()
 	return p.used, true
 }
+
+func (p *ringPipe) room() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.buf) - p.used
+}
+
+// peek copies the bytes at the pipe's head without taking them.
+func (p *ringPipe) peek(b []byte) (int, lxErrno) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.used == 0 {
+		if p.writers == 0 {
+			return 0, 0
+		}
+		return 0, lxEAGAIN
+	}
+	take := min(len(b), p.used)
+	k := copy(b[:take], p.buf[p.head:min(p.head+take, len(p.buf))])
+	copy(b[k:take], p.buf[:take-k])
+	return take, 0
+}
+
+// hostPipeHead: a host pipe here cannot be read without taking its bytes.
+func hostPipeHead(*dfile, []byte) (int, lxErrno, bool) { return 0, 0, false }
+
+// hostPipeRoom: a host pipe here does not tell its free space.
+func hostPipeRoom(*dfile) (int, bool) { return 0, false }
+
+// hostTee: a host pipe here cannot be read without taking its bytes.
+func hostTee(*dfile, *dfile, int) (int, lxErrno) { return 0, lxEINVAL }

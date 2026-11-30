@@ -77,11 +77,3 @@ func vnetSockState(d *dfile, eof bool) (uint16, bool) {
 	}
 	return sockIn | sockOut, true
 }
-
-// peekEOF reports whether stream socket h reads its end now: nothing left
-// before it.
-func peekEOF(h int) bool {
-	var b [1]byte
-	n, _, err := unix.Recvfrom(h, b[:], unix.MSG_PEEK|unix.MSG_DONTWAIT)
-	return err == nil && n == 0
-}

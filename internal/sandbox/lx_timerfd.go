@@ -40,6 +40,7 @@ type timerfd struct {
 	interval time.Duration
 	deadline time.Time // next expiry; zero when disarmed
 	count    uint64
+	flags    int64  // of the last settime
 	gen      uint64 // bumped on every settime, so a stale timer callback is ignored
 	t        *time.Timer
 	cond     *sync.Cond
@@ -55,13 +56,9 @@ func (g *dguest) timerfdCreate(clock, flags int64) int64 {
 	if flags&^(lxONonblock|lxOCloexec) != 0 {
 		return sErr(lxEINVAL)
 	}
-	f, e := anonFile("anon_inode:[timerfd]")
-	if e != 0 {
-		return sErr(e)
-	}
 	t := &timerfd{pollNote: g.pollNote(), clock: clock}
 	t.cond = sync.NewCond(&t.mu)
-	d := &dfile{f: f, gp: "anon_inode:[timerfd]", stub: -1, tfd: t}
+	d := &dfile{gp: "anon_inode:[timerfd]", stub: -1, tfd: t}
 	d.nonblock.Store(flags&lxONonblock != 0)
 	fd := g.ft.add(d, 0)
 	if flags&lxOCloexec != 0 {
@@ -138,7 +135,7 @@ func (g *dguest) timerfdSettime(fd, flags int64, newAddr, oldAddr uint64) int64 
 		t.t = nil
 	}
 	t.setCount(0)
-	t.interval, t.deadline = interval, time.Time{}
+	t.interval, t.deadline, t.flags = interval, time.Time{}, flags
 	if value != 0 {
 		delay := value
 		if flags&lxTfdTimerAbstime != 0 {

@@ -17,11 +17,8 @@ import (
 // checked; read, write and seek act at the description's offset, pread and
 // pwrite at off without moving it.
 //
-// regOps (any regular file, every backend), dirOps (a directory opened by
-// openat), pipeOps (a pipe or FIFO end) and sockOps (a socket) implement it. A description of any other kind has no ops (nil): it
-// keeps its state in dfile's per-kind fields, and each handler's code after
-// its ops dispatch is the legacy per-kind path it runs through, until the kind
-// gets an implementation of its own.
+// Every kind implements it (opsFor); an O_PATH descriptor, which does no I/O,
+// has none.
 type fileOps interface {
 	read(g *dguest, d *dfile, v [][2]uint64, ask int64) int64
 	write(g *dguest, d *dfile, v [][2]uint64) int64
@@ -30,10 +27,9 @@ type fileOps interface {
 	seek(g *dguest, d *dfile, off, whence int64) int64
 	getdents(g *dguest, d *dfile, buf uint64, count int64) int64
 	ioctl(g *dguest, d *dfile, req, arg uint64) int64
-	// poll reports the file's readiness (lxPoll* bits); with w set and nothing
-	// ready a blocking kind queues w on its wait queue. A legacy kind's
-	// readiness is its host descriptors' (pollHost), which the host wait
-	// watches (pollReqOf).
+	// poll reports the file's readiness (lxPoll* bits); with w set a kind
+	// with readiness of its own queues w on its wait queue. A unix host-backed
+	// kind's queue is woken by the host poller (hostwatch_unix.go).
 	poll(g *dguest, d *dfile, w *waiter) (uint16, pollKind)
 	stat(g *dguest, d *dfile) (lxStat, lxErrno)
 	setattr(g *dguest, d *dfile, u core.AttrUpdate) lxErrno
@@ -44,8 +40,57 @@ type fileOps interface {
 	// setFlags applies a change of the F_SETFL status flags, after the
 	// description's own copy (fx.oflags) is checked and before it is updated.
 	setFlags(g *dguest, d *dfile, flags int64)
+	// xattrs is what an fd-level xattr call acts on, the file's inode: false
+	// for an object of no filesystem (a pipe, a socket, an anonymous file),
+	// which keeps none.
+	xattrs(g *dguest, d *dfile) (core.XattrFile, bool)
+	// mapObject lends fn the host object a mapping of the file is made from,
+	// with the file's bytes for the code a mapping must rewrite, for that one
+	// mapping only (core.Mapper). ok is false for a file with no host object
+	// to map: a non-host regular file (mapped from its bytes instead) or a
+	// kind that cannot be mapped at all.
+	mapObject(d *dfile, write bool, fn func(fd int, r io.ReaderAt) error) (ok bool, err error)
+	// reopen is open(2) of the magic link /proc/<pid>/fd/<n> naming the
+	// description's object, with flags: a new description of the object.
+	reopen(g *dguest, d *dfile, flags int64) (*dfile, lxErrno)
 	release(d *dfile)
 }
+
+// noMap is mapObject of a kind with nothing to map: mmap answers ENODEV.
+type noMap struct{}
+
+func (noMap) mapObject(*dfile, bool, func(int, io.ReaderAt) error) (bool, error) {
+	return false, nil
+}
+
+// fsXattrs is the xattrs of a filesystem object: its open handle's, else the
+// node of a directory or a special.
+type fsXattrs struct{}
+
+func (fsXattrs) xattrs(g *dguest, d *dfile) (core.XattrFile, bool) {
+	if h := d.metaFile(); h != nil {
+		x, ok := h.(core.XattrFile)
+		return x, ok
+	}
+	if d.vf != nil {
+		x, ok := d.vf.(core.XattrFile)
+		return x, ok
+	}
+	if _, n, ok := g.dirAt(d); ok {
+		x, ok := n.(core.XattrNode)
+		return x, ok
+	}
+	if d.sn != nil {
+		x, ok := d.sn.(core.XattrNode)
+		return x, ok
+	}
+	return nil, false
+}
+
+// noXattrs is the xattrs of an object of no filesystem.
+type noXattrs struct{}
+
+func (noXattrs) xattrs(*dguest, *dfile) (core.XattrFile, bool) { return nil, false }
 
 // pollKind says how a poll result was made.
 type pollKind uint8
@@ -53,7 +98,6 @@ type pollKind uint8
 const (
 	pollFixed pollKind = iota // no poll of its own: always readable and writable, and epoll refuses it (EPERM), as Linux's DEFAULT_POLLMASK
 	pollQueue                 // a readiness of its own, signalled through a wait queue
-	pollHost                  // legacy: the readiness of its host descriptors
 )
 
 const pollDefaultMask = lxPollIn | lxPollOut | lxPollRdnorm | lxPollWrnorm
@@ -117,6 +161,13 @@ func (q *waitQueue) remove(w *waiter) {
 	q.mu.Unlock()
 }
 
+// active reports whether a waiter is queued.
+func (q *waitQueue) active() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.ws) > 0
+}
+
 // wakeAll wakes the queued waiters with key, as wake_up_poll does: every
 // non-exclusive one, and exclusive ones in turn until one takes the key, which
 // then moves to the back so the next wake-up reaches another.
@@ -146,7 +197,8 @@ func (q *waitQueue) wakeAll(key uint16) {
 }
 
 // opsFor is the implementation a new description runs through, fixed when it
-// is first installed.
+// is first installed. Every kind has one, except an O_PATH descriptor, which
+// does no I/O; a description of no known kind is a supervisor bug.
 func opsFor(d *dfile) fileOps {
 	switch {
 	case d.fx.opath:
@@ -155,12 +207,19 @@ func opsFor(d *dfile) fileOps {
 		return regOps{}
 	case d.isDir && d.dirIDok:
 		return dirOps{}
+	case d.mem != nil && !d.isDir:
+		return memOps{}
+	case d.pty != nil:
+		return ptyOps{}
 	case d.pipe != nil, d.fifo != nil:
 		return pipeOps{}
 	case d.sk != nil:
 		return sockOps{}
 	}
-	return eventOpsFor(d)
+	if o := eventOpsFor(d); o != nil {
+		return o
+	}
+	panic("sandbox: an open file of no kind: " + d.gp)
 }
 
 // oneVec is a single buffer as an iovec list; a negative n stays negative in it.
@@ -170,7 +229,11 @@ func badLen(v [][2]uint64) bool { return len(v) == 1 && int64(v[0][1]) < 0 }
 
 // regOps is a regular file, whatever backs it: its bytes go through its
 // core.File at laboon's offset (regfile.go).
-type regOps struct{}
+type regOps struct{ fsXattrs }
+
+func (regOps) mapObject(d *dfile, write bool, fn func(int, io.ReaderAt) error) (bool, error) {
+	return withMapObject(d.vf, write, func(fd int) error { return fn(fd, d.vf) })
+}
 
 func (regOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 {
 	if badLen(v) {
@@ -220,7 +283,7 @@ func (regOps) ioctl(g *dguest, d *dfile, req, arg uint64) int64 {
 	if err != nil {
 		return sErr(osErrno(err))
 	}
-	pos, err := d.tell()
+	pos, err := d.vfSeek(0, io.SeekCurrent)
 	if err != nil {
 		return sErr(osErrno(err))
 	}
@@ -278,8 +341,6 @@ func (regOps) setFlags(g *dguest, d *dfile, flags int64) {
 	}
 	if a, ok := d.fsFile().(core.AppendSetter); ok {
 		a.SetAppend(flags&lxOAppend != 0)
-	} else if d.f != nil {
-		setHostAppend(hostFd(d.f), flags&lxOAppend != 0)
 	}
 }
 
@@ -287,17 +348,23 @@ func (regOps) release(d *dfile) { d.releaseAll() }
 
 // dirOps is a directory opened by openat: its stream is the merged listing of
 // the directory it opened (dirID), and its metadata that directory's.
-type dirOps struct{}
+type dirOps struct {
+	fsXattrs
+	noMap
+}
 
-func (dirOps) read(*dguest, *dfile, [][2]uint64, int64) int64          { return sErr(lxEISDIR) }
-func (dirOps) write(*dguest, *dfile, [][2]uint64) int64                { return sErr(lxEBADF) }
-func (dirOps) pread(*dguest, *dfile, [][2]uint64, int64) int64         { return sErr(lxEISDIR) }
-func (dirOps) pwrite(*dguest, *dfile, [][2]uint64, int64) int64        { return sErr(lxEBADF) }
-func (dirOps) ioctl(*dguest, *dfile, uint64, uint64) int64             { return sErr(lxENOTTY) }
-func (dirOps) truncate(*dguest, *dfile, int64) int64                   { return sErr(lxEINVAL) }
-func (dirOps) fallocate(*dguest, *dfile, int64, int64, int64) int64    { return sErr(lxEISDIR) }
-func (dirOps) setFlags(*dguest, *dfile, int64)                         {}
-func (dirOps) release(d *dfile)                                        { d.releaseAll() }
+func (dirOps) read(*dguest, *dfile, [][2]uint64, int64) int64       { return sErr(lxEISDIR) }
+func (dirOps) write(*dguest, *dfile, [][2]uint64) int64             { return sErr(lxEBADF) }
+func (dirOps) pread(*dguest, *dfile, [][2]uint64, int64) int64      { return sErr(lxEISDIR) }
+func (dirOps) pwrite(*dguest, *dfile, [][2]uint64, int64) int64     { return sErr(lxEBADF) }
+func (dirOps) ioctl(*dguest, *dfile, uint64, uint64) int64          { return sErr(lxENOTTY) }
+func (dirOps) truncate(*dguest, *dfile, int64) int64                { return sErr(lxEINVAL) }
+func (dirOps) fallocate(*dguest, *dfile, int64, int64, int64) int64 { return sErr(lxEISDIR) }
+func (dirOps) setFlags(*dguest, *dfile, int64)                      {}
+func (dirOps) release(d *dfile) {
+	d.releaseAll()
+	d.closeHost()
+}
 func (dirOps) poll(*dguest, *dfile, *waiter) (uint16, pollKind)        { return pollDefaultMask, pollFixed }
 func (dirOps) statfs(g *dguest, d *dfile) (core.StatFS, error)         { return g.statfsOf(d) }
 func (dirOps) stat(g *dguest, d *dfile) (lxStat, lxErrno)              { return g.dirStat(d) }
@@ -359,9 +426,7 @@ func (g *dguest) dirStat(d *dfile) (lxStat, lxErrno) {
 		}
 		st = nodeStat(a, n.ID())
 	}
-	if p := d.perm().Load(); p&permSet != 0 {
-		st.mode = st.mode&^0o7777 | p&0o7777
-	}
+	d.attrs().over(&st)
 	return st, 0
 }
 
@@ -413,4 +478,32 @@ func (d *dfile) memDir() core.Node {
 		return nil
 	}
 	return d.mem.vn
+}
+
+// reopen of a regular file: a new description of the same open file, with an
+// offset of its own, through a second handle on it.
+func (regOps) reopen(g *dguest, d *dfile, flags int64) (*dfile, lxErrno) {
+	acc := flags & lxOAccmod
+	// A regular file: a new description of the same open file, with an offset
+	// of its own, through a second handle on it.
+	if own := d.fx.oflags & lxOAccmod; d.fx.hasFlags && own != lxORdwr && own != acc {
+		return nil, lxEACCES
+	}
+	du, ok := d.vf.(interface{ Dup() (core.File, error) })
+	if !ok {
+		return d, 0 // a backing with no second handle: the description itself
+	}
+	nf, err := du.Dup()
+	if err != nil {
+		return nil, osErrno(err)
+	}
+	nd := &dfile{gp: d.gp, stub: -1, vf: nf, vn: d.vn, fs: d.fs}
+	if d.hf != nil {
+		nd.hf = nf
+	}
+	return nd, 0
+}
+
+func (dirOps) reopen(g *dguest, d *dfile, flags int64) (*dfile, lxErrno) {
+	return g.reopenHost(d, flags)
 }

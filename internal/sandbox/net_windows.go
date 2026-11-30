@@ -30,17 +30,11 @@ import (
 //     package. A goroutine fills a socket's receive queue from the host
 //     socket and another drains its send queue into it, so O_NONBLOCK,
 //     timeouts, signals and readiness all apply to the queues.
-// One lock per run (dnet.mu) guards every socket. A change bumps the
-// socket's stamp and wakes whoever waits on the run's bus: blocked calls,
-// poll, select and epoll (poll_windows.go).
+// One lock per run (dnet.mu) guards every socket. A change wakes the blocked
+// calls waiting on the run's bus and the socket's pollers (dnet.changed).
 //
 // UDP datagrams and TCP connections to port 53 are answered by the egress DNS
 // policy; other destinations are checked against the egress allowlist.
-
-// served reports whether d's IO is the supervisor's own (a socket or a
-// terminal) with a placeholder host file (NUL), which sendfile and splice
-// refuse.
-func (d *dfile) served() bool { return d.sk != nil || d.pty != nil }
 
 const (
 	sockRcvBuf    = 256 << 10 // receive queue bound, bytes
@@ -117,8 +111,8 @@ type dsock struct {
 	soErr    lxErrno
 	backlog  []*dsock
 	maxBack  int
-	acceptE  lxErrno // the host's accept failed: the guest's next accept takes the error
-	stamp    uint64
+	acceptE  lxErrno   // the host's accept failed: the guest's next accept takes the error
+	wq       waitQueue // its pollers
 	opts     map[[2]int][]byte
 	rcvTimeo time.Duration
 	sndTimeo time.Duration
@@ -173,7 +167,6 @@ type dnet struct {
 	mu    sync.Mutex
 	cond  *sync.Cond // the pumps wait here
 	bus   chan struct{}
-	seq   uint64
 	eg    *egress
 	names map[any]*dsock           // sockKey of a socket node, or the absKey of an abstract name
 	fifos map[core.NodeID]*pipeObj // the pipe of each FIFO node the run opened (fifo_windows.go)
@@ -210,14 +203,30 @@ func (n *dnet) close() {}
 // publish into.
 func (n *dnet) reconcilePublish(netns int32) {}
 
-// changed records a change of s's readiness (s may be nil) and wakes every
-// waiter. Called with n.mu held.
+// changed wakes the blocked calls and s's pollers on a change of its
+// readiness, keyed by what it now reports. Called with n.mu held.
 func (n *dnet) changed(s *dsock) {
-	n.seq++
-	if s != nil {
-		s.stamp = n.seq
-	}
 	n.notify()
+	s.wq.wakeAll(s.pollMask())
+}
+
+// The keys of a one-direction wake-up, Linux's sock_def_readable and
+// sock_def_write_space: an EPOLLEXCLUSIVE registration takes one alone.
+const (
+	keyIn  = lxPollIn | lxPollPri | lxPollRdnorm | lxPollRdband
+	keyOut = lxPollOut | lxPollWrnorm | lxPollWrband
+)
+
+// readyIn wakes s's blocked calls and pollers for bytes or a connection that
+// came in, readyOut for room made. Called with n.mu held.
+func (n *dnet) readyIn(s *dsock) {
+	n.notify()
+	s.wq.wakeAll(keyIn)
+}
+
+func (n *dnet) readyOut(s *dsock) {
+	n.notify()
+	s.wq.wakeAll(keyOut)
 }
 
 // notify wakes the waiters without marking any readiness change. Called with
@@ -301,21 +310,6 @@ func deadlineOf(t time.Duration) time.Time {
 	return time.Now().Add(t)
 }
 
-// hostless returns a placeholder host file for an object that has none (a
-// socket, eventfd or epoll instance), so the shared code's checks for an open
-// file hold. It is the NUL device; hostfs.FileStat reports a socket for "socket:".
-func hostless(name string) (*os.File, lxErrno) {
-	p, err := windows.UTF16PtrFromString("NUL")
-	if err != nil {
-		return nil, lxEINVAL
-	}
-	h, err := windows.CreateFile(p, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, 0, 0)
-	if err != nil {
-		return nil, osErrno(err)
-	}
-	return os.NewFile(uintptr(h), name), 0
-}
-
 func (g *dguest) creds() ucred {
 	var c ucred
 	g.withCreds(func(cr *creds) int64 {
@@ -336,11 +330,7 @@ func (n *dnet) newSock(family, typ, proto int, cred ucred, netns int32) *dsock {
 
 func sockDfile(s *dsock) (*dfile, lxErrno) {
 	name := fmt.Sprintf("socket:[%d]", s.ino)
-	f, e := hostless(name)
-	if e != 0 {
-		return nil, e
-	}
-	return &dfile{f: f, gp: name, stub: -1, sk: s}, 0
+	return &dfile{gp: name, stub: -1, sk: s}, 0
 }
 
 func (g *dguest) installSock(s *dsock, flags int) int64 {
@@ -933,7 +923,7 @@ func (n *dnet) acceptLoop(s *dsock, ln net.Listener) {
 		cs.peer = linuxAddr(addrPortOf(c.RemoteAddr()), s.family)
 		n.startTCP(cs, c)
 		s.backlog = append(s.backlog, cs)
-		n.changed(s)
+		n.readyIn(s)
 		n.mu.Unlock()
 	}
 }
@@ -1249,7 +1239,7 @@ func (g *dguest) unixConnect(d *dfile, raw []byte) int64 {
 	s.peerCred, srv.peerCred = l.cred, cr
 	s.peer = canon
 	l.backlog = append(l.backlog, srv)
-	n.changed(l)
+	n.readyIn(l)
 	n.changed(s)
 	return 0
 }
@@ -1428,4 +1418,3 @@ func (g *dguest) shutdown(fd int64, how int) int64 {
 
 // anonFile is the placeholder host file of an anonymous-inode description,
 // which Windows' shared paths expect.
-func anonFile(name string) (*os.File, lxErrno) { return hostless(name) }

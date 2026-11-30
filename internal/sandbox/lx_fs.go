@@ -5,13 +5,13 @@ package sandbox
 import (
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/samyfodil/laboon/core"
@@ -303,7 +303,7 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 	if loc, err := fs.ns.Resolve("/dev", true); err == nil {
 		ovDev = loc.Node
 	}
-	ns.MountShadow("/dev", &devFS{syn: g.devRoot(), ovFS: fs.overlay, ovDev: ovDev, dev: devDevtmp})
+	ns.MountShadow("/dev", &devFS{syn: g.devRoot(), ovFS: fs.overlay, ovDev: ovDev, dev: devDevtmp, born: time.Now().UnixNano()})
 	if shm := fs.shmFS(); shm != nil {
 		ns.MountShadow("/dev/shm", shm)
 	}
@@ -655,7 +655,6 @@ type dguest struct {
 	iobuf []byte // reused scratch for gathering a guest write's buffers (per thread, so no lock)
 	rbuf  []byte // reused scratch for a socket receive, distinct from iobuf so a read+write path cannot alias
 
-	epSkips int // Linux: the epoll_waits left that block without collecting first (epollWait)
 }
 
 // gbuf returns this thread's write-scratch buffer grown to n, reused across
@@ -702,7 +701,6 @@ type dfile struct {
 	isDir   bool
 	stub    int         // the stub's host stdio fd this description is, or -1
 	feed    *stdinFeed  // the run's stdin filled by a feed: a read asks it, any other use streams it
-	tty     bool        // a host terminal
 	dents   []dirent    // merged directory listing, built on first getdents64
 	dpos    int         // cursor into dents
 	dmu     sync.Mutex  // guards dents/dpos: a description is shared across threads and forks
@@ -712,14 +710,15 @@ type dfile struct {
 
 	rkind atomic.Uint32 // the host file's readKind, once asked
 
-	nonblock atomic.Bool   // O_NONBLOCK: a status flag of the description, as on Linux
-	ev       *eventfd      // set for an eventfd (f is its readiness pipe's read end)
-	ep       *epoll        // set for an epoll instance (f is its kqueue)
-	epw      epWatch       // the epolls this description is registered in
-	fx       fileX         // status flags, O_PATH, memfd seals, inotify, locks
-	path     namespace.Loc // O_PATH: the object it names, held until the last reference goes
-	pathRel  func()        // releases path's hold
-	dirNode  core.Node     // a directory's node as its open found it, which fchdir enters
+	nonblock atomic.Bool               // O_NONBLOCK: a status flag of the description, as on Linux
+	ev       *eventfd                  // set for an eventfd (f is its readiness pipe's read end)
+	ep       *epoll                    // set for an epoll instance (f is its kqueue)
+	epw      epWatch                   // the epolls this description is registered in
+	hw       atomic.Pointer[hostWatch] // a host-backed kind's wait queue and host poller registrations (hostwatch_unix.go)
+	fx       fileX                     // status flags, O_PATH, memfd seals, inotify, locks
+	path     namespace.Loc             // O_PATH: the object it names, held until the last reference goes
+	pathRel  func()                    // releases path's hold
+	dirNode  core.Node                 // a directory's node as its open found it, which fchdir enters
 	dirFS    core.FileSystem
 	dirRel   func()   // releases a directory description's hold of dirNode
 	tfd      *timerfd // set for a timerfd (f is its readiness pipe's read end)
@@ -957,6 +956,9 @@ func newDguest(fs *dfs, ch *hostChan, mem []byte, slot int, cfg Config) *dguest 
 		d := inheritedFile(hf)
 		if d == nil {
 			d = stdioFile(hf, fd)
+		}
+		if d == nil {
+			continue // no file: the fd is not open
 		}
 		if fd == 0 && fs.feed != nil && hf == fs.feed.in {
 			d.feed = fs.feed
@@ -1371,105 +1373,22 @@ func (g *dguest) openDir(loc namespace.Loc, gp string) (*os.File, *memFile, lxEr
 	return ed, mem, 0
 }
 
-// file returns fd's host file, EBADF for unknown fds.
-func (g *dguest) file(fd int64) (*dfile, lxErrno) {
-	d, ok := g.ft.get(int(fd))
-	if !ok || d.f == nil {
-		return nil, lxEBADF
-	}
-	return d, 0
-}
-
 // stubFd returns the stub's host stdio fd behind a guest fd, for the stub to
 // do the IO on, or -1 when the supervisor must: not stdio, O_NONBLOCK (the
 // host fd is blocking), or a terminal (the stub's background reads stop it).
 func (g *dguest) stubFd(fd int64) int {
-	if d, ok := g.ft.lookup(int(fd)); ok && d.stub >= 0 && !d.tty && !d.nonblock.Load() && d.feed == nil {
+	if d, ok := g.ft.lookup(int(fd)); ok && d.stub >= 0 && !d.nonblock.Load() && d.feed == nil {
 		return d.stub
 	}
 	return -1
 }
 
 func (g *dguest) writeFile(fd int64, bufAddr uint64, n int64) int64 {
-	if d, ok := g.ft.get(int(fd)); ok && d.ops != nil {
-		return d.ops.write(g, d, oneVec(bufAddr, n))
+	d, ok := g.ft.get(int(fd))
+	if !ok || d.ops == nil {
+		return sErr(lxEBADF)
 	}
-	d, e := g.file(fd)
-	if e != 0 {
-		if r, ok := g.memWrite(fd, bufAddr, n); ok {
-			return r
-		}
-		return sErr(e)
-	}
-	if n < 0 {
-		return sErr(lxEINVAL)
-	}
-	if r, ok := g.termWrite(d, bufAddr, n); ok {
-		return r
-	}
-	if d.fx.in != nil || d.tfd != nil || d.pid != 0 {
-		return sErr(lxEINVAL)
-	}
-	if d.fx.memfd {
-		if e := d.sealCheckWrite(-1, int(n)); e != 0 {
-			return sErr(e)
-		}
-	}
-	return g.writeHost(d, [][2]uint64{{bufAddr, uint64(n)}}, n)
-}
-
-// plainHost reports whether writes to d go straight to its host file, which
-// takes a whole vector at once: not a special file writeFile serves itself.
-func (g *dguest) plainHost(fd int64, d *dfile) bool {
-	_, e := g.file(fd)
-	return e == 0 && d.ev == nil && d.pty == nil &&
-		d.fx.in == nil && d.tfd == nil && d.pid == 0 && !d.fx.memfd
-}
-
-// writeHost writes the n bytes at the guest's iovecs v to d's host file, a
-// chunk at a time so a large write does not stage all of it here, each chunk
-// in one host call, as the kernel takes a vector whole: a pipe gets up to
-// PIPE_BUF of it atomically. Where the guest's bytes stop being readable the
-// write goes as far as Linux's would (writeFaulting).
-func (g *dguest) writeHost(d *dfile, v [][2]uint64, n int64) int64 {
-	var total int64
-	for total < n || n == 0 {
-		// A vector gathers into a buffer of its own: the window is where a
-		// copy from guest memory lands first on some hosts (macOS), which an
-		// iovec past the first would overwrite the earlier ones with.
-		buf := g.ioBuf(int(min(n-total, ioChunk)))
-		if len(v) > 1 {
-			buf = g.gbuf(len(buf))
-		}
-		got := g.gatherPrefix(v, int(total), buf)
-		var m int
-		var err error
-		switch nb := d.nonblock.Load(); {
-		case got < len(buf):
-			if m, err = g.writeFaulting(d.f, buf[:got], len(buf)-got, nb); err == errFaultWrite && total == 0 {
-				return sErr(lxEFAULT)
-			}
-		case nb:
-			m, err = writeNonblock(d.f, buf)
-		default:
-			m, err = g.writeIntr(d.f, buf)
-		}
-		if err == errSigIntr && m == 0 && total == 0 {
-			return restartSys
-		}
-		if err != nil && m <= 0 {
-			if total == 0 {
-				return sErr(osErrno(err))
-			}
-			break
-		}
-		total += int64(m)
-		if m < len(buf) || n == 0 {
-			break
-		}
-	}
-	g.modified(d)
-	return total
+	return d.ops.write(g, d, oneVec(bufAddr, n))
 }
 
 // readKind is what a read of a host file can do, which its kind fixes: wait
@@ -1520,135 +1439,10 @@ func (g *dguest) read(fd int64, bufAddr uint64, n int64) int64 {
 // bytes: the first part of a readv asks for the whole vector.
 func (g *dguest) readAsking(fd int64, bufAddr uint64, n, ask int64) int64 {
 	d, ok := g.ft.lookup(int(fd))
-	if ok && d.ops != nil {
-		return d.ops.read(g, d, oneVec(bufAddr, n), ask)
+	if !ok || d.ops == nil {
+		return sErr(lxEBADF)
 	}
-	var e lxErrno
-	if !ok || d.f == nil {
-		d, e = nil, lxEBADF
-	}
-	if e != 0 {
-		if r, ok := g.memRead(fd, bufAddr, n); ok {
-			return r
-		}
-		return sErr(e)
-	}
-	if n < 0 {
-		return sErr(lxEINVAL)
-	}
-	want := n
-	n = min(n, ioChunk)
-	if d.pid != 0 {
-		return sErr(lxEINVAL)
-	}
-	if r, ok := g.termRead(d, bufAddr, n); ok {
-		return r
-	}
-	if d.stub >= 0 {
-		return g.stdioRead(d, bufAddr, n, min(max(ask, n), ioChunk))
-	}
-	if d.isDir {
-		return sErr(lxEISDIR)
-	}
-	if want > n && d.fillsReads() {
-		return g.readFull(d, bufAddr, want, -1)
-	}
-	return g.readHost(d, [][2]uint64{{bufAddr, uint64(n)}}, int(n))
-}
-
-// readHost reads up to n bytes from d's host file into the guest's iovecs v,
-// in one host call, as the kernel fills a vector from one read. Where the
-// guest's buffer stops being writable the read goes as far as Linux's would
-// (readFaulting): what does not fit stays in the pipe or socket, and a file's
-// offset moves only past what the guest got.
-func (g *dguest) readHost(d *dfile, v [][2]uint64, n int) int64 {
-	buf := g.ioBuf(n)
-	var m int
-	var err error
-	switch p, nb := g.writableVecPrefix(v, n), d.nonblock.Load(); {
-	case p < len(buf):
-		if m, err = g.readFaulting(d.f, buf[:p], len(buf)-p, nb); err == errSigIntr {
-			return restartSys
-		}
-	case nb:
-		if m, err = readNonblockKind(d.f, buf, d.readKind()); err != nil {
-			return sErr(osErrno(err))
-		}
-	default:
-		if m, err = g.readIntr(d.f, buf, d.readKind()); err == errSigIntr {
-			return restartSys
-		}
-	}
-	if m == 0 && err != nil {
-		if errors.Is(err, os.ErrClosed) {
-			return sErr(lxEBADF)
-		}
-		if err != io.EOF {
-			return sErr(osErrno(err))
-		}
-		return 0
-	}
-	if e := g.scatter(v, 0, buf[:m]); e != 0 {
-		return sErr(e)
-	}
-	if m > 0 {
-		g.notifyFd(d, inAccess)
-	}
-	return int64(m)
-}
-
-// plainRead reports whether reads of d go straight to its host file, which
-// fills a whole vector at once: not a special file read serves itself.
-func (g *dguest) plainRead(d *dfile) bool {
-	return d.f != nil && d.sf == nil && d.ev == nil && d.pid == 0 &&
-		d.pty == nil && d.fx.in == nil && d.tfd == nil && d.stub < 0 && !d.isDir && !d.tty && !d.fillsReads()
-}
-
-// fillsReads reports whether a read on d returns all it asks for unless it
-// hits end of file, as Linux reads a regular file or a zero-like device.
-func (d *dfile) fillsReads() bool {
-	if d.f == nil || d.pipe != nil || d.tty || d.pty != nil || d.mem != nil {
-		return false
-	}
-	mode, _, err := d.hostStat()
-	return err == nil && mode.IsRegular()
-}
-
-// readFull reads up to n bytes of d into guest memory a chunk at a time,
-// stopping at end of file; at off unless off is -1, else at the file offset.
-func (g *dguest) readFull(d *dfile, bufAddr uint64, n, off int64) int64 {
-	buf := g.ioBuf(int(min(n, ioChunk)))
-	var total int64
-	for total < n {
-		b := buf[:min(n-total, int64(len(buf)))]
-		var m int
-		var err error
-		switch {
-		case off < 0:
-			m, err = d.f.Read(b)
-		default:
-			m, err = d.readAt(b, off+total)
-		}
-		if m > 0 {
-			if g.putBuf(bufAddr+uint64(total), b[:m]) != nil {
-				if total == 0 {
-					return sErr(lxEFAULT)
-				}
-				break
-			}
-			total += int64(m)
-		}
-		if err != nil && err != io.EOF && total == 0 {
-			return sErr(ioErrno(err))
-		}
-		if err != nil || m < len(b) {
-			break
-		}
-	}
-	if total > 0 {
-		g.notifyFd(d, inAccess)
-	}
-	return total
+	return d.ops.read(g, d, oneVec(bufAddr, n), ask)
 }
 
 // iovecs reads cnt struct iovec {base, len} from guest memory.
@@ -1675,32 +1469,14 @@ func (g *dguest) writev(fd int64, iov uint64, cnt int64) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
-	if d, ok := g.ft.get(int(fd)); ok && d.ops != nil {
-		if iovTotal(v) == 0 && d.accessOK(true) {
-			return 0 // nothing to write never reaches the file's write
-		}
-		return d.ops.write(g, d, v)
+	d, ok := g.ft.get(int(fd))
+	if !ok || d.ops == nil {
+		return sErr(lxEBADF)
 	}
-	if d, ok := g.ft.get(int(fd)); ok && g.plainHost(fd, d) {
-		return g.writeHost(d, v, int64(iovTotal(v)))
+	if iovTotal(v) == 0 && d.accessOK(true) {
+		return 0 // nothing to write never reaches the file's write
 	}
-	// A file without a vector write of its own takes the iovecs one at a time,
-	// as the kernel's loop does.
-	var total int64
-	for _, x := range v {
-		if x[1] == 0 {
-			continue
-		}
-		r := g.writeFile(fd, x[0], int64(x[1]))
-		if r < 0 {
-			if total > 0 {
-				return total
-			}
-			return r
-		}
-		total += r
-	}
-	return total
+	return d.ops.write(g, d, v)
 }
 
 func (g *dguest) readv(fd int64, iov uint64, cnt int64) int64 {
@@ -1709,39 +1485,10 @@ func (g *dguest) readv(fd int64, iov uint64, cnt int64) int64 {
 		return sErr(e)
 	}
 	d, ok := g.ft.lookup(int(fd))
-	if ok && d.ops != nil {
-		return d.ops.read(g, d, v, int64(iovTotal(v)))
+	if !ok || d.ops == nil {
+		return sErr(lxEBADF)
 	}
-	if ok && g.plainRead(d) && iovTotal(v) <= ioChunk {
-		return g.readHost(d, v, iovTotal(v))
-	}
-	var total int64
-	for _, x := range v {
-		if x[1] == 0 {
-			continue
-		}
-		ask := int64(x[1])
-		if ok && d.feed != nil {
-			if total > 0 && d.feed.held() == 0 {
-				break // the rest would wait for input the guest has not asked for
-			}
-			if total == 0 {
-				ask = int64(iovTotal(v))
-			}
-		}
-		r := g.readAsking(fd, x[0], int64(x[1]), ask)
-		if r < 0 {
-			if total > 0 {
-				return total
-			}
-			return r
-		}
-		total += r
-		if r < int64(x[1]) {
-			break // short read: don't block for more
-		}
-	}
-	return total
+	return d.ops.read(g, d, v, int64(iovTotal(v)))
 }
 
 func (g *dguest) lseek(fd, off, whence int64) int64 {
@@ -1752,52 +1499,7 @@ func (g *dguest) lseek(fd, off, whence int64) int64 {
 	if uint64(whence) > 4 { // past SEEK_HOLE, SEEK_MAX
 		return sErr(lxEINVAL)
 	}
-	if d.ops != nil {
-		return d.ops.seek(g, d, off, whence)
-	}
-	if r, ok := g.memLseek(fd, off, whence); ok {
-		return r
-	}
-	if d.f == nil || d.ev != nil || d.ep != nil || d.fx.in != nil || d.served() {
-		return sErr(lxESPIPE)
-	}
-	if d.isDir {
-		// The offset of a directory is the merged listing's resume token
-		// (getdents64's d_off); 0 rewinds and re-reads the directory.
-		d.dmu.Lock()
-		defer d.dmu.Unlock()
-		switch {
-		case whence == io.SeekStart && off >= 0:
-		case whence == io.SeekCurrent && off == 0:
-			return int64(d.dpos)
-		default:
-			return sErr(lxEINVAL)
-		}
-		if off == 0 {
-			d.dents = nil
-		}
-		d.dpos = int(off)
-		return off
-	}
-	switch whence {
-	case io.SeekStart, io.SeekCurrent, io.SeekEnd:
-	case 3, 4: // SEEK_DATA, SEEK_HOLE
-		pos, err := d.seekDataHole(off, whence == 4)
-		if err != nil {
-			return sErr(osErrno(err))
-		}
-		return pos
-	default:
-		return sErr(lxEINVAL)
-	}
-	pos, err := d.f.Seek(off, int(whence))
-	if err != nil {
-		if e := osErrno(err); e == lxENXIO || e == lxESPIPE {
-			return sErr(e)
-		}
-		return sErr(lxEINVAL)
-	}
-	return pos
+	return d.ops.seek(g, d, off, whence)
 }
 
 func (g *dguest) closeFd(fd int64) int64 {
@@ -1830,7 +1532,7 @@ func (g *dguest) pipe2(fdsAddr uint64, flags int64) int64 {
 	if err != nil {
 		return sErr(osErrno(err))
 	}
-	po := &pipeObj{io: transport}
+	po := g.newPipe(transport)
 	rd := &dfile{f: r, gp: "pipe:", stub: -1, pipe: po}
 	wd := &dfile{f: w, gp: "pipe:", stub: -1, pipe: po}
 	po.ends = [2]*dfile{rd, wd}
@@ -1941,15 +1643,7 @@ func (g *dguest) fcntl(fd, cmd int64, arg uint64) int64 {
 		if d.stub >= 0 {
 			syncStdio()
 		}
-		if d.ops != nil {
-			d.ops.setFlags(g, d, int64(arg))
-		} else if (d.fx.oflags^int64(arg))&lxOAppend != 0 && d.fx.hasFlags {
-			if a, ok := d.fsFile().(core.AppendSetter); ok {
-				a.SetAppend(arg&lxOAppend != 0)
-			} else if d.f != nil {
-				setHostAppend(hostFd(d.f), arg&lxOAppend != 0)
-			}
-		}
+		d.ops.setFlags(g, d, int64(arg))
 		if d.fx.hasFlags {
 			d.fx.oflags = d.fx.oflags&^(lxOSetflMask&^lxONonblock) | int64(arg)&(lxOSetflMask&^lxONonblock)
 		}
@@ -1987,16 +1681,8 @@ func (g *dguest) fcntl(fd, cmd int64, arg uint64) int64 {
 		for n < int64(arg) {
 			n <<= 1
 		}
-		if d.pipe != nil && d.pipe.io != nil {
-			d.pipe.mu.Lock()
-			defer d.pipe.mu.Unlock()
-			if e := d.pipe.io.resize(int32(n)); e != 0 {
-				return sErr(e)
-			}
-		} else if d.f != nil {
-			if e := setHostPipeSize(hostFd(d.f), int(n)); e != 0 {
-				return sErr(e)
-			}
+		if e := d.ops.(pipeKind).setPipeSize(d, n); e != 0 {
+			return sErr(e)
 		}
 		d.pipeSize().Store(int32(n))
 		return n
@@ -2044,87 +1730,15 @@ func (g *dguest) fdStat(fd int64) (lxStat, lxErrno) {
 	return g.fdStatOf(d)
 }
 
-// fdStatOf is fstat of an open description, independent of its fd number: an
-// O_PATH fd reports its pinned name's stat, a synthetic file its node, an
-// anonymous object (eventfd, epoll, signalfd, pidfd, timerfd) an anon inode,
-// and anything else its host file. It is also a followed stat of
+// fdStatOf is fstat of an open description, independent of its fd number: its
+// implementation's, or for an O_PATH fd its pinned name's stat. It is also a followed stat of
 // /proc/<pid>/fd/<n>, whose magic link references this same object rather than
 // re-resolving the name it displays.
 func (g *dguest) fdStatOf(d *dfile) (lxStat, lxErrno) {
 	if d.ops != nil {
 		return d.ops.stat(g, d)
 	}
-	if d.fx.opath {
-		return g.statGuest(d.name())
-	}
-	if d.pty != nil {
-		return g.ptyStat(d)
-	}
-	if d.vf != nil { // a regular file, whatever backs it
-		return g.vfFstat(d)
-	}
-	if d.mem != nil && d.mem.vn != nil { // a non-host directory placeholder (its regular files go through d.vf)
-		a, err := d.mem.vn.Stat()
-		if err != nil {
-			return lxStat{}, osErrno(err)
-		}
-		return nodeStat(a, d.mem.vn.ID()), 0
-	}
-	if h := d.metaFile(); h != nil { // a host-backed file: fstat through its vfs handle, not the raw fd
-		info, err := h.Stat()
-		if err != nil {
-			return lxStat{}, osErrno(err)
-		}
-		id := info.ID()
-		if d.sn != nil {
-			id = d.sn.ID()
-		}
-		st := nodeStat(info.Attr(), id)
-		if p := d.perm().Load(); p&permSet != 0 {
-			st.mode = st.mode&^0o7777 | p&0o7777
-		}
-		return st, 0
-	}
-	if d.sn != nil {
-		a, err := d.sn.Stat()
-		if err != nil {
-			return lxStat{}, osErrno(err)
-		}
-		st := nodeStat(a, d.sn.ID())
-		if p := d.perm().Load(); p&permSet != 0 {
-			st.mode = st.mode&^0o7777 | p&0o7777
-		}
-		return st, 0
-	}
-	if d.dirIDok { // a directory: its vfs node's live stat, not the raw directory fd's
-		st := nodeStat(d.dinfo.Attr(), d.dinfo.ID())
-		if _, n, ok := g.dirAt(d); ok {
-			a, err := n.Stat()
-			if err != nil {
-				return lxStat{}, osErrno(err)
-			}
-			st = nodeStat(a, n.ID())
-		}
-		if p := d.perm().Load(); p&permSet != 0 {
-			st.mode = st.mode&^0o7777 | p&0o7777
-		}
-		return st, 0
-	}
-	if d.f == nil {
-		if d.mem != nil {
-			return g.linuxStat(pfi{name: d.mem.name, n: d.mem.n}), 0
-		}
-		return lxStat{}, lxEBADF
-	}
-	if d.ev != nil || d.ep != nil || d.fx.in != nil || d.pid != 0 || d.sf != nil {
-		fi, err := g.fileInfo(d)
-		if err != nil {
-			return lxStat{}, osErrno(err)
-		}
-		_, ino := HostDevIno(fi)
-		return anonStat(ino), 0
-	}
-	return g.hostKindStat(d)
+	return g.statGuest(d.name()) // O_PATH
 }
 
 func (g *dguest) putMem(addr uint64, b []byte) int64 {
@@ -2337,19 +1951,10 @@ func (g *dguest) getcwd(bufAddr uint64, n int64) int64 {
 // consumed across calls until it returns 0 (end of directory).
 func (g *dguest) getdents64(fd int64, bufAddr uint64, count int64) int64 {
 	d, ok := g.ft.get(int(fd))
-	if !ok {
+	if !ok || d.ops == nil {
 		return sErr(lxEBADF)
 	}
-	if d.fx.opath {
-		return sErr(lxEBADF)
-	}
-	if d.ops != nil {
-		return d.ops.getdents(g, d, bufAddr, count)
-	}
-	if !d.isDir {
-		return sErr(lxENOTDIR)
-	}
-	return g.dirents(d, bufAddr, count)
+	return d.ops.getdents(g, d, bufAddr, count)
 }
 
 // dirents fills a getdents64 buffer from the directory's merged listing.

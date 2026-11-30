@@ -124,14 +124,15 @@ func init() {
 	}
 }
 
-// sock returns fd's socket description: EBADF for an unknown fd, ENOTSOCK
-// for one that is not a socket.
+// sock returns fd's socket description, Linux's sockfd_lookup: EBADF for an
+// unknown fd, ENOTSOCK for one whose kind is not a socket. The socket calls
+// (send, recv, shutdown, the options) are the socket kind's own, on d.sk.
 func (g *dguest) sock(fd int64) (*dfile, lxErrno) {
 	d, ok := g.ft.get(int(fd))
 	if !ok {
 		return nil, lxEBADF
 	}
-	if d.sk == nil {
+	if _, ok := d.ops.(sockOps); !ok {
 		return nil, lxENOTSOCK
 	}
 	return d, 0

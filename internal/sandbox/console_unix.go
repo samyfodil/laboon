@@ -210,11 +210,7 @@ func (fs *dfs) attachConsole(g *dguest, c *console) {
 	d.ld.ws = c.ws
 	d.touch()
 	d.mu.Unlock()
-	f, e := d.sideFile(false, d.name())
-	if e != 0 {
-		return
-	}
-	df := &dfile{f: f, gp: d.name(), stub: -1, tty: true, pty: &ptmx{dev: d}}
+	df := &dfile{gp: d.name(), stub: -1, pty: &ptmx{dev: d}}
 	df.fx.oflags, df.fx.hasFlags = lxORdwr, true
 	for i, on := range c.fds {
 		if on {

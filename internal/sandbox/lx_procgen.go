@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"debug/elf"
 	"fmt"
+	"io"
 	"path"
 	"sort"
 	"strconv"
@@ -814,30 +815,23 @@ func fdinfo(p *dguest, fd int) []byte {
 	}
 	var pos int64
 	flags := uint64(lxORdwr)
+	if d.fx.hasFlags {
+		flags = uint64(d.fx.oflags &^ lxONonblock)
+	}
 	var ino uint64
-	if m := d.mem; m != nil {
-		m.mu.Lock()
-		pos = m.pos
-		m.mu.Unlock()
-		flags = m.accmode()
-		ino = pino(d.gp)
-	}
-	if d.f != nil || d.vf != nil {
-		if off, err := d.tell(); err == nil {
-			pos = off
+	var more string
+	if d.ops != nil {
+		if r := d.ops.seek(p, d, 0, io.SeekCurrent); r >= 0 {
+			pos = r
 		}
-	}
-	if d.f != nil {
-		if acc, app, err := hostAccMode(d.f); err == nil {
-			flags = uint64(acc)
-			if app {
-				flags |= lxOAppend
-			}
+		if st, e := d.ops.stat(p, d); e == 0 {
+			ino = st.ino
 		}
-		_, ino = d.guestDevIno()
-	} else if d.vf != nil || d.kio() != nil {
-		flags = uint64(d.fx.oflags & (lxOAccmod | lxOAppend))
-		_, ino = d.guestDevIno()
+		if k, ok := d.ops.(fdinfoer); ok {
+			more = k.fdinfo(p, d)
+		}
+	} else if st, e := p.fdStatOf(d); e == 0 {
+		ino = st.ino
 	}
 	if d.nonblock.Load() {
 		flags |= lxONonblock
@@ -845,8 +839,7 @@ func fdinfo(p *dguest, fd int) []byte {
 	if p.ft.isCloexec(fd) {
 		flags |= lxOCloexec
 	}
-	flags |= lxOLargefile
-	return []byte(fmt.Sprintf("pos:\t%d\nflags:\t0%o\nmnt_id:\t21\nino:\t%d\n", pos, flags, ino))
+	return []byte(fmt.Sprintf("pos:\t%d\nflags:\t0%o\nmnt_id:\t21\nino:\t%d\n%s", pos, p.abi().oflagsOut(flags), ino, more))
 }
 
 // ---- /sys --------------------------------------------------------------------

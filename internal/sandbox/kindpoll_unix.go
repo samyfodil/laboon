@@ -4,33 +4,95 @@ package sandbox
 
 import "golang.org/x/sys/unix"
 
-// hostReadiness is a kind whose readiness is its own host descriptors': it
-// names them, and what they mean, for the host wait.
-type hostReadiness interface {
-	hostReq(d *dfile) (pollReq, bool)
+// The host-backed kinds' readiness: each registers its own host descriptors
+// with the host poller (hostwatch_unix.go), whose events wake its wait
+// queue, and reads the level from the host.
+
+// poll of a pipe end is its supervisor pipe's (pipe_darwin.go), or its host
+// pipe's.
+func (pipeOps) poll(_ *dguest, d *dfile, w *waiter) (uint16, pollKind) {
+	if m, ok := ringPoll(d, w); ok {
+		return m, pollQueue
+	}
+	return hostFilePoll(d, w, func(fd int) ([]hostSrc, hostLevelHint, bool) {
+		return []hostSrc{{fd: fd}}, levelPipe | accessHint(fd), true
+	})
 }
 
-// hostReq of a pipe end is its ring's descriptors, or its host pipe's, which
-// at hangup with nothing left is not readable and, as a write end, never
-// hangs up.
-func (pipeOps) hostReq(d *dfile) (pollReq, bool) {
+// poll of a host stream is its descriptor's; a regular file or directory is
+// always ready, as Linux's.
+func (hostStreamOps) poll(_ *dguest, d *dfile, w *waiter) (uint16, pollKind) {
+	return hostFilePoll(d, w, func(fd int) ([]hostSrc, hostLevelHint, bool) {
+		var st unix.Stat_t
+		var h hostLevelHint
+		if unix.Fstat(fd, &st) == nil {
+			switch st.Mode & unix.S_IFMT {
+			case unix.S_IFREG, unix.S_IFDIR:
+				return nil, 0, false
+			case unix.S_IFIFO:
+				h = levelPipe
+			}
+		}
+		return []hostSrc{{fd: fd}}, h | accessHint(fd), true
+	})
+}
+
+// poll of a socket is its host socket's, with its side of the run's own
+// loopback when it has one (sockLevel).
+func (sockOps) poll(_ *dguest, d *dfile, w *waiter) (uint16, pollKind) {
 	if d.f == nil {
-		return pollReq{}, false
+		return pollDefaultMask, pollFixed
 	}
-	if r, w, ok := ringFds(d); ok {
-		return pollReq{rfd: r, wfd: w, xfd: -1}, true
+	hw, ok := d.hostQueue(func() ([]hostSrc, hostLevelHint) { return sockSrcs(d), 0 })
+	if !ok {
+		return pollDefaultMask, pollFixed
+	}
+	queue(&hw.q, w)
+	return sockLevel(d), pollQueue
+}
+
+func sockSrcs(d *dfile) []hostSrc {
+	s := []hostSrc{{fd: hostFd(d.f), stream: d.sk.typ == lxSockStream}}
+	if d.sk.vlo != nil {
+		s = append(s, hostSrc{fd: hostFd(d.sk.vlo)})
+	}
+	return s
+}
+
+// hostFilePoll is the readiness of a kind with one host descriptor, which
+// srcs names on first use; with none to watch the file is always ready.
+func hostFilePoll(d *dfile, w *waiter, srcs func(fd int) ([]hostSrc, hostLevelHint, bool)) (uint16, pollKind) {
+	if d.f == nil {
+		return pollDefaultMask, pollFixed
 	}
 	fd := hostFd(d.f)
+	hw, ok := d.hostQueue(func() ([]hostSrc, hostLevelHint) {
+		s, h, ok := srcs(fd)
+		if !ok {
+			return nil, 0
+		}
+		return s, h
+	})
+	if !ok {
+		return pollDefaultMask, pollFixed
+	}
+	queue(&hw.q, w)
+	return hostLevel(fd, hw.hint), pollQueue
+}
+
+// accessHint is host descriptor fd's access mode as a hostLevelHint.
+func accessHint(fd int) hostLevelHint {
 	fl, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
-	return pollReq{rfd: fd, wfd: fd, xfd: -1, fifo: true, wronly: err == nil && fl&unix.O_ACCMODE == unix.O_WRONLY}, true
+	switch {
+	case err != nil:
+		return 0
+	case fl&unix.O_ACCMODE == unix.O_WRONLY:
+		return levelWronly
+	case fl&unix.O_ACCMODE == unix.O_RDONLY:
+		return levelRdonly
+	}
+	return 0
 }
 
-// hostReq of a socket is its host socket, with its side of the run's own
-// loopback when it has one.
-func (sockOps) hostReq(d *dfile) (pollReq, bool) {
-	if d.f == nil {
-		return pollReq{}, false
-	}
-	fd := hostFd(d.f)
-	return pollReq{rfd: fd, wfd: fd, xfd: vloFd(d), sock: d.sk.typ == lxSockStream}, true
-}
+// pipeStat is fstat of a pipe end with no node: its host pipe's.
+func (g *dguest) pipeStat(d *dfile) (lxStat, lxErrno) { return g.hostKindStat(d) }

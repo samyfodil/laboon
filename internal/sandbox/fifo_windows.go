@@ -35,11 +35,6 @@ func (g *dguest) fifoDesc(loc namespace.Loc, gp string, flags int64) (*dfile, lx
 	if err != nil {
 		return nil, osErrno(err)
 	}
-	of, e := hostless("fifo:")
-	if e != 0 {
-		nf.Close()
-		return nil, e
-	}
 	n := g.netState()
 	po := n.fifo(loc.Node.ID())
 	p := po.io.(*bufferPipe)
@@ -51,19 +46,19 @@ func (g *dguest) fifoDesc(loc namespace.Loc, gp string, flags int64) (*dfile, lx
 	}
 	if acc == lxOWronly && nonblock && p.readers == 0 {
 		n.mu.Unlock()
-		of.Close()
 		nf.Close()
 		return nil, lxENXIO
 	}
 	if acc != lxOWronly {
 		p.readers++
-		p.touch(1)
+		p.touch(1, ^uint16(0))
 	}
 	if acc != lxORdonly {
 		p.writers++
 		p.wgen++
-		p.touch(0)
+		p.touch(0, ^uint16(0))
 	}
+	var e lxErrno
 	switch {
 	case acc == lxOWronly:
 		for p.readers == 0 && e == 0 {
@@ -77,9 +72,8 @@ func (g *dguest) fifoDesc(loc namespace.Loc, gp string, flags int64) (*dfile, lx
 	n.mu.Unlock()
 	if e != 0 {
 		p.close(acc)
-		of.Close()
 		nf.Close()
 		return nil, e
 	}
-	return &dfile{f: of, hf: nf, sn: loc.Node, nfs: loc.FS, gp: gp, stub: -1, pipe: po}, 0
+	return &dfile{hf: nf, sn: loc.Node, nfs: loc.FS, gp: gp, stub: -1, pipe: po}, 0
 }

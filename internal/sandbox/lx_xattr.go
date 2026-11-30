@@ -2,9 +2,12 @@
 
 package sandbox
 
-// Extended attributes, as on a filesystem that keeps none: a file lists no
-// names, and getting, setting or removing one is not supported. Tools that
-// copy attributes (cp -a, Python's shutil) take both in their stride.
+import "strings"
+
+// Extended attributes, as on a filesystem that keeps none (darwin keeps real
+// ones, xattr_darwin.go): a file lists no names, and an attribute call passes
+// Linux's checks and then finds no handler. Tools that copy attributes (cp -a,
+// Python's shutil) take both in their stride.
 
 const (
 	lxSetxattr     = 5
@@ -19,51 +22,166 @@ const (
 	lxRemovexattr  = 14
 	lxLremovexattr = 15
 	lxFremovexattr = 16
+
+	lxXattrCreate  = 1
+	lxXattrReplace = 2
+	xattrNameMax   = 255
+	xattrSizeMax   = 65536
 )
 
-func init() {
-	byPath := func(follow, list bool) func(g *dguest, a [6]uint64) int64 {
-		return func(g *dguest, a [6]uint64) int64 { return g.xattrPath(a[0], follow, list) }
+// Xattr operations, in the syscall numbers' order.
+const (
+	xattrSet = iota
+	xattrGet
+	xattrList
+	xattrRemove
+)
+
+// xattrName reads and checks the attribute name of a set, get or remove.
+func (g *dguest) xattrName(addr uint64) (string, lxErrno) {
+	n, err := g.readCStr(addr)
+	if err != nil {
+		return "", lxEFAULT
 	}
-	byFd := func(list bool) func(g *dguest, a [6]uint64) int64 {
-		return func(g *dguest, a [6]uint64) int64 { return g.xattrFd(int64(int32(a[0])), list) }
+	if n == "" || len(n) > xattrNameMax {
+		return "", lxERANGE
 	}
-	for _, nr := range []uint64{lxSetxattr, lxGetxattr, lxRemovexattr} {
-		syscalls[nr] = byPath(true, false)
-	}
-	for _, nr := range []uint64{lxLsetxattr, lxLgetxattr, lxLremovexattr} {
-		syscalls[nr] = byPath(false, false)
-	}
-	for _, nr := range []uint64{lxFsetxattr, lxFgetxattr, lxFremovexattr} {
-		syscalls[nr] = byFd(false)
-	}
-	syscalls[lxListxattr] = byPath(true, true)
-	syscalls[lxLlistxattr] = byPath(false, true)
-	syscalls[lxFlistxattr] = byFd(true)
+	return n, 0
 }
 
-// xattrPath serves a path-named attribute call: the file must exist; it
-// lists nothing, and anything else is unsupported.
-func (g *dguest) xattrPath(pathAddr uint64, follow, list bool) int64 {
-	gp, e := g.lookup(lxAtFdcwd, pathAddr, follow)
+// noXattrCall serves the twelve xattr syscalls on a filesystem that keeps no
+// attributes: kind 0 follows symlinks, 1 does not (l*), 2 takes a fd (f*).
+func (g *dguest) noXattrCall(op, kind uint64, a [6]uint64) int64 {
+	if op == xattrSet && a[4]&^(lxXattrCreate|lxXattrReplace) != 0 {
+		return sErr(lxEINVAL)
+	}
+	var x xattrInode
+	if kind == 2 {
+		d, ok := g.ft.get(int(int32(a[0])))
+		if !ok || d.fx.opath {
+			return sErr(lxEBADF)
+		}
+		x = g.fdXattrInode(d)
+	} else {
+		gp, e := g.lookup(lxAtFdcwd, a[0], kind == 0)
+		if e != 0 {
+			return sErr(e)
+		}
+		fi, e := g.lstatGuest(gp)
+		if e != 0 {
+			return sErr(e)
+		}
+		x.mode = lxModeOf(fi)
+	}
+	if op == xattrList {
+		return g.noXattr(x, op, "", a[1], int64(a[2]))
+	}
+	name, e := g.xattrName(a[1])
 	if e != 0 {
 		return sErr(e)
 	}
-	if _, e := g.lstatGuest(gp); e != 0 {
-		return sErr(e)
+	return g.noXattr(x, op, name, a[2], int64(a[3]))
+}
+
+// xattrInode is what Linux's checks of an xattr call need of an inode that
+// keeps no attributes of its own: its type bits, whether it is anon_inodefs's
+// (private, and owned by the initial namespace's root, so the guest's
+// permission check fails), and a socket's protocol name, sockfs's one
+// attribute (system.sockprotoname).
+type xattrInode struct {
+	mode  uint32
+	anon  bool
+	proto string
+}
+
+func (g *dguest) fdXattrInode(d *dfile) xattrInode {
+	st, _ := d.ops.stat(g, d)
+	x := xattrInode{mode: st.mode}
+	if _, ok := d.ops.(interface{ anonInode() }); ok {
+		x.anon = true
 	}
-	if list {
-		return 0
+	if s, ok := d.ops.(interface{ protoName(*dfile) string }); ok {
+		x.proto = s.protoName(d)
+	}
+	return x
+}
+
+// noXattr is an xattr call on inode x, which keeps none: Linux's
+// xattr_permission (user.* only on regular files and directories, trusted.*
+// only with CAP_SYS_ADMIN in the initial namespace, which the guest never
+// has), the capability module's rule for changing security.*, then the
+// inode's handlers.
+func (g *dguest) noXattr(x xattrInode, op uint64, name string, buf uint64, size int64) int64 {
+	if op == xattrList {
+		if x.proto == "" {
+			return 0
+		}
+		return g.xattrValue("system.sockprotoname\x00", buf, size)
+	}
+	if op == xattrSet && uint64(size) > xattrSizeMax {
+		return sErr(lxE2BIG)
+	}
+	write := op != xattrGet
+	fsObj := x.mode&lxSIFMT == lxSIFREG || x.mode&lxSIFMT == lxSIFDIR
+	switch {
+	case strings.HasPrefix(name, "security."), strings.HasPrefix(name, "system."):
+	case strings.HasPrefix(name, "trusted."), strings.HasPrefix(name, "user.") && !fsObj:
+		if write {
+			return sErr(lxEPERM)
+		}
+		return sErr(lxENODATA)
+	case x.anon:
+		return sErr(lxEACCES)
+	}
+	if write && !x.anon && strings.HasPrefix(name, "security.") && name != "security.capability" {
+		return sErr(lxEPERM)
+	}
+	if op == xattrGet && x.proto != "" && name == "system.sockprotoname" {
+		return g.xattrValue(x.proto+"\x00", buf, size)
 	}
 	return sErr(lxEOPNOTSUPP)
 }
 
-func (g *dguest) xattrFd(fd int64, list bool) int64 {
-	if _, ok := g.ft.get(int(fd)); !ok {
-		return sErr(lxEBADF)
+// xattrValue returns v as getxattr and listxattr do: its size for a zero
+// size, ERANGE when it does not fit.
+func (g *dguest) xattrValue(v string, buf uint64, size int64) int64 {
+	if size == 0 {
+		return int64(len(v))
 	}
-	if list {
-		return 0
+	if int64(len(v)) > size {
+		return sErr(lxERANGE)
 	}
-	return sErr(lxEOPNOTSUPP)
+	if err := g.writeMem(buf, []byte(v)); err != nil {
+		return sErr(lxEFAULT)
+	}
+	return int64(len(v))
+}
+
+// sockProtoName is the name of a socket's protocol, as its sockfs dentry
+// carries it.
+func sockProtoName(family, typ, proto int) string {
+	v6 := ""
+	switch family {
+	case lxAFUnix:
+		if typ == lxSockStream {
+			return "UNIX-STREAM"
+		}
+		return "UNIX"
+	case lxAFInet6:
+		v6 = "v6"
+	case lxAFInet:
+	case lxAFNetlink:
+		return "NETLINK"
+	default:
+		return ""
+	}
+	switch {
+	case typ == lxSockStream:
+		return "TCP" + v6
+	case typ == lxSockRaw:
+		return "RAW" + v6
+	case proto == 1 || proto == 58:
+		return "PING" + v6
+	}
+	return "UDP" + v6
 }

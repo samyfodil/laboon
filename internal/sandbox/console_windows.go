@@ -85,12 +85,7 @@ func (fs *dfs) attachConsole(g *dguest) {
 	d.slaves, d.slaveSeen = 1, true
 	d.ld.t.iflag |= lxIUTF8
 	d.ld.ws = c.size()
-	f, e := hostless(d.name())
-	if e != 0 {
-		c.close()
-		return
-	}
-	df := &dfile{f: f, gp: d.name(), stub: -1, tty: true, pty: &ptmx{dev: d}}
+	df := &dfile{gp: d.name(), stub: -1, pty: &ptmx{dev: d}}
 	df.fx.oflags, df.fx.hasFlags = lxORdwr, true
 	for i, on := range isCon {
 		if on {

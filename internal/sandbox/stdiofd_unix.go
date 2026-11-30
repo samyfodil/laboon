@@ -32,19 +32,19 @@ const (
 // open-file description: the supervisor's own dup of the same host open file.
 func stdioFile(f *os.File, n int) *dfile {
 	if f == nil {
-		return &dfile{stub: -1}
+		return nil
 	}
 	src := hostFd(f)
 	fd, err := unix.Dup(src)
 	if err != nil {
-		return &dfile{stub: -1}
+		return nil
 	}
 	unix.CloseOnExec(fd)
 	gp := "pipe:"
 	if fi, err := f.Stat(); err == nil && (fi.Mode().IsRegular() || fi.Mode()&os.ModeCharDevice != 0) {
 		gp = "" // a file, or a device such as the /dev/null of discarded stdio
 	}
-	return &dfile{f: os.NewFile(uintptr(fd), f.Name()), gp: gp, stub: n}
+	return &dfile{f: os.NewFile(uintptr(fd), f.Name()), gp: gp, stub: n, ops: hostStreamOps{}}
 }
 
 // storeStdio publishes the slot's stdio word.
@@ -74,7 +74,7 @@ func (g *dguest) stdioMask() uint64 {
 			continue
 		}
 		m |= 1 << (stdioWriteBits + i)
-		if !d.tty && d.feed == nil {
+		if d.feed == nil {
 			m |= 1 << (stdioReadBits + i)
 		}
 	}
@@ -87,9 +87,7 @@ func (g *dguest) stdioMask() uint64 {
 // and a blocking read waits in slices so a torn-down guest does not leave this
 // goroutine parked in the kernel.
 //
-// A regular file never waits. Neither does a blocking read of a terminal in
-// non-canonical mode with VMIN 0: the host read applies VTIME itself.
-// A read of a feed's empty pipe asks the feed for ask bytes while it waits.
+// A regular file never waits. A read of a feed's empty pipe asks the feed for ask bytes while it waits.
 // Only the feed writes the pipe, so a read that finds bytes there does not
 // wait and asks for nothing: a want left standing after it took them would
 // have the feed read more.
@@ -105,26 +103,16 @@ func (g *dguest) stdioRead(d *dfile, bufAddr uint64, n, ask int64) int64 {
 
 func (g *dguest) stdioReadHost(d *dfile, bufAddr uint64, n int64) int64 {
 	fd := hostFd(d.f)
-	r, watch := pollReqOf(d)
-	nonblock := d.nonblock.Load()
-	if watch && d.tty && !nonblock {
-		if t, err := unix.IoctlGetTermios(fd, ioctlGetTermios); err == nil && t.Lflag&unix.ICANON == 0 && t.Cc[unix.VMIN] == 0 {
-			watch = false
-		}
+	timeout := time.Duration(-1)
+	if d.nonblock.Load() {
+		timeout = 0
 	}
-	if watch {
-		timeout := time.Duration(-1)
-		if nonblock {
-			timeout = 0
-		}
-		r.in = true
-		res, e := g.hostPoll([]pollReq{r}, []bool{false}, timeout, nil)
-		if e != 0 {
-			return sErr(e)
-		}
-		if !res[0].in && !res[0].hup {
-			return sErr(lxEAGAIN)
-		}
+	rm, e := g.waitIn(d, timeout)
+	if e != 0 {
+		return sErr(e)
+	}
+	if rm&pollInSelect == 0 {
+		return sErr(lxEAGAIN)
 	}
 	buf := make([]byte, n)
 	m, err := unix.Read(fd, buf)
