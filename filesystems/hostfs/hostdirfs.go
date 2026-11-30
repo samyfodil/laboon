@@ -57,6 +57,9 @@ type dirGens struct {
 	epoch, mut atomic.Uint64
 	exact      bool
 	dirs       [1024]atomic.Uint64
+	// busy counts the changes under way, per dirs counter and in all.
+	busy    [1024]atomic.Int32
+	busyAll atomic.Int32
 }
 
 func dirHash(p string) uint32 {
@@ -72,8 +75,27 @@ func dirHash(p string) uint32 {
 // is made, and returns the call that records it made: a walk that ran while
 // it was under way holds neither version.
 func (f *HostDirFS) changing(dirs ...*HostNode) func() {
+	if f.gens == nil {
+		return func() {}
+	}
+	var slots []uint32
+	if f.gens.exact {
+		for _, d := range dirs {
+			if p, ok := d.at(); ok {
+				slots = append(slots, dirHash(p))
+				f.gens.busy[dirHash(p)].Add(1)
+			}
+		}
+	}
+	f.gens.busyAll.Add(1)
 	f.changed(dirs...)
-	return func() { f.changed(dirs...) }
+	return func() {
+		f.changed(dirs...)
+		for _, s := range slots {
+			f.gens.busy[s].Add(-1)
+		}
+		f.gens.busyAll.Add(-1)
+	}
 }
 
 // changed records a finished change to the names in each of the directories
@@ -123,9 +145,17 @@ func (d OwnedDir) Touch() {
 // for the root).
 func (d OwnedDir) DirGen(dir string) uint64 {
 	if !d.gens.exact {
-		return d.gens.mut.Load()
+		v := d.gens.mut.Load()
+		if d.gens.busyAll.Load() != 0 {
+			return core.ChangingGen
+		}
+		return v
 	}
-	return d.gens.dirs[dirHash(dir)].Load()
+	v := d.gens.dirs[dirHash(dir)].Load()
+	if d.gens.busy[dirHash(dir)].Load() != 0 {
+		return core.ChangingGen
+	}
+	return v
 }
 
 func (f *HostDirFS) makingLock(p string) *sync.RWMutex {

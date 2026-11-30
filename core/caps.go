@@ -44,6 +44,11 @@ type DirGenerational interface {
 	DirGen(dir string) uint64
 }
 
+// ChangingGen is what DirGen reports while a change to the directory's names
+// is under way: a walk that looks then may see the names before or after it,
+// so its version must match no version read later.
+const ChangingGen = ^uint64(0)
+
 // LooseNames is a FileSystem that tells whether its host may reach one
 // directory by several paths (a case- or normalization-insensitive volume), so
 // a change to a directory's names cannot be filed under the path it was made

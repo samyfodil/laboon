@@ -3,6 +3,7 @@ package namespace
 import (
 	"errors"
 	"io/fs"
+	"sync/atomic"
 	"testing"
 
 	. "github.com/samyfodil/laboon/core"
@@ -166,5 +167,40 @@ func TestDotDotFromTrail(t *testing.T) {
 	}
 	if n := c.lookups.Load(); n != 4 {
 		t.Fatalf("%d lookups, want one per name", n)
+	}
+}
+
+type changingFS struct {
+	*countFS
+	busy atomic.Bool
+}
+
+func (c *changingFS) DirGen(dir string) uint64 {
+	if c.busy.Load() {
+		return ChangingGen
+	}
+	return c.countFS.DirGen(dir)
+}
+
+// TestResolveCacheSkipsChanging checks a walk that read a directory's version
+// while a change to it was under way is not kept: another walk during the
+// same change may have seen the names on the other side of it.
+func TestResolveCacheSkipsChanging(t *testing.T) {
+	_, c, _ := cacheTree(t, map[string]string{"a/f": "f"})
+	cf := &changingFS{countFS: c}
+	ns := NewNamespace(cf)
+	cf.busy.Store(true)
+	mustLoc(t, ns, "/a/f", true)
+	c.lookups.Store(0)
+	mustLoc(t, ns, "/a/f", true)
+	if c.lookups.Load() == 0 {
+		t.Error("a walk made while /a was changing answered a later one")
+	}
+	cf.busy.Store(false)
+	mustLoc(t, ns, "/a/f", true)
+	c.lookups.Store(0)
+	mustLoc(t, ns, "/a/f", true)
+	if n := c.lookups.Load(); n != 0 {
+		t.Errorf("a settled walk was not kept: %d lookups", n)
 	}
 }

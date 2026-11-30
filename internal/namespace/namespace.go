@@ -461,7 +461,9 @@ func (ns *Namespace) store(e *resolveEnt) {
 }
 
 // walkState is what a walk learns besides its result: whether it crossed into
-// a mount no generation covers, whether it followed a symlink as its final
+// a mount no generation covers or read a version while a change was under way
+// (its walk may have seen the names before or after the change, so it is not
+// kept), whether it followed a symlink as its final
 // component, and with track set the versions it read, each before the lookup
 // it covers: of each directory it looked a name up in, and of each owned
 // mounted filesystem it entered. src is the versions of the filesystem the
@@ -477,7 +479,9 @@ type walkState struct {
 
 func (st *walkState) lookIn(dir string) {
 	if st.track && st.src != nil && st.src.dirGen != nil {
-		st.stamps = append(st.stamps, dirStamp{src: st.src, dir: dir, gen: st.src.dirGen(dir[len(st.src.mp):])})
+		g := st.src.dirGen(dir[len(st.src.mp):])
+		st.crossed = st.crossed || g == ChangingGen
+		st.stamps = append(st.stamps, dirStamp{src: st.src, dir: dir, gen: g})
 	}
 }
 

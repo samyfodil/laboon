@@ -28,6 +28,9 @@ type overlay struct {
 	// dirGens versions each directory's names, one counter per path hash; a
 	// change to the names in a directory bumps its counter once it is done.
 	dirGens [1024]atomic.Uint64
+	// busy counts the changes under way, per dirGens counter and in all.
+	busy    [1024]atomic.Int32
+	busyAll atomic.Int32
 	loose   bool // a layer reaches one directory by several paths
 	// making serializes the materialization of one overlay path in the top layer,
 	// so two threads in a CLONE_FILES group copying the same shared path up do not
@@ -82,9 +85,18 @@ func (f *overlay) Epoch() uint64 { return f.epoch.Load() }
 // several paths, as a change cannot be filed under each of them.
 func (f *overlay) DirGen(dir string) uint64 {
 	if f.loose {
-		return f.mutGen.Load()
+		v := f.mutGen.Load()
+		if f.busyAll.Load() != 0 {
+			return ChangingGen
+		}
+		return v
 	}
-	return f.dirGens[pathHash(dir)%uint32(len(f.dirGens))].Load()
+	i := pathHash(dir) % uint32(len(f.dirGens))
+	v := f.dirGens[i].Load()
+	if f.busy[i].Load() != 0 {
+		return ChangingGen
+	}
+	return v
 }
 
 // changed records a finished change to the names in each of dirs.
@@ -143,8 +155,20 @@ func (f *overlay) child(d *overlayNode, name string) (Node, error) {
 // made, and returns the call that records it made: a walk that ran while it
 // was under way holds neither version.
 func (f *overlay) changing(ds ...*overlayNode) func() {
+	slots := make([]uint32, len(ds))
+	for i, d := range ds {
+		slots[i] = pathHash(d.path()) % uint32(len(f.dirGens))
+		f.busy[slots[i]].Add(1)
+	}
+	f.busyAll.Add(1)
 	f.changedIn(ds...)
-	return func() { f.changedIn(ds...) }
+	return func() {
+		f.changedIn(ds...)
+		for _, s := range slots {
+			f.busy[s].Add(-1)
+		}
+		f.busyAll.Add(-1)
+	}
 }
 
 // changedIn is changed for the directories ds where they are now.

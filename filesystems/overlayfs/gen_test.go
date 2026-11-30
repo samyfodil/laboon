@@ -157,3 +157,42 @@ func TestDirGenLooseLayer(t *testing.T) {
 		t.Fatal("a create through Dir left the version of dir")
 	}
 }
+
+type midRename struct {
+	FileSystem
+	during func()
+}
+
+func (m *midRename) Rename(od Node, on string, nd Node, nn string) error {
+	err := m.FileSystem.Rename(od, on, nd, nn)
+	m.during()
+	return err
+}
+
+// TestDirGenWhileChanging checks a directory's version reads as ChangingGen
+// while a change to its names is under way, so no walk that ran then can match
+// one that ran before or after it.
+func TestDirGenWhileChanging(t *testing.T) {
+	top := &midRename{FileSystem: memfs.NewMemFS(), during: func() {}}
+	ov := OverlayFS(memfs.NewMemFS(), top)
+	g := ov.(DirGenerational)
+	for _, d := range []string{"a", "b"} {
+		if _, err := ov.Create(ov.Root(), d, CreateSpec{Kind: Dir, Mode: 0o755}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var mid map[string]uint64
+	top.during = func() { mid = map[string]uint64{"": g.DirGen(""), "a": g.DirGen("a")} }
+	if err := ov.Rename(ov.Root(), "a", ov.Root(), "c"); err != nil {
+		t.Fatal(err)
+	}
+	if mid[""] != ChangingGen {
+		t.Errorf("the root read %d during a rename in it", mid[""])
+	}
+	if mid["a"] == ChangingGen {
+		t.Error("a directory the rename does not change read as changing")
+	}
+	if g.DirGen("") == ChangingGen {
+		t.Error("the root still reads as changing after the rename")
+	}
+}
