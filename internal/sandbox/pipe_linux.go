@@ -19,6 +19,52 @@ func ringPoll(*dfile, *waiter) (uint16, bool) { return 0, false }
 
 func ringQueued(*dfile) (int, bool) { return 0, false }
 
+// hostPipeHead peeks the host pipe behind d: the host's tee into a pipe of
+// its own, read back.
+func hostPipeHead(d *dfile, b []byte) (int, lxErrno, bool) {
+	if d.f == nil {
+		return 0, 0, false
+	}
+	var p [2]int
+	if err := unix.Pipe2(p[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
+		return 0, osErrno(err), true
+	}
+	defer unix.Close(p[0])
+	defer unix.Close(p[1])
+	if len(b) > lxPipeDefSize {
+		setHostPipeSize(p[1], len(b))
+	}
+	n, err := unix.Tee(hostFd(d.f), p[1], len(b), unix.SPLICE_F_NONBLOCK)
+	if err != nil {
+		return 0, osErrno(err), true
+	}
+	if n == 0 {
+		return 0, 0, true
+	}
+	r, err := unix.Read(p[0], b[:n])
+	if err != nil {
+		return 0, osErrno(err), true
+	}
+	return r, 0, true
+}
+
+// hostPipeRoom is the free space of the host pipe behind d.
+func hostPipeRoom(d *dfile) (int, bool) {
+	if d.f == nil {
+		return 0, false
+	}
+	fd := hostFd(d.f)
+	size, err := unix.FcntlInt(uintptr(fd), unix.F_GETPIPE_SZ, 0)
+	if err != nil {
+		return 0, false
+	}
+	used, err := unix.IoctlGetInt(fd, hostFIONREAD)
+	if err != nil {
+		return 0, false
+	}
+	return max(size-used, 0), true
+}
+
 // hostTee is the host's tee between the host pipes behind in and out.
 func hostTee(in, out *dfile, n int) (int, lxErrno) {
 	if in.f == nil || out.f == nil {

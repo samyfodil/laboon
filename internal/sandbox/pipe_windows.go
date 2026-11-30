@@ -181,6 +181,12 @@ func (g *dguest) pollNote() pollNote {
 	return pollNote{notify: func() { n.mu.Lock(); n.notify(); n.mu.Unlock() }}
 }
 
+func (p *bufferPipe) room() int {
+	p.n.mu.Lock()
+	defer p.n.mu.Unlock()
+	return len(p.buf) - p.used
+}
+
 // peek copies the bytes at the pipe's head without taking them.
 func (p *bufferPipe) peek(b []byte) (int, lxErrno) {
 	p.n.mu.Lock()
@@ -196,6 +202,12 @@ func (p *bufferPipe) peek(b []byte) (int, lxErrno) {
 	copy(b[k:take], p.buf[:take-k])
 	return take, 0
 }
+
+// hostPipeHead: a host pipe here cannot be read without taking its bytes.
+func hostPipeHead(*dfile, []byte) (int, lxErrno, bool) { return 0, 0, false }
+
+// hostPipeRoom: a host pipe here does not tell its free space.
+func hostPipeRoom(*dfile) (int, bool) { return 0, false }
 
 // hostTee: a host pipe here cannot be read without taking its bytes.
 func hostTee(*dfile, *dfile, int) (int, lxErrno) { return 0, lxEINVAL }

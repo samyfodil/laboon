@@ -106,6 +106,45 @@ type pipePeek interface {
 	peek(b []byte) (int, lxErrno)
 }
 
+// pipeSplice is a pipe kind's part in splice: head copies up to len(b) of the
+// bytes the pipe behind d holds without taking them (EAGAIN while it is empty
+// with a writer, 0 at its end of file), and room is how many bytes it takes
+// now. ok is false for a pipe that offers neither.
+type pipeSplice interface {
+	head(d *dfile, b []byte) (n int, e lxErrno, ok bool)
+	room(d *dfile) (n int, ok bool)
+}
+
+// pipeFree is a supervisor pipe's free space.
+type pipeFree interface{ room() int }
+
+func (pipeOps) head(d *dfile, b []byte) (int, lxErrno, bool) {
+	if d.pipe == nil || d.pipe.io == nil {
+		return hostPipeHead(d, b)
+	}
+	pk, ok := d.pipe.io.(pipePeek)
+	if !ok {
+		return 0, 0, false
+	}
+	n, e := pk.peek(b)
+	return n, e, true
+}
+
+func (pipeOps) room(d *dfile) (int, bool) {
+	if d.pipe == nil || d.pipe.io == nil {
+		return hostPipeRoom(d)
+	}
+	r, ok := d.pipe.io.(pipeFree)
+	if !ok {
+		return 0, false
+	}
+	return r.room(), true
+}
+
+func (hostStreamOps) head(d *dfile, b []byte) (int, lxErrno, bool) { return hostPipeHead(d, b) }
+
+func (hostStreamOps) room(d *dfile) (int, bool) { return hostPipeRoom(d) }
+
 // ktee of a supervisor pipe peeks it and writes what it saw into out; of a
 // host pipe, it is the host's own tee.
 func (pipeOps) ktee(g *dguest, in, out *dfile, n int) (int, lxErrno) {

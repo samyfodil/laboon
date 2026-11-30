@@ -383,6 +383,43 @@ static void splices(void) {
 	close(p[0]), close(p[1]), close(q[0]), close(q[1]), close(s[0]), close(s[1]);
 }
 
+/* splice from a pipe takes only what the output took, the rest stays in the
+   pipe; into a pipe it moves at most the pipe's room. The O_NONBLOCK of the
+   side that is not a pipe, or of either pipe, makes it nonblocking. */
+static void spliceKeeps(void) {
+	const char *what = "splicekeep";
+	static char page[4096];
+	int p[2], q[2], s[2], n = 0;
+	char b[16];
+	CHECK(pipe(p) == 0 && pipe(q) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, s) == 0);
+	CHECK(fcntl(s[1], F_SETFL, O_NONBLOCK) == 0);
+	while (write(s[1], page, sizeof page) > 0) {
+	}
+	CHECK(write(p[1], "abc", 3) == 3);
+	errno = 0;
+	CHECK(splice(p[0], NULL, s[1], NULL, 3, 0) == -1 && errno == EAGAIN);
+	CHECK(ioctl(p[0], FIONREAD, &n) == 0 && n == 3);
+	CHECK(fcntl(q[1], F_SETFL, O_NONBLOCK) == 0);
+	while (write(q[1], page, sizeof page) > 0) {
+	}
+	errno = 0;
+	CHECK(splice(p[0], NULL, q[1], NULL, 3, 0) == -1 && errno == EAGAIN);
+	CHECK(ioctl(p[0], FIONREAD, &n) == 0 && n == 3);
+	CHECK(read(p[0], b, sizeof b) == 3 && memcmp(b, "abc", 3) == 0);
+	CHECK(fcntl(q[1], F_SETFL, 0) == 0);
+	CHECK(read(q[0], page, sizeof page) == 4096);
+	CHECK(write(p[1], page, sizeof page) == 4096 && write(p[1], page, sizeof page) == 4096);
+	CHECK(splice(p[0], NULL, q[1], NULL, 8192, 0) == 4096);
+	CHECK(ioctl(p[0], FIONREAD, &n) == 0 && n == 4096);
+	CHECK(read(q[0], page, sizeof page) == 4096);
+	int f = open("/proc/self/exe", O_RDONLY);
+	CHECK(f >= 0 && splice(f, NULL, q[1], NULL, 65536, 0) == 4096);
+	CHECK(lseek(f, 0, SEEK_CUR) == 4096);
+	errno = 0;
+	CHECK(splice(p[0], NULL, p[1], NULL, 1, 0) == -1 && errno == EINVAL);
+	close(f), close(p[0]), close(p[1]), close(q[0]), close(q[1]), close(s[0]), close(s[1]);
+}
+
 /* tee duplicates a pipe's bytes into another pipe without taking them. It
    waits, as splice does, for bytes in and room out; it moves nothing between
    one pipe's ends or anything but pipes. */
@@ -469,6 +506,7 @@ static void tees(void) {
 int main(void) {
 	tees();
 	splices();
+	spliceKeeps();
 	synth();
 	streams();
 	procdir();

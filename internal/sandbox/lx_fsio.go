@@ -404,10 +404,23 @@ func (g *dguest) splice(inFd int64, offInAddr uint64, outFd int64, offOutAddr ui
 	if inPipe && offInAddr != 0 || outPipe && offOutAddr != 0 {
 		return sErr(lxESPIPE)
 	}
+	if inPipe && outPipe && g.samePipe(in, out) {
+		return sErr(lxEINVAL)
+	}
 	if n <= 0 {
 		return 0
 	}
+	// The O_NONBLOCK of the side that is not a pipe makes the splice
+	// nonblocking, or of either when both are, as Linux's do_splice.
 	nb := flags&lxSpliceNonblock != 0
+	switch {
+	case inPipe && outPipe:
+		nb = nb || in.nonblock.Load() || out.nonblock.Load()
+	case inPipe:
+		nb = nb || out.nonblock.Load()
+	default:
+		nb = nb || in.nonblock.Load()
+	}
 	var ioff, ooff int64 = -1, -1
 	var e lxErrno
 	if offInAddr != 0 {
@@ -424,45 +437,146 @@ func (g *dguest) splice(inFd int64, offInAddr uint64, outFd int64, offOutAddr ui
 		return sErr(lxEPIPE)
 	}
 	buf := make([]byte, min(n, ioChunk))
-	var r int
+	for {
+		w, again, e := g.spliceOnce(in, out, buf, ioff, ooff, nb)
+		if again {
+			continue
+		}
+		if e != 0 {
+			return sErr(e)
+		}
+		if ioff >= 0 {
+			g.writeOff(offInAddr, ioff+int64(w))
+		}
+		if ooff >= 0 {
+			g.writeOff(offOutAddr, ooff+int64(w))
+		}
+		if w > 0 && !out.isPipe() {
+			g.modified(out)
+		}
+		return int64(w)
+	}
+}
+
+// spliceOnce moves up to len(buf) bytes from in to out, one of them a pipe,
+// as Linux's splice: a pipe read from first holds bytes (or is at its end of
+// file), a pipe written to has room, and only what out took is taken from a
+// pipe in. again is set, after a wait for out to take bytes, when a pipe out
+// with room by its count took none.
+func (g *dguest) spliceOnce(in, out *dfile, buf []byte, ioff, ooff int64, nb bool) (n int, again bool, e lxErrno) {
+	inPipe, outPipe := in.isPipe(), out.isPipe()
+	r, peeked := 0, false
+	if inPipe {
+		if r, peeked, e = g.pipeHeadWait(in, buf, nb); e != 0 {
+			return 0, false, e
+		}
+	}
+	room, known := len(buf), false
+	if outPipe {
+		k, e := g.pipeSpace(out, nb)
+		if e != 0 {
+			return 0, false, e
+		}
+		if known = k >= 0; known {
+			room = min(room, k)
+		}
+	}
 	var err error
 	switch {
+	case peeked:
+		if r == 0 {
+			return 0, false, 0
+		}
+		r = min(r, room)
 	case ioff >= 0:
-		r, err = g.kread(in, buf, ioff, false)
+		r, err = g.kread(in, buf[:room], ioff, false)
 	default:
-		r, err = g.kread(in, buf, -1, nb)
+		r, err = g.kread(in, buf[:room], -1, nb)
 	}
 	if err != nil && r == 0 {
-		return sErr(ioErrno(err))
+		return 0, false, ioErrno(err)
 	}
 	if r == 0 {
 		if g.readerGone(out) {
-			return sErr(lxEPIPE)
+			return 0, false, lxEPIPE
 		}
-		return 0
+		return 0, false, 0
 	}
 	var w int
 	if ooff >= 0 {
 		w, err = g.kwrite(out, buf[:r], ooff, false)
 	} else {
-		w, err = g.kwrite(out, buf[:r], -1, nb && outPipe)
+		w, err = g.kwrite(out, buf[:r], -1, outPipe && (nb || known || peeked))
 	}
-	if w < r && !inPipe && ioff < 0 {
-		in.ops.seek(g, in, int64(max(w, 0)-r), io.SeekCurrent)
+	w = max(w, 0)
+	if w == 0 && outPipe && !nb && ioErrno(err) == lxEAGAIN {
+		if !peeked && !inPipe && ioff < 0 {
+			in.ops.seek(g, in, int64(-r), io.SeekCurrent)
+		}
+		if _, e := g.pollWait([]*dfile{out}, -1, func(m []uint16) bool { return m[0]&pollOutSelect != 0 }); e != 0 {
+			return 0, false, e
+		}
+		return 0, true, 0
 	}
-	if err != nil && w <= 0 {
-		return sErr(ioErrno(err))
+	switch {
+	case peeked && w > 0:
+		g.kread(in, buf[:w], -1, true)
+	case !inPipe && ioff < 0 && w < r:
+		in.ops.seek(g, in, int64(w-r), io.SeekCurrent)
 	}
-	if ioff >= 0 {
-		g.writeOff(offInAddr, ioff+int64(w))
+	if w == 0 && err != nil {
+		return 0, false, ioErrno(err)
 	}
-	if ooff >= 0 {
-		g.writeOff(offOutAddr, ooff+int64(w))
+	return w, false, 0
+}
+
+// pipeHeadWait copies the bytes at the head of the pipe in into buf without
+// taking them, waiting, unless nb, for it to hold some or reach its end of
+// file. peeked is false for a pipe that cannot be read without taking its
+// bytes, which the caller then reads.
+func (g *dguest) pipeHeadWait(in *dfile, buf []byte, nb bool) (n int, peeked bool, e lxErrno) {
+	ps, ok := in.ops.(pipeSplice)
+	if !ok {
+		return 0, false, 0
 	}
-	if !outPipe {
-		g.modified(out)
+	for {
+		n, e, ok := ps.head(in, buf)
+		if !ok {
+			return 0, false, 0
+		}
+		if e != lxEAGAIN || nb {
+			return n, true, e
+		}
+		if _, e := g.pollWait([]*dfile{in}, -1, func(m []uint16) bool { return m[0]&pollInSelect != 0 }); e != 0 {
+			return 0, true, e
+		}
 	}
-	return int64(w)
+}
+
+// pipeSpace waits, unless nb, for the pipe out to have room, and returns it;
+// -1 for a pipe that does not tell. EPIPE once no one reads it.
+func (g *dguest) pipeSpace(out *dfile, nb bool) (int, lxErrno) {
+	ps, ok := out.ops.(pipeSplice)
+	for {
+		if g.readerGone(out) {
+			return 0, lxEPIPE
+		}
+		if !ok {
+			return -1, 0
+		}
+		k, known := ps.room(out)
+		switch {
+		case !known:
+			return -1, 0
+		case k > 0:
+			return k, 0
+		case nb:
+			return 0, lxEAGAIN
+		}
+		if _, e := g.pollWait([]*dfile{out}, -1, func(m []uint16) bool { return m[0]&pollOutSelect != 0 }); e != 0 {
+			return 0, e
+		}
+	}
 }
 
 // tee duplicates up to n of the bytes the pipe in holds into the pipe out,
