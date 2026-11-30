@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/file.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
@@ -290,6 +291,54 @@ static int inotifys(void) {
 
 // execs checks the kinds across exec: a close-on-exec one is gone in the new
 // image, the others stay and keep working.
+// What every file supports works on these kinds as on Linux: signalfd's
+// re-mask, the /proc/self/fd link, and locks on the one anon inode they share.
+static int fdops(void) {
+	sigset_t m;
+	sigemptyset(&m);
+	sigaddset(&m, SIGUSR1);
+	CHECK(sigprocmask(SIG_BLOCK, &m, NULL) == 0);
+	int s = signalfd(-1, &m, SFD_NONBLOCK);
+	CHECK(s >= 0);
+	sigaddset(&m, SIGUSR2);
+	CHECK(sigprocmask(SIG_BLOCK, &m, NULL) == 0);
+	CHECK(signalfd(s, &m, 0) == s);
+	int e = eventfd(0, EFD_NONBLOCK);
+	CHECK(e >= 0);
+	errno = 0;
+	CHECK(signalfd(e, &m, 0) == -1 && errno == EINVAL);
+	CHECK(kill(getpid(), SIGUSR2) == 0);
+	struct signalfd_siginfo si;
+	CHECK(read(s, &si, sizeof si) == sizeof si && si.ssi_signo == SIGUSR2);
+	CHECK(sigprocmask(SIG_UNBLOCK, &m, NULL) == 0);
+	int t = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
+	CHECK(t >= 0);
+	int fds[] = { e, t, s };
+	const char *names[] = { "anon_inode:[eventfd]", "anon_inode:[timerfd]", "anon_inode:[signalfd]" };
+	for (int i = 0; i < 3; i++) {
+		char p[64], b[64];
+		snprintf(p, sizeof p, "/proc/self/fd/%d", fds[i]);
+		ssize_t n = readlink(p, b, sizeof b - 1);
+		CHECK(n > 0);
+		b[n] = 0;
+		CHECK(strcmp(b, names[i]) == 0);
+	}
+	CHECK(flock(e, LOCK_EX | LOCK_NB) == 0);
+	errno = 0;
+	CHECK(flock(t, LOCK_SH | LOCK_NB) == -1 && errno == EWOULDBLOCK);
+	CHECK(flock(e, LOCK_UN) == 0);
+	CHECK(flock(t, LOCK_SH | LOCK_NB) == 0);
+	CHECK(flock(t, LOCK_UN) == 0);
+	struct flock fl = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
+	CHECK(fcntl(e, F_SETLK, &fl) == 0);
+	fl.l_type = F_UNLCK;
+	CHECK(fcntl(e, F_SETLK, &fl) == 0);
+	close(t);
+	close(e);
+	close(s);
+	return 0;
+}
+
 static int execs(const char *self) {
 	int keep = eventfd(0, EFD_NONBLOCK), gone = eventfd(0, EFD_CLOEXEC);
 	int tk = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
@@ -344,7 +393,7 @@ int main(int argc, char **argv) {
 	if (argc > 5 && strcmp(argv[1], "child") == 0)
 		return child(argv);
 	int r;
-	if ((r = eventfds()) || (r = timerfds()) || (r = signalfds()) || (r = pidfds()) || (r = inotifys()))
+	if ((r = eventfds()) || (r = timerfds()) || (r = signalfds()) || (r = pidfds()) || (r = inotifys()) || (r = fdops()))
 		return r;
 	if ((r = execs("/proc/self/exe")))
 		return r;
