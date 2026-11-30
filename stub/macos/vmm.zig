@@ -2293,9 +2293,17 @@ fn lazyApply(v: *Vmm, a: u64, res: u64, store: bool) bool {
     const page = e.hlo + i * HP;
     var b = @max(e.hlo, page -| (res & 0xffffffff));
     const hi = @min(e.hhi, page + (res >> 32 & 0x3fffffff));
-    while (b < hi) : (b += HP) {
-        const j: usize = @intCast((b - e.hlo) / HP);
-        if (e.st[j] & 7 == 0) setPage(e, j, e.st[j] | LST_R);
+    while (b < hi) {
+        var j: usize = @intCast((b - e.hlo) / HP);
+        if (e.st[j] & 7 != 0) {
+            b += HP;
+            continue;
+        }
+        const k = j;
+        const s0 = e.st[k];
+        while (j < e.st.len and e.hlo + j * HP < hi and e.st[j] == s0) : (j += 1) e.st[j] |= LST_R;
+        _ = hv_vm_protect(e.hlo + k * HP, (j - k) * HP, s2Flags(e.st[k]));
+        b = e.hlo + j * HP;
     }
     if (!store) return true;
     if (e.shared) {
