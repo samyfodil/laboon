@@ -29,6 +29,7 @@ type epoll struct {
 	rdl []*epItem // the ready list
 
 	nhost atomic.Int32 // items of host-backed kinds, whose wake-ups the host poller passes on (drainHost)
+	nnest atomic.Int32 // items that are epolls
 
 	wq waitQueue // epoll_wait threads
 	pq waitQueue // polls of the epoll as a file: poll, select, an epoll holding it
@@ -161,6 +162,9 @@ func (g *dguest) epollCtl(epfd int64, op int64, fd int64, evAddr uint64) int64 {
 		if it.host = d.hw.Load() != nil; it.host {
 			ep.nhost.Add(1)
 		}
+		if d.ep != nil {
+			ep.nnest.Add(1)
+		}
 		if uint32(m)&it.want.Load() != 0 {
 			ep.ready(it)
 		}
@@ -210,6 +214,28 @@ func (ep *epoll) drop(fd int, it *epItem) {
 	if it.host {
 		ep.nhost.Add(-1)
 	}
+	if it.d.ep != nil {
+		ep.nnest.Add(-1)
+	}
+}
+
+// viaHost reports whether a registration of ep, or of an epoll nested in it,
+// is woken by the host poller, whose pending wake-ups a look at the ready list
+// drains first so that it sees what the host already reported, as Linux's
+// synchronous wake-ups would have put there.
+func (ep *epoll) viaHost(depth int) bool {
+	if ep.nhost.Load() > 0 {
+		return true
+	}
+	if ep.nnest.Load() == 0 || depth >= epMaxNests {
+		return false
+	}
+	for _, c := range ep.children() {
+		if c.viaHost(depth + 1) {
+			return true
+		}
+	}
+	return false
 }
 
 // forget drops every registration of description d, which is being released.
@@ -235,7 +261,7 @@ func (ep *epoll) close() {
 // take empties the ready list into a scan of it: an item woken while the scan
 // runs goes on the list again.
 func (ep *epoll) take() []*epItem {
-	if ep.nhost.Load() > 0 {
+	if ep.viaHost(0) {
 		drainHost()
 	}
 	ep.rmu.Lock()
@@ -311,7 +337,7 @@ func (ep *epoll) send(g *dguest, max int, dry bool) (evs []pendEv, more bool) {
 // meanwhile still finds it.
 func (ep *epoll) poll(g *dguest, w *waiter) uint16 {
 	queue(&ep.pq, w)
-	if ep.nhost.Load() > 0 {
+	if ep.viaHost(0) {
 		drainHost()
 	}
 	ep.rmu.Lock()

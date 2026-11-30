@@ -324,6 +324,41 @@ static void xattrs(void) {
 	close(p[0]), close(p[1]), close(s[0]), close(s[1]), close(d[0]), close(d[1]), close(ev), close(t), close(u);
 }
 
+/* An epoll holding an epoll sees a write into a pipe the inner one watches at
+   once, as the kernel's synchronous wake-up puts it there: level-triggered
+   while the pipe holds bytes, edge-triggered once per write, nothing once it
+   is drained. */
+static int epReady(int ep) {
+	struct epoll_event e[4];
+	int n = epoll_wait(ep, e, 4, 0);
+	return n <= 0 ? n : (int)e[0].events;
+}
+
+static void nestedEpoll(void) {
+	const char *what = "nested-epoll";
+	int p[2];
+	char c;
+	CHECK(pipe(p) == 0);
+	int in = epoll_create1(0), lt = epoll_create1(0), et = epoll_create1(0);
+	struct epoll_event e = {.events = EPOLLIN};
+	CHECK(epoll_ctl(in, EPOLL_CTL_ADD, p[0], &e) == 0 && epoll_ctl(lt, EPOLL_CTL_ADD, in, &e) == 0);
+	e.events = EPOLLIN | EPOLLET;
+	CHECK(epoll_ctl(et, EPOLL_CTL_ADD, in, &e) == 0);
+	CHECK(epReady(lt) == 0 && epReady(et) == 0);
+	CHECK(write(p[1], "x", 1) == 1);
+	CHECK(epReady(lt) == EPOLLIN);
+	CHECK(epReady(et) == EPOLLIN);
+	CHECK(epReady(lt) == EPOLLIN);
+	CHECK(epReady(et) == 0);
+	CHECK(read(p[0], &c, 1) == 1);
+	CHECK(epReady(lt) == 0 && epReady(et) == 0);
+	CHECK(write(p[1], "x", 1) == 1);
+	CHECK(epReady(in) == EPOLLIN);
+	CHECK(read(p[0], &c, 1) == 1);
+	CHECK(epReady(lt) == 0 && epReady(et) == 0 && epReady(in) == 0);
+	close(p[0]), close(p[1]), close(in), close(lt), close(et);
+}
+
 static int fdinfo(int fd, char *b, int n) {
 	char p[64];
 	snprintf(p, sizeof p, "/proc/self/fdinfo/%d", fd);
@@ -581,6 +616,7 @@ int main(void) {
 	nameless();
 	fdinfos();
 	xattrs();
+	nestedEpoll();
 	printf("kinds fails=%d\n", fails);
 	return fails != 0;
 }
