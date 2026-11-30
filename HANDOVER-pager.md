@@ -51,8 +51,12 @@ wf/vfs-pager for its design: pager.go, pager_linux.go).
 - Results (mac, ~/wfv4-pager, guests g = g3a64 + new mmaplazy, gx = g3x64 +
   new mmaplazy): darwin/arm64 and darwin/amd64 `-run
   'TestMmap|TestMemtest|TestTmpfs|TestSharedExec|TestSelfStore'` 36/36 pass
-  each. Full suites: see "Open" below. linux/amd64 full sandbox suite: see
-  commit message / below. vet clean on 6 targets.
+  each. Full sandbox suites at 354acef: darwin/arm64 306 pass 0 fail,
+  darwin/amd64 304 pass 0 fail (base had the three TestMmapLazy* failing on
+  both); logs mac:~/wfv4-pager/{da64,dx64}.log. linux/amd64 full sandbox
+  suite ok (232 s, loaded machine; scratchpad/wfv4p/linux-full.log). vet
+  clean on 6 targets (./... ./cmd/laboon/...).
+- Not run this round: Windows (unchanged, still eager), linux/arm64.
 
 ## Next steps (in order)
 
