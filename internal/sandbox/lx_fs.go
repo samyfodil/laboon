@@ -41,7 +41,7 @@ type dfs struct {
 	rootFS    core.FileSystem // Config.RootFS: the guest root as a backend, "" rootAbs — any FileSystem, no host path behind it
 	rootAbs   string          // cleaned absolute Config.Root (lower layer), "" if none
 	upper     core.FileSystem // the root union's writable top layer, nil if none
-	keepUpper bool            // the upper is the caller's, kept after the run
+	keepRoot  bool            // the root's writable layer is the caller's, kept after the run
 	tmpDir    string          // the run's temp directory (newRunTmp)
 	feed      *stdinFeed      // the run's stdin, when it is a reader that is not a file
 	emptyOnce sync.Once
@@ -165,6 +165,7 @@ func newDfs(rootFS core.FileSystem, upper string, mem []byte, done <-chan struct
 		// the vfs layer touches no host path for it. hostfs.HostFS stays empty — the host is
 		// reached only through a backend (a writable upper or a bind), never the root.
 		fs.rootFS = rootFS
+		fs.keepRoot = true
 		fs.hostFS = hostfs.NewHostFS("", "", "")
 		fs.buildNS()
 		return fs, nil
@@ -218,7 +219,7 @@ func (fs *dfs) mountHostImage(root, upper string) error {
 		if err != nil {
 			return err
 		}
-		fs.keepUpper = true
+		fs.keepRoot = true
 		dirs = dirs[1:]
 	}
 	for _, d := range dirs {
@@ -411,9 +412,9 @@ func (fs *dfs) close() {
 	fs.flushSharedMem() // write back and release the MAP_SHARED backings of non-host files
 	dropIPC(fs)
 	fs.closeDevices()
-	if fs.keepUpper {
-		// The guest's writers have stopped; the union persists what its upper
-		// holds only in memory. Whiteouts are already on disk (written live).
+	if fs.keepRoot {
+		// The guest's writers have stopped; the root persists what its writable
+		// layer holds only in memory. Whiteouts are already on disk (written live).
 		core.Persist(fs.overlay)
 	}
 	fs.mu.Lock()

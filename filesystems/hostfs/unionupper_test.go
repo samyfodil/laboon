@@ -36,6 +36,7 @@ func hostUnion(t *testing.T, lowerDir, upperDir string) core.FileSystem {
 	up := NewHostDirFS(upperDir, h)
 	up.SetConfine(true)
 	up.SetMeta(store)
+	up.LoadSidecar()
 	return overlayfs.OverlayFS(lower, up)
 }
 
@@ -132,5 +133,23 @@ func TestUnionPersistUpper(t *testing.T) {
 	a, err := lookup(t, again, "owned").Stat()
 	if err != nil || a.Uid != 1000 || a.Gid != 1001 {
 		t.Errorf("the kept upper reads owned as %+v %v", a, err)
+	}
+}
+
+// A host directory bound as a union's writable top keeps its guest metadata
+// in memory only, as a bind's host files are all it has: persisting the union
+// writes no sidecar into the host directory.
+func TestUnionPersistHostBind(t *testing.T) {
+	lowerDir, bindDir := realDir(t), realDir(t)
+	lower := NewHostDirFS(lowerDir, NewHostFS(lowerDir, "", ""))
+	ov := overlayfs.OverlayFS(lower, Dir(bindDir))
+	if _, err := ov.Create(ov.Root(), "owned", core.CreateSpec{Kind: core.Reg, Mode: 0o640, Uid: 1000, Gid: 1001}); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.Persist(ov); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(bindDir, core.MetaFileName)); err == nil {
+		t.Error("persisting the union wrote a sidecar into the bound host directory")
 	}
 }

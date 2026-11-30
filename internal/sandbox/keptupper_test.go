@@ -6,6 +6,9 @@ import (
 	"testing"
 
 	"github.com/samyfodil/laboon/core"
+	"github.com/samyfodil/laboon/filesystems/hostfs"
+	"github.com/samyfodil/laboon/filesystems/memfs"
+	"github.com/samyfodil/laboon/filesystems/overlayfs"
 )
 
 // A kept upper carries the guest owners and modes of its files from one run
@@ -60,5 +63,37 @@ func TestKeptUpperMetaAcrossRuns(t *testing.T) {
 	}
 	if got := owner("/g"); got != 2000 {
 		t.Errorf("/g owned by %d, want 2000", got)
+	}
+}
+
+// A run whose root is a union the embedder composed over a DiskFS top leaves
+// that top's sidecar holding what the guest changed, so a DiskFS over the same
+// directory reads the guest owners back.
+func TestEmbedderUnionPersistsTop(t *testing.T) {
+	lower := memfs.NewMemFS()
+	if _, err := lower.Create(lower.Root(), "f", core.CreateSpec{Kind: core.Reg, Mode: 0o644}); err != nil {
+		t.Fatal(err)
+	}
+	upper := t.TempDir()
+	fs, err := newDfs(overlayfs.OverlayFS(lower, hostfs.NewDiskFS(upper)), "", nil, nil, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	loc, err := fs.ns.Resolve("/f", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid, gid := uint32(1000), uint32(1001)
+	if err := loc.Node.SetAttr(core.AttrUpdate{Uid: &uid, Gid: &gid}); err != nil {
+		t.Fatal(err)
+	}
+	fs.close()
+	d := hostfs.NewDiskFS(upper)
+	n, err := d.Lookup(d.Root(), "f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, err := n.Stat(); err != nil || a.Uid != 1000 || a.Gid != 1001 {
+		t.Errorf("the kept top reads f as %d:%d %v, want 1000:1001", a.Uid, a.Gid, err)
 	}
 }

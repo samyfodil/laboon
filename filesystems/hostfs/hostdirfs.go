@@ -33,6 +33,9 @@ type HostDirFS struct {
 	// carry, for a standalone mount (a guest tmpfs); nil when this backend is an
 	// overlay layer, whose own MetaStore records it instead.
 	meta *core.MetaStore
+	// sidecar is set once the tree's guest metadata is read from its sidecar
+	// (LoadSidecar); Persist writes it back there. A host bind keeps none.
+	sidecar bool
 	// making holds a lookup of a name back while a create of it runs: the host
 	// object exists before its guest metadata is recorded, and until then it
 	// would read as root's. One lock per path hash.
@@ -688,6 +691,7 @@ func (f *HostDirFS) SetConfine(b bool)             { f.confine = b }
 // modes and special kinds an image's host files cannot hold) into f's store,
 // keyed by each file's identity as f's own nodes report it.
 func (f *HostDirFS) LoadSidecar() {
+	f.sidecar = true
 	h, err := f.h.hOpen(f.hp(core.MetaFileName), os.O_RDONLY, 0)
 	if err != nil {
 		return
@@ -752,9 +756,10 @@ func (f *HostDirFS) sidecarIDs() func(p string) (core.NodeID, bool) {
 
 // Persist writes to the tree's sidecar what f's metadata store holds for its
 // files, so a kept writable layer reloads the guest owners, modes and special
-// kinds its host files cannot hold.
+// kinds its host files cannot hold. Only a tree that keeps its metadata in a
+// sidecar (LoadSidecar) has one written.
 func (f *HostDirFS) Persist() error {
-	if f.meta == nil {
+	if f.meta == nil || !f.sidecar {
 		return nil
 	}
 	l, err := NewLayer(f.root)
