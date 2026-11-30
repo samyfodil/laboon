@@ -210,7 +210,8 @@ func refTo(h *hostHandle) *nodeRef {
 
 // handle is n's handle, referenced for one operation; the caller unrefs it.
 // A handle closed while nothing held it is replaced by a fresh lookup of n's
-// name, as a lookup made after the close would find.
+// name. A name that now leads to another object fails: the node is the
+// object its lookup found, and it never acts on another.
 func (n *HostNode) handle() (*hostHandle, error) {
 	for {
 		h := n.ref.h.Load()
@@ -220,6 +221,10 @@ func (n *HostNode) handle() (*hostHandle, error) {
 		nh, _, err := n.fs.lookupFromRoot(n.p)
 		if err != nil {
 			return nil, err
+		}
+		if nh.id != n.id {
+			nh.unref()
+			return nil, core.NotExist("lookup", n.p)
 		}
 		if n.ref.h.CompareAndSwap(h, nh) {
 			return nh, nil

@@ -210,3 +210,26 @@ func TestHeldNodeOutlivesEviction(t *testing.T) {
 		t.Fatal("held node reached the swapped-in dir")
 	}
 }
+
+// TestEvictedNodeNeverReachesSwappedObject checks that a node whose pin was
+// dropped while nothing held it fails rather than acting on another object
+// that took its name since.
+func TestEvictedNodeNeverReachesSwappedObject(t *testing.T) {
+	root, f := handleTree(t)
+	n := swapDir(t, root, f)
+	mustWrite(t, filepath.Join(root, "x"), "x")
+	for range handleBudget() * 3 {
+		if _, err := f.Lookup(f.Root(), "x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := f.Lookup(n, "new"); err == nil {
+		t.Fatal("evicted node reached the swapped-in dir")
+	}
+	if err := n.SetAttr(core.AttrUpdate{Mode: new(uint32(0o700))}); err == nil {
+		t.Fatal("chmod through an evicted node reached the swapped-in dir")
+	}
+	if fi, err := os.Stat(filepath.Join(root, "a")); err != nil || fi.Mode().Perm() != 0o755 {
+		t.Fatalf("swapped-in dir changed: %v %v", fi.Mode(), err)
+	}
+}
