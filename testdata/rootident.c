@@ -2,7 +2,9 @@
 // Below argv[1] it makes r and chroots there, prints "ready" and waits for a
 // line on stdin, while which the caller renames r to r2 and makes a new r
 // holding a file "impostor". Absolute names then still resolve in the
-// directory entered, now r2. Prints the first failed check and "done fails=N".
+// directory entered, now r2. With argv[2] "removed" the caller removes r
+// instead before making the new one, and absolute names reach nothing but the
+// removed root itself. Prints the first failed check and "done fails=N".
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -38,6 +40,14 @@ int main(int argc, char **argv) {
 	printf("ready\n");
 	fflush(stdout);
 	CHECK(read(0, &c, 1) == 1, "read the go-ahead");
+	if (argc > 2 && strcmp(argv[2], "removed") == 0) {
+		CHECK(stat("/", &st) == 0 && st.st_nlink == 0, "stat / of a removed root");
+		CHECK(stat("/..", &st) == 0 && st.st_nlink == 0, "stat /.. of a removed root");
+		CHECK(stat("/impostor", &st) < 0 && errno == ENOENT, "/impostor reached after the root was removed");
+		CHECK(open("/made", O_CREAT | O_WRONLY, 0644) < 0 && errno == ENOENT, "create in a removed root");
+		printf("done fails=%d\n", fails);
+		return fails != 0;
+	}
 	CHECK(stat("/mine", &st) == 0, "/mine after the root moved outside");
 	CHECK(stat("/impostor", &st) < 0 && errno == ENOENT, "/impostor reached after the root moved outside");
 	fd = open("/made", O_CREAT | O_WRONLY, 0644);

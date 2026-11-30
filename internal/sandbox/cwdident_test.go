@@ -132,13 +132,19 @@ func TestFifoIdentity(t *testing.T) {
 // the guest waits chrooted in r, the host renames r to r2 and makes a new r;
 // absolute names still resolve in the directory the guest entered, as on
 // Linux.
-func TestRootFollowsOutsideRename(t *testing.T) {
+func TestRootFollowsOutsideRename(t *testing.T) { outsideRoot(t, "") }
+
+// TestRootRemovedOutside is TestRootFollowsOutsideRename with r removed
+// instead: absolute names reach nothing but the removed root itself.
+func TestRootRemovedOutside(t *testing.T) { outsideRoot(t, "removed") }
+
+func outsideRoot(t *testing.T, mode string) {
 	root, prog := guestRoot(t, "rootident")
 	host := t.TempDir()
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	cfg := Config{
-		Args:   []string{"rootident", "/bind"},
+		Args:   []string{"rootident", "/bind", mode},
 		RootFS: HostRoot(root),
 		Mounts: []Mount{{Guest: "/bind", FS: hostfs.Dir(host)}},
 		Stdin:  inR,
@@ -160,7 +166,13 @@ func TestRootFollowsOutsideRename(t *testing.T) {
 	for sc.Scan() {
 		o.WriteString(sc.Text() + "\n")
 		if sc.Text() == "ready" {
-			if err := os.Rename(filepath.Join(host, "r"), filepath.Join(host, "r2")); err != nil {
+			var err error
+			if mode == "removed" {
+				err = os.RemoveAll(filepath.Join(host, "r"))
+			} else {
+				err = os.Rename(filepath.Join(host, "r"), filepath.Join(host, "r2"))
+			}
+			if err != nil {
 				t.Error(err)
 			}
 			if err := os.Mkdir(filepath.Join(host, "r"), 0o755); err != nil {
@@ -177,7 +189,7 @@ func TestRootFollowsOutsideRename(t *testing.T) {
 	if r.err != nil || r.code != 0 || !strings.Contains(o.String(), "done fails=0") {
 		t.Errorf("code=%d err=%v\n%s", r.code, r.err, o.String())
 	}
-	if _, err := os.Stat(filepath.Join(host, "r2", "made")); err != nil {
+	if _, err := os.Stat(filepath.Join(host, "r2", "made")); mode == "" && err != nil {
 		t.Error(err)
 	}
 }
