@@ -49,6 +49,8 @@ type memProc struct {
 	shMaps     []shMap      // this address space's mappings of non-host files (shmaps_linux.go, pager_linux.go)
 	hadLazy    atomic.Bool  // shMaps has held a lazy mapping
 	lazyOpens  uint64       // lazy pages opened so far: a fault taken before one opened may be stale (pager_linux.go)
+	forker     *dguest      // the thread forking it, from the child's copy of its page states until the host fork (pager_linux.go)
+	forkDone   *sync.Cond   // signalled on mu when forker is done
 	special    []specialMap // the kernel's special mappings the guest has, in place or moved aside (vdso_linux.go)
 	lay        mmapLayout   // where mappings the guest leaves unplaced go
 	used       int64

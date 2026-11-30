@@ -11,6 +11,7 @@ import (
 
 // copyOp runs a stub copy, filling and opening the lazy pages it meets.
 func (g *dguest) copyOp(kind, addr, n uint64) error {
+	defer g.unpinFrom(len(g.pins))
 	for {
 		err := g.ch.copyOp(kind, addr, n)
 		var lz *errLazy
@@ -25,6 +26,7 @@ func (g *dguest) copyOp(kind, addr, n uint64) error {
 
 // lazyOpen fills the lazy page lz stopped at and has the stub open it.
 func (g *dguest) lazyOpen(lz *errLazy) bool {
+	g.pinLazy(lz)
 	var res int64
 	if lz.op != pgOpNone {
 		if res = g.pagerServe(lz.id, lz.off, lz.op, lz.n); res < 0 || res&pagerBus != 0 {

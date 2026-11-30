@@ -23,6 +23,7 @@ var faultPage = sync.OnceValue(func() []byte {
 // guest memory stops.
 func (g *dguest) readPrefix(addr uint64, b []byte) int {
 	n := g.mp.readPrefix(addr, b)
+	defer g.unpinFrom(len(g.pins))
 	if n < len(b) && g.pageIn(addr+uint64(n), addr+uint64(len(b)), false) {
 		n += g.mp.readPrefix(addr+uint64(n), b[n:])
 	}

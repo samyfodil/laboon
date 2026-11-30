@@ -5,6 +5,7 @@ package sandbox
 import (
 	"crypto/sha256"
 	"fmt"
+	"sync"
 	"sync/atomic"
 
 	"golang.org/x/sys/unix"
@@ -162,14 +163,17 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 	// snapshot-copies its memory (forkSpawn), on a pairing made for it.
 	var mp *memProc
 	var pooled *pooledStub
+	fs.pc.forkBegin()
 	if g.ps.hvf {
 		if mp = g.hvfForkPairing(); mp == nil {
+			fs.pc.forkEnd()
 			fs.freeSlot(idx)
 			g.ch.page.ret = errno(lxEAGAIN)
 			g.ch.reply(repResult)
 			return -1
 		}
 	} else if pooled, mp = g.forkTarget(idx, gpid); pooled == nil {
+		fs.pc.forkEnd()
 		fs.freeSlot(idx)
 		g.ch.page.ret = errno(lxEAGAIN)
 		g.ch.reply(repResult)
@@ -178,6 +182,7 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 	stop := make(chan struct{})
 	cch.stop = stop
 	child := g.fork(cch, idx, gpid)
+	child.forkWin = sync.OnceFunc(fs.pc.forkEnd)
 	child.mp = mp
 	if !g.ps.hvf {
 		g.mp.forkShm(mp, g)
@@ -419,6 +424,7 @@ func (g *dguest) stubTraced() bool {
 func serveChild(fs *dfs, child *dguest, gpid int, cfg Config) {
 	defer fs.wg.Done()
 	defer fs.releaseSlot(child)
+	defer child.endForkWin()
 	ch := child.ch
 	if err := ch.wait(); err != nil || ch.page.kind != msgForked {
 		// Killed before it checked in (the parent's report named its stub):
@@ -439,6 +445,7 @@ func serveChild(fs *dfs, child *dguest, gpid int, cfg Config) {
 		p.ospid = ospid
 	}
 	fs.mu.Unlock()
+	child.endForkWin()
 	fs.watchStub(ospid) // unless the parent's report (forked) did already
 	// A kill that came before the stub checked in found no host process.
 	if fs.sigs().killedBy(child.tgid) != 0 {

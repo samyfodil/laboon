@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"sync/atomic"
 
 	"golang.org/x/sys/windows"
@@ -465,6 +466,8 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 	cw := &wguest{run: w.run, cfg: w.cfg, cache: w.cache, entry: w.entry, exitEntry: w.exitEntry, segs: w.segs, traps: w.traps.clone()}
 	w.anon.cloneInto(&cw.anon)
 	child.mp.w = cw
+	fs.pc.forkBegin()
+	child.forkWin = sync.OnceFunc(fs.pc.forkEnd)
 	child.mp.forkBacking(g.mp) // the child inherits the shared mappings; keep their backings live
 
 	fs.mu.Lock()
@@ -558,6 +561,7 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 	fs.mu.Unlock()
 	fs.watchStub(int(ospid), h)
 	w.run.code.fork(g.ps.ospid, int(ospid)) // the files it maps as its parent does
+	child.endForkWin()
 	fs.wg.Add(1)
 	go serveChild(child)
 	w.tracef("[lc] [%d] fork: pid %d, ospid %d\n", g.pid, gpid, ospid)

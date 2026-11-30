@@ -631,6 +631,8 @@ type dguest struct {
 	vcpu     int       // darwin, windows: the CPU its rseq area names + 1, 0 for none (lx_rseq.go)
 	forkTid  int       // a fork child's host pid, before its stub reports it (Linux)
 	lazySeen uint64    // the mapping's lazy opens when this thread's last fault was served (Linux)
+	pins     []pagePin // the lazy pages this thread's copies opened, held until its next call
+	forkWin  func()    // a fork child's: closes the fork window (pageCache.forkBegin) once its stub can be asked
 	forkMask []byte    // the forking thread's CPU affinity, for a fork child's first thread (Linux)
 
 	ps     *pstate // process state shared by the thread group (ids, limits, wait)
@@ -978,6 +980,8 @@ func (g *dguest) fork(ch *hostChan, slot, pid int) *dguest {
 // address space and fd table; the last thread out of a shared table closes
 // every fd it still holds (pipe ends, open files).
 func (g *dguest) release() {
+	g.unpin()
+	g.endForkWin()
 	g.setPfs(nil)
 	g.dropVcpu()
 	if g.mp != nil {

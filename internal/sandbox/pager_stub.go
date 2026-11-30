@@ -2,7 +2,10 @@
 
 package sandbox
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"sync"
+)
 
 // The stub serves the guest's memory calls, so a lazy mapping's per-page state
 // lives there: a page's host protection is its state, and a touch of a closed
@@ -203,22 +206,60 @@ func (sb *shBacking) askStubs(us []stubUser, lo, hi int64, how uint64) bool {
 }
 
 // closeAcross closes pages ps (sorted) of sb in every stub that maps it; a
-// run some stub keeps open (it runs it, or cannot answer) is spared.
+// run some stub keeps open (it runs it, or cannot answer) is spared, and so
+// is a page a supervisor copy holds (pin). A copy that pins a page while
+// its run is being closed waits for the close to end, then opens it again.
 func (sb *shBacking) closeAcross(ps []int64) {
 	us := sb.stubUsers(nil)
+	sb.mu.Lock()
+	if sb.cutEnd == nil {
+		sb.cutEnd = sync.NewCond(&sb.mu)
+	}
+	sb.mu.Unlock()
 	for i := 0; i < len(ps); {
 		j := i + 1
 		for j < len(ps) && ps[j] == ps[j-1]+1 {
 			j++
 		}
-		if sb.askStubs(us, ps[i]*bpage, (ps[j-1]+1)*bpage, lazyClose) {
-			sb.mu.Lock()
-			for _, p := range ps[i:j] {
+		sb.mu.Lock()
+		for i < j && sb.pinned(ps[i]) {
+			sb.opened(ps[i])
+			i++
+		}
+		k := i
+		for k < j && !sb.pinned(ps[k]) {
+			k++
+		}
+		if i == k {
+			sb.mu.Unlock()
+			continue
+		}
+		sb.cutLo, sb.cutHi = ps[i], ps[k-1]+1
+		sb.mu.Unlock()
+		kept := sb.askStubs(us, ps[i]*bpage, (ps[k-1]+1)*bpage, lazyClose)
+		sb.mu.Lock()
+		sb.cutLo, sb.cutHi = 0, 0
+		sb.cutEnd.Broadcast()
+		if kept {
+			for _, p := range ps[i:k] {
 				sb.opened(p)
 			}
-			sb.mu.Unlock()
 		}
-		i = j
+		sb.mu.Unlock()
+		i = k
+	}
+}
+
+// pinLazy holds the page lz names for g's call before it is filled and
+// opened (pin).
+func (g *dguest) pinLazy(lz *errLazy) {
+	m := g.mp
+	m.mu.Lock()
+	r := m.backing[lz.id]
+	m.mu.Unlock()
+	if r != nil && r.sb.lazy && lz.op != pgOpNone {
+		p := int64(lz.off) / bpage
+		g.pin(r.sb, p, p+1)
 	}
 }
 

@@ -1,6 +1,10 @@
 package sandbox
 
-import "golang.org/x/sys/unix"
+import (
+	"sync"
+
+	"golang.org/x/sys/unix"
+)
 
 // A lazy mapping of a non-host file maps its vnode's backing (pager.go) with
 // no access at first: the guest's first touch of a page faults into the
@@ -170,6 +174,7 @@ func (g *dguest) pagerFault(addr uint64) (bool, int) {
 	defer g.dfs.settle()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	g.awaitFork()
 	seen := g.lazySeen
 	defer func() { g.lazySeen = m.lazyOpens }()
 	k := m.lazyAt(addr)
@@ -209,6 +214,7 @@ func (g *dguest) pageIn(lo, hi uint64, write bool) bool {
 	defer g.dfs.settle()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	g.awaitFork()
 	lo &^= pageSize - 1
 	did := false
 	for k := range m.shMaps {
@@ -220,6 +226,7 @@ func (g *dguest) pageIn(lo, hi uint64, write bool) bool {
 			continue
 		}
 		i, j := int((max(lo, s.lo)-s.lo)/pageSize), int((alignUp(min(hi, s.hi))-s.lo)/pageSize)
+		g.pin(s.sb, s.filePage(i), s.filePage(j))
 		for x := i; x < j; x++ {
 			if s.st[x] == mpClosed || write && s.st[x] == mpRead && s.writableShared() {
 				did = true
@@ -473,24 +480,33 @@ func (sb *shBacking) dropUser(m *memProc) {
 }
 
 // eachLazy runs fn on every lazy mapping of sb in every address space that
-// maps it, but skip's, under that address space's lock. sb.mu not held.
+// maps it, but skip's, under that address space's lock. An address space
+// that comes to map sb meanwhile (a fork child, which copies its parent's
+// page states under the parent's lock) is visited too. sb.mu not held.
 func (sb *shBacking) eachLazy(skip *memProc, fn func(m *memProc, s *shMap)) {
-	sb.mu.Lock()
-	us := make([]*memProc, 0, len(sb.users))
-	for m := range sb.users {
-		if m != skip {
-			us = append(us, m)
-		}
-	}
-	sb.mu.Unlock()
-	for _, m := range us {
-		m.mu.Lock()
-		for k := range m.shMaps {
-			if s := &m.shMaps[k]; s.sb == sb && s.st != nil {
-				fn(m, s)
+	done := map[*memProc]bool{skip: true}
+	for {
+		sb.mu.Lock()
+		var us []*memProc
+		for m := range sb.users {
+			if !done[m] {
+				us = append(us, m)
+				done[m] = true
 			}
 		}
-		m.mu.Unlock()
+		sb.mu.Unlock()
+		if len(us) == 0 {
+			return
+		}
+		for _, m := range us {
+			m.mu.Lock()
+			for k := range m.shMaps {
+				if s := &m.shMaps[k]; s.sb == sb && s.st != nil {
+					fn(m, s)
+				}
+			}
+			m.mu.Unlock()
+		}
 	}
 }
 
@@ -500,6 +516,14 @@ func (sb *shBacking) closeAcross(ps []int64) {
 	sb.eachLazy(nil, func(m *memProc, s *shMap) {
 		lo, hi := s.filePage(0), s.filePage(len(s.st))
 		var keep []int64
+		sb.mu.Lock()
+		pinned := map[int64]bool{}
+		for _, p := range ps {
+			if sb.pinned(p) {
+				pinned[p] = true
+			}
+		}
+		sb.mu.Unlock()
 		for _, p := range ps {
 			if p < lo || p >= hi {
 				continue
@@ -508,7 +532,7 @@ func (sb *shBacking) closeAcross(ps []int64) {
 			if s.st[x] == mpClosed {
 				continue
 			}
-			if s.prot&unix.PROT_EXEC != 0 {
+			if s.prot&unix.PROT_EXEC != 0 || pinned[p] || m.forking() {
 				keep = append(keep, p)
 				continue
 			}
@@ -545,3 +569,20 @@ func (sb *shBacking) rearmAcross(skip *memProc, lo, hi int64) {
 		}
 	})
 }
+
+// awaitFork waits, m.mu held, while another thread forks m: a page opened
+// between the child's copy of the page states and the host fork would be
+// open in the child unbeknownst to it.
+func (g *dguest) awaitFork() {
+	m := g.mp
+	for m.forker != nil && m.forker != g {
+		if m.forkDone == nil {
+			m.forkDone = sync.NewCond(&m.mu)
+		}
+		m.forkDone.Wait()
+	}
+}
+
+// forking reports whether m is mid-fork or a fork child whose host process
+// does not run yet: reclaim leaves its open pages be. m.mu held.
+func (m *memProc) forking() bool { return m.forker != nil || m.hopP.Load() == nil }

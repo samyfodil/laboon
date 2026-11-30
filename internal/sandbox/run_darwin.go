@@ -852,6 +852,7 @@ func serveLoop(g *dguest, cfg Config) (code int, err error) {
 			ch.reply(repResult)
 
 		default:
+			g.unpin()
 			if h, ok := handler(gnr); ok && generic {
 				g.moveRseq()
 				if cfg.Trace != nil {

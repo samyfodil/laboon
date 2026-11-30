@@ -562,6 +562,7 @@ func serveGuest(dg *dguest) (code int, err error) {
 			return code, nil
 		default:
 			var r int64
+			dg.unpin()
 			if h, ok := handler(gnr); ok && generic {
 				if dg.cfg.Trace != nil {
 					r = fromGeneric(nr, a, dg.serveTraced(h, gnr, ga))

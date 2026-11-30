@@ -53,6 +53,7 @@ func (g *dguest) pageIn(addr, n uint64, write bool) bool {
 // lazyOpen fills the lazy page lz names and has the stub open it, for a
 // store if w is 1.
 func (g *dguest) lazyOpen(lz *errLazy, w uint64) bool {
+	g.pinLazy(lz)
 	var res int64
 	if lz.op != pgOpNone {
 		if res = g.pagerServe(lz.id, lz.off, lz.op, lz.n); res < 0 || res&pagerBus != 0 {

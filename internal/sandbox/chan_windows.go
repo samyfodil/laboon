@@ -213,6 +213,7 @@ func (g *dguest) scratch() []byte {
 // readMem copies n bytes of guest memory at addr straight out of the stub
 // process.
 func (g *dguest) readMem(addr uint64, n int) ([]byte, error) {
+	defer g.unpinFrom(len(g.pins))
 	out := make([]byte, n)
 	if n == 0 {
 		return out, nil
@@ -235,6 +236,7 @@ func (g *dguest) readMem(addr uint64, n int) ([]byte, error) {
 // rewritten. It is for the thread's own syscalls, while its stub awaits the
 // reply; a write into a process another thread serves is writeMemCross.
 func (g *dguest) writeMem(addr uint64, data []byte) error {
+	defer g.unpinFrom(len(g.pins))
 	if len(data) == 0 || ntWrite(g.ch.proc, addr, data) {
 		return nil
 	}
@@ -341,6 +343,7 @@ func (g *dguest) putBuf(addr uint64, b []byte) error {
 
 // getBuf fills b from guest memory at addr, as putBuf does the other way.
 func (g *dguest) getBuf(addr uint64, b []byte) error {
+	defer g.unpinFrom(len(g.pins))
 	if len(b) == 0 {
 		return nil
 	}

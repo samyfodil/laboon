@@ -45,10 +45,14 @@ func holdCloneChild(mem []byte, idx int) {
 }
 
 // forkCopy is a fork child's memory state: a copy of m's, for a stub not yet
-// known by pid.
-func (m *memProc) forkCopy(fs *dfs) *memProc {
+// known by pid. Until the host fork (forkEnd), m's lazy pages open only for
+// g, the forking thread: the child's copy of their states is the host's.
+func (m *memProc) forkCopy(fs *dfs, g *dguest) *memProc {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if g != nil && m.hadLazy.Load() {
+		m.forker = g
+	}
 	c := newMemProc(0)
 	c.sites.share(&m.sites)
 	c.fast, c.strays = m.fast, m.strays
@@ -105,7 +109,8 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 	if r.flags&cloneFs != 0 && g.pfs != nil {
 		child.setPfs(g.pfs.share()) // CLONE_FS: share root and cwd, so a chroot here reaches the parent
 	}
-	child.mp = g.mp.forkCopy(fs)
+	child.mp = g.mp.forkCopy(fs, g)
+	defer g.mp.forkEnd()
 	child.mp.hopPend = h
 	g.mp.forkShm(child.mp, g)    // the child inherits the SysV attachments
 	g.memUsed.Add(child.mp.used) // the child's copy of the address space draws from the pool
@@ -156,6 +161,7 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 		return -1
 	}
 	ret := g.mp.hopP.Load().call(g.ch, hopFork, slotsAddr+uint64(idx*slotSize), hopReqAddr(h.idx), pg.ret, r.stack)
+	g.mp.forkEnd()
 	if ret < 0 {
 		cch.end()     // serveChild releases the child that never ran
 		fs.freeHop(h) // no process was made to run it
@@ -562,7 +568,7 @@ func (g *dguest) vforkExec() error {
 		return errExited
 	}
 	old := g.mp
-	m := old.forkCopy(fs)
+	m := old.forkCopy(fs, nil)
 	m.stackChunks = chunks
 	m.setStub(ospid)
 	m.hopPend = h
@@ -696,4 +702,18 @@ func (fs *dfs) claimForked(announced uint64, h *hop) (int, bool) {
 	}
 	fs.hops.byPid[pid] = h
 	return pid, true
+}
+
+// forkEnd ends the fork forkCopy began: m's other threads open lazy pages
+// again. Only the first call after a forkCopy does anything.
+func (m *memProc) forkEnd() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.forker == nil {
+		return
+	}
+	m.forker = nil
+	if m.forkDone != nil {
+		m.forkDone.Broadcast()
+	}
 }

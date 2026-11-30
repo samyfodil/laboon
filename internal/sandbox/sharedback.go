@@ -48,6 +48,10 @@ type shBacking struct {
 	nready int64                 // ready pages (lazy)
 	hand   int64                 // where reclaim looks next (pagecache.go)
 	users  map[*memProc]struct{} // the address spaces that have mapped it lazily (Linux)
+	pins   []pagePin             // the page runs supervisor copies opened and have not finished (pagecache.go)
+	cutLo  int64                 // reclaim is closing [cutLo, cutHi) in the stubs (darwin, Windows)
+	cutHi  int64
+	cutEnd *sync.Cond // signalled when a reclaim close ends; on mu
 }
 
 // errEvicted reports a backing evicted after the caller found it; the caller
