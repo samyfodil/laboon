@@ -277,7 +277,7 @@ func (g *dguest) received(fd int, peek bool) *dfile {
 		unix.Close(fd)
 		return d
 	}
-	d := adoptHostFd(fd)
+	d := adoptRecvFd(fd)
 	d.refs.Add(1)
 	return d
 }
@@ -618,9 +618,9 @@ func (g *dguest) guestControl(oob []byte, room int, cloexec, peek bool) ([]byte,
 	return out, flags
 }
 
-// adoptHostFd wraps a host fd received over SCM_RIGHTS as a new open-file
+// adoptRecvFd wraps a host fd received over SCM_RIGHTS as a new open-file
 // description of the right kind.
-func adoptHostFd(fd int) *dfile {
+func adoptRecvFd(fd int) *dfile {
 	var st unix.Stat_t
 	unix.Fstat(fd, &st)
 	switch st.Mode & unix.S_IFMT {

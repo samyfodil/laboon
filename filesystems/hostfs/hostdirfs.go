@@ -953,13 +953,6 @@ func (h inheritedFile) SeekSeq(off int64, whence int) (int64, error) {
 // StatFS is fstatfs on the open object's own descriptor.
 func (h hostFile) StatFS() (core.StatFS, error) { return FstatfsOf(h.File) }
 
-// HostFd is the host descriptor behind h, borrowed: h keeps owning it and closes
-// it on Close. It is only for the stream plane of a host FIFO and for a Linux
-// O_PATH pin; a regular file is mapped through WithMapping and read and
-// written through the File interface, and a directory is listed and changed
-// through the Namespace.
-func (h hostFile) HostFd() uintptr { return fdOf(h.File) }
-
 func HostKind(fi os.FileInfo) core.Kind {
 	switch m := fi.Mode(); {
 	case m.IsDir():

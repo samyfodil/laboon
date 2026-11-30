@@ -442,11 +442,19 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 	return g.install(loc.FS, loc.Node, nf, gp, flags)
 }
 
-// readOnlyMount reports whether gp resolves into a read-only bind mount, so a
-// write-mode open there is refused with EROFS.
+// readOnlyMount reports whether gp resolves into a read-only bind mount to a
+// regular file, directory or symlink, so a write-mode open there is refused
+// with EROFS; a special's data is not the mount's (Linux's sb_permission).
 func (g *dguest) readOnlyMount(gp string) bool {
 	loc, err := g.vns().Resolve(gp, false)
-	return err == nil && core.IsReadOnly(loc.FS)
+	if err != nil || !core.IsReadOnly(loc.FS) {
+		return false
+	}
+	switch loc.Node.Kind() {
+	case core.Reg, core.Dir, core.Symlink:
+		return true
+	}
+	return false
 }
 
 // openVirtualDev opens a mknod'd char device by its number, as the kernel
@@ -698,22 +706,17 @@ func (fs *dfs) anonFile(spec core.CreateSpec) (core.Node, core.File, error) {
 	return n, f, nil
 }
 
-// anonDesc is a description of a new unnamed file with mode perm, owned by the
-// caller: its File for metadata, and a descriptor of it as its data plane.
+// anonDesc is a description of a new unnamed regular file with mode perm,
+// owned by the caller, read and written through its File like any other.
 func (g *dguest) anonDesc(gp string, perm uint32) (*dfile, lxErrno) {
 	g.dfs.mu.Lock()
 	uid, gid := g.ps.cred.fsuid, g.ps.cred.fsgid
 	g.dfs.mu.Unlock()
-	_, nf, err := g.dfs.anonFile(core.CreateSpec{Kind: core.Reg, Mode: perm, Uid: uid, Gid: gid})
+	n, nf, err := g.dfs.anonFile(core.CreateSpec{Kind: core.Reg, Mode: perm, Uid: uid, Gid: gid})
 	if err != nil {
 		return nil, osErrno(err)
 	}
-	f, ok := hostDupOf(nf, gp)
-	if !ok {
-		nf.Close()
-		return nil, lxEBADF
-	}
-	d := &dfile{f: f, hf: nf, gp: gp, stub: -1}
+	d := &dfile{vf: nf, vn: n, hf: nf, gp: gp, stub: -1, fs: g.dfs}
 	d.fx.unnamed = true
 	return d, 0
 }

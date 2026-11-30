@@ -68,6 +68,15 @@ type Mapper interface {
 	WithMapping(write bool, fn func(obj MapObject) error) error
 }
 
+// A FifoStreamer is an open FIFO whose bytes pass through a host FIFO, where
+// processes outside the sandbox meet the guest as they do at a host AF_UNIX
+// socket (SocketFS). Stream hands the caller its own descriptor of this open
+// end, which the caller's FIFO reads, writes, polls and closes as a pipe end's.
+// Any other open file refuses it (errors.ErrUnsupported).
+type FifoStreamer interface {
+	Stream() (*os.File, error)
+}
+
 // A HoleSeeker is a File that knows where its holes are (lseek SEEK_DATA and
 // SEEK_HOLE): the next data or hole at or after off, ENXIO at or past the end.
 // A File without it is all data, its end the only hole.

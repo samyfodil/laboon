@@ -32,9 +32,17 @@ func unwrap(n Node) Node {
 
 func (roNode) SetAttr(AttrUpdate) error { return syscall.EROFS }
 
+// Open refuses a write open of a regular file, a directory or a symlink, as
+// Linux's sb_permission does; a special's data is not the mount's, so a FIFO
+// opens for writing there too, its O_TRUNC ignored as may_open ignores it.
 func (n roNode) Open(flags int) (File, error) {
-	if flags&(os.O_WRONLY|os.O_RDWR|os.O_TRUNC|os.O_CREATE) != 0 {
-		return nil, syscall.EROFS
+	switch n.Kind() {
+	case Reg, Dir, Symlink:
+		if flags&(os.O_WRONLY|os.O_RDWR|os.O_TRUNC|os.O_CREATE) != 0 {
+			return nil, syscall.EROFS
+		}
+	default:
+		flags &^= os.O_TRUNC | os.O_CREATE
 	}
 	f, err := n.Node.Open(flags)
 	if err != nil {
@@ -171,32 +179,33 @@ func (f roMapFile) WithMapping(write bool, fn func(MapObject) error) error {
 	return f.m.WithMapping(false, fn)
 }
 
-// roHostFile lends the wrapped file's host descriptor, which the sandbox moves
-// a host FIFO's bytes through.
-type roHostFile struct {
+// roStreamFile passes an open host FIFO's stream through: a read-only mount
+// refuses no FIFO's writes, as Linux's refuses only those of regular files,
+// directories and symlinks.
+type roStreamFile struct {
 	roFile
-	h interface{ HostFd() uintptr }
+	s FifoStreamer
 }
 
-func (f roHostFile) HostFd() uintptr { return f.h.HostFd() }
+func (f roStreamFile) Stream() (*os.File, error) { return f.s.Stream() }
 
-type roMapHostFile struct {
+type roMapStreamFile struct {
 	roMapFile
-	h interface{ HostFd() uintptr }
+	s FifoStreamer
 }
 
-func (f roMapHostFile) HostFd() uintptr { return f.h.HostFd() }
+func (f roMapStreamFile) Stream() (*os.File, error) { return f.s.Stream() }
 
 func wrapFile(f File) File {
 	m, mok := f.(Mapper)
-	h, hok := f.(interface{ HostFd() uintptr })
+	s, sok := f.(FifoStreamer)
 	switch {
-	case mok && hok:
-		return roMapHostFile{roMapFile{roFile{f}, m}, h}
+	case mok && sok:
+		return roMapStreamFile{roMapFile{roFile{f}, m}, s}
 	case mok:
 		return roMapFile{roFile{f}, m}
-	case hok:
-		return roHostFile{roFile{f}, h}
+	case sok:
+		return roStreamFile{roFile{f}, s}
 	}
 	return roFile{f}
 }

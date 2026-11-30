@@ -33,9 +33,13 @@ func pinPathFD(n core.Node) *os.File {
 	if err != nil {
 		return nil
 	}
-	of, ok := hostDupOf(f, "")
-	f.Close()
+	defer f.Close()
+	h, ok := f.(interface{ HostFd() uintptr })
 	if !ok {
+		return nil
+	}
+	of, e := dupFd(int(h.HostFd()), "")
+	if e != 0 {
 		return nil
 	}
 	return of

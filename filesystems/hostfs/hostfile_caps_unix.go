@@ -3,8 +3,23 @@
 package hostfs
 
 import (
+	"errors"
+	"os"
+
 	"golang.org/x/sys/unix"
 )
+
+// Stream is an owned duplicate of h's descriptor when h is an open host FIFO.
+func (h hostFile) Stream() (*os.File, error) {
+	var st unix.Stat_t
+	if err := unix.Fstat(int(fdOf(h.File)), &st); err != nil {
+		return nil, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFIFO {
+		return nil, errors.ErrUnsupported
+	}
+	return dupOf(h.File)
+}
 
 // SeekData is the host's next data extent at or after off.
 func (h hostFile) SeekData(off int64) (int64, error) { return h.seekExtent(off, unix.SEEK_DATA) }

@@ -3,9 +3,11 @@
 package sandbox
 
 import (
+	"errors"
 	"os"
 	"sync"
 
+	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
 )
 
@@ -103,10 +105,17 @@ func (g *dguest) openFifoHost(gp string, flags int64) (*os.File, lxErrno) {
 	if err != nil {
 		return nil, osErrno(err)
 	}
-	of, ok := hostDupOf(nf, gp)
-	nf.Close()
+	defer nf.Close()
+	s, ok := nf.(core.FifoStreamer)
 	if !ok {
 		return nil, lxEINVAL
+	}
+	of, err := s.Stream()
+	if errors.Is(err, errors.ErrUnsupported) {
+		return nil, lxEINVAL
+	}
+	if err != nil {
+		return nil, osErrno(err)
 	}
 	return of, 0
 }

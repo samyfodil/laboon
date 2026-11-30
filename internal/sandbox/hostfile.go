@@ -9,23 +9,6 @@ import (
 	"github.com/samyfodil/laboon/filesystems/hostfs"
 )
 
-// hostDupOf is an owned duplicate of the descriptor behind f, named name: the
-// stream plane of a host FIFO, whose bytes the supervisor moves itself as it
-// does a pipe's, and a Linux O_PATH pin. The caller closes it; f stays open
-// until its own Close.
-func hostDupOf(f core.File, name string) (*os.File, bool) {
-	h, ok := f.(hostStreamer)
-	if !ok {
-		return nil, false
-	}
-	nf, e := dupFd(int(h.HostFd()), name)
-	return nf, e == 0
-}
-
-// hostStreamer is a host-backed File whose descriptor a host special's
-// stream plane is duplicated from (hostDupOf).
-type hostStreamer interface{ HostFd() uintptr }
-
 // hostBacked reports whether f is an open host object's handle, which follows
 // the object wherever its name goes: its backend lends that object itself
 // (core.Mapper) instead of serving it from memory.

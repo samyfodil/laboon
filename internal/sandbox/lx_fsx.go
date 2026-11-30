@@ -624,7 +624,7 @@ func fdOfPseudo(n core.Node) *dfile {
 // so the name is created in the backend (which copies up its parents) and the
 // file's data copied into it.
 func (g *dguest) linkUnnamed(od *dfile, np string) int64 {
-	if od.f == nil {
+	if od.vf == nil {
 		return sErr(lxEBADF)
 	}
 	mode, size, err := od.hostStat()
@@ -643,7 +643,7 @@ func (g *dguest) linkUnnamed(od *dfile, np string) int64 {
 	if err != nil {
 		return sErr(osErrno(err))
 	}
-	_, cerr := io.Copy(io.NewOffsetWriter(w, 0), io.NewSectionReader(od.f, 0, size))
+	_, cerr := io.Copy(io.NewOffsetWriter(w, 0), io.NewSectionReader(od.vf, 0, size))
 	w.Close()
 	if cerr != nil {
 		return sErr(osErrno(cerr))

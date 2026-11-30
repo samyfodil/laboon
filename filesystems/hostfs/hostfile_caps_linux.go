@@ -18,3 +18,7 @@ func (h hostFile) Allocate(off, n int64, keepSize bool) error {
 func (h hostFile) PunchHole(off, n int64) error {
 	return unix.Fallocate(int(fdOf(h.File)), unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, off, n)
 }
+
+// HostFd is the host descriptor behind h, borrowed: h keeps owning it. Only
+// the Linux O_PATH pin takes it, until an O_PATH description holds its node.
+func (h hostFile) HostFd() uintptr { return fdOf(h.File) }
