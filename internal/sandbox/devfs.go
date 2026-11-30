@@ -127,9 +127,6 @@ func (o devOps) write(g *dguest, d *dfile, v [][2]uint64) int64 {
 	n := iovTotal(v)
 	switch o.m {
 	case devFull:
-		if n == 0 {
-			return 0
-		}
 		return sErr(lxENOSPC)
 	case devRandom, devURandom:
 		// The bytes are mixed into the input pool, so they are read.

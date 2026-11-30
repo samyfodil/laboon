@@ -1737,6 +1737,9 @@ func (g *dguest) writev(fd int64, iov uint64, cnt int64) int64 {
 		return sErr(e)
 	}
 	if d, ok := g.ft.get(int(fd)); ok && d.ops != nil {
+		if iovTotal(v) == 0 && d.accessOK(true) {
+			return 0 // nothing to write never reaches the file's write
+		}
 		return d.ops.write(g, d, v)
 	}
 	if d, ok := g.ft.get(int(fd)); ok && d.sk != nil {
@@ -1818,6 +1821,9 @@ func (g *dguest) lseek(fd, off, whence int64) int64 {
 	d, ok := g.ft.lookup(int(fd))
 	if !ok || d.fx.opath {
 		return sErr(lxEBADF)
+	}
+	if uint64(whence) > 4 { // past SEEK_HOLE, SEEK_MAX
+		return sErr(lxEINVAL)
 	}
 	if d.ops != nil {
 		return d.ops.seek(g, d, off, whence)

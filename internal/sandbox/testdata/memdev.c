@@ -77,6 +77,13 @@ static void dev(const char *path, int minor) {
 	CHECK(minor == 7 ? r == -1 && errno == ENOSPC : r == 5);
 	CHECK(lseek(fd, 100, SEEK_SET) == 0);
 	CHECK(lseek(fd, 0, SEEK_CUR) == 0);
+	CHECK(lseek(fd, 0, 99) == -1 && errno == EINVAL);
+	// write(2) of nothing still reaches the driver; writev of nothing does not.
+	errno = 0;
+	r = write(fd, "", 0);
+	CHECK(minor == 7 ? r == -1 && errno == ENOSPC : r == 0);
+	struct iovec none = {b, 0};
+	CHECK(writev(fd, &none, 1) == 0 && pwritev(fd, &none, 1, 0) == 0);
 	CHECK(ftruncate(fd, 0) == -1 && errno == EINVAL);
 	CHECK(fsync(fd) == -1 && errno == EINVAL);
 	int n;

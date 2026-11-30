@@ -333,6 +333,9 @@ func (g *dguest) pwritev(fd int64, iov uint64, cnt, off int64, rwf uint64) int64
 		return sErr(e)
 	}
 	if d, ok := g.ft.get(int(fd)); ok && d.ops != nil {
+		if off >= 0 && iovTotal(v) == 0 && d.accessOK(true) {
+			return 0
+		}
 		return d.ops.pwrite(g, d, v, off)
 	}
 	var total int64
