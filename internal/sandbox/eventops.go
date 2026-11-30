@@ -1,0 +1,153 @@
+//go:build darwin || linux || windows
+
+package sandbox
+
+import "github.com/samyfodil/laboon/core"
+
+// anonOps is what every anonymous-inode file (eventfd, timerfd, signalfd,
+// pidfd, inotify, epoll) shares: Linux's anon_inodefs inode, no positional
+// I/O, and noop_llseek's lseek, which reports position 0.
+type anonOps struct{}
+
+// anonIno is the one anon_inodefs inode every anonymous file shares, as on
+// Linux.
+const anonIno = 1
+
+func (anonOps) read(*dguest, *dfile, [][2]uint64, int64) int64       { return sErr(lxEINVAL) }
+func (anonOps) write(*dguest, *dfile, [][2]uint64) int64             { return sErr(lxEINVAL) }
+func (anonOps) pread(*dguest, *dfile, [][2]uint64, int64) int64      { return sErr(lxESPIPE) }
+func (anonOps) pwrite(*dguest, *dfile, [][2]uint64, int64) int64     { return sErr(lxESPIPE) }
+func (anonOps) seek(*dguest, *dfile, int64, int64) int64             { return 0 }
+func (anonOps) getdents(*dguest, *dfile, uint64, int64) int64        { return sErr(lxENOTDIR) }
+func (anonOps) ioctl(*dguest, *dfile, uint64, uint64) int64          { return sErr(lxENOTTY) }
+func (anonOps) stat(*dguest, *dfile) (lxStat, lxErrno)               { return anonStat(anonIno), 0 }
+func (anonOps) setattr(*dguest, *dfile, core.AttrUpdate) lxErrno     { return lxEBADF }
+func (anonOps) truncate(*dguest, *dfile, int64) int64                { return sErr(lxEINVAL) }
+func (anonOps) fallocate(*dguest, *dfile, int64, int64, int64) int64 { return sErr(lxENODEV) }
+func (anonOps) fsync(*dguest, *dfile, bool) int64                    { return sErr(lxEINVAL) }
+func (anonOps) setFlags(*dguest, *dfile, int64)                      {}
+func (anonOps) release(d *dfile)                                     { d.releaseAll() }
+
+func (anonOps) statfs(*dguest, *dfile) (core.StatFS, error) {
+	return core.StatFS{Bsize: 4096, Type: anonInodeMagic}, nil
+}
+
+// queue adds w, when set, to q: a poll's poll_wait.
+func queue(q *waitQueue, w *waiter) {
+	if w != nil {
+		q.add(w)
+	}
+}
+
+// tfdOps is a timerfd: reads take the expiration count; it is readable while
+// the count is non-zero.
+type tfdOps struct{ anonOps }
+
+func (tfdOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 { return g.timerfdRead(d, v) }
+
+func (tfdOps) poll(_ *dguest, d *dfile, w *waiter) (uint16, pollKind) {
+	t := d.tfd
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	queue(&t.wq, w)
+	if t.count != 0 {
+		return lxPollIn, pollQueue
+	}
+	return 0, pollQueue
+}
+
+// sfOps is a signalfd: readable while a signal in its mask is pending for the
+// thread asking (its own or its process's), as Linux evaluates it in the
+// caller's context.
+type sfOps struct{ anonOps }
+
+func (sfOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 { return g.sigFileRead(d, v) }
+
+func (sfOps) poll(g *dguest, d *dfile, w *waiter) (uint16, pollKind) {
+	sf := d.sf
+	sf.mu.Lock()
+	queue(&sf.wq, w)
+	sf.mu.Unlock()
+	if g == nil {
+		return 0, pollQueue
+	}
+	if g.sigs().pendingFor(g, sf.mask.Load()) {
+		return lxPollIn, pollQueue
+	}
+	return 0, pollQueue
+}
+
+// pidOps is a pidfd: readable once its process has exited; it has no read and
+// no lseek.
+type pidOps struct{ anonOps }
+
+func (pidOps) seek(*dguest, *dfile, int64, int64) int64 { return sErr(lxESPIPE) }
+
+func (pidOps) poll(_ *dguest, d *dfile, w *waiter) (uint16, pollKind) {
+	sf := d.sf
+	sf.mu.Lock()
+	defer sf.mu.Unlock()
+	queue(&sf.wq, w)
+	if sf.armed {
+		return lxPollIn | lxPollRdnorm, pollQueue
+	}
+	return 0, pollQueue
+}
+
+// inOps is an inotify instance: reads take whole queued events; it is
+// readable while any is queued, and FIONREAD reports their bytes.
+type inOps struct{ anonOps }
+
+func (inOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 { return g.inotifyRead(d, v) }
+
+func (inOps) ioctl(g *dguest, d *dfile, req, arg uint64) int64 {
+	if req != lxFIONREAD {
+		return sErr(lxENOTTY)
+	}
+	in := d.fx.in
+	in.mu.Lock()
+	n := 0
+	for _, r := range in.q {
+		n += len(r)
+	}
+	in.mu.Unlock()
+	var b [4]byte
+	put32(b[:], uint32(n))
+	return g.putMem(arg, b[:])
+}
+
+func (inOps) poll(_ *dguest, d *dfile, w *waiter) (uint16, pollKind) {
+	in := d.fx.in
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	queue(&in.wq, w)
+	if len(in.q) != 0 {
+		return lxPollIn | lxPollRdnorm, pollQueue
+	}
+	return 0, pollQueue
+}
+
+// eventOpsFor is the implementation of an anonymous-inode description.
+func eventOpsFor(d *dfile) fileOps {
+	switch {
+	case d.ev != nil:
+		return evOps{}
+	case d.tfd != nil:
+		return tfdOps{}
+	case d.sf != nil && d.sf.pidfd:
+		return pidOps{}
+	case d.sf != nil:
+		return sfOps{}
+	case d.fx.in != nil && d.fx.in.dn == nil:
+		return inOps{}
+	case d.ep != nil:
+		return epOps{}
+	}
+	return nil
+}
+
+// epOps is an epoll instance: pollable through the host wait it is built on
+// (epoll_linux.go, epoll_darwin.go, poll_windows.go), so it nests.
+type epOps struct{ anonOps }
+
+func (epOps) poll(*dguest, *dfile, *waiter) (uint16, pollKind) { return 0, pollHost }

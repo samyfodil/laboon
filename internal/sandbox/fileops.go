@@ -5,6 +5,7 @@ package sandbox
 import (
 	"io"
 	"os"
+	"slices"
 	"sync"
 
 	"github.com/samyfodil/laboon/core"
@@ -57,44 +58,90 @@ const (
 
 const pollDefaultMask = lxPollIn | lxPollOut | lxPollRdnorm | lxPollWrnorm
 
-// waiter is one wait (a poll, select or epoll) queued on the files it watches:
-// wake runs, from whatever goroutine changes a file's readiness, when any of
-// them may have become ready, and the wait then asks each poll again.
+// waiter is one wait (a poll, select or epoll registration) queued on the
+// files it watches: wake runs, from whatever goroutine changes a file's
+// readiness, with the events that may have become ready (the wake-up's key),
+// and the wait then asks each poll again. It reports whether the key is one
+// the wait watches. exclusive is EPOLLEXCLUSIVE: a wake-up of the queue reaches
+// every other waiter but only the first exclusive one that takes it.
 type waiter struct {
-	wake func()
+	wake      func(key uint16) bool
+	exclusive bool
+
+	mu sync.Mutex
+	qs []*waitQueue
+}
+
+// done takes w off every queue it is on, as the end of a poll or the removal
+// of an epoll registration does.
+func (w *waiter) done() {
+	w.mu.Lock()
+	qs := w.qs
+	w.qs = nil
+	w.mu.Unlock()
+	for _, q := range qs {
+		q.remove(w)
+	}
 }
 
 // waitQueue is a file's list of waiters, Linux's wait_queue_head_t.
 type waitQueue struct {
 	mu sync.Mutex
-	ws map[*waiter]struct{}
+	ws []*waiter
 }
 
+// add queues w, once.
 func (q *waitQueue) add(w *waiter) {
 	q.mu.Lock()
-	if q.ws == nil {
-		q.ws = map[*waiter]struct{}{}
+	for _, x := range q.ws {
+		if x == w {
+			q.mu.Unlock()
+			return
+		}
 	}
-	q.ws[w] = struct{}{}
+	q.ws = append(q.ws, w)
 	q.mu.Unlock()
+	w.mu.Lock()
+	w.qs = append(w.qs, q)
+	w.mu.Unlock()
 }
 
 func (q *waitQueue) remove(w *waiter) {
 	q.mu.Lock()
-	delete(q.ws, w)
+	for i, x := range q.ws {
+		if x == w {
+			q.ws = append(q.ws[:i:i], q.ws[i+1:]...)
+			break
+		}
+	}
 	q.mu.Unlock()
 }
 
-// wakeAll wakes every queued waiter, as wake_up does.
-func (q *waitQueue) wakeAll() {
+// wakeAll wakes the queued waiters with key, as wake_up_poll does: every
+// non-exclusive one, and exclusive ones in turn until one takes the key, which
+// then moves to the back so the next wake-up reaches another.
+func (q *waitQueue) wakeAll(key uint16) {
 	q.mu.Lock()
-	ws := make([]*waiter, 0, len(q.ws))
-	for w := range q.ws {
-		ws = append(ws, w)
+	if len(q.ws) == 0 {
+		q.mu.Unlock()
+		return
 	}
+	ws := slices.Clone(q.ws)
 	q.mu.Unlock()
+	var took *waiter
 	for _, w := range ws {
-		w.wake()
+		if !w.exclusive {
+			w.wake(key)
+		} else if took == nil && w.wake(key) {
+			took = w
+		}
+	}
+	if took != nil {
+		q.mu.Lock()
+		if i := slices.Index(q.ws, took); i >= 0 {
+			q.ws = append(slices.Delete(q.ws, i, i+1), took)
+		}
+		q.mu.Unlock()
 	}
 }
 
@@ -109,7 +156,7 @@ func opsFor(d *dfile) fileOps {
 	case d.isDir && d.dirIDok:
 		return dirOps{}
 	}
-	return nil
+	return eventOpsFor(d)
 }
 
 // oneVec is a single buffer as an iovec list; a negative n stays negative in it.

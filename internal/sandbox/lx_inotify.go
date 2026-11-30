@@ -3,7 +3,6 @@
 package sandbox
 
 import (
-	"os"
 	"path"
 	"strings"
 	"sync"
@@ -59,8 +58,6 @@ type inotify struct {
 	mu     sync.Mutex
 	cond   *sync.Cond
 	q      [][]byte
-	w      *os.File // readiness pipe write end (the dfile's f is the read end)
-	ready  bool
 	closed bool
 	next   int32
 	watch  map[int32]*iwatch
@@ -87,13 +84,13 @@ func (g *dguest) inotifyInit(flags int64) int64 {
 	if flags&^(lxOCloexec|lxONonblock) != 0 {
 		return sErr(lxEINVAL)
 	}
-	r, w, err := os.Pipe()
-	if err != nil {
-		return sErr(osErrno(err))
+	f, e := anonFile("anon_inode:inotify")
+	if e != 0 {
+		return sErr(e)
 	}
-	in := &inotify{pollNote: g.pollNote(), w: w, watch: map[int32]*iwatch{}, fs: g.dfs, next: 1}
+	in := &inotify{pollNote: g.pollNote(), watch: map[int32]*iwatch{}, fs: g.dfs, next: 1}
 	in.cond = sync.NewCond(&in.mu)
-	d := &dfile{f: r, gp: "anon_inode:inotify", stub: -1}
+	d := &dfile{f: f, gp: "anon_inode:inotify", stub: -1}
 	d.fx.in = in
 	g.ov.inotifyMu.Lock()
 	n := 0
@@ -104,8 +101,9 @@ func (g *dguest) inotifyInit(flags int64) int64 {
 	}
 	if n >= inMaxInstances {
 		g.ov.inotifyMu.Unlock()
-		r.Close()
-		w.Close()
+		if f != nil {
+			f.Close()
+		}
 		return sErr(lxEMFILE)
 	}
 	g.ov.watchers = append(g.ov.watchers, in)
@@ -217,15 +215,13 @@ func (in *inotify) pushLocked(wd int32, mask, cookie uint32, name string) {
 			put32(o[0:], ^uint32(0))
 			put32(o[4:], inQOverflow)
 			in.q = append(in.q, o)
+			in.touch()
+			in.cond.Broadcast()
 		}
 		return
 	}
 	in.q = append(in.q, rec)
 	in.touch()
-	if !in.ready {
-		in.w.Write([]byte{1})
-		in.ready = true
-	}
 	in.cond.Broadcast()
 }
 
@@ -272,9 +268,6 @@ func (in *inotify) close() {
 	in.cond.Broadcast()
 	in.mu.Unlock()
 	in.fs.ov.nwatch.Add(int32(-n))
-	if in.w != nil {
-		in.w.Close()
-	}
 	in.fs.ov.inotifyMu.Lock()
 	ws := in.fs.ov.watchers
 	for i, x := range ws {
@@ -373,7 +366,8 @@ func (g *dguest) notifyMoved(from, to string, dir bool) {
 
 // inotifyRead returns whole queued events; a buffer too small for the next one
 // is EINVAL. It blocks while the queue is empty unless the fd is non-blocking.
-func (g *dguest) inotifyRead(d *dfile, bufAddr uint64, n int64) int64 {
+func (g *dguest) inotifyRead(d *dfile, v [][2]uint64) int64 {
+	n := int64(iovTotal(v))
 	in := d.fx.in
 	in.mu.Lock()
 	for len(in.q) == 0 {
@@ -418,14 +412,9 @@ func (g *dguest) inotifyRead(d *dfile, bufAddr uint64, n int64) int64 {
 		in.mu.Unlock()
 		return sErr(lxEINVAL)
 	}
-	if len(in.q) == 0 && in.ready {
-		var b [1]byte
-		readNonblock(d.f, b[:])
-		in.ready = false
-	}
 	in.mu.Unlock()
-	if err := g.writeMem(bufAddr, out); err != nil {
-		return sErr(lxEFAULT)
+	if e := g.scatter(v, 0, out); e != 0 {
+		return sErr(e)
 	}
 	return int64(len(out))
 }

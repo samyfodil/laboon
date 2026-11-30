@@ -1442,9 +1442,6 @@ func (g *dguest) writeFile(fd int64, bufAddr uint64, n int64) int64 {
 	if d.pipe != nil && d.pipe.io != nil {
 		return g.pipeVector(d, [][2]uint64{{bufAddr, uint64(n)}}, true)
 	}
-	if d.ev != nil {
-		return g.eventfdWrite(d, bufAddr, n)
-	}
 	if d.sk != nil {
 		return g.sockWrite(d, [][2]uint64{{bufAddr, uint64(n)}})
 	}
@@ -1588,12 +1585,6 @@ func (g *dguest) readAsking(fd int64, bufAddr uint64, n, ask int64) int64 {
 	}
 	want := n
 	n = min(n, ioChunk)
-	if d.sf != nil {
-		return g.sigFileRead(d, bufAddr, n)
-	}
-	if d.ev != nil {
-		return g.eventfdRead(d, bufAddr, n)
-	}
 	if d.pid != 0 {
 		return sErr(lxEINVAL)
 	}
@@ -1602,12 +1593,6 @@ func (g *dguest) readAsking(fd int64, bufAddr uint64, n, ask int64) int64 {
 	}
 	if r, ok := g.termRead(d, bufAddr, n); ok {
 		return r
-	}
-	if d.fx.in != nil {
-		return g.inotifyRead(d, bufAddr, n)
-	}
-	if d.tfd != nil {
-		return g.timerfdRead(d, bufAddr, n)
 	}
 	if d.stub >= 0 {
 		return g.stdioRead(d, bufAddr, n, min(max(ask, n), ioChunk))

@@ -21,6 +21,7 @@ import (
 // fd number is recognized as a different file.
 type epoll struct {
 	kq       int
+	eq       epollQueue
 	mu       sync.Mutex
 	interest map[int]epollReg
 	byHost   map[int][]int // host fd -> guest fds on it; nil after a change
@@ -44,6 +45,7 @@ type epollReg struct {
 	d      *dfile
 	events uint32
 	data   uint64
+	qr     *queueReg // a file with readiness of its own, watched through its wait queue
 }
 
 func (g *dguest) epollCreate1(flags int64) int64 {
@@ -53,6 +55,10 @@ func (g *dguest) epollCreate1(flags int64) int64 {
 	}
 	unix.CloseOnExec(kq)
 	ep := &epoll{kq: kq, interest: map[int]epollReg{}}
+	if e := ep.eq.open(kq); e != 0 {
+		unix.Close(kq)
+		return sErr(e)
+	}
 	fd := g.ft.add(&dfile{f: os.NewFile(uintptr(kq), "anon_inode:[eventpoll]"), gp: "anon_inode:[eventpoll]", stub: -1, ep: ep}, 0)
 	if flags&lxOCloexec != 0 {
 		g.ft.setCloexec(fd, true)
@@ -70,13 +76,16 @@ func (g *dguest) epollCtl(epfd int64, op int64, fd int64, evAddr uint64) int64 {
 	if !ok {
 		return sErr(lxEBADF)
 	}
-	if d.f == nil || d == epd {
+	if (d.f == nil && d.ops == nil) || d == epd {
 		return sErr(lxEPERM)
 	}
+	queued := false
 	if d.ops != nil {
-		if _, k := d.ops.poll(g, d, nil); k == pollFixed {
+		_, k := d.ops.poll(nil, d, nil)
+		if k == pollFixed {
 			return sErr(lxEPERM) // no poll of its own
 		}
+		queued = k == pollQueue
 	}
 	var events uint32
 	var data uint64
@@ -87,6 +96,9 @@ func (g *dguest) epollCtl(epfd int64, op int64, fd int64, evAddr uint64) int64 {
 			return sErr(lxEFAULT)
 		}
 		events, data = le32(b), le64(b[size-8:])
+	}
+	if e := epollExclusiveCheck(op, events, d.ep != nil); e != 0 {
+		return sErr(e)
 	}
 
 	ep.mu.Lock()
@@ -106,8 +118,27 @@ func (g *dguest) epollCtl(epfd int64, op int64, fd int64, evAddr uint64) int64 {
 		if !have {
 			return sErr(lxENOENT)
 		}
+		if op == lxEpollCtlMod && cur.events&lxEpollExclusive != 0 {
+			return sErr(lxEINVAL)
+		}
 	default:
 		return sErr(lxEINVAL)
+	}
+	if queued {
+		if have {
+			cur.qr.w.done()
+		}
+		if op == lxEpollCtlDel {
+			delete(ep.interest, int(fd))
+			d.epw.done(ep)
+		} else {
+			if !have {
+				d.epw.add(ep)
+			}
+			ep.interest[int(fd)] = epollReg{d: d, events: events, data: data, qr: ep.eq.arm(g, d, events)}
+		}
+		ep.byHost = nil
+		return 0
 	}
 
 	rfd, wfd := kqFds(d)
@@ -169,6 +200,12 @@ func (ep *epoll) forget(d *dfile) {
 	defer ep.mu.Unlock()
 	for gfd, r := range ep.interest {
 		if r.d != d {
+			continue
+		}
+		if r.qr != nil {
+			r.qr.w.done()
+			delete(ep.interest, gfd)
+			d.epw.done(ep)
 			continue
 		}
 		rfd, wfd := kqFds(d)
@@ -243,7 +280,7 @@ func (g *dguest) epollWait(epfd int64, evAddr uint64, maxEvents int64, timeout i
 			return sErr(osErrno(err))
 		}
 		if n > 0 {
-			if evs := ep.collect(kev[:n], room); len(evs) > 0 {
+			if evs := ep.collect(g, kev[:n], room); len(evs) > 0 {
 				return g.epollDeliver(ep, evAddr, evs, fit)
 			}
 		}
@@ -322,12 +359,15 @@ func (ep *epoll) takePending(max int) []pendEv {
 // fd, up to max of them. The kqueue reports an edge-triggered or oneshot
 // event once: the ones past max are held back for the next wait rather than
 // lost; a level-triggered one is reported again on its own.
-func (ep *epoll) collect(kev []unix.Kevent_t, max int) []pendEv {
+func (ep *epoll) collect(g *dguest, kev []unix.Kevent_t, max int) []pendEv {
 	ep.mu.Lock()
 	defer ep.mu.Unlock()
 	if ep.byHost == nil {
 		ep.byHost = map[int][]int{}
 		for gfd, r := range ep.interest {
+			if r.qr != nil {
+				continue
+			}
 			rfd, wfd := kqFds(r.d)
 			ep.byHost[rfd] = append(ep.byHost[rfd], gfd)
 			if wfd != rfd {
@@ -341,6 +381,15 @@ func (ep *epoll) collect(kev []unix.Kevent_t, max int) []pendEv {
 	byHost := ep.byHost
 	ready := map[int]uint32{}
 	var order []int
+	if ep.eq.take() {
+		for gfd, r := range ep.interest {
+			if ev, ok := ep.eq.ready(g, r.d, r.qr, r.events); ok {
+				order = append(order, gfd)
+				ready[gfd] = ev
+			}
+		}
+		ep.eq.settle()
+	}
 	for _, k := range kev {
 		for _, gfd := range byHost[int(k.Ident)] {
 			r := ep.interest[gfd]
@@ -415,7 +464,7 @@ func (ep *epoll) rewatch(d *dfile) {
 	ep.mu.Lock()
 	defer ep.mu.Unlock()
 	for _, r := range ep.interest {
-		if r.d != d {
+		if r.d != d || r.qr != nil {
 			continue
 		}
 		flags := uint16(unix.EV_ADD | unix.EV_ENABLE)
@@ -449,7 +498,35 @@ func (ep *epoll) close() {
 	ep.mu.Lock()
 	defer ep.mu.Unlock()
 	for gfd, r := range ep.interest {
+		if r.qr != nil {
+			r.qr.w.done()
+		}
 		delete(ep.interest, gfd)
 		r.d.epw.done(ep)
 	}
+	ep.eq.close()
 }
+
+// epUserIdent is the EVFILT_USER event an epoll's queue triggers on its kqueue.
+const epUserIdent = 1<<32 - 1
+
+// open makes the queue's host side: a user event in the kqueue kq.
+func (q *epollQueue) open(kq int) lxErrno {
+	k := unix.Kevent_t{Ident: epUserIdent, Filter: unix.EVFILT_USER, Flags: unix.EV_ADD | unix.EV_CLEAR}
+	if _, err := unix.Kevent(kq, []unix.Kevent_t{k}, nil, nil); err != nil {
+		return osErrno(err)
+	}
+	q.fd = kq
+	return 0
+}
+
+func (q *epollQueue) signal() {
+	k := unix.Kevent_t{Ident: epUserIdent, Filter: unix.EVFILT_USER, Fflags: unix.NOTE_TRIGGER}
+	unix.Kevent(q.fd, []unix.Kevent_t{k}, nil, nil)
+}
+
+// drain has nothing to do: a wait's kevent retrieving the user event clears it.
+func (q *epollQueue) drain() {}
+
+// release leaves the kqueue to its description.
+func (q *epollQueue) release() {}

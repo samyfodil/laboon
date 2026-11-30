@@ -93,13 +93,18 @@ const (
 	lxEpollCtlDel = 2
 	lxEpollCtlMod = 3
 
-	lxEpollIn      = 0x1
-	lxEpollOut     = 0x4
-	lxEpollErr     = 0x8
-	lxEpollHup     = 0x10
-	lxEpollRdhup   = 0x2000
-	lxEpollOneshot = 1 << 30
-	lxEpollEt      = 1 << 31
+	lxEpollIn        = 0x1
+	lxEpollOut       = 0x4
+	lxEpollErr       = 0x8
+	lxEpollHup       = 0x10
+	lxEpollRdhup     = 0x2000
+	lxEpollOneshot   = 1 << 30
+	lxEpollEt        = 1 << 31
+	lxEpollExclusive = 1 << 28
+	lxEpollWakeup    = 1 << 29
+
+	lxPollRdband = 0x80
+	lxPollWrband = 0x200
 
 	lxEfdSemaphore = 1
 	lxONonblock    = 0x800

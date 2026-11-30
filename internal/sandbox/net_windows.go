@@ -1425,3 +1425,7 @@ func (g *dguest) shutdown(fd int64, how int) int64 {
 	n.changed(s)
 	return 0
 }
+
+// anonFile is the placeholder host file of an anonymous-inode description,
+// which Windows' shared paths expect.
+func anonFile(name string) (*os.File, lxErrno) { return hostless(name) }

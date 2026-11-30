@@ -15,9 +15,6 @@ import (
 // Other files are always ready.
 
 const (
-	lxPollRdband = 0x80
-	lxPollWrband = 0x200
-
 	// x86-64 poll(2), select(2), pause(2) arrive under these keys
 	// (run_windows_amd64.go).
 	winPoll   = 0x4c43f007
@@ -384,8 +381,8 @@ func (ev *eventfd) touch() {
 	ev.n.notify()
 }
 
-func (g *dguest) eventfdRead(d *dfile, bufAddr uint64, size int64) int64 {
-	if size < 8 {
+func (g *dguest) eventfdRead(d *dfile, vec [][2]uint64) int64 {
+	if iovTotal(vec) < 8 {
 		return sErr(lxEINVAL)
 	}
 	ev := d.ev
@@ -410,19 +407,19 @@ func (g *dguest) eventfdRead(d *dfile, bufAddr uint64, size int64) int64 {
 	n.mu.Unlock()
 	var b [8]byte
 	put64(b[:], v)
-	if err := g.writeMem(bufAddr, b[:]); err != nil {
-		return sErr(lxEFAULT)
+	if e := g.scatter(vec, 0, b[:]); e != 0 {
+		return sErr(e)
 	}
 	return 8
 }
 
-func (g *dguest) eventfdWrite(d *dfile, bufAddr uint64, size int64) int64 {
-	if size < 8 {
+func (g *dguest) eventfdWrite(d *dfile, vec [][2]uint64) int64 {
+	if iovTotal(vec) < 8 {
 		return sErr(lxEINVAL)
 	}
-	b, err := g.readMem(bufAddr, 8)
-	if err != nil {
-		return sErr(lxEFAULT)
+	b, e := g.gather(vec, 0, 8)
+	if e != 0 {
+		return sErr(e)
 	}
 	v := le64(b)
 	if v == ^uint64(0) {
@@ -463,12 +460,10 @@ type epollReg struct {
 }
 
 const (
-	lxEpollPri       = 0x2
-	lxEpollRdnorm    = 0x40
-	lxEpollWrnorm    = 0x100
-	lxEpollExclusive = 1 << 28
-	lxEpollWakeup    = 1 << 29
-	unreported       = ^uint64(0)
+	lxEpollPri    = 0x2
+	lxEpollRdnorm = 0x40
+	lxEpollWrnorm = 0x100
+	unreported    = ^uint64(0)
 )
 
 func (g *dguest) epollCreate1(flags int64) int64 {
@@ -693,4 +688,24 @@ func (ep *epoll) forget(d *dfile) {
 			d.epw.done(ep)
 		}
 	}
+}
+
+// evOps is an eventfd; the run bus carries its readiness changes.
+type evOps struct{ anonOps }
+
+func (evOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 { return g.eventfdRead(d, v) }
+func (evOps) write(g *dguest, d *dfile, v [][2]uint64) int64         { return g.eventfdWrite(d, v) }
+
+func (evOps) poll(_ *dguest, d *dfile, _ *waiter) (uint16, pollKind) {
+	n := d.ev.n
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var m uint16
+	if d.ev.count > 0 {
+		m |= lxPollIn
+	}
+	if d.ev.count < eventfdMax {
+		m |= lxPollOut
+	}
+	return m, pollQueue
 }

@@ -3,14 +3,12 @@
 package sandbox
 
 import (
-	"os"
 	"sync"
 	"time"
 )
 
-// timerfd: a counter of expirations driven by a Go timer, whose readiness is
-// mirrored onto a host pipe (one byte present exactly while the count is
-// non-zero) so epoll's kqueue and poll can watch it, as for eventfd.
+// timerfd: a counter of expirations driven by a Go timer, readable while the
+// count is non-zero (tfdOps).
 
 const (
 	lxTimerfdCreate  = 85
@@ -44,8 +42,7 @@ type timerfd struct {
 	count    uint64
 	gen      uint64 // bumped on every settime, so a stale timer callback is ignored
 	t        *time.Timer
-	w        *os.File // readiness pipe write end
-	wake     chan struct{}
+	cond     *sync.Cond
 	closed   bool
 }
 
@@ -58,12 +55,13 @@ func (g *dguest) timerfdCreate(clock, flags int64) int64 {
 	if flags&^(lxONonblock|lxOCloexec) != 0 {
 		return sErr(lxEINVAL)
 	}
-	r, w, err := os.Pipe()
-	if err != nil {
-		return sErr(osErrno(err))
+	f, e := anonFile("anon_inode:[timerfd]")
+	if e != 0 {
+		return sErr(e)
 	}
-	t := &timerfd{pollNote: g.pollNote(), clock: clock, w: w, wake: make(chan struct{})}
-	d := &dfile{f: r, gp: "anon_inode:[timerfd]", stub: -1, tfd: t}
+	t := &timerfd{pollNote: g.pollNote(), clock: clock}
+	t.cond = sync.NewCond(&t.mu)
+	d := &dfile{f: f, gp: "anon_inode:[timerfd]", stub: -1, tfd: t}
 	d.nonblock.Store(flags&lxONonblock != 0)
 	fd := g.ft.add(d, 0)
 	if flags&lxOCloexec != 0 {
@@ -139,7 +137,7 @@ func (g *dguest) timerfdSettime(fd, flags int64, newAddr, oldAddr uint64) int64 
 		t.t.Stop()
 		t.t = nil
 	}
-	t.setCount(0, d)
+	t.setCount(0)
 	t.interval, t.deadline = interval, time.Time{}
 	if value != 0 {
 		delay := value
@@ -159,20 +157,15 @@ func (g *dguest) timerfdSettime(fd, flags int64, newAddr, oldAddr uint64) int64 
 	return 0
 }
 
-// setCount updates the expiration count and its readiness byte. The caller
-// holds mu.
-func (t *timerfd) setCount(n uint64, d *dfile) {
-	switch {
-	case t.count == 0 && n != 0:
-		t.w.Write([]byte{1})
-		close(t.wake)
-		t.wake = make(chan struct{})
-	case t.count != 0 && n == 0:
-		var b [1]byte
-		d.f.Read(b[:])
-	}
+// setCount updates the expiration count, waking its readers and pollers when
+// it expires. The caller holds mu.
+func (t *timerfd) setCount(n uint64) {
+	grew := n > t.count
 	t.count = n
-	t.touch()
+	if grew {
+		t.cond.Broadcast()
+		t.touch()
+	}
 }
 
 // fire counts the expiries due (more than one if the timer fell behind a
@@ -194,7 +187,7 @@ func (t *timerfd) fire(gen uint64, d *dfile) {
 	} else {
 		t.deadline = time.Time{}
 	}
-	t.setCount(t.count+n, d)
+	t.setCount(t.count + n)
 }
 
 func (t *timerfd) close() {
@@ -203,38 +196,33 @@ func (t *timerfd) close() {
 	if t.t != nil {
 		t.t.Stop()
 	}
-	t.w.Close()
+	t.cond.Broadcast()
 	t.mu.Unlock()
 }
 
-func (g *dguest) timerfdRead(d *dfile, bufAddr uint64, n int64) int64 {
-	if n < 8 {
+func (g *dguest) timerfdRead(d *dfile, v [][2]uint64) int64 {
+	if iovTotal(v) < 8 {
 		return sErr(lxEINVAL)
 	}
 	t := d.tfd
-	for {
-		t.mu.Lock()
-		if v := t.count; v != 0 {
-			t.setCount(0, d)
-			t.mu.Unlock()
-			var b [8]byte
-			put64(b[:], v)
-			if err := g.writeMem(bufAddr, b[:]); err != nil {
-				return sErr(lxEFAULT)
-			}
-			return 8
-		}
-		wake := t.wake
-		t.mu.Unlock()
+	t.mu.Lock()
+	for t.count == 0 {
 		if d.nonblock.Load() {
+			t.mu.Unlock()
 			return sErr(lxEAGAIN)
 		}
-		select {
-		case <-wake:
-		case <-g.ch.done:
-			return sErr(lxEINTR)
-		case <-g.ch.stop:
-			return sErr(lxEINTR)
+		if !g.condWaitIntr(t.cond) {
+			t.mu.Unlock()
+			return restartSys
 		}
 	}
+	val := t.count
+	t.setCount(0)
+	t.mu.Unlock()
+	var b [8]byte
+	put64(b[:], val)
+	if e := g.scatter(v, 0, b[:]); e != 0 {
+		return sErr(e)
+	}
+	return 8
 }
