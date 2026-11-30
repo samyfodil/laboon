@@ -2,8 +2,9 @@
 // its path. A rename above it moves it along; once it is removed (rmdir, or a
 // rename onto its name) getcwd fails ENOENT, no name below it resolves even
 // after a new directory takes its old path, and ".." still leaves it for its
-// parent. Runs below the directory given as argv[1] (default /tmp). Prints
-// the first failed check and "done fails=N".
+// parent; unsharing the descriptor table keeps it. Runs below the directory
+// given as argv[1] (default /tmp). Prints the first failed check and
+// "done fails=N".
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -12,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 static int fails;
@@ -86,6 +88,17 @@ static void replaced_cwd(void) {
 	CHECK(chdir(base) == 0, "chdir base");
 }
 
+// unshared_fds checks that unsharing the descriptor table (close_range with
+// CLOSE_RANGE_UNSHARE) leaves the working directory where it was.
+static void unshared_fds(void) {
+	char buf[PATH_MAX];
+	CHECK(mkdir(at("u"), 0755) == 0, "mkdir u");
+	CHECK(chdir(at("u")) == 0, "chdir u");
+	CHECK(syscall(436, 3u, ~0u, 2u) == 0, "close_range unshare");
+	CHECK(getcwd(buf, sizeof buf) && strcmp(buf, at("u")) == 0, "getcwd after unsharing fds: %s", buf);
+	CHECK(chdir(base) == 0, "chdir base");
+}
+
 int main(int argc, char **argv) {
 	snprintf(base, sizeof base, "%s/cwdident", argc > 1 ? argv[1] : "/tmp");
 	if (mkdir(base, 0755) != 0) {
@@ -95,6 +108,7 @@ int main(int argc, char **argv) {
 	follows_rename();
 	removed_cwd();
 	replaced_cwd();
+	unshared_fds();
 	printf("done fails=%d\n", fails);
 	return fails != 0;
 }
