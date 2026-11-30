@@ -38,6 +38,19 @@ wait-queue readiness (decision 2a). Base wf/vfs-complete 33fa770.
   CLOEXEC kinds gone and inherited eventfd+epoll working). Verified against
   the native Linux kernel first.
 
+## Review fixes (2d3b307..6220b22)
+
+- signalfd(fd, mask) on an existing signalfd answered EBADF (g.file needs d.f);
+  it re-masks again.
+- /proc/<pid>/fd/N of these kinds read "/dev/null"; it names the kind again.
+- flock answered 0 without locking and F_SETLK EBADF; locks now key on the
+  inode ops.stat reports, so every anonymous file shares one inode as on Linux
+  (flock on one eventfd blocks another).
+- signalfd/timerfd/inotify reads and eventfd writes take a vector one buffer
+  at a time (Linux 6.8 ->read/->write, do_loop_readv_writev); eventfd reads
+  stay whole (read_iter).
+- testdata/eventkinds.c fdops() and vectors() cover these; native Linux first.
+
 ## Gates
 
 - linux/amd64: full `go test ./internal/sandbox/` green (77 s at 6c7d355,
@@ -47,9 +60,12 @@ wait-queue readiness (decision 2a). Base wf/vfs-complete 33fa770.
   guests (hostmap, mmaplazy from phase A, missing in g2a64) and TestNode
   (needs repo testdata). mac dir removed.
 - windows/amd64: full package, the same 9 harness failures only, all else
-  green; log C:\Users\samy\wfv-kind-event\full.log (dir left for the
-  reviewer: test binary + g2x64 guests + eventkinds; remove when done).
+  green; log C:\Users\samy\wfv-kind-event\full.log (dir still on the VM, created
+  by the implementer; the reviewer did not delete it).
 - go vet six GOOS/GOARCH clean (only mem_windows.go:509).
+- Review: linux full package green (76 s); darwin full package and windows
+  x64 full package: only the harness failures above (darwin also TestFileOps,
+  whose fileops guest is not in g2a64); TestEventKinds passes on both.
 - Guests: eventkinds built in scratchpad/ke/{a64,x64}; restage into g3a64/g3x64.
 
 ## Open (next steps)
@@ -67,8 +83,11 @@ wait-queue readiness (decision 2a). Base wf/vfs-complete 33fa770.
    EPOLLEXCLUSIVE's single wake-up (the host epoll gets the bit masked off).
 4. `sigFile.pidfd` is now unused (pidfds are `pidExit`); delete it with the
    lx_procsig.go setArmed loop.
-5. Other handlers that take `g.file(fd)` (needs `d.f`) answer EBADF for these
-   kinds on unix now (flock, fcntl locks, splice/sendfile...). Linux gives
-   kind-specific errors (EINVAL etc.); audit the `g.file` callers.
+5. signalfd and locks are fixed; the remaining `d.f == nil` checks should be
+   audited the same way (probe: scratchpad/kerev/probe.c against native).
+   Pre-existing, not from this branch: /proc/self/fdinfo lacks the per-kind
+   lines (eventfd-count, ...) and reports ino 0; opening /proc/self/fd/N of
+   an anonymous file succeeds (Linux: EACCES); fchmod on one succeeds;
+   readahead answers ENOSYS (Linux: EINVAL).
 6. TFD_TIMER_CANCEL_ON_SET has no source of clock sets (clock_settime is
    refused), so ECANCELED is never reported; fine until a realtime set exists.
