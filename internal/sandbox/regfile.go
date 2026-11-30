@@ -349,9 +349,7 @@ func (g *dguest) vfFstat(d *dfile) (lxStat, lxErrno) {
 	if d.shared() != nil {
 		d.fs.liveSize(d.vn.ID(), &st)
 	}
-	if p := d.perm().Load(); p&permSet != 0 {
-		st.mode = st.mode&^0o7777 | p&0o7777
-	}
+	d.attrs().over(&st)
 	return st, 0
 }
 

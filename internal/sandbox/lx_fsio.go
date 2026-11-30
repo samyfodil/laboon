@@ -28,6 +28,7 @@ const (
 	lxFdatasync     = 83
 	lxSyncFileRange = 84
 	lxFadvise64     = 223
+	lxReadahead     = 213
 	lxSyncfs        = 267
 	lxCopyFileRange = 285
 	lxPreadv2       = 286
@@ -65,6 +66,7 @@ func init() {
 	syscalls[lxFdatasync] = func(g *dguest, a [6]uint64) int64 { return g.fsync(int64(a[0]), true) }
 	syscalls[lxSync] = func(g *dguest, a [6]uint64) int64 { return 0 }
 	syscalls[lxFadvise64] = func(g *dguest, a [6]uint64) int64 { return g.fadvise(int64(a[0]), int64(a[2]), a[3]) }
+	syscalls[lxReadahead] = func(g *dguest, a [6]uint64) int64 { return g.readahead(int64(a[0]), int64(a[2])) }
 	syscalls[lxSyncfs] = func(g *dguest, a [6]uint64) int64 {
 		if _, ok := g.ft.get(int(a[0])); !ok {
 			return sErr(lxEBADF)
@@ -663,6 +665,24 @@ func (g *dguest) fsync(fd int64, data bool) int64 {
 	return d.ops.fsync(g, d, data)
 }
 
+// readahead checks a readahead(2) as Linux does: a readable description of a
+// regular file or block device, and a count that is not negative as a file
+// offset; the read-ahead itself is the host page cache's.
+func (g *dguest) readahead(fd, n int64) int64 {
+	d, ok := g.ft.get(int(fd))
+	if !ok || d.ops == nil || !d.accessOK(false) {
+		return sErr(lxEBADF)
+	}
+	st, e := d.ops.stat(g, d)
+	if e != 0 {
+		return sErr(e)
+	}
+	if t := st.mode & lxSIFMT; t != lxSIFREG && t != lxSIFBLK || n < 0 {
+		return sErr(lxEINVAL)
+	}
+	return 0
+}
+
 // fadvise checks a posix_fadvise as Linux does; the advice itself is only a
 // hint, which the host's page cache does without.
 func (g *dguest) fadvise(fd, n int64, advice uint64) int64 {
@@ -671,7 +691,7 @@ func (g *dguest) fadvise(fd, n int64, advice uint64) int64 {
 	switch {
 	case !ok:
 		return sErr(lxEBADF)
-	case d.sk != nil || d.isPipe():
+	case d.isPipe():
 		return sErr(lxESPIPE)
 	case n < 0 || advice > noreuse:
 		return sErr(lxEINVAL)

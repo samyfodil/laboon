@@ -100,9 +100,6 @@ func (g *dguest) pollOf(d *dfile) pollState {
 		sf := d.sf
 		sf.mu.Lock()
 		defer sf.mu.Unlock()
-		if sf.pidfd {
-			return noteState(sf.armed, pollInSet, sf.stamp)
-		}
 		return noteState(sf.armed, lxPollIn, sf.stamp)
 	case d.px != nil:
 		x := d.px

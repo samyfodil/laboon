@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/samyfodil/laboon/core"
@@ -304,7 +305,7 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 	if loc, err := fs.ns.Resolve("/dev", true); err == nil {
 		ovDev = loc.Node
 	}
-	ns.MountShadow("/dev", &devFS{syn: g.devRoot(), ovFS: fs.overlay, ovDev: ovDev, dev: devDevtmp})
+	ns.MountShadow("/dev", &devFS{syn: g.devRoot(), ovFS: fs.overlay, ovDev: ovDev, dev: devDevtmp, born: time.Now().UnixNano()})
 	if shm := fs.shmFS(); shm != nil {
 		ns.MountShadow("/dev/shm", shm)
 	}

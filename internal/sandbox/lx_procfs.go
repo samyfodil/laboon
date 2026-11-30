@@ -511,21 +511,21 @@ type pipeIO interface {
 // pipeObj links a pipe's two ends so either can be reopened through the other
 // (open of /proc/<pid>/fd/<n> with the other access mode).
 type pipeObj struct {
-	io   pipeIO
-	mu   sync.Mutex
-	ends [2]*dfile     // a live description of the read and the write end
-	sz   atomic.Int32  // F_SETPIPE_SZ capacity, 0 for the default
-	perm atomic.Uint32 // permSet | the mode fchmod gave the pipe's inode, which both ends share
+	io    pipeIO
+	mu    sync.Mutex
+	ends  [2]*dfile    // a live description of the read and the write end
+	sz    atomic.Int32 // F_SETPIPE_SZ capacity, 0 for the default
+	attrs nodeAttrs    // the pipe's inode's, which both ends share
 }
 
-// perm is where the mode fchmod gave d's object lives when the host keeps
-// none for it: a pipe's on the pipe, which both ends share as their inode,
-// anything else's on the description.
-func (d *dfile) perm() *atomic.Uint32 {
+// attrs is where the attributes fchmod, fchown and futimens gave d's object
+// live when no filesystem the guest names keeps them: a pipe's on the pipe,
+// which both ends share as their inode, anything else's on the description.
+func (d *dfile) attrs() *nodeAttrs {
 	if d.pipe != nil {
-		return &d.pipe.perm
+		return &d.pipe.attrs
 	}
-	return &d.fx.perm
+	return &d.fx.attrs
 }
 
 // pipeSize is the capacity F_GETPIPE_SZ reports, shared by both ends of a
@@ -668,7 +668,10 @@ func (g *dguest) reopen(d *dfile, flags int64) (*dfile, lxErrno) {
 		}
 		return nd, 0
 	}
-	if d.f == nil || d.ev != nil || d.ep != nil {
+	if _, ok := d.ops.(interface{ anonInode() }); ok {
+		return nil, lxEACCES
+	}
+	if d.f == nil {
 		return d, 0
 	}
 	if p := d.pipe; p != nil {

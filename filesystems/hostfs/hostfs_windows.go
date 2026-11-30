@@ -1229,13 +1229,6 @@ func AnonFile(dir, prefix string) (*os.File, error) {
 	return os.NewFile(uintptr(h), p), nil
 }
 
-// modeless reports whether the host keeps no permission bits for f's object:
-// a socket, pipe or console, which fstat describes from the description.
-func Modeless(f *os.File) bool {
-	t, _ := windows.GetFileType(windows.Handle(f.Fd()))
-	return t != windows.FILE_TYPE_DISK
-}
-
 // LowerOwners returns the lower layer's non-root owners from the shared sidecar,
 // keyed by [volume, file id], for a consumer that seeds them into its own table.
 func LowerOwners() map[[2]uint64][2]uint32 {

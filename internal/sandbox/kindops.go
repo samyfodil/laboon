@@ -2,7 +2,13 @@
 
 package sandbox
 
-import "github.com/samyfodil/laboon/core"
+import (
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/samyfodil/laboon/core"
+)
 
 // streamOps is what pipes and sockets share: no file offset (lseek, pread and
 // pwrite fail with ESPIPE, as without FMODE_PREAD), no directory listing, no
@@ -33,8 +39,9 @@ func (streamOps) poll(*dguest, *dfile, *waiter) (uint16, pollKind)     { return 
 func (streamOps) stat(g *dguest, d *dfile) (lxStat, lxErrno)           { return g.hostKindStat(d) }
 func (streamOps) statfs(g *dguest, d *dfile) (core.StatFS, error)      { return g.statfsOf(d) }
 
-func (streamOps) setattr(g *dguest, d *dfile, u core.AttrUpdate) lxErrno {
-	return g.handleSetAttr(d, u)
+func (streamOps) setattr(_ *dguest, d *dfile, u core.AttrUpdate) lxErrno {
+	d.attrs().set(u)
+	return 0
 }
 
 func (streamOps) ioctl(g *dguest, d *dfile, req, arg uint64) int64 {
@@ -114,8 +121,73 @@ func (g *dguest) hostKindStat(d *dfile) (lxStat, lxErrno) {
 		return lxStat{}, osErrno(err)
 	}
 	st := g.linuxStat(fi)
-	if p := d.perm().Load(); p&permSet != 0 {
-		st.mode = st.mode&^0o7777 | p&0o7777
-	}
+	d.attrs().over(&st)
 	return st, 0
+}
+
+// nodeAttrs are the attributes fchmod, fchown and futimens gave an object no
+// filesystem the guest names holds (the pipefs or sockfs inode of a pipe or
+// socket): its stat reports them over the host's, and a change sets ctime.
+type nodeAttrs struct {
+	mu                  sync.Mutex
+	has                 uint8
+	mode, uid, gid      uint32
+	atime, mtime, ctime int64
+}
+
+const (
+	attrMode = 1 << iota
+	attrUid
+	attrGid
+	attrAtime
+	attrMtime
+	attrCtime
+)
+
+func (a *nodeAttrs) set(u core.AttrUpdate) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if u.Mode != nil {
+		a.mode, a.has = *u.Mode&0o7777, a.has|attrMode
+	}
+	if u.Uid != nil {
+		a.uid, a.has = *u.Uid, a.has|attrUid
+	}
+	if u.Gid != nil {
+		a.gid, a.has = *u.Gid, a.has|attrGid
+	}
+	if u.Atime != nil {
+		a.atime, a.has = *u.Atime, a.has|attrAtime
+	}
+	if u.Mtime != nil {
+		a.mtime, a.has = *u.Mtime, a.has|attrMtime
+	}
+	a.ctime, a.has = time.Now().UnixNano(), a.has|attrCtime
+}
+
+// over puts the attributes that were set into st.
+func (a *nodeAttrs) over(st *lxStat) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.has == 0 {
+		return
+	}
+	if a.has&attrMode != 0 {
+		st.mode = st.mode&^0o7777 | a.mode
+	}
+	if a.has&attrUid != 0 {
+		st.uid = a.uid
+	}
+	if a.has&attrGid != 0 {
+		st.gid = a.gid
+	}
+	if a.has&attrAtime != 0 {
+		st.atime = syscall.NsecToTimespec(a.atime)
+	}
+	if a.has&attrMtime != 0 {
+		st.mtime = syscall.NsecToTimespec(a.mtime)
+	}
+	if a.has&attrCtime != 0 {
+		st.ctime = syscall.NsecToTimespec(a.ctime)
+	}
 }

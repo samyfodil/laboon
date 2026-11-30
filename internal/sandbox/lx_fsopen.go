@@ -61,9 +61,6 @@ const (
 	lxSealFWrite = 0x10
 )
 
-// permSet marks fileX.perm as set.
-const permSet = 1 << 31
-
 // fileX is the filesystem state of an open-file description beyond the host
 // file: the Linux status flags, O_PATH/unnamed markers, memfd seals, the
 // inotify instance behind an inotify fd and the lock bookkeeping.
@@ -80,7 +77,7 @@ type fileX struct {
 	sigio    atomic.Int32            // F_SETSIG
 	locked   atomic.Bool             // holds flock or OFD locks, released with the description
 	moved    atomic.Pointer[string]  // the guest path after a rename moved the file
-	perm     atomic.Uint32           // permSet | the mode fchmod gave an object the host keeps none for
+	attrs    nodeAttrs               // what fchmod, fchown and futimens gave an object of no named filesystem
 	ov       *ovState                // registry the description is tracked in for renames
 }
 

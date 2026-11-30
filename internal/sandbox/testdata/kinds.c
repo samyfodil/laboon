@@ -9,8 +9,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -178,11 +180,75 @@ static void unnamed(void) {
 	unlink("/tmp/kinds-linked");
 }
 
+// Kinds with no filesystem name: readahead and fadvise by kind, attributes
+// of pipe and socket inodes, the anonymous inode's refusals, /dev/random's
+// poll and ioctls, synthetic /dev times. Checked as root of a user namespace.
+static void nameless(void) {
+	const char *what = "nameless";
+	int p[2], s[2];
+	CHECK(pipe(p) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, s) == 0);
+	int ev = eventfd(0, 0);
+	int f = open("/tmp/kinds-ra", O_RDWR | O_CREAT | O_TRUNC, 0644);
+	int wo = open("/tmp/kinds-ra", O_WRONLY);
+	int dir = open("/tmp", O_RDONLY | O_DIRECTORY);
+	int pr = open("/proc/self/status", O_RDONLY);
+	CHECK(ev >= 0 && f >= 0 && wo >= 0 && dir >= 0 && pr >= 0);
+	CHECK(readahead(f, 0, 100) == 0 && readahead(pr, 0, 100) == 0 && readahead(f, -5, 100) == 0);
+	CHECK(readahead(wo, 0, 100) == -1 && errno == EBADF);
+	CHECK(readahead(p[0], 0, 100) == -1 && errno == EINVAL);
+	CHECK(readahead(s[0], 0, 100) == -1 && errno == EINVAL);
+	CHECK(readahead(ev, 0, 100) == -1 && errno == EINVAL);
+	CHECK(readahead(dir, 0, 100) == -1 && errno == EINVAL);
+	CHECK(readahead(f, 0, (size_t)-1) == -1 && errno == EINVAL);
+	CHECK(posix_fadvise(p[0], 0, 0, POSIX_FADV_NORMAL) == ESPIPE);
+	CHECK(posix_fadvise(s[0], 0, 0, POSIX_FADV_NORMAL) == 0);
+	CHECK(posix_fadvise(ev, 0, 0, POSIX_FADV_NORMAL) == 0);
+
+	struct stat st;
+	CHECK(fchmod(p[0], 0600) == 0 && fstat(p[1], &st) == 0 && (st.st_mode & 07777) == 0600);
+	CHECK(fchmod(s[0], 0640) == 0 && fstat(s[0], &st) == 0 && (st.st_mode & 07777) == 0640);
+	CHECK(fchown(p[0], -1, -1) == 0 && fchown(s[0], -1, -1) == 0);
+	struct timespec ts[2] = {{1000, 0}, {2000, 0}};
+	CHECK(futimens(p[0], ts) == 0 && fstat(p[1], &st) == 0 && st.st_atime == 1000 && st.st_mtime == 2000);
+	CHECK(futimens(s[0], NULL) == 0 && fstat(s[0], &st) == 0 && st.st_mtime > 2000);
+	CHECK(fchmod(ev, 0600) == -1 && errno == EPERM);
+	CHECK(fchown(ev, -1, -1) == 0);
+	CHECK(futimens(ev, NULL) == -1 && errno == EACCES);
+	CHECK(futimens(ev, ts) == -1 && errno == EPERM);
+	char path[64];
+	snprintf(path, sizeof path, "/proc/self/fd/%d", ev);
+	CHECK(open(path, O_RDONLY) == -1 && errno == EACCES);
+	int ep = epoll_create1(0);
+	snprintf(path, sizeof path, "/proc/self/fd/%d", ep);
+	CHECK(open(path, O_RDONLY) == -1 && errno == EACCES);
+
+	int rnd = open("/dev/random", O_RDONLY), urnd = open("/dev/urandom", O_RDONLY);
+	CHECK(rnd >= 0 && urnd >= 0);
+	struct epoll_event e = {.events = EPOLLIN | EPOLLOUT}, out[2];
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, rnd, &e) == 0);
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, urnd, &e) == -1 && errno == EPERM);
+	CHECK(epoll_wait(ep, out, 2, 0) == 1 && out[0].events == EPOLLIN);
+	struct pollfd pf[2] = {{rnd, POLLIN | POLLOUT}, {urnd, POLLIN | POLLOUT}};
+	CHECK(poll(pf, 2, 0) == 2 && pf[0].revents == POLLIN && pf[1].revents == (POLLIN | POLLOUT));
+	int cnt = 8;
+	CHECK(ioctl(rnd, 0x80045200, &cnt) == 0);            /* RNDGETENTCNT */
+	CHECK(ioctl(rnd, 0x40045201, &cnt) == -1 && errno == EPERM); /* RNDADDTOENTCNT */
+	CHECK(ioctl(urnd, 0x5204, 0) == -1 && errno == EPERM);       /* RNDZAPENTCNT */
+	CHECK(ioctl(rnd, 0x5206, 0) == -1 && errno == EPERM);        /* RNDCLEARPOOL */
+	CHECK(ioctl(rnd, 0x5207, 0) == -1 && errno == EPERM);        /* RNDRESEEDCRNG */
+	CHECK(ioctl(rnd, 0x5401, 0) == -1 && errno == EINVAL);
+	int nul = open("/dev/null", O_RDONLY);
+	CHECK(nul >= 0 && fstat(nul, &st) == 0 && st.st_mtime != 0 && st.st_ctime != 0);
+	CHECK(stat("/proc/self/status", &st) == 0 && st.st_mtime != 0);
+	unlink("/tmp/kinds-ra");
+}
+
 int main(void) {
 	synth();
 	procdir();
 	pty();
 	unnamed();
+	nameless();
 	printf("kinds fails=%d\n", fails);
 	return fails != 0;
 }

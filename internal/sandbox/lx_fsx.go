@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/samyfodil/laboon/core"
-	"github.com/samyfodil/laboon/filesystems/hostfs"
 )
 
 // Namespace-changing and attribute syscalls over the overlay: rename, link,
@@ -844,6 +843,14 @@ func (g *dguest) fdInPlace(d *dfile) bool {
 	return g.upper == nil || d.writable()
 }
 
+// nameless reports whether d, a description the call names by its fd, is of
+// an object on no filesystem the guest names (a pipe, a socket, an anonymous
+// inode: "pipe:", "socket:", "anon_inode:..."), whose attributes its kind
+// keeps. A runtime (conmon) chmods its console socket and stderr pipe so.
+func nameless(d *dfile) bool {
+	return d != nil && d.ops != nil && !strings.HasPrefix(d.name(), "/")
+}
+
 // inPlaceTarget is the in-place target for an open file (see fdInPlace).
 func (g *dguest) inPlaceTarget(d *dfile) (attrTarget, lxErrno) {
 	h := d.metaFile()
@@ -980,25 +987,9 @@ func (g *dguest) fchmod(fd int64, mode uint32) int64 {
 	if !ok || d.fx.opath {
 		return sErr(lxEBADF)
 	}
-	if !d.held() {
-		return 0 // stub-served stdio: a tty the guest does not own
-	}
-	if d.f != nil && !strings.HasPrefix(d.name(), "/") {
-		// A socket, pipe or anon-inode descriptor has no filesystem path (its
-		// name is "socket:", "pipe:[n]", "anon_inode:..."); fchmod sets the mode
-		// on the descriptor's own inode. A container runtime (conmon) chmods its
-		// unbound console-attach socket and its stderr pipe this way, so it must
-		// not resolve a path. (An unnamed memfd keeps a "/memfd:" name and is
-		// handled in place below.) A host that keeps no mode for the object
-		// (a Windows socket or pipe) leaves it to the description.
-		if hostfs.Modeless(d.f) {
-			d.perm().Store(permSet | mode&0o7777)
-			return 0
-		}
-		if err := d.f.Chmod(os.FileMode(mode & 0o7777)); err != nil {
-			return sErr(osErrno(err))
-		}
-		return 0
+	if nameless(d) {
+		perm := mode & 0o7777
+		return sErr(d.ops.setattr(g, d, core.AttrUpdate{Mode: &perm}))
 	}
 	if !g.fdInPlace(d) {
 		loc, err := g.vns().Resolve(d.name(), false)
@@ -1037,11 +1028,18 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 	if pathAddr == 0 && d != nil && d.fx.opath {
 		return sErr(lxEBADF) // fchown on an O_PATH fd
 	}
-	if d != nil && !strings.HasPrefix(d.name(), "/") {
-		// A socket, pipe or anon-inode fd has no path-backed inode to resolve; a
-		// runtime chowns the container's std streams (a pipe) as root, so accept
-		// it as a virtual no-op rather than failing to resolve the name.
-		return 0
+	if pathAddr == 0 && nameless(d) {
+		var u core.AttrUpdate
+		if uid != ^uint32(0) {
+			u.Uid = &uid
+		}
+		if gid != ^uint32(0) {
+			u.Gid = &gid
+		}
+		if u.Uid == nil && u.Gid == nil {
+			return 0
+		}
+		return sErr(d.ops.setattr(g, d, u))
 	}
 	if !g.fdInPlace(d) {
 		// A pathname (or lower-backed fd) chown routes through the overlay
@@ -1119,7 +1117,7 @@ func (g *dguest) utimensat(dirfd int64, pathAddr, timesAddr uint64, flags int64)
 	var ts [2]syscall.Timespec
 	now := time.Now()
 	nowTs := syscall.NsecToTimespec(now.UnixNano())
-	omit := [2]bool{}
+	omit, touch := [2]bool{}, [2]bool{true, true}
 	if timesAddr == 0 {
 		ts[0], ts[1] = nowTs, nowTs
 	} else {
@@ -1133,11 +1131,11 @@ func (g *dguest) utimensat(dirfd int64, pathAddr, timesAddr uint64, flags int64)
 			case nsec == lxUtimeNow:
 				ts[i] = nowTs
 			case nsec == lxUtimeOmit:
-				omit[i] = true
+				omit[i], touch[i] = true, false
 			case nsec < 0 || nsec > 999999999:
 				return sErr(lxEINVAL)
 			default:
-				ts[i] = syscall.Timespec{Sec: sec, Nsec: nsec}
+				ts[i], touch[i] = syscall.Timespec{Sec: sec, Nsec: nsec}, false
 			}
 		}
 	}
@@ -1156,6 +1154,22 @@ func (g *dguest) utimensat(dirfd int64, pathAddr, timesAddr uint64, flags int64)
 			return sErr(e)
 		}
 		return 0
+	}
+	if nameless(d) {
+		var u core.AttrUpdate
+		if !omit[0] {
+			a := TsNano(ts[0])
+			u.Atime = &a
+		}
+		if !omit[1] {
+			m := TsNano(ts[1])
+			u.Mtime = &m
+		}
+		e := d.ops.setattr(g, d, u)
+		if e == lxEPERM && touch[0] && touch[1] {
+			e = lxEACCES // a touch by one not the owner needs write permission, which nobody has on it
+		}
+		return sErr(e)
 	}
 	if !g.fdInPlace(d) {
 		// A pathname (or lower-backed fd) utimes routes through the overlay

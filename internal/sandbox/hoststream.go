@@ -87,8 +87,6 @@ func (g *dguest) specialStat(d *dfile) (lxStat, lxErrno) {
 		id = d.sn.ID()
 	}
 	st := nodeStat(a, id)
-	if p := d.perm().Load(); p&permSet != 0 {
-		st.mode = st.mode&^0o7777 | p&0o7777
-	}
+	d.attrs().over(&st)
 	return st, 0
 }

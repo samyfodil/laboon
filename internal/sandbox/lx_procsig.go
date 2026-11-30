@@ -21,13 +21,7 @@ func init() {
 			sr.reapLocked(p)
 		}
 		parent := sr.procs[ppid]
-		files := sr.fileList()
 		sr.mu.Unlock()
-		for _, sf := range files {
-			if sf.pidfd && sf.tgid == pid {
-				sf.setArmed(true)
-			}
-		}
 		if parent == nil || sig == 0 {
 			return
 		}

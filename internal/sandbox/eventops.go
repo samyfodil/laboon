@@ -9,6 +9,10 @@ import "github.com/samyfodil/laboon/core"
 // I/O, and noop_llseek's lseek, which reports position 0.
 type anonOps struct{}
 
+// anonInode marks an implementation as anonOps': an open of the file through
+// /proc/<pid>/fd fails as it does for anon_inodefs's inode (EACCES).
+func (anonOps) anonInode() {}
+
 // anonIno is the one anon_inodefs inode every anonymous file shares, as on
 // Linux.
 const anonIno = 1
@@ -21,7 +25,7 @@ func (anonOps) seek(*dguest, *dfile, int64, int64) int64             { return 0 
 func (anonOps) getdents(*dguest, *dfile, uint64, int64) int64        { return sErr(lxENOTDIR) }
 func (anonOps) ioctl(*dguest, *dfile, uint64, uint64) int64          { return sErr(lxENOTTY) }
 func (anonOps) stat(*dguest, *dfile) (lxStat, lxErrno)               { return anonStat(anonIno), 0 }
-func (anonOps) setattr(*dguest, *dfile, core.AttrUpdate) lxErrno     { return lxEBADF }
+func (anonOps) setattr(*dguest, *dfile, core.AttrUpdate) lxErrno     { return lxEPERM }
 func (anonOps) truncate(*dguest, *dfile, int64) int64                { return sErr(lxEINVAL) }
 func (anonOps) fallocate(*dguest, *dfile, int64, int64, int64) int64 { return sErr(lxENODEV) }
 func (anonOps) fsync(*dguest, *dfile, bool) int64                    { return sErr(lxEINVAL) }
