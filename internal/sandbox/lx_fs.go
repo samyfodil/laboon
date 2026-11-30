@@ -1152,6 +1152,9 @@ func (g *dguest) rootDir() string {
 // joined onto the process root), and returns the symlink-free path it names. followLast controls
 // the final component (lstat/readlink/unlink don't follow).
 func (g *dguest) resolve(gp string, followLast bool) (string, lxErrno) {
+	if loc, e, ok := g.deadRoot(gp); ok {
+		return loc.Path, e
+	}
 	w := namespace.Walk{Root: g.rootDir(), Start: "/", FollowLast: followLast}
 	return g.walk(w, strings.TrimLeft(gp, "/"))
 }
@@ -1183,6 +1186,9 @@ func (g *dguest) walkLocAt(dirfd int64, p string, followLast bool) (namespace.Lo
 func (g *dguest) walkLoc(dirfd int64, p string, followLast, parent bool) (namespace.Loc, lxErrno) {
 	if loc, ok := g.deadCwd(dirfd, p); ok {
 		return loc, 0
+	}
+	if loc, e, ok := g.deadRoot(p); ok {
+		return loc, e
 	}
 	w := namespace.Walk{Root: g.rootDir(), FollowLast: followLast, Parent: parent}
 	if !path.IsAbs(p) {

@@ -233,6 +233,11 @@ func (g *dguest) openat2(dirfd int64, pathAddr, howAddr, size uint64) int64 {
 // IN_ROOT treats dirfd as the root; BENEATH refuses to leave it; NO_SYMLINKS
 // refuses any symlink and NO_MAGICLINKS a procfs magic link.
 func (g *dguest) resolveHow(dirfd int64, p string, follow bool, resolve uint64) (namespace.Loc, lxErrno) {
+	if resolve&(lxResolveInRoot|lxResolveBeneath) == 0 {
+		if loc, e, ok := g.deadRoot(p); ok {
+			return loc, e
+		}
+	}
 	w := namespace.Walk{
 		Root:       g.rootDir(),
 		InRoot:     resolve&lxResolveInRoot != 0,

@@ -215,13 +215,40 @@ func (g *dguest) pinPath(gp string) core.Node {
 // chrootRoot is the overlay-absolute directory the process sees as "/", or ""
 // when it has not chrooted (the overlay root).
 func (g *dguest) chrootRoot() string {
-	if g.pfs == nil {
-		return ""
-	}
-	if r := g.pfs.root.Load(); r != nil && r.path() != "/" {
+	if r, _ := g.rootNow(); r != nil && r.path() != "/" {
 		return r.path()
 	}
 	return ""
+}
+
+// rootNow is g's root where it is now, nil when it never chrooted, and
+// whether a path still reaches it.
+func (g *dguest) rootNow() (*dirRef, bool) {
+	if g.pfs == nil {
+		return nil, true
+	}
+	r := g.pfs.root.Load()
+	if r == nil {
+		return nil, true
+	}
+	return r.now(g, &g.pfs.root)
+}
+
+// deadRoot answers the absolute path p once no path reaches g's root (it was
+// removed): p is the root itself when it names nothing but it, as "/" and
+// "/.." do, and otherwise reaches nothing, as on Linux. handled is false while
+// the root is live.
+func (g *dguest) deadRoot(p string) (loc namespace.Loc, e lxErrno, handled bool) {
+	r, live := g.rootNow()
+	if live || !path.IsAbs(p) {
+		return namespace.Loc{}, 0, false
+	}
+	for _, c := range strings.Split(p, "/") {
+		if c != "" && c != "." && c != ".." {
+			return namespace.Loc{}, lxENOENT, true
+		}
+	}
+	return r.loc, 0, true
 }
 
 // chroot sets the process root. Like Linux it needs CAP_SYS_ADMIN and leaves
