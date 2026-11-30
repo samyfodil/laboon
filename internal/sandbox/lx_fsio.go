@@ -664,6 +664,9 @@ func (g *dguest) fallocate(fd, mode, off, n int64) int64 {
 	if off < 0 || n <= 0 {
 		return sErr(lxEINVAL)
 	}
+	if mode&lxFallocPunchHole != 0 && mode&lxFallocKeepSize == 0 {
+		return sErr(lxEOPNOTSUPP)
+	}
 	if d.ops != nil {
 		return d.ops.fallocate(g, d, mode, off, n)
 	}
@@ -703,6 +706,9 @@ func (d *dfile) editable() interface {
 // KEEP_SIZE is a no-op, and a hole is zeroes. A zero-range (which must keep the
 // size) zeroes the range.
 func (g *dguest) fallocateFile(d *dfile, mode, off, n int64) int64 {
+	if off+n < 0 {
+		return sErr(lxEFBIG)
+	}
 	_, size, err := d.hostStat()
 	if err != nil {
 		return sErr(osErrno(err))
@@ -755,8 +761,6 @@ func (g *dguest) fallocateFile(d *dfile, mode, off, n int64) int64 {
 		}
 		g.modified(d)
 		return 0
-	case lxFallocPunchHole:
-		return sErr(lxEOPNOTSUPP) // a hole punch must keep the size
 	default:
 		return sErr(lxEOPNOTSUPP)
 	}

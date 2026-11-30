@@ -255,6 +255,9 @@ func (d *dfile) vfSeek(off int64, whence int) (int64, error) {
 // map of its holes (core.HoleSeeker), else the whole file is data and its end
 // the only hole.
 func (d *dfile) seekDataHole(off int64, hole bool) (int64, error) {
+	if off < 0 {
+		return 0, lxErr(lxENXIO)
+	}
 	if h, ok := d.fsFile().(core.HoleSeeker); ok && d.shared() == nil {
 		seek := h.SeekData
 		if hole {
@@ -358,6 +361,9 @@ func (g *dguest) vfFstat(d *dfile) (lxStat, lxErrno) {
 // allocation past the end extends via Truncate; KEEP_SIZE and the hole/zero
 // modes are hints on a backing that has no sparse representation here.
 func (g *dguest) vfFallocate(d *dfile, mode, off, length int64) int64 {
+	if off+length < 0 {
+		return sErr(lxEFBIG)
+	}
 	if mode == 0 {
 		if size, e := d.size0(); e == nil && off+length > size {
 			if te := d.vfTruncate(off + length); te != nil {

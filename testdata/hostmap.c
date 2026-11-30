@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -82,6 +83,18 @@ static void holes(void) {
 	CHECK(lseek(fd, 1 << 20, SEEK_DATA) == -1 && errno == ENXIO, "SEEK_DATA at end errno=%d", errno);
 	errno = 0;
 	CHECK(lseek(fd, 1 << 20, SEEK_HOLE) == -1 && errno == ENXIO, "SEEK_HOLE at end errno=%d", errno);
+	errno = 0;
+	CHECK(lseek(fd, -1, SEEK_DATA) == -1 && errno == ENXIO, "SEEK_DATA -1 errno=%d", errno);
+	errno = 0;
+	CHECK(lseek(fd, -1, SEEK_HOLE) == -1 && errno == ENXIO, "SEEK_HOLE -1 errno=%d", errno);
+	errno = 0;
+	CHECK(fallocate(fd, 0, 1, INT64_MAX) == -1 && errno == EFBIG, "allocate past the largest offset errno=%d", errno);
+	errno = 0;
+	CHECK(fallocate(fd, FALLOC_FL_KEEP_SIZE, 1, INT64_MAX) == -1 && errno == EFBIG, "keep-size allocate past the largest offset errno=%d", errno);
+	errno = 0;
+	CHECK(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 1, INT64_MAX) == -1 && errno == EFBIG, "punch past the largest offset errno=%d", errno);
+	errno = 0;
+	CHECK(fallocate(fd, FALLOC_FL_PUNCH_HOLE, 1, INT64_MAX) == -1 && errno == EOPNOTSUPP, "punch without KEEP_SIZE past the largest offset errno=%d", errno);
 
 	CHECK(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 512 << 10, 4096) == 0, "punch errno=%d", errno);
 	char c = 1;

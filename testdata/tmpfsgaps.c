@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <stdint.h>
 #include <stdio.h>
 #include <sched.h>
 #include <sys/mount.h>
@@ -31,6 +32,12 @@ int main(void) {
 	rep("fsync", fsync(fd) == 0);
 	rep("fdatasync", fdatasync(fd) == 0);
 	rep("fallocate", fallocate(fd, 0, 0, 4096) == 0);
+	errno = 0;
+	rep("fallocate-efbig", fallocate(fd, 0, 1, INT64_MAX) == -1 && errno == EFBIG);
+	errno = 0;
+	rep("punch-nokeep", fallocate(fd, FALLOC_FL_PUNCH_HOLE, 0, 4096) == -1 && errno == EOPNOTSUPP);
+	errno = 0;
+	rep("seek-data-neg", lseek(fd, -1, SEEK_DATA) == -1 && errno == ENXIO);
 
 	struct statfs sfs;
 	rep("fstatfs", fstatfs(fd, &sfs) == 0);
