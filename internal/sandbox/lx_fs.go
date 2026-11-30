@@ -1277,34 +1277,32 @@ const (
 	lxOAccmod = 3
 )
 
-// openDir opens a directory for getdents and fchdir. A host backend gives a host
-// file. A non-host directory — a pseudo filesystem (/proc, /sys) or an in-memory
-// backend (tmpfs, WithMount) — has no host file, so it is backed by an empty host
-// directory and getdents reads the real listing through the namespace by path.
-// For an in-memory backend the node is returned too, so fstat answers from it
-// rather than the placeholder; a pseudo node keeps the placeholder's attributes.
+// openDir opens a directory for getdents and fchdir. Its listing is read
+// through the Namespace (readDirNS) and its metadata through its handle or
+// node, so the descriptor behind it is the run's empty directory whatever
+// backs it. The backend's open still decides whether the directory may be
+// opened. A directory a backend serves from memory (tmpfs, WithMount) returns
+// its node too, for fstat; a host one is reached through its handle
+// (dirHandle), a pseudo one through its node by name.
 func (g *dguest) openDir(loc namespace.Loc, gp string) (*os.File, *memFile, lxErrno) {
+	var mem *memFile
 	f, err := loc.Node.Open(os.O_RDONLY)
-	if err == nil {
-		if of, ok := hostDupOf(f, gp); ok {
-			f.Close()
-			return of, nil, 0
+	switch {
+	case err == nil:
+		if !hostBacked(f) {
+			mem = &memFile{vn: loc.Node, name: path.Base(gp)}
 		}
-		f.Close() // a backend returning a non-host File for a directory: treat as in-memory
-	} else if err == errPseudoOpen {
-		ed, e := g.dfs.openEmpty()
-		if e != nil {
-			return nil, nil, osErrno(e)
-		}
-		return ed, nil, 0
-	} else if !errors.Is(err, core.ErrNoHostFile) {
+		f.Close()
+	case errors.Is(err, core.ErrNoHostFile):
+		mem = &memFile{vn: loc.Node, name: path.Base(gp)}
+	case err != errPseudoOpen:
 		return nil, nil, osErrno(err)
 	}
 	ed, e := g.dfs.openEmpty()
 	if e != nil {
 		return nil, nil, osErrno(e)
 	}
-	return ed, &memFile{vn: loc.Node, name: path.Base(gp)}, 0
+	return ed, mem, 0
 }
 
 // file returns fd's host file, EBADF for unknown fds.

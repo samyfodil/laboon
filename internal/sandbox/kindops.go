@@ -70,6 +70,28 @@ func (pipeOps) write(g *dguest, d *dfile, v [][2]uint64) int64 {
 	return g.writeHost(d, v, int64(iovTotal(v)))
 }
 
+// stat is a FIFO end's node, through the handle its open took, else the
+// pipe's own inode.
+func (pipeOps) stat(g *dguest, d *dfile) (lxStat, lxErrno) {
+	h := d.metaFile()
+	if h == nil {
+		return g.hostKindStat(d)
+	}
+	info, err := h.Stat()
+	if err != nil {
+		return lxStat{}, osErrno(err)
+	}
+	id := info.ID()
+	if d.sn != nil {
+		id = d.sn.ID()
+	}
+	st := nodeStat(info.Attr(), id)
+	if p := d.perm().Load(); p&permSet != 0 {
+		st.mode = st.mode&^0o7777 | p&0o7777
+	}
+	return st, 0
+}
+
 // release closes the end, so its peer sees end of file or EPIPE once no
 // other description holds it, and drops the FIFO's open count.
 func (pipeOps) release(d *dfile) {

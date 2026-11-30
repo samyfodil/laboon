@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 
 	"github.com/samyfodil/laboon/core"
-	"github.com/samyfodil/laboon/filesystems/hostfs"
 	"github.com/samyfodil/laboon/internal/namespace"
 )
 
@@ -392,22 +391,10 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 		return g.openVirtualDev(gp, flags)
 	}
 	if !fi.Mode().IsRegular() {
-		// Other specials (devices, sockets) are opened in place through the
-		// backend (a special node is not copied up); writing one does not
-		// modify the file.
-		hf := goOpenFlags(flags) &^ (os.O_CREATE | os.O_EXCL | os.O_TRUNC)
-		if flags&lxONonblock != 0 {
-			hf |= hostfs.HostONonblock
-		}
-		loc, err := g.vns().Resolve(gp, false)
-		if err != nil {
-			return sErr(osErrno(err))
-		}
-		nf, err := loc.Node.Open(hf)
-		if err != nil {
-			return sErr(osErrno(err))
-		}
-		return g.install(loc.FS, loc.Node, nf, gp, flags)
+		// A socket opens as nothing (sock_no_open), and a block device has no
+		// driver laboon serves: both ENXIO, as Linux gives for a device with
+		// no device behind it.
+		return sErr(lxENXIO)
 	}
 	if wr || flags&lxOTrunc != 0 {
 		// A writable open copies the file up and opens the top copy, in the
@@ -607,30 +594,20 @@ func (g *dguest) openTmpfile(dir string, flags, mode int64) int64 {
 // description with the open flags' status bits, honoring O_CLOEXEC and
 // O_NONBLOCK. A regular file is its File alone: its bytes go through it at
 // laboon's offset, whatever backs it, and one the host can map lends its object
-// for one mapping at a time (core.Mapper). A host
-// special (a device or socket node) keeps the File as its vfs handle (fstat)
-// and streams through an owned duplicate of its descriptor, as a pipe does.
+// for one mapping at a time (core.Mapper).
 func (g *dguest) install(fsys core.FileSystem, node core.Node, nf core.File, gp string, flags int64) int64 {
-	host := hostBacked(nf)
 	info, err := nf.Stat()
 	if err != nil {
 		nf.Close()
 		return sErr(osErrno(err))
 	}
-	d := &dfile{gp: gp, isDir: info.IsDir(), stub: -1}
-	switch {
-	case info.Mode().IsRegular() || !host:
-		d.vf, d.vn, d.fs = nf, node, g.dfs
-		if host {
-			d.hf = nf
-		}
-	default:
-		f, ok := hostDupOf(nf, gp)
-		if !ok {
-			nf.Close()
-			return sErr(lxEBADF)
-		}
-		d.f, d.hf, d.sn = f, nf, node
+	if !info.Mode().IsRegular() {
+		nf.Close()
+		return sErr(lxENXIO) // the name was given to a special since its lookup
+	}
+	d := &dfile{gp: gp, stub: -1, vf: nf, vn: node, fs: g.dfs}
+	if hostBacked(nf) {
+		d.hf = nf
 	}
 	return g.installD(d, flags)
 }

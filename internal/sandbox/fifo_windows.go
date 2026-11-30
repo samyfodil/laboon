@@ -39,10 +39,10 @@ func (g *dguest) openFifo(gp string, flags int64) int64 {
 	if err != nil {
 		return sErr(osErrno(err))
 	}
-	of, ok := hostDupOf(nf, gp)
-	nf.Close()
-	if !ok {
-		return sErr(lxEINVAL)
+	of, e := hostless("fifo:")
+	if e != 0 {
+		nf.Close()
+		return sErr(e)
 	}
 	n := g.netState()
 	po := n.fifo(loc.Node.ID())
@@ -56,6 +56,7 @@ func (g *dguest) openFifo(gp string, flags int64) int64 {
 	if acc == lxOWronly && nonblock && p.readers == 0 {
 		n.mu.Unlock()
 		of.Close()
+		nf.Close()
 		return sErr(lxENXIO)
 	}
 	if acc != lxOWronly {
@@ -67,7 +68,6 @@ func (g *dguest) openFifo(gp string, flags int64) int64 {
 		p.wgen++
 		p.touch(0)
 	}
-	var e lxErrno
 	switch {
 	case acc == lxOWronly:
 		for p.readers == 0 && e == 0 {
@@ -82,7 +82,8 @@ func (g *dguest) openFifo(gp string, flags int64) int64 {
 	if e != 0 {
 		p.close(acc)
 		of.Close()
+		nf.Close()
 		return sErr(e)
 	}
-	return g.installD(&dfile{f: of, gp: gp, stub: -1, pipe: po}, flags)
+	return g.installD(&dfile{f: of, hf: nf, sn: loc.Node, gp: gp, stub: -1, pipe: po}, flags)
 }

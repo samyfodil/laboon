@@ -172,7 +172,7 @@ func (f roMapFile) WithMapping(write bool, fn func(MapObject) error) error {
 }
 
 // roHostFile lends the wrapped file's host descriptor, which the sandbox moves
-// a host special's bytes (a FIFO's, a device's) through.
+// a host FIFO's bytes through.
 type roHostFile struct {
 	roFile
 	h interface{ HostFd() uintptr }

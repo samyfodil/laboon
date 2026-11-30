@@ -10,9 +10,9 @@ import (
 )
 
 // hostDupOf is an owned duplicate of the descriptor behind f, named name: the
-// stream plane of a host special whose bytes the supervisor moves itself, as
-// it does a pipe's (a directory, FIFO, device or O_PATH pin). The caller
-// closes it; f stays open until its own Close.
+// stream plane of a host FIFO, whose bytes the supervisor moves itself as it
+// does a pipe's, and a Linux O_PATH pin. The caller closes it; f stays open
+// until its own Close.
 func hostDupOf(f core.File, name string) (*os.File, bool) {
 	h, ok := f.(hostStreamer)
 	if !ok {
@@ -26,9 +26,11 @@ func hostDupOf(f core.File, name string) (*os.File, bool) {
 // stream plane is duplicated from (hostDupOf).
 type hostStreamer interface{ HostFd() uintptr }
 
-// hostBacked reports whether f is a host object's (hostStreamer).
+// hostBacked reports whether f is an open host object's handle, which follows
+// the object wherever its name goes: its backend lends that object itself
+// (core.Mapper) instead of serving it from memory.
 func hostBacked(f core.File) bool {
-	_, ok := f.(hostStreamer)
+	_, ok := f.(core.Mapper)
 	return ok
 }
 
