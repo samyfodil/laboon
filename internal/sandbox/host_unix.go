@@ -130,19 +130,6 @@ func blockingFd(fd int) bool {
 	return err == nil && fl&unix.O_NONBLOCK == 0
 }
 
-// readKind is d's host file's, asked of the host once: its kind never changes.
-func (d *dfile) readKind() readKind {
-	if k := readKind(d.rkind.Load()); k != kindUnknown {
-		return k
-	}
-	k := kindNoBlock
-	if pollableBlocking(hostFd(d.f)) {
-		k = kindMayBlock
-	}
-	d.rkind.Store(uint32(k))
-	return k
-}
-
 // pollableBlocking reports whether fd is a kind that can actually block on a
 // read -- a FIFO or a socket -- so a readiness poll is worth doing.
 func pollableBlocking(fd int) bool {

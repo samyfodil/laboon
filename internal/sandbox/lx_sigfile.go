@@ -29,12 +29,8 @@ func init() {
 }
 
 func (sr *sigRun) newSigFile(g *dguest, gp string, nonblock, cloexec bool) (int64, *sigFile) {
-	f, e := anonFile(gp)
-	if e != 0 {
-		return sErr(e), nil
-	}
 	sf := &sigFile{pollNote: g.pollNote(), sr: sr}
-	d := &dfile{f: f, gp: gp, stub: -1, sf: sf}
+	d := &dfile{gp: gp, stub: -1, sf: sf}
 	d.nonblock.Store(nonblock)
 	fd := g.ft.add(d, 0)
 	if cloexec {

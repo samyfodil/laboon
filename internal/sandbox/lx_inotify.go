@@ -84,13 +84,9 @@ func (g *dguest) inotifyInit(flags int64) int64 {
 	if flags&^(lxOCloexec|lxONonblock) != 0 {
 		return sErr(lxEINVAL)
 	}
-	f, e := anonFile("anon_inode:inotify")
-	if e != 0 {
-		return sErr(e)
-	}
 	in := &inotify{pollNote: g.pollNote(), watch: map[int32]*iwatch{}, fs: g.dfs, next: 1}
 	in.cond = sync.NewCond(&in.mu)
-	d := &dfile{f: f, gp: "anon_inode:inotify", stub: -1}
+	d := &dfile{gp: "anon_inode:inotify", stub: -1}
 	d.fx.in = in
 	g.ov.inotifyMu.Lock()
 	n := 0
@@ -101,9 +97,6 @@ func (g *dguest) inotifyInit(flags int64) int64 {
 	}
 	if n >= inMaxInstances {
 		g.ov.inotifyMu.Unlock()
-		if f != nil {
-			f.Close()
-		}
 		return sErr(lxEMFILE)
 	}
 	g.ov.watchers = append(g.ov.watchers, in)

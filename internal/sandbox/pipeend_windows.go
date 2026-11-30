@@ -96,13 +96,8 @@ func hostPipeFile(h windows.Handle, write bool) *dfile {
 	if p == nil {
 		return nil
 	}
-	ph, e := hostless("pipe:")
-	if e != 0 {
-		p.release()
-		return nil
-	}
-	po := &pipeObj{io: p}
-	d := &dfile{f: ph, gp: "pipe:", stub: -1, pipe: po}
+	po := newPipeObj(p)
+	d := &dfile{gp: "pipe:", stub: -1, pipe: po}
 	d.fx.oflags, d.fx.hasFlags = lxORdonly, true
 	po.ends[0] = d
 	if write {

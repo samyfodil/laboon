@@ -818,15 +818,6 @@ const (
 func (g *dguest) sockIoctl(d *dfile, req, arg uint64) (int64, bool) {
 	var v int
 	switch {
-	case req == lxFionread && d.pipe != nil && d.pipe.io != nil:
-		switch p := d.pipe.io.(type) {
-		case *bufferPipe:
-			p.n.mu.Lock()
-			v = p.used
-			p.n.mu.Unlock()
-		case *pipeEnd:
-			v = p.avail()
-		}
 	case d.sk != nil && (req == lxFionread || req == lxSiocoutq):
 		s := d.sk
 		s.n.mu.Lock()
@@ -842,12 +833,6 @@ func (g *dguest) sockIoctl(d *dfile, req, arg uint64) (int64, bool) {
 			v = len(s.rx.segs[0].b)
 		}
 		s.n.mu.Unlock()
-	case req == lxFionread && d.f != nil && d.sk == nil && d.ev == nil && d.ep == nil:
-		avail, ok := pipeAvail(d.f)
-		if !ok {
-			return 0, false
-		}
-		v = int(avail)
 	case d.sk != nil:
 		return g.ifIoctl(req, arg)
 	default:

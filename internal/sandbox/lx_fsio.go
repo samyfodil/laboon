@@ -475,18 +475,6 @@ func (g *dguest) fallocate(fd, mode, off, n int64) int64 {
 	return d.ops.fallocate(g, d, mode, off, n)
 }
 
-// editable is a host-backed regular file's content for in-place edits: its
-// File, or a supervisor-owned file (O_TMPFILE, memfd) itself.
-func (d *dfile) editable() interface {
-	io.WriterAt
-	Truncate(int64) error
-} {
-	if d.vf != nil {
-		return d.vf
-	}
-	return d.f
-}
-
 // fallocateFile services fallocate on a host-backed regular file, under the
 // description's seals: a file that manages its own storage (core.Allocator)
 // reserves or punches it; otherwise a plain allocate extends the file,
@@ -539,7 +527,7 @@ func (g *dguest) fallocateFile(d *dfile, mode, off, n int64) int64 {
 			return sErr(e)
 		}
 		if end > size {
-			if err := d.editable().Truncate(end); err != nil {
+			if err := d.vf.Truncate(end); err != nil {
 				return sErr(osErrno(err))
 			}
 		}
@@ -556,7 +544,7 @@ func (g *dguest) fallocateFile(d *dfile, mode, off, n int64) int64 {
 	if e := d.checkSeals(size, off+n, false); e != 0 {
 		return sErr(e)
 	}
-	if err := d.editable().Truncate(off + n); err != nil {
+	if err := d.vf.Truncate(off + n); err != nil {
 		return sErr(osErrno(err))
 	}
 	g.modified(d)
@@ -570,7 +558,7 @@ func (d *dfile) zeroRange(off, end int64) lxErrno {
 	}
 	z := make([]byte, min(end-off, ioChunk))
 	for off < end {
-		n, err := d.editable().WriteAt(z[:min(int64(len(z)), end-off)], off)
+		n, err := d.vf.WriteAt(z[:min(int64(len(z)), end-off)], off)
 		if err != nil {
 			return osErrno(err)
 		}

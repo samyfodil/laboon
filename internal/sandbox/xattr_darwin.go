@@ -4,7 +4,6 @@ package sandbox
 
 import (
 	"errors"
-	"os"
 	"strings"
 
 	"github.com/samyfodil/laboon/core"
@@ -125,11 +124,11 @@ func (g *dguest) getxattr(gp string, d *dfile, name string, buf uint64, size int
 	var val []byte
 	var err error
 	if d != nil {
-		mode, _, serr := d.hostStat()
-		if serr != nil {
-			return sErr(osErrno(serr))
+		st, se := d.ops.stat(g, d)
+		if se != 0 {
+			return sErr(se)
 		}
-		if mode&os.ModeSymlink != 0 && strings.HasPrefix(name, "user.") {
+		if st.mode&lxSIFMT == lxSIFLNK && strings.HasPrefix(name, "user.") {
 			return sErr(lxENODATA)
 		}
 		x, ok := g.xattrFile(d)
@@ -230,11 +229,11 @@ func (g *dguest) setxattr(gp string, d *dfile, name string, valAddr uint64, size
 	}
 	user := strings.HasPrefix(name, "user.")
 	if x, ok := g.inPlaceXattr(d); ok {
-		mode, _, serr := d.hostStat()
-		if serr != nil {
-			return sErr(osErrno(serr))
+		st, se := d.ops.stat(g, d)
+		if se != 0 {
+			return sErr(se)
 		}
-		if user && !mode.IsRegular() && !mode.IsDir() {
+		if t := st.mode & lxSIFMT; user && t != lxSIFREG && t != lxSIFDIR {
 			return sErr(lxEPERM)
 		}
 		err = x.Setxattr(name, val, df)

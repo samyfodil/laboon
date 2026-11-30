@@ -1568,7 +1568,7 @@ func (g *dguest) pipe2(fdsAddr uint64, flags int64) int64 {
 	if err != nil {
 		return sErr(osErrno(err))
 	}
-	po := &pipeObj{io: transport}
+	po := g.newPipe(transport)
 	rd := &dfile{f: r, gp: "pipe:", stub: -1, pipe: po}
 	wd := &dfile{f: w, gp: "pipe:", stub: -1, pipe: po}
 	po.ends = [2]*dfile{rd, wd}

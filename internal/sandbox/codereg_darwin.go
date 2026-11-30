@@ -9,7 +9,6 @@ import (
 	"unsafe"
 
 	"github.com/samyfodil/laboon/core"
-	"github.com/samyfodil/laboon/filesystems/hostfs"
 )
 
 // Shared code across stubs on Darwin (codereg.go): a page of memory is its
@@ -175,10 +174,6 @@ func (g *dguest) modified(d *dfile) {
 	g.notifyFd(d, inModify)
 	if h := d.fsFile(); h != nil {
 		g.fileModified(h)
-	} else if d.f != nil {
-		if fi, err := hostfs.FileStat(d.f); err == nil {
-			g.infoModified(fi)
-		}
 	}
 }
 

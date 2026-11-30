@@ -56,13 +56,9 @@ func (g *dguest) timerfdCreate(clock, flags int64) int64 {
 	if flags&^(lxONonblock|lxOCloexec) != 0 {
 		return sErr(lxEINVAL)
 	}
-	f, e := anonFile("anon_inode:[timerfd]")
-	if e != 0 {
-		return sErr(e)
-	}
 	t := &timerfd{pollNote: g.pollNote(), clock: clock}
 	t.cond = sync.NewCond(&t.mu)
-	d := &dfile{f: f, gp: "anon_inode:[timerfd]", stub: -1, tfd: t}
+	d := &dfile{gp: "anon_inode:[timerfd]", stub: -1, tfd: t}
 	d.nonblock.Store(flags&lxONonblock != 0)
 	fd := g.ft.add(d, 0)
 	if flags&lxOCloexec != 0 {

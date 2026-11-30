@@ -504,6 +504,11 @@ type pipeObj struct {
 	ends  [2]*dfile    // a live description of the read and the write end
 	sz    atomic.Int32 // F_SETPIPE_SZ capacity, 0 for the default
 	attrs nodeAttrs    // the pipe's inode's, which both ends share
+	// The pipe's inode where no host pipe has one: its number, creator and
+	// creation time.
+	ino      uint64
+	uid, gid uint32
+	born     int64
 }
 
 // attrs is where the attributes fchmod, fchown and futimens gave d's object
@@ -622,7 +627,14 @@ func (g *dguest) reopen(d *dfile, flags int64) (*dfile, lxErrno) {
 		}
 		return reopenedFile(rf, d.gp), 0
 	}
-	return d.ops.reopen(g, d, flags)
+	ops := d.ops
+	if ops == nil && !d.fx.opath {
+		ops = opsFor(d) // an object no descriptor holds (the exec'd image)
+	}
+	if ops == nil {
+		return d, 0
+	}
+	return ops.reopen(g, d, flags)
 }
 
 // dupMode is dupFile when f's host access mode allows acc, EACCES otherwise.

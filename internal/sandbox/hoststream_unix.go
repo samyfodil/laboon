@@ -29,4 +29,25 @@ func hostFionread(d *dfile) (int, error) {
 
 func (hostStreamOps) fionread(d *dfile) (int, error) { return hostFionread(d) }
 
-func (pipeOps) fionread(d *dfile) (int, error) { return hostFionread(d) }
+// fionread of a pipe: what its supervisor buffer holds, else its host
+// pipe's.
+func (pipeOps) fionread(d *dfile) (int, error) {
+	if d.pipe != nil && d.pipe.io != nil {
+		n, _ := ringQueued(d)
+		return n, nil
+	}
+	return hostFionread(d)
+}
+
+// readKind is d's host file's, asked of the host once: its kind never changes.
+func (d *dfile) readKind() readKind {
+	if k := readKind(d.rkind.Load()); k != kindUnknown {
+		return k
+	}
+	k := kindNoBlock
+	if pollableBlocking(hostFd(d.f)) {
+		k = kindMayBlock
+	}
+	d.rkind.Store(uint32(k))
+	return k
+}

@@ -21,17 +21,8 @@ type bufferPipe struct {
 }
 
 func (g *dguest) pipeFiles() (*os.File, *os.File, pipeIO, error) {
-	r, e := hostless("pipe:")
-	if e != 0 {
-		return nil, nil, nil, lxErr(e)
-	}
-	w, e := dupFile(r)
-	if e != 0 {
-		r.Close()
-		return nil, nil, nil, lxErr(e)
-	}
 	p := &bufferPipe{n: g.netState(), buf: make([]byte, lxPipeDefSize), readers: 1, writers: 1}
-	return r, w, p, nil
+	return nil, nil, p, nil
 }
 
 // touch wakes the pipe's blocked calls and the pollers of its read ends

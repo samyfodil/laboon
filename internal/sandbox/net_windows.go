@@ -296,21 +296,6 @@ func deadlineOf(t time.Duration) time.Time {
 	return time.Now().Add(t)
 }
 
-// hostless returns a placeholder host file for an object that has none (a
-// socket, eventfd or epoll instance), so the shared code's checks for an open
-// file hold. It is the NUL device; hostfs.FileStat reports a socket for "socket:".
-func hostless(name string) (*os.File, lxErrno) {
-	p, err := windows.UTF16PtrFromString("NUL")
-	if err != nil {
-		return nil, lxEINVAL
-	}
-	h, err := windows.CreateFile(p, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, 0, 0)
-	if err != nil {
-		return nil, osErrno(err)
-	}
-	return os.NewFile(uintptr(h), name), 0
-}
-
 func (g *dguest) creds() ucred {
 	var c ucred
 	g.withCreds(func(cr *creds) int64 {
@@ -331,11 +316,7 @@ func (n *dnet) newSock(family, typ, proto int, cred ucred, netns int32) *dsock {
 
 func sockDfile(s *dsock) (*dfile, lxErrno) {
 	name := fmt.Sprintf("socket:[%d]", s.ino)
-	f, e := hostless(name)
-	if e != 0 {
-		return nil, e
-	}
-	return &dfile{f: f, gp: name, stub: -1, sk: s}, 0
+	return &dfile{gp: name, stub: -1, sk: s}, 0
 }
 
 func (g *dguest) installSock(s *dsock, flags int) int64 {
@@ -1423,4 +1404,3 @@ func (g *dguest) shutdown(fd int64, how int) int64 {
 
 // anonFile is the placeholder host file of an anonymous-inode description,
 // which Windows' shared paths expect.
-func anonFile(name string) (*os.File, lxErrno) { return hostless(name) }

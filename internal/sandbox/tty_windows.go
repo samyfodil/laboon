@@ -84,8 +84,19 @@ func (g *dguest) ttyLstat(gp string) (os.FileInfo, lxErrno, bool) { return nil, 
 func ttyRdev(fi os.FileInfo) (uint64, bool) { return 0, false }
 
 func (g *dguest) ttyIoctl(df *dfile, req, arg uint64) int64 {
-	if df.pty == nil {
+	if df.pty != nil {
+		return g.ptyIoctl(df, req, arg)
+	}
+	q, ok := df.ops.(interface{ fionread(*dfile) (int, error) })
+	if uint32(req) != lxFionread || !ok {
 		return sErr(lxENOTTY)
 	}
-	return g.ptyIoctl(df, req, arg)
+	n, err := q.fionread(df)
+	if err != nil {
+		return sErr(osErrno(err))
+	}
+	if err := g.writeMem(arg, i32bytes(n)); err != nil {
+		return sErr(lxEFAULT)
+	}
+	return 0
 }

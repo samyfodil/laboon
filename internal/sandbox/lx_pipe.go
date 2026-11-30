@@ -2,7 +2,28 @@
 
 package sandbox
 
-import "os"
+import (
+	"os"
+	"sync/atomic"
+	"time"
+)
+
+var pipeInos atomic.Uint64
+
+// newPipeObj is a new pipe over io.
+func newPipeObj(io pipeIO) *pipeObj {
+	return &pipeObj{io: io, ino: pipeInos.Add(1), born: time.Now().UnixNano()}
+}
+
+// newPipe is a new pipe over io that g's thread creates, and owns.
+func (g *dguest) newPipe(io pipeIO) *pipeObj {
+	po := newPipeObj(io)
+	g.withCreds(func(c *creds) int64 {
+		po.uid, po.gid = c.fsuid, c.fsgid
+		return 0
+	})
+	return po
+}
 
 // pipeVector makes a vector one operation, rather than waiting separately on
 // its elements. In particular a <= PIPE_BUF writev is indivisible.
@@ -60,6 +81,9 @@ func pipeIOFile(io pipeIO, d *dfile, acc int64) (*os.File, lxErrno) {
 		file(int64) (*os.File, lxErrno)
 	}); ok {
 		return f.file(acc)
+	}
+	if d.f == nil {
+		return nil, 0
 	}
 	return dupFile(d.f)
 }

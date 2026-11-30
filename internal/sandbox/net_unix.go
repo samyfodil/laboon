@@ -1138,36 +1138,30 @@ func (g *dguest) sockIO(d *dfile, write, nonblock bool, timeo time.Duration, op 
 	}
 }
 
-// sockIoctl serves the socket/pipe ioctls: FIONREAD (bytes waiting) and
-// SIOCATMARK. ok is false for a request it does not handle.
+// sockIoctl serves the socket ioctls: SIOCINQ (FIONREAD, bytes waiting),
+// SIOCATMARK and the interface requests. ok is false for anything but a
+// socket.
 func (g *dguest) sockIoctl(d *dfile, req, arg uint64) (int64, bool) {
 	const (
 		lxFionread   = 0x541b
 		lxSiocatmark = 0x8905
 	)
-	var dw uint
-	switch {
-	case req == lxFionread && d.pipe != nil && d.pipe.io != nil:
-		n, _ := ringQueued(d)
-		if err := g.writeMem(arg, i32bytes(n)); err != nil {
-			return sErr(lxEFAULT), true
-		}
-		return 0, true
-	case req == lxFionread && d.f != nil && d.ev == nil && d.ep == nil && d.pty == nil && !d.isDir:
-		dw = hostFIONREAD
-	case req == lxSiocatmark && d.sk != nil:
-		dw = hostSIOCATMARK
-	case d.sk != nil:
-		return g.ifIoctl(req, arg)
-	default:
+	if d.sk == nil {
 		return 0, false
 	}
 	var v int
 	var err error
-	if dw == hostFIONREAD && d.sk != nil {
-		v, err = sockInq(hostFd(d.f), d.sk.typ == lxSockStream)
-	} else {
-		v, err = unix.IoctlGetInt(hostFd(d.f), dw)
+	switch req {
+	case lxFionread:
+		if sp := d.sk.sp; sp != nil {
+			v = sp.inq(d.sk.side)
+		} else {
+			v, err = sockInq(hostFd(d.f), d.sk.typ == lxSockStream)
+		}
+	case lxSiocatmark:
+		v, err = unix.IoctlGetInt(hostFd(d.f), hostSIOCATMARK)
+	default:
+		return g.ifIoctl(req, arg)
 	}
 	if err != nil {
 		return sErr(osErrno(err)), true

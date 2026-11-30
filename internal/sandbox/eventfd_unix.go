@@ -138,8 +138,6 @@ func (evOps) poll(_ *dguest, d *dfile, w *waiter) (uint16, pollKind) {
 }
 
 // anonFile is the host file of an anonymous-inode description: none.
-func anonFile(string) (*os.File, lxErrno) { return nil, 0 }
-
 func fillPipe(f *os.File) {
 	rc, err := f.SyscallConn()
 	if err != nil {

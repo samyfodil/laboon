@@ -159,7 +159,13 @@ func (g *dguest) sendIov(d *dfile, iovs [][2]uint64, dest, ctl []byte, flags uin
 					})
 					return err
 				}
+				if sk.sp != nil {
+					sk.sp.queue(1-sk.side, len(buf))
+				}
 				n, err = unix.SendmsgN(h, buf[off:], oob, to, dwFlags)
+				if err != nil && sk.sp != nil {
+					sk.sp.queue(1-sk.side, -len(buf))
+				}
 				return err
 			})
 			if err != nil {
@@ -469,6 +475,7 @@ func (g *dguest) recv(d *dfile, n, oobCap int, flags uint32) (recvResult, lxErrn
 	}
 	r.full = got
 	if sk.sp != nil && flags&lxMsgPeek == 0 {
+		sk.sp.queue(sk.side, -got)
 		sk.sp.received(sk.side, got == 0)
 	}
 	if got > n {

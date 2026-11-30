@@ -117,12 +117,8 @@ func (g *dguest) eventfd2(initval uint64, flags int64) int64 {
 	if flags&^(lxONonblock|lxOCloexec|lxEfdSemaphore) != 0 {
 		return sErr(lxEINVAL)
 	}
-	f, e := hostless("anon_inode:[eventfd]")
-	if e != 0 {
-		return sErr(e)
-	}
 	ev := &eventfd{n: g.netState(), count: initval, sem: flags&lxEfdSemaphore != 0, id: eventfdIDs.Add(1) - 1}
-	d := &dfile{f: f, gp: "anon_inode:[eventfd]", stub: -1, ev: ev}
+	d := &dfile{gp: "anon_inode:[eventfd]", stub: -1, ev: ev}
 	d.nonblock.Store(flags&lxONonblock != 0)
 	fd := g.ft.add(d, 0)
 	if fd >= 0 && flags&lxOCloexec != 0 {

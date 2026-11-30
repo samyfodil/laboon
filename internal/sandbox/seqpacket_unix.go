@@ -22,13 +22,31 @@ const hostSeqpacket = runtime.GOOS != "darwin"
 // datagram, sent again each time a receive takes it, so the peer stays
 // readable for poll; the pair keeps both host sockets open (fd) to send it. A
 // sender whose peer has no room left gets ENOBUFS rather than blocking, as
-// Darwin datagrams do.
+// Darwin datagrams do. The pair counts the bytes queued to each end, which
+// SIOCINQ of a seqpacket socket sums over every record (unix_inq_len) and
+// the host reports for one datagram only.
 type seqPair struct {
 	mu      sync.Mutex
 	fd      [2]int  // the pair's own descriptors of the two host sockets
 	closed  [2]bool // the guest closed that end
 	ended   [2]bool // that end will send no more: closed or shut down for writing
 	pending [2]bool // the end of the stream is owed to that end: its buffer was full
+	queued  [2]int  // the bytes of the records sent to that end and not yet taken
+}
+
+// queue counts n more bytes (fewer for a negative n) sent to side, before
+// the send so a receive never takes a record not yet counted.
+func (p *seqPair) queue(side, n int) {
+	p.mu.Lock()
+	p.queued[side] += n
+	p.mu.Unlock()
+}
+
+// inq is SIOCINQ of side: the bytes of every record waiting for it.
+func (p *seqPair) inq(side int) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return max(p.queued[side], 0)
 }
 
 // newSeqPair makes the host datagram pair and the pair's own descriptors.

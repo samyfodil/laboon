@@ -51,12 +51,8 @@ func (g *dguest) epollCreate1(flags int64) int64 {
 	if flags&^lxOCloexec != 0 {
 		return sErr(lxEINVAL)
 	}
-	f, e := anonFile("anon_inode:[eventpoll]")
-	if e != 0 {
-		return sErr(e)
-	}
 	ep := &epoll{interest: map[int]*epItem{}}
-	ep.self = &dfile{f: f, gp: "anon_inode:[eventpoll]", stub: -1, ep: ep}
+	ep.self = &dfile{gp: "anon_inode:[eventpoll]", stub: -1, ep: ep}
 	fd := g.ft.add(ep.self, 0)
 	if flags&lxOCloexec != 0 {
 		g.ft.setCloexec(fd, true)

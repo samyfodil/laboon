@@ -278,8 +278,6 @@ func (g *dguest) descExec(d *dfile) (rf *os.File, own bool, e lxErrno) {
 			return nil, false, er
 		}
 		rf, own = f, true
-	case d.f != nil:
-		rf = d.f
 	case d.vf != nil: // a regular file the host maps: the loader maps a descriptor of its own
 		var f *os.File
 		de := lxEACCES
