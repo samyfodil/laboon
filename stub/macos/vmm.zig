@@ -721,6 +721,11 @@ pub const Vmm = struct {
                     if (addr + len > EXT_TOP) return neg(ENOMEM);
                     if (sc.args[3] & MAP_FIXED == 0 and anyMapped(addr, addr + len)) return neg(EEXIST);
                     lazyUnmap(v, ch, addr, addr + len, exchange);
+                    lazyCede(v, ch, addr, addr + len, exchange);
+                    if (sc.args[3] & MAP_ANON == 0 and (addr ^ sc.args[5]) & (HP - 1) == 0 and
+                        (rdHP(addr) == addr or !anyMapped(rdHP(addr), addr)) and
+                        (upHP(addr + len) == addr + len or !anyMapped(addr + len, upHP(addr + len))))
+                        if (lazyMap(v, ch, sc, addr, len, exchange)) |r| return r;
                     if (sc.args[3] & MAP_ANON == 0) {
                         // Recorded before the fill: the supervisor's writes reach
                         // only mapped guest memory (guestMapped).
@@ -2200,7 +2205,11 @@ fn setPage(e: *LazyVma, i: usize, st: u8) void {
     _ = hv_vm_protect(e.hlo + i * HP, HP, s2Flags(st));
 }
 
+// lazyAtLocked is the lazy mapping holding a, else one whose host pages do.
 fn lazyAtLocked(a: u64) ?*LazyVma {
+    for (g_lazy.items) |*e| {
+        if (a >= e.lo and a < e.hi) return e;
+    }
     for (g_lazy.items) |*e| {
         if (a >= e.hlo and a < e.hhi) return e;
     }
@@ -2211,6 +2220,7 @@ fn lazyAtLocked(a: u64) ?*LazyVma {
 // protection, as ptrace's).
 fn lazyNeedLocked(a: u64, store: bool, force: bool, out: *LazyAsk) Need {
     const e = lazyAtLocked(a) orelse return .none;
+    if (a < e.lo or a >= e.hi) return .fault;
     const i: usize = @intCast((a - e.hlo) / HP);
     const st = e.st[i];
     const p: u64 = (st >> 4) & 7;
@@ -2432,7 +2442,7 @@ fn lazyEnd(a: u64, hi: u64) ?u64 {
     g_lazy_mu.lock();
     defer g_lazy_mu.unlock();
     for (g_lazy.items) |e| {
-        if (a >= e.lo and a < e.hi) return @min(hi, e.hi);
+        if (a >= e.hlo and a < e.hhi) return @min(hi, e.hhi);
     }
     return null;
 }
@@ -2457,6 +2467,7 @@ fn letLocked(v: *Vmm, ch: *chan.Chan, e: *LazyVma, j: usize, exchange: ExchangeF
 // this process maps no more.
 fn lazyUnmap(v: *Vmm, ch: *chan.Chan, lo: u64, hi: u64, exchange: ExchangeFn) void {
     if (!g_lazy_any.load(.acquire)) return;
+    while (holeIn(lo, hi)) |h| cede(v, ch, h, lo, hi, exchange);
     var gone: std.ArrayListUnmanaged(u64) = .{};
     defer gone.deinit(gpa);
     g_lazy_mu.lock();
@@ -2505,6 +2516,107 @@ fn lazyUnmap(v: *Vmm, ch: *chan.Chan, lo: u64, hi: u64, exchange: ExchangeFn) vo
     g_lazy_any.store(g_lazy.items.len != 0, .release);
     g_lazy_mu.unlock();
     for (gone.items[0..n]) |id| _ = lcCall(v, ch, LC_UNMAPFILE, .{ id, 0, 0, 0, 0, 0 }, exchange);
+}
+
+// holeIn is the host page of a lazy mapping that [lo, hi) cuts a hole in,
+// leaving its mapping on both sides of the hole there.
+fn holeIn(lo: u64, hi: u64) ?u64 {
+    g_lazy_mu.lock();
+    defer g_lazy_mu.unlock();
+    for (g_lazy.items) |e| {
+        const rlo = @max(lo, e.lo);
+        const rhi = @min(hi, e.hi);
+        if (rlo < rhi and rlo > e.lo and rhi < e.hi and upHP(rlo) > rdHP(rhi)) return rdHP(rlo);
+    }
+    return null;
+}
+
+// lazyCede gives the host pages at the ends of [lo, hi) that lazy mappings
+// beside it hold back to plain RAM: a mapping is about to take [lo, hi).
+fn lazyCede(v: *Vmm, ch: *chan.Chan, lo: u64, hi: u64, exchange: ExchangeFn) void {
+    if (!g_lazy_any.load(.acquire) or hi <= lo) return;
+    for ([2]u64{ rdHP(lo), rdHP(hi - 1) }) |h| {
+        g_lazy_mu.lock();
+        const held = lazyAtLocked(h) != null;
+        g_lazy_mu.unlock();
+        if (held) cede(v, ch, h, lo, hi, exchange);
+    }
+}
+
+// cede makes host page h plain RAM holding what the lazy mappings there show
+// the guest, but zero over [xlo, xhi), and takes it out of them.
+fn cede(v: *Vmm, ch: *chan.Chan, h: u64, xlo: u64, xhi: u64, exchange: ExchangeFn) void {
+    const R = [2]u64;
+    var parts: [8]R = undefined;
+    var np: usize = 0;
+    g_lazy_mu.lock();
+    for (g_lazy.items) |e| {
+        if (h < e.hlo or h >= e.hhi) continue;
+        const glo = @max(e.lo, h);
+        const ghi = @min(e.hi, h + HP);
+        for ([2]R{ .{ glo, @min(ghi, xlo) }, .{ @max(glo, xhi), ghi } }) |r| {
+            if (r[0] < r[1] and np < parts.len) {
+                parts[np] = r;
+                np += 1;
+            }
+        }
+    }
+    g_lazy_mu.unlock();
+    for (parts[0..np]) |r| _ = lazyTouch(v, ch, r[0], r[1] - r[0], false, exchange);
+    var tmp: [HP]u8 align(16) = [_]u8{0} ** HP;
+    const host = v.ram + @as(usize, @intCast(h));
+    var gone: [8]u64 = undefined;
+    var ng: usize = 0;
+    g_lazy_mu.lock();
+    for (parts[0..np]) |r| {
+        const e = lazyAtLocked(r[0]) orelse continue;
+        if (e.st[@intCast((h - e.hlo) / HP)] & 7 == 0) continue;
+        const o: usize = @intCast(r[0] - h);
+        const n: usize = @intCast(r[1] - r[0]);
+        @memcpy(tmp[o .. o + n], host[o .. o + n]);
+    }
+    var i: usize = 0;
+    while (i < g_lazy.items.len) {
+        const e = g_lazy.items[i];
+        if (h < e.hlo or h >= e.hhi) {
+            i += 1;
+            continue;
+        }
+        const j: usize = @intCast((h - e.hlo) / HP);
+        if (e.st[j] & LST_W != 0) letLocked(v, ch, &g_lazy.items[i], j, exchange);
+        if (h > e.hlo and e.lo < h) {
+            if (gpa.dupe(u8, e.st[0..j])) |st| {
+                g_lazy.append(gpa, .{ .lo = e.lo, .hi = @min(e.hi, h), .hlo = e.hlo, .hhi = h, .boff = e.boff, .id = e.id, .sfd = e.sfd, .shared = e.shared, .ro = e.ro, .st = st }) catch gpa.free(st);
+            } else |_| {}
+        }
+        if (h + HP < e.hhi and e.hi > h + HP) {
+            if (gpa.dupe(u8, e.st[j + 1 ..])) |st| {
+                g_lazy.append(gpa, .{ .lo = @max(e.lo, h + HP), .hi = e.hi, .hlo = h + HP, .hhi = e.hhi, .boff = e.boff + (h + HP - e.hlo), .id = e.id, .sfd = e.sfd, .shared = e.shared, .ro = e.ro, .st = st }) catch gpa.free(st);
+            } else |_| {}
+        }
+        if (ng < gone.len) {
+            gone[ng] = e.id;
+            ng += 1;
+        }
+        gpa.free(e.st);
+        _ = g_lazy.swapRemove(i);
+    }
+    _ = hv_vm_unmap(h, HP);
+    _ = mmap(host, HP, 3, D_MAP_FIXED | D_MAP_ANON | D_MAP_PRIVATE, -1, 0);
+    @memcpy(host[0..HP], &tmp);
+    _ = hv_vm_map(host, h, HP, MEM_READ | MEM_WRITE | MEM_EXEC);
+    var n: usize = 0;
+    for (gone[0..ng]) |id| {
+        var still = false;
+        for (g_lazy.items) |e| still = still or e.id == id;
+        if (!still) {
+            gone[n] = id;
+            n += 1;
+        }
+    }
+    g_lazy_any.store(g_lazy.items.len != 0, .release);
+    g_lazy_mu.unlock();
+    for (gone[0..n]) |id| _ = lcCall(v, ch, LC_UNMAPFILE, .{ id, 0, 0, 0, 0, 0 }, exchange);
 }
 
 // lazySync is msync over [lo, hi): the shared lazy pages held writable are
@@ -2617,6 +2729,10 @@ fn lazyFault(v: *Vmm, ch: *chan.Chan, fl: Fault, exchange: ExchangeFn) bool {
     };
     const p: u64 = (e.st[@intCast((a - e.hlo) / HP)] >> 4) & 7;
     const need: u64 = if (exec) 4 else if (store) PROT_WRITE else 1;
+    if (a < e.lo or a >= e.hi) {
+        g_lazy_mu.unlock();
+        return v.raise(ch, SIGSEGV, SEGV_MAPERR, a, fl, exchange);
+    }
     const r = if (p & need == 0) Need.fault else lazyNeedLocked(a, store, false, &k);
     g_lazy_mu.unlock();
     switch (r) {
@@ -2736,6 +2852,7 @@ fn mremap(v: *Vmm, ch: *chan.Chan, sc: Syscall, exchange: ExchangeFn) u64 {
         if (new_addr +% nn > EXT_TOP) return neg(ENOMEM);
         if (new_addr < old + on and old < new_addr + nn) return neg(EINVAL); // overlap
         lazyUnmap(v, ch, new_addr, new_addr + nn, exchange);
+        lazyCede(v, ch, new_addr, new_addr + nn, exchange);
         vmaWriteBack(v, ch, new_addr, new_addr + nn, true, sc, exchange); // clobber target: flush+forget
         dst = new_addr;
     } else {

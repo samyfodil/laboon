@@ -17,6 +17,8 @@
 //            faults SIGBUS, though this one had it open
 //   stubmem: calls whose memory argument lies in a page not touched yet
 //            (futex, clock_gettime, sigaltstack, rt_sigprocmask) act on it
+//   fixed:   mappings placed over parts of a shared one (MAP_FIXED) take
+//            their pages, and the file and the pages beside them keep theirs
 // build: -static-pie -pthread
 #include <fcntl.h>
 #include <pthread.h>
@@ -429,6 +431,45 @@ static int stubmem(void) {
 	return 0;
 }
 
+static int fixed(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0)
+		return bad("open");
+	char *p = mmap(0, 16 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED)
+		return bad("mmap");
+	if (!pageOK(p + 4 * PG, 4))
+		return bad("before");
+	char *a = mmap(p + 4 * PG, 4 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+	if (a != p + 4 * PG)
+		return bad("fixed anon");
+	for (int i = 0; i < 4 * PG; i++)
+		if (a[i] != 0)
+			return bad("fixed anon not zero");
+	memset(a, 'z', 4 * PG);
+	char *f = mmap(p + 8 * PG, 4 * PG, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 12 * PG);
+	if (f != p + 8 * PG || !pageOK(f, 12) || !pageOK(f + 3 * PG, 15))
+		return bad("fixed file");
+	char *g = mmap(p + 12 * PG, 4 * PG, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 12 * PG);
+	if (g != p + 12 * PG || !pageOK(g, 12))
+		return bad("fixed file in place");
+	if (!pageOK(p, 0) || !pageOK(p + 3 * PG, 3))
+		return bad("neighbours");
+	p[2 * PG] = 'S';
+	g[1] = 'G';
+	if (msync(p, 16 * PG, MS_SYNC) != 0)
+		return bad("msync");
+	char b[PG];
+	if (pread(fd, b, PG, 4 * PG) != PG || !pageOK(b, 4))
+		return bad("file page under the anon mapping");
+	if (pread(fd, b, 2, 12 * PG) != 2 || b[1] != 'G' || pread(fd, b, 1, 2 * PG) != 1 || b[0] != 'S')
+		return bad("stores");
+	if (munmap(p, 16 * PG) != 0 || pread(fd, b, 1, 2 * PG) != 1 || b[0] != 'S')
+		return bad("munmap");
+	printf("LAZY-OK\n");
+	return 0;
+}
+
 int main(int argc, char **argv) {
 	setvbuf(stdout, 0, _IONBF, 0);
 	const char *m = argc > 1 ? argv[1] : "sparse";
@@ -456,5 +497,7 @@ int main(int argc, char **argv) {
 		return trunccross();
 	if (!strcmp(m, "stubmem"))
 		return stubmem();
+	if (!strcmp(m, "fixed"))
+		return fixed();
 	return bad("mode");
 }

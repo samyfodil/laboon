@@ -158,3 +158,14 @@ func TestMmapLazyStubMem(t *testing.T) {
 func TestMmapLazyTruncCross(t *testing.T) {
 	runMmapGuest(t, guestPath(t, "mmaplazy"), patternFS(16), "LAZY-OK", "trunccross")
 }
+
+// Mappings placed over parts of a shared mapping of a non-host file
+// (MAP_FIXED: anonymous, private and shared ones of the file) take their
+// pages, while the file and the pages beside them keep theirs.
+func TestMmapLazyFixed(t *testing.T) {
+	c := patternFS(16)
+	runMmapGuest(t, guestPath(t, "mmaplazy"), c, "LAZY-OK", "fixed")
+	if got := wbData(c, 2*4096, 1) + wbData(c, 12*4096+1, 1); got != "SG" {
+		t.Fatalf("stores %q, want SG", got)
+	}
+}

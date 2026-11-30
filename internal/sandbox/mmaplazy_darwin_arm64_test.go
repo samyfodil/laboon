@@ -20,6 +20,7 @@ func TestMmapLazyHvf(t *testing.T) {
 		{"regrow", 4, "LAZY-OK"},
 		{"exec", 4, "LAZY-OK"},
 		{"budget", 4096, "LAZY-OK"},
+		{"fixed", 16, "LAZY-OK"},
 	} {
 		t.Run(m.mode, func(t *testing.T) {
 			c := patternFS(m.pages)
