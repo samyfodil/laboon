@@ -156,6 +156,26 @@ func (inOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 {
 	return eachVec(v, func(b [][2]uint64) int64 { return g.inotifyRead(d, b) })
 }
 
+// fdinfo lists the watches newest first, as the group's marks list: the
+// watched inode and its device (the kernel's dev_t), and the user's mask. No
+// file handle follows, as for a filesystem without export operations, which
+// laboon's are (name_to_handle_at).
+func (inOps) fdinfo(_ *dguest, d *dfile) string {
+	in := d.fx.in
+	in.mu.Lock()
+	ws := make([]iwatch, 0, len(in.watch))
+	for _, w := range in.watch {
+		ws = append(ws, *w)
+	}
+	in.mu.Unlock()
+	slices.SortFunc(ws, func(a, b iwatch) int { return int(b.wd - a.wd) })
+	var b strings.Builder
+	for _, w := range ws {
+		fmt.Fprintf(&b, "inotify wd:%x ino:%x sdev:%x mask:%x ignored_mask:0 \n", w.wd, w.ino, kernelDev(w.dev), w.mask)
+	}
+	return b.String()
+}
+
 func (inOps) ioctl(g *dguest, d *dfile, req, arg uint64) int64 {
 	if req != lxFIONREAD {
 		return sErr(lxENOTTY)
@@ -280,6 +300,13 @@ type epollInfo struct {
 	data   uint64
 }
 
+// kernelDev is the kernel's internal dev_t of a user-space one, as fdinfo
+// prints a superblock's.
+func kernelDev(dev uint64) uint64 {
+	major, minor := (dev>>8)&0xfff, dev&0xff|(dev>>12)&^0xff
+	return major<<20 | minor
+}
+
 // epollFdinfo lists an epoll's registrations, as Linux's ep_show_fdinfo: the
 // target's fd, events (with error and hangup, which every registration has),
 // data, offset, inode and device (the kernel's dev_t).
@@ -292,9 +319,8 @@ func epollFdinfo(g *dguest, regs []epollInfo) string {
 			pos = p
 		}
 		st, _ := r.d.ops.stat(g, r.d)
-		major, minor := (st.dev>>8)&0xfff, st.dev&0xff|(st.dev>>12)&^0xff
 		fmt.Fprintf(&b, "tfd: %8d events: %8x data: %16x  pos:%d ino:%x sdev:%x\n",
-			r.fd, r.events|lxEpollErr|lxEpollHup, r.data, pos, st.ino, major<<20|minor)
+			r.fd, r.events|lxEpollErr|lxEpollHup, r.data, pos, st.ino, kernelDev(st.dev))
 	}
 	return b.String()
 }

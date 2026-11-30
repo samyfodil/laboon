@@ -67,9 +67,10 @@ type inotify struct {
 }
 
 type iwatch struct {
-	wd   int32
-	gp   string
-	mask uint32
+	wd       int32
+	gp       string
+	mask     uint32
+	ino, dev uint64 // the watched inode's, for fdinfo
 }
 
 func init() {
@@ -137,6 +138,10 @@ func (g *dguest) inotifyAddWatch(fd int64, pathAddr uint64, mask uint32) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
+	st, e := g.statGuest(gp)
+	if e != 0 {
+		return sErr(e)
+	}
 	if mask&inOnlydir != 0 && !fi.IsDir() {
 		return sErr(lxENOTDIR)
 	}
@@ -160,7 +165,7 @@ func (g *dguest) inotifyAddWatch(fd int64, pathAddr uint64, mask uint32) int64 {
 		g.ov.nwatch.Add(-1)
 		return sErr(lxENOSPC)
 	}
-	w := &iwatch{wd: in.next, gp: gp, mask: events}
+	w := &iwatch{wd: in.next, gp: gp, mask: events, ino: st.ino, dev: st.dev}
 	in.next++
 	in.watch[w.wd] = w
 	return int64(w.wd)

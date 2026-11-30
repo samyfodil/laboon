@@ -402,6 +402,19 @@ static void fdinfos(void) {
 	CHECK(strstr(b, "it_value: (49, ") || strstr(b, "it_value: (50, 0)"));
 	int in = inotify_init1(IN_NONBLOCK);
 	CHECK(fdinfo(in, b, sizeof b) > 0 && strstr(b, "flags:\t04000\n"));
+	/* inotify watches: newest first, the watched inode and its device, the
+	   user's mask; the file handle that may follow depends on the filesystem */
+	struct stat dst, sst;
+	CHECK(stat("/tmp", &dst) == 0 && stat("/", &sst) == 0);
+	CHECK(inotify_add_watch(in, "/tmp", IN_CREATE | IN_DELETE) == 1 && inotify_add_watch(in, "/", IN_ACCESS | IN_ONESHOT) == 2);
+	CHECK(inotify_add_watch(in, "/tmp", IN_MODIFY | IN_MASK_ADD) == 1 && fdinfo(in, b, sizeof b) > 0);
+	snprintf(want, sizeof want, "inotify wd:2 ino:%lx sdev:%x mask:80000001 ignored_mask:0 ", (unsigned long)sst.st_ino,
+		(unsigned)(major(sst.st_dev) << 20 | minor(sst.st_dev)));
+	char *w2 = strstr(b, want);
+	snprintf(want, sizeof want, "inotify wd:1 ino:%lx sdev:%x mask:302 ignored_mask:0 ", (unsigned long)dst.st_ino,
+		(unsigned)(major(dst.st_dev) << 20 | minor(dst.st_dev)));
+	char *w1 = strstr(b, want);
+	CHECK(w2 && w1 && w2 < w1);
 	int pf = syscall(SYS_pidfd_open, getpid(), 0);
 	snprintf(want, sizeof want, "Pid:\t%d\nNSpid:\t%d\n", getpid(), getpid());
 	CHECK(fdinfo(pf, b, sizeof b) > 0 && strstr(b, "flags:\t02000002\n") && strstr(b, want));
