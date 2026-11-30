@@ -108,6 +108,7 @@ func timesGet(k fileKey) (setTime, bool) {
 type WinFS struct {
 	rootAbs, upperAbs, workAbs string
 	lowerExact, upperExact     bool // the layer is case-insensitive: check exact names
+	anchors                    []*winAnchor
 }
 
 // HostONonblock is the host open flag for a non-blocking open; Windows files
@@ -125,11 +126,18 @@ func NewHostFS(rootAbs, upperAbs, workAbs string) HostFS {
 		fs.lowerExact = !CaseSensitive(rootAbs)
 		loadLowerMeta(rootAbs)
 	}
+	fs.addAnchor(rootAbs, fs.lowerExact)
+	fs.addAnchor(upperAbs, fs.upperExact)
+	fs.addAnchor(workAbs, fs.upperExact)
 	return fs
 }
 
 // NewRawHostFS is an uncached host backend confined to root (see the linux note).
-func NewRawHostFS(root string) HostFS { return &WinFS{rootAbs: root} }
+func NewRawHostFS(root string) HostFS {
+	fs := &WinFS{rootAbs: root}
+	fs.addAnchor(root, false)
+	return fs
+}
 
 const fileFlagsReparseBackup = windows.FILE_FLAG_BACKUP_SEMANTICS | windows.FILE_FLAG_OPEN_REPARSE_POINT
 
@@ -278,23 +286,36 @@ type dirEnt struct {
 // attributes, with dir's volume serial, which they share unless they are
 // reparse points.
 func dirList(dir string) (uint32, map[string]dirEnt) {
-	ents := map[string]dirEnt{}
 	h, err := openAttr(dir, windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE)
 	if err != nil {
-		return 0, ents
+		return 0, map[string]dirEnt{}
 	}
 	defer windows.CloseHandle(h)
 	var fi windows.ByHandleFileInformation
 	if windows.GetFileInformationByHandle(h, &fi) != nil {
-		return 0, ents
+		return 0, map[string]dirEnt{}
 	}
+	ents, _ := listHandle(h)
+	return fi.VolumeSerialNumber, ents
+}
+
+// listHandle maps the names in the directory h is open on to their file ids
+// and attributes.
+func listHandle(h windows.Handle) (map[string]dirEnt, error) {
+	ents := map[string]dirEnt{}
 	// The entries are 8-byte aligned records, and a misaligned buffer fails
 	// the call (STATUS_DATATYPE_MISALIGNMENT): a []byte the compiler keeps on
 	// the stack has no alignment, so the buffer is words.
 	words := make([]uint64, 8<<10)
 	buf := unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), 8*len(words))
 	class := uint32(windows.FileIdBothDirectoryRestartInfo)
-	for windows.GetFileInformationByHandleEx(h, class, &buf[0], uint32(len(buf))) == nil {
+	for {
+		if err := windows.GetFileInformationByHandleEx(h, class, &buf[0], uint32(len(buf))); err != nil {
+			if err == windows.ERROR_NO_MORE_FILES {
+				return ents, nil
+			}
+			return ents, err
+		}
 		class = windows.FileIdBothDirectoryInfo
 		// FILE_ID_BOTH_DIR_INFO: NextEntryOffset at 0, FileAttributes at 56,
 		// FileNameLength at 60, FileId at 96, FileName at 104.
@@ -316,7 +337,6 @@ func dirList(dir string) (uint32, map[string]dirEnt) {
 			off += next
 		}
 	}
-	return fi.VolumeSerialNumber, ents
 }
 
 func keyOf(p string) (fileKey, *windows.ByHandleFileInformation, error) {
@@ -483,25 +503,6 @@ func HostPath(root, gp string) string {
 	return b.String()
 }
 
-func (fs *WinFS) exact(p string) bool {
-	switch {
-	case fs.rootAbs != "" && strings.HasPrefix(p, fs.rootAbs+`\`):
-		if !fs.lowerExact {
-			return true
-		}
-	case fs.upperExact:
-	default:
-		return true
-	}
-	var fd windows.Win32finddata
-	h, err := windows.FindFirstFile(extPath(p), &fd)
-	if err != nil {
-		return true // the operation itself reports the error
-	}
-	windows.FindClose(h)
-	return windows.UTF16ToString(fd.FileName[:]) == filepath.Base(p)
-}
-
 func notExist(op, p string) error {
 	return &os.PathError{Op: op, Path: p, Err: windows.ERROR_FILE_NOT_FOUND}
 }
@@ -509,9 +510,6 @@ func notExist(op, p string) error {
 // ---- HostFS ----------------------------------------------------------------------
 
 func (fs *WinFS) hOpen(p string, flag int, perm os.FileMode) (*os.File, error) {
-	if !fs.exact(p) {
-		return nil, notExist("open", p)
-	}
 	var access uint32
 	switch flag & (os.O_RDONLY | os.O_WRONLY | os.O_RDWR) {
 	case os.O_WRONLY:
@@ -530,67 +528,62 @@ func (fs *WinFS) hOpen(p string, flag int, perm os.FileMode) (*os.File, error) {
 	var disp uint32
 	switch {
 	case flag&(os.O_CREATE|os.O_EXCL) == os.O_CREATE|os.O_EXCL:
-		disp = windows.CREATE_NEW
-	case flag&(os.O_CREATE|os.O_TRUNC) == os.O_CREATE|os.O_TRUNC:
-		disp = windows.CREATE_ALWAYS
+		disp = windows.FILE_CREATE
 	case flag&os.O_CREATE != 0:
-		disp = windows.OPEN_ALWAYS
-	case flag&os.O_TRUNC != 0:
-		disp = windows.TRUNCATE_EXISTING
+		disp = windows.FILE_OPEN_IF
 	default:
-		disp = windows.OPEN_EXISTING
+		disp = windows.FILE_OPEN
 	}
-	// An append-only handle cannot truncate, so O_TRUNC is done by a write
-	// handle of its own once the file is open.
-	truncAppend := access&windows.FILE_APPEND_DATA != 0 && flag&os.O_TRUNC != 0
-	if truncAppend {
-		switch disp {
-		case windows.CREATE_ALWAYS:
-			disp = windows.OPEN_ALWAYS
-		case windows.TRUNCATE_EXISTING:
-			disp = windows.OPEN_EXISTING
+	var f *os.File
+	err := fs.at(p, false, func(pl winPlace) error {
+		h, _, err := ntCreate(pl.dir, pl.base, access, shareAll, windows.FILE_ATTRIBUTE_NORMAL, disp, 0)
+		if err == windows.ERROR_ACCESS_DENIED {
+			h, _, err = ntCreate(pl.dir, pl.base, access&^windows.FILE_WRITE_ATTRIBUTES, shareAll, windows.FILE_ATTRIBUTE_NORMAL, disp, 0)
 		}
-	}
-	h, err := windows.CreateFile(extPath(p), access,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, disp, fileFlagsReparseBackup, 0)
-	if err == windows.ERROR_ACCESS_DENIED && access&windows.FILE_WRITE_ATTRIBUTES != 0 {
-		access &^= windows.FILE_WRITE_ATTRIBUTES
-		h, err = windows.CreateFile(extPath(p), access,
-			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, disp, fileFlagsReparseBackup, 0)
-	}
+		if err != nil {
+			return err
+		}
+		var fi windows.ByHandleFileInformation
+		err = windows.GetFileInformationByHandle(h, &fi)
+		if err == nil && pl.exact && disp != windows.FILE_CREATE && !exactName(pl, handleKey(&fi).id) {
+			err = windows.ERROR_FILE_NOT_FOUND
+		}
+		if err == nil && fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+			err = lxELOOP
+			if isSockHandle(h) {
+				err = lxENXIO
+			}
+		}
+		// The file is opened first and emptied once known to be the one
+		// named, and an append-only handle cannot truncate: a write handle of
+		// its own does.
+		if err == nil && flag&os.O_TRUNC != 0 {
+			if access&windows.GENERIC_WRITE != 0 {
+				err = windows.Ftruncate(h, 0)
+			} else {
+				err = truncateSame(pl, &fi)
+			}
+		}
+		if err != nil {
+			windows.CloseHandle(h)
+			return err
+		}
+		if disp == windows.FILE_CREATE {
+			metaSet(handleKey(&fi), lxSIFREG|uint32(perm.Perm()))
+		}
+		f = os.NewFile(uintptr(h), p)
+		return nil
+	})
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: p, Err: err}
 	}
-	var fi windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
-		windows.CloseHandle(h)
-		return nil, &os.PathError{Op: "open", Path: p, Err: err}
-	}
-	if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		e := lxELOOP
-		if isSockHandle(h) {
-			e = lxENXIO
-		}
-		windows.CloseHandle(h)
-		return nil, &os.PathError{Op: "open", Path: p, Err: e}
-	}
-	if truncAppend {
-		if err := truncateSame(p, &fi); err != nil {
-			windows.CloseHandle(h)
-			return nil, &os.PathError{Op: "open", Path: p, Err: err}
-		}
-	}
-	if disp == windows.CREATE_NEW {
-		metaSet(handleKey(&fi), lxSIFREG|uint32(perm.Perm()))
-	}
-	return os.NewFile(uintptr(h), p), nil
+	return f, nil
 }
 
-// truncateSame empties the file at p, which must still be the object fi
+// truncateSame empties the file at pl, which must still be the object fi
 // describes (an open handle's), through a write handle of its own.
-func truncateSame(p string, fi *windows.ByHandleFileInformation) error {
-	h, err := windows.CreateFile(extPath(p), windows.GENERIC_WRITE,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, fileFlagsReparseBackup, 0)
+func truncateSame(pl winPlace, fi *windows.ByHandleFileInformation) error {
+	h, _, err := ntCreate(pl.dir, pl.base, windows.GENERIC_WRITE|windows.FILE_READ_ATTRIBUTES, shareAll, 0, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE)
 	if err != nil {
 		return err
 	}
@@ -606,19 +599,19 @@ func truncateSame(p string, fi *windows.ByHandleFileInformation) error {
 }
 
 func (fs *WinFS) hLstat(p string) (os.FileInfo, error) {
-	if !fs.exact(p) {
-		return nil, notExist("lstat", p)
-	}
-	_, fi, err := keyOf(p)
-	if err != nil {
-		return nil, err
-	}
-	st := byHandleStat(fi)
-	if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		if !isSock(p) {
-			return nil, &os.PathError{Op: "lstat", Path: p, Err: lxELOOP}
+	var st HostStat
+	err := fs.openObj(p, 0, shareAll, 0, func(h windows.Handle, fi *windows.ByHandleFileInformation, _ winPlace) error {
+		st = byHandleStat(fi)
+		if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+			if !isSockHandle(h) {
+				return lxELOOP
+			}
+			st.mode = lxSIFSCK | st.mode&0o7777
 		}
-		st.mode = lxSIFSCK | st.mode&0o7777
+		return nil
+	})
+	if err != nil {
+		return nil, &os.PathError{Op: "lstat", Path: p, Err: err}
 	}
 	return &winInfo{name: UnescapeName(filepath.Base(p)), st: st}, nil
 }
@@ -629,32 +622,27 @@ const ioReparseTagAFUnix = 0x80000023
 
 // isSockHandle reports whether h is a host AF_UNIX socket's name.
 func isSockHandle(h windows.Handle) bool {
-	var ti struct{ attrs, tag uint32 }
-	if windows.GetFileInformationByHandleEx(h, windows.FileAttributeTagInfo, (*byte)(unsafe.Pointer(&ti)), uint32(unsafe.Sizeof(ti))) != nil {
-		return false
-	}
-	return ti.attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 && ti.tag == ioReparseTagAFUnix
-}
-
-func isSock(p string) bool {
-	h, err := openAttr(p, windows.FILE_READ_ATTRIBUTES)
-	if err != nil {
-		return false
-	}
-	defer windows.CloseHandle(h)
-	return isSockHandle(h)
+	attrs, tag, err := attrTag(h)
+	return err == nil && attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 && tag == ioReparseTagAFUnix
 }
 
 // sunPathMax is the room Winsock's sockaddr_un has for a path and its NUL.
 const sunPathMax = 108
 
-// hReachSock hands op the host path of the AF_UNIX socket at p.
+// hReachSock hands op the host path of the AF_UNIX socket at p. Winsock takes
+// only a path, so op names the socket by p once the walk has found it there.
 func (fs *WinFS) hReachSock(p string, op func(addr string) error) error {
-	if !fs.exact(p) {
-		return notExist("connect", p)
+	err := fs.openObj(p, 0, shareAll, 0, func(h windows.Handle, _ *windows.ByHandleFileInformation, _ winPlace) error {
+		if !isSockHandle(h) {
+			return lxECONNREFUSED
+		}
+		return nil
+	})
+	if err == lxECONNREFUSED {
+		return err
 	}
-	if !isSock(p) {
-		return lxECONNREFUSED
+	if err != nil {
+		return &os.PathError{Op: "connect", Path: p, Err: err}
 	}
 	if len(p) >= sunPathMax {
 		return lxENAMETOOLONG
@@ -662,10 +650,16 @@ func (fs *WinFS) hReachSock(p string, op func(addr string) error) error {
 	return op(p)
 }
 
-// hBindSock has bind make the AF_UNIX socket at p.
+// hBindSock has bind make the AF_UNIX socket at p, once a walk reaches its
+// directory.
 func (fs *WinFS) hBindSock(p string, bind func(addr string) error) error {
-	if !fs.exact(filepath.Dir(p)) {
-		return notExist("bind", p)
+	if err := fs.at(p, true, func(pl winPlace) error {
+		if pl.base == "" {
+			return windows.ERROR_ALREADY_EXISTS
+		}
+		return nil
+	}); err != nil {
+		return &os.PathError{Op: "bind", Path: p, Err: err}
 	}
 	if len(p) >= sunPathMax {
 		return lxENAMETOOLONG
@@ -674,23 +668,59 @@ func (fs *WinFS) hBindSock(p string, bind func(addr string) error) error {
 }
 
 func (fs *WinFS) hReadlink(p string) (string, error) {
-	fi, err := fs.hLstat(p)
+	var s string
+	err := fs.openObj(p, windows.GENERIC_READ, shareAll, 0, func(h windows.Handle, fi *windows.ByHandleFileInformation, _ winPlace) error {
+		if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+			if isSockHandle(h) {
+				return lxEINVAL
+			}
+			return lxELOOP
+		}
+		if byHandleStat(fi).mode&lxSIFMT != lxSIFLNK {
+			return lxEINVAL
+		}
+		b, err := io.ReadAll(handleReader(h))
+		s = string(b)
+		return err
+	})
 	if err != nil {
-		return "", err
+		return "", &os.PathError{Op: "readlink", Path: p, Err: err}
 	}
-	if fi.Mode()&os.ModeSymlink == 0 {
-		return "", &os.PathError{Op: "readlink", Path: p, Err: lxEINVAL}
+	return s, nil
+}
+
+// handleReader reads from h, which stays the caller's to close.
+type handleReader windows.Handle
+
+func (h handleReader) Read(b []byte) (int, error) {
+	var n uint32
+	if err := windows.ReadFile(windows.Handle(h), b, &n, nil); err != nil {
+		return int(n), err
 	}
-	b, err := os.ReadFile(p)
-	return string(b), err
+	if n == 0 && len(b) > 0 {
+		return 0, io.EOF
+	}
+	return int(n), nil
 }
 
 func (fs *WinFS) hMkdir(p string, perm uint32) error {
-	if err := windows.CreateDirectory(extPath(p), nil); err != nil {
+	err := fs.at(p, false, func(pl winPlace) error {
+		if pl.base == "" {
+			return windows.ERROR_ALREADY_EXISTS
+		}
+		h, _, err := ntCreate(pl.dir, pl.base, windows.FILE_READ_ATTRIBUTES, shareAll, windows.FILE_ATTRIBUTE_NORMAL, windows.FILE_CREATE, windows.FILE_DIRECTORY_FILE)
+		if err != nil {
+			return err
+		}
+		defer windows.CloseHandle(h)
+		var fi windows.ByHandleFileInformation
+		if windows.GetFileInformationByHandle(h, &fi) == nil {
+			metaSet(handleKey(&fi), lxSIFDIR|perm&0o7777)
+		}
+		return nil
+	})
+	if err != nil {
 		return &os.PathError{Op: "mkdir", Path: p, Err: err}
-	}
-	if k, _, err := keyOf(p); err == nil {
-		metaSet(k, lxSIFDIR|perm&0o7777)
 	}
 	return nil
 }
@@ -708,7 +738,7 @@ func (fs *WinFS) mkTyped(p string, mode uint32, data []byte) error {
 		werr = serr
 	}
 	if werr != nil {
-		os.Remove(p)
+		fs.hUnlink(p, false)
 		return werr
 	}
 	st := fi.Sys().(*HostStat)
@@ -735,7 +765,11 @@ func (fs *WinFS) hIDs() func(hp string) (core.NodeID, bool) {
 		dir := filepath.Dir(hp)
 		l, ok := dirs[dir]
 		if !ok {
-			l.vol, l.ents = dirList(dir)
+			fs.openObj(dir, windows.FILE_LIST_DIRECTORY, shareAll, windows.FILE_DIRECTORY_FILE, func(h windows.Handle, fi *windows.ByHandleFileInformation, _ winPlace) error {
+				l.vol = fi.VolumeSerialNumber
+				l.ents, _ = listHandle(h)
+				return nil
+			})
 			dirs[dir] = l
 		}
 		e, ok := l.ents[filepath.Base(hp)]
@@ -766,30 +800,41 @@ type fileRenameInfoEx struct {
 }
 
 const (
-	fileRenameInfoExClass  = 22 // FileRenameInfoEx
 	renameReplaceIfExists  = 0x1
 	renamePosixSemantics   = 0x2
 	renameIgnoreReadonly   = 0x40
-	fileDispositionInfoEx  = 21 // FileDispositionInfoEx
 	dispositionDelete      = 0x1
 	dispositionPosix       = 0x2
 	dispositionIgnoreRdonl = 0x10
 )
 
-// renameHandle renames the open file h to to, replacing it if it exists, with
-// POSIX semantics: open handles to the replaced file stay valid.
-func renameHandle(h windows.Handle, to string) error {
-	name, err := windows.UTF16FromString(`\??\` + to)
+// renameAt renames the open file h to pl, replacing what is there, with POSIX
+// semantics where the volume has them: open handles to the replaced file stay
+// valid.
+func renameAt(h windows.Handle, pl winPlace) error {
+	buf, err := nameInfo(renameReplaceIfExists|renamePosixSemantics|renameIgnoreReadonly, pl.dir, pl.base)
 	if err != nil {
 		return err
 	}
-	name = name[:len(name)-1]
-	buf := make([]byte, int(unsafe.Offsetof(fileRenameInfoEx{}.name))+2*len(name)+2)
-	ri := (*fileRenameInfoEx)(unsafe.Pointer(&buf[0]))
-	ri.flags = renameReplaceIfExists | renamePosixSemantics | renameIgnoreReadonly
-	ri.nameLength = uint32(2 * len(name))
-	copy(unsafe.Slice(&ri.name[0], len(name)), name)
-	return windows.SetFileInformationByHandle(h, fileRenameInfoExClass, &buf[0], uint32(len(buf)))
+	err = setInfo(h, fileRenameInformationEx, buf)
+	if err == windows.ERROR_INVALID_PARAMETER || err == windows.ERROR_NOT_SUPPORTED || err == windows.ERROR_INVALID_FUNCTION {
+		(*fileRenameInfoEx)(unsafe.Pointer(&buf[0])).flags = 1 // ReplaceIfExists
+		err = setInfo(h, windows.FileRenameInformation, buf)
+	}
+	return err
+}
+
+// removeDirAt removes the directory at pl, reporting false when pl is not one.
+func removeDirAt(pl winPlace) (bool, error) {
+	h, _, err := ntCreate(pl.dir, pl.base, windows.DELETE|windows.FILE_READ_ATTRIBUTES, shareAll, 0, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE)
+	if err != nil {
+		return false, err
+	}
+	defer windows.CloseHandle(h)
+	if attrs, _, err := attrTag(h); err != nil || attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return false, err
+	}
+	return true, deleteHandle(h)
 }
 
 func (fs *WinFS) hRename(from, to string, exchange bool) error {
@@ -804,22 +849,26 @@ func (fs *WinFS) hRename(from, to string, exchange bool) error {
 		}
 		return fs.hRename(tmp, to, false)
 	}
-	h, err := windows.CreateFile(extPath(from), windows.DELETE|windows.SYNCHRONIZE,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, fileFlagsReparseBackup, 0)
-	if err != nil {
-		return &os.LinkError{Op: "rename", Old: from, New: to, Err: err}
-	}
-	defer windows.CloseHandle(h)
-	err = renameHandle(h, to)
-	if err == windows.ERROR_ACCESS_DENIED {
-		// A directory cannot replace one; Linux allows it over an empty one.
-		if t, terr := fs.hLstat(to); terr == nil && t.IsDir() {
-			if rerr := windows.RemoveDirectory(extPath(to)); rerr != nil {
-				return &os.LinkError{Op: "rename", Old: from, New: to, Err: rerr}
-			}
-			err = renameHandle(h, to)
+	err := fs.openObj(from, windows.DELETE, shareAll, 0, func(h windows.Handle, _ *windows.ByHandleFileInformation, pl winPlace) error {
+		if pl.base == "" {
+			return lxEBUSY
 		}
-	}
+		return fs.at(to, true, func(tl winPlace) error {
+			if tl.base == "" {
+				return lxEBUSY
+			}
+			err := renameAt(h, tl)
+			if err == windows.ERROR_ACCESS_DENIED {
+				// A directory cannot replace one; Linux allows it over an empty one.
+				if isDir, derr := removeDirAt(tl); isDir {
+					if err = derr; err == nil {
+						err = renameAt(h, tl)
+					}
+				}
+			}
+			return err
+		})
+	})
 	if err != nil {
 		return &os.LinkError{Op: "rename", Old: from, New: to, Err: err}
 	}
@@ -827,68 +876,64 @@ func (fs *WinFS) hRename(from, to string, exchange bool) error {
 }
 
 func (fs *WinFS) hUnlink(p string, dir bool) error {
-	k, fi, err := keyOf(p)
-	if err != nil {
-		return err
-	}
-	isDir := fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0
-	if dir != isDir {
-		if dir {
-			return &os.PathError{Op: "rmdir", Path: p, Err: lxENOTDIR}
-		}
-		return &os.PathError{Op: "unlink", Path: p, Err: lxEISDIR}
-	}
-	held := false
+	op := "unlink"
 	if dir {
-		err = windows.RemoveDirectory(extPath(p))
-	} else {
-		held, err = unlinkPosix(p)
+		op = "rmdir"
 	}
+	err := fs.at(p, false, func(pl winPlace) error {
+		if pl.base == "" {
+			return lxEBUSY
+		}
+		// An exclusive open tells whether another handle still holds the
+		// file.
+		held := false
+		h, _, err := ntCreate(pl.dir, pl.base, windows.DELETE|windows.FILE_READ_ATTRIBUTES, 0, 0, windows.FILE_OPEN, 0)
+		if err == windows.ERROR_SHARING_VIOLATION {
+			held = true
+			h, _, err = ntCreate(pl.dir, pl.base, windows.DELETE|windows.FILE_READ_ATTRIBUTES, shareAll, 0, windows.FILE_OPEN, 0)
+		}
+		if err != nil {
+			return err
+		}
+		defer windows.CloseHandle(h)
+		var fi windows.ByHandleFileInformation
+		if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
+			return err
+		}
+		if pl.exact && !exactName(pl, handleKey(&fi).id) {
+			return windows.ERROR_FILE_NOT_FOUND
+		}
+		isDir := fi.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) == windows.FILE_ATTRIBUTE_DIRECTORY
+		if dir != isDir {
+			if dir {
+				return lxENOTDIR
+			}
+			return lxEISDIR
+		}
+		if err := deleteHandle(h); err != nil {
+			return err
+		}
+		// A file still open keeps its mode and times past its last name, as an
+		// unlinked Linux inode does, for the handles that fstat it.
+		if fi.NumberOfLinks <= 1 && !held {
+			metaDel(handleKey(&fi))
+		}
+		return nil
+	})
 	if err != nil {
-		return &os.PathError{Op: "unlink", Path: p, Err: err}
-	}
-	// A file still open keeps its mode and times past its last name, as an
-	// unlinked Linux inode does, for the handles that fstat it.
-	if fi.NumberOfLinks <= 1 && !held {
-		metaDel(k)
+		return &os.PathError{Op: op, Path: p, Err: err}
 	}
 	return nil
 }
 
-// deletePosix unlinks p with POSIX semantics: the name goes at once even while
-// the file is open.
-func deletePosix(p string) error {
-	_, err := unlinkPosix(p)
-	return err
-}
-
-// unlinkPosix is deletePosix, also reporting whether another handle still
-// holds the file: its exclusive open is refused while one does.
-func unlinkPosix(p string) (held bool, err error) {
-	h, err := windows.CreateFile(extPath(p), windows.DELETE, 0, nil, windows.OPEN_EXISTING, fileFlagsReparseBackup, 0)
-	if err != nil {
-		held = true
-		h, err = windows.CreateFile(extPath(p), windows.DELETE,
-			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, fileFlagsReparseBackup, 0)
-		if err != nil {
-			return false, err
-		}
-	}
-	defer windows.CloseHandle(h)
-	flags := uint32(dispositionDelete | dispositionPosix | dispositionIgnoreRdonl)
-	if err := windows.SetFileInformationByHandle(h, fileDispositionInfoEx, (*byte)(unsafe.Pointer(&flags)), 4); err != nil {
-		return held, windows.DeleteFile(extPath(p))
-	}
-	return held, nil
-}
-
 func (fs *WinFS) hChmod(p string, mode uint32) error {
-	k, fi, err := keyOf(p)
+	err := fs.openObj(p, 0, shareAll, 0, func(_ windows.Handle, fi *windows.ByHandleFileInformation, _ winPlace) error {
+		metaSet(handleKey(fi), byHandleStat(fi).mode&lxSIFMT|mode&0o7777)
+		return nil
+	})
 	if err != nil {
-		return err
+		return &os.PathError{Op: "chmod", Path: p, Err: err}
 	}
-	st := byHandleStat(fi)
-	metaSet(k, st.mode&lxSIFMT|mode&0o7777)
 	return nil
 }
 
@@ -906,30 +951,47 @@ func setTimes(h windows.Handle, atime, mtime syscall.Timespec) error {
 }
 
 func (fs *WinFS) hUtimes(p string, atime, mtime syscall.Timespec) error {
-	h, err := openAttr(p, windows.FILE_WRITE_ATTRIBUTES)
+	err := fs.openObj(p, windows.FILE_WRITE_ATTRIBUTES, shareAll, 0, func(h windows.Handle, _ *windows.ByHandleFileInformation, _ winPlace) error {
+		return setTimes(h, atime, mtime)
+	})
 	if err != nil {
 		return &os.PathError{Op: "utimes", Path: p, Err: err}
 	}
-	defer windows.CloseHandle(h)
-	return setTimes(h, atime, mtime)
+	return nil
 }
 
-// FutimesOf sets the open file f's times, through its path when the handle
-// lacks FILE_WRITE_ATTRIBUTES.
+// FutimesOf sets the open file f's times, through a reopen of its handle when
+// the handle lacks FILE_WRITE_ATTRIBUTES.
 func FutimesOf(f *os.File, atime, mtime syscall.Timespec) error {
-	if setTimes(windows.Handle(f.Fd()), atime, mtime) == nil {
+	h := windows.Handle(f.Fd())
+	if setTimes(h, atime, mtime) == nil {
 		return nil
 	}
-	h, err := openAttr(f.Name(), windows.FILE_WRITE_ATTRIBUTES)
+	r, _, err := ntCreate(h, "", windows.FILE_WRITE_ATTRIBUTES, shareAll, 0, windows.FILE_OPEN, 0)
 	if err != nil {
 		return err
 	}
-	defer windows.CloseHandle(h)
-	return setTimes(h, atime, mtime)
+	defer windows.CloseHandle(r)
+	return setTimes(r, atime, mtime)
 }
 
 func (fs *WinFS) hLink(from, to string) error {
-	if err := windows.CreateHardLink(extPath(to), extPath(from), 0); err != nil {
+	err := fs.openObj(from, windows.FILE_WRITE_ATTRIBUTES, shareAll, 0, func(h windows.Handle, fi *windows.ByHandleFileInformation, _ winPlace) error {
+		if fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+			return lxEPERM
+		}
+		return fs.at(to, true, func(tl winPlace) error {
+			if tl.base == "" {
+				return windows.ERROR_ALREADY_EXISTS
+			}
+			buf, err := nameInfo(0, tl.dir, tl.base)
+			if err != nil {
+				return err
+			}
+			return setInfo(h, fileLinkInformation, buf)
+		})
+	})
+	if err != nil {
 		return &os.LinkError{Op: "link", Old: from, New: to, Err: err}
 	}
 	return nil
@@ -959,15 +1021,16 @@ func (fs *WinFS) hTruncate(p string, n int64) error {
 }
 
 func (fs *WinFS) hStatfs(dir string) (core.StatFS, error) {
-	var avail, total, free uint64
-	if err := windows.GetDiskFreeSpaceEx(extPath(dir+`\`), &avail, &total, &free); err != nil {
+	var s core.StatFS
+	err := fs.openObj(dir, 0, shareAll, 0, func(h windows.Handle, fi *windows.ByHandleFileInformation, _ winPlace) error {
+		var err error
+		s, err = statfsHandle(h, fi)
+		return err
+	})
+	if err != nil {
 		return core.StatFS{}, &os.PathError{Op: "statfs", Path: dir, Err: err}
 	}
-	k, _, _ := keyOf(dir)
-	return core.StatFS{
-		Bsize: 4096, Blocks: total / 4096, Bfree: free / 4096, Bavail: avail / 4096,
-		Files: 1 << 32, Ffree: 1 << 31, Fsid: [2]uint32{k.vol, 0},
-	}, nil
+	return s, nil
 }
 
 const volumeNameGUID = 0x1
@@ -980,10 +1043,19 @@ func FstatfsOf(f *os.File) (core.StatFS, error) {
 	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
 		return core.StatFS{}, &os.PathError{Op: "fstatfs", Path: f.Name(), Err: err}
 	}
+	s, err := statfsHandle(h, &fi)
+	if err != nil {
+		return core.StatFS{}, &os.PathError{Op: "fstatfs", Path: f.Name(), Err: err}
+	}
+	return s, nil
+}
+
+// statfsHandle is the statfs of the volume holding h, which fi describes.
+func statfsHandle(h windows.Handle, fi *windows.ByHandleFileInformation) (core.StatFS, error) {
 	buf := make([]uint16, windows.MAX_LONG_PATH)
 	n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), volumeNameGUID)
 	if err != nil {
-		return core.StatFS{}, &os.PathError{Op: "fstatfs", Path: f.Name(), Err: err}
+		return core.StatFS{}, err
 	}
 	p := windows.UTF16ToString(buf[:n])
 	// \\?\Volume{guid}\rest: the volume root ends at the fourth separator.
@@ -996,7 +1068,7 @@ func FstatfsOf(f *os.File) (core.StatFS, error) {
 	}
 	var avail, total, free uint64
 	if err := windows.GetDiskFreeSpaceEx(root, &avail, &total, &free); err != nil {
-		return core.StatFS{}, &os.PathError{Op: "fstatfs", Path: f.Name(), Err: err}
+		return core.StatFS{}, err
 	}
 	return core.StatFS{
 		Bsize: 4096, Blocks: total / 4096, Bfree: free / 4096, Bavail: avail / 4096,
@@ -1004,21 +1076,43 @@ func FstatfsOf(f *os.File) (core.StatFS, error) {
 	}, nil
 }
 
+// hReadDir lists the directory at p from one handle on it: each entry is
+// opened relative to that handle, never by path.
 func (fs *WinFS) hReadDir(p string) ([]os.FileInfo, error) {
-	d, err := os.Open(p)
-	if err != nil {
-		return nil, err
-	}
-	names, err := d.Readdirnames(-1)
-	d.Close()
-	if err != nil {
-		return nil, err
-	}
-	out := make([]os.FileInfo, 0, len(names))
-	for _, n := range names {
-		if fi, err := fs.hLstat(p + `\` + n); err == nil {
-			out = append(out, fi)
+	var out []os.FileInfo
+	err := fs.openObj(p, windows.FILE_LIST_DIRECTORY|windows.FILE_TRAVERSE, shareAll, windows.FILE_DIRECTORY_FILE, func(h windows.Handle, fi *windows.ByHandleFileInformation, _ winPlace) error {
+		if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+			return lxELOOP
 		}
+		ents, err := listHandle(h)
+		if err != nil {
+			return err
+		}
+		out = make([]os.FileInfo, 0, len(ents))
+		for name := range ents {
+			if name == "." || name == ".." {
+				continue
+			}
+			c, _, err := ntCreate(h, name, windows.FILE_READ_ATTRIBUTES, shareAll, 0, windows.FILE_OPEN, 0)
+			if err != nil {
+				continue
+			}
+			var fi windows.ByHandleFileInformation
+			ok := windows.GetFileInformationByHandle(c, &fi) == nil
+			st := byHandleStat(&fi)
+			if ok && fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+				ok = isSockHandle(c)
+				st.mode = lxSIFSCK | st.mode&0o7777
+			}
+			windows.CloseHandle(c)
+			if ok {
+				out = append(out, &winInfo{name: UnescapeName(name), st: st})
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, &os.PathError{Op: "readdir", Path: p, Err: err}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name() < out[j].Name() })
 	return out, nil
@@ -1038,16 +1132,28 @@ func FchmodOf(f *os.File, mode uint32) error {
 // AnonFile makes an unnamed host file in dir (named with prefix only while it
 // is being made).
 func AnonFile(dir, prefix string) (*os.File, error) {
-	p := filepath.Join(dir, prefix+strconv.FormatUint(hostSeq.Add(1), 10))
-	f, err := (&WinFS{}).hOpen(p, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	d, err := windows.CreateFile(extPath(dir), dirAccess, shareAll, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
 	if err != nil {
-		return nil, err
+		return nil, &os.PathError{Op: "open", Path: dir, Err: err}
 	}
-	if err := deletePosix(p); err != nil {
-		f.Close()
-		return nil, err
+	defer windows.CloseHandle(d)
+	name := prefix + strconv.FormatUint(hostSeq.Add(1), 10)
+	p := filepath.Join(dir, name)
+	h, _, err := ntCreate(d, name, windows.GENERIC_READ|windows.GENERIC_WRITE|windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.FILE_WRITE_ATTRIBUTES,
+		shareAll, windows.FILE_ATTRIBUTE_NORMAL, windows.FILE_CREATE, windows.FILE_NON_DIRECTORY_FILE)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: p, Err: err}
 	}
-	return f, nil
+	var fi windows.ByHandleFileInformation
+	if err = windows.GetFileInformationByHandle(h, &fi); err == nil {
+		metaSet(handleKey(&fi), lxSIFREG|0o600)
+		err = deleteHandle(h)
+	}
+	if err != nil {
+		windows.CloseHandle(h)
+		return nil, &os.PathError{Op: "open", Path: p, Err: err}
+	}
+	return os.NewFile(uintptr(h), p), nil
 }
 
 // modeless reports whether the host keeps no permission bits for f's object:
