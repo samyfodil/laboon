@@ -324,6 +324,9 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 	}
 	if opath {
 		d := &dfile{gp: gp, stub: -1, isDir: isDir}
+		if isDir {
+			d.dirNode = g.pinPath(gp)
+		}
 		d.fx.opath = true
 		d.fx.oflags, d.fx.hasFlags = lxOPath, true
 		if !isDir {
@@ -364,7 +367,7 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 			f.Close()
 			return sErr(osErrno(err))
 		}
-		d := &dfile{f: f, gp: gp, isDir: true, stub: -1, mem: mem, dinfo: core.FileInfo(path.Base(gp), info, loc.Node.ID())}
+		d := &dfile{f: f, gp: gp, isDir: true, stub: -1, mem: mem, dirNode: loc.Node, dinfo: core.FileInfo(path.Base(gp), info, loc.Node.ID())}
 		// Pin the directory's identity so getdents enumerates the directory that
 		// was opened, not whichever one later occupies this path: if the path is
 		// rmdir'd and remade, or another directory is renamed onto it, a fresh

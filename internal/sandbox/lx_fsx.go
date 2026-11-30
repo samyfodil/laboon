@@ -158,23 +158,23 @@ func (g *dguest) setPfs(p *procFs) {
 	old.drop()
 }
 
-// setRoot makes the directory at gp g's root.
-func (g *dguest) setRoot(gp string) {
+// setRoot makes the directory n, at gp, g's root.
+func (g *dguest) setRoot(gp string, n core.Node) {
 	if g.pfs == nil {
 		g.pfs = newProcFs()
 	}
-	if old := g.pfs.root.Swap(&dirRef{path: gp, pin: g.pinPath(gp)}); old != nil {
+	if old := g.pfs.root.Swap(&dirRef{path: gp, pin: pinDir(n)}); old != nil {
 		old.pin.drop()
 	}
 }
 
-// pinPath holds the directory gp names.
-func (g *dguest) pinPath(gp string) *dirPin {
+// pinPath is the directory node gp names, nil if none.
+func (g *dguest) pinPath(gp string) core.Node {
 	loc, err := g.vns().Resolve(gp, true)
 	if err != nil {
 		return nil
 	}
-	return pinDir(loc.Node)
+	return loc.Node
 }
 
 // chrootRoot is the overlay-absolute directory the process sees as "/", or ""
@@ -198,18 +198,11 @@ func (g *dguest) chroot(pathAddr uint64) int64 {
 	if !g.capableFs(capSysAdmin) {
 		return sErr(lxEPERM)
 	}
-	gp, e := g.lookup(lxAtFdcwd, pathAddr, true)
+	loc, e := g.enterable(pathAddr)
 	if e != 0 {
 		return sErr(e)
 	}
-	fi, se := g.lstatGuest(gp)
-	if se != 0 {
-		return sErr(se)
-	}
-	if !fi.IsDir() {
-		return sErr(lxENOTDIR)
-	}
-	g.setRoot(gp)
+	g.setRoot(loc.Path, loc.Node)
 	return 0
 }
 
@@ -249,11 +242,12 @@ func (g *dguest) cwdRef() *dirRef {
 	return &dirRef{path: "/"}
 }
 
-func (g *dguest) setCwd(gp string) {
+// setCwd makes the directory n, at gp, g's working directory.
+func (g *dguest) setCwd(gp string, n core.Node) {
 	if g.pfs == nil {
 		g.pfs = newProcFs()
 	}
-	if old := g.pfs.cwd.Swap(&dirRef{path: gp, pin: g.pinPath(gp)}); old != nil {
+	if old := g.pfs.cwd.Swap(&dirRef{path: gp, pin: pinDir(n)}); old != nil {
 		old.pin.drop()
 	}
 }
