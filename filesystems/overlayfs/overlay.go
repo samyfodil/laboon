@@ -670,12 +670,23 @@ func (n *overlayNode) ID() NodeID {
 }
 func (n *overlayNode) Kind() Kind { return n.kind }
 
+// merged is whether more than one layer holds n.
+func (n *overlayNode) merged() bool {
+	c := 0
+	for _, l := range n.nodes {
+		if l != nil {
+			c++
+		}
+	}
+	return c > 1
+}
+
 func (n *overlayNode) Stat() (Attr, error) {
 	a, err := n.nodes[n.owner].Stat()
 	if err != nil {
 		return Attr{}, err
 	}
-	if a.Kind == Dir {
+	if a.Kind == Dir && n.merged() {
 		// A merged directory's link count is unknown (entries come from several
 		// layers), so report 1, as Linux overlayfs does.
 		a.Nlink = 1

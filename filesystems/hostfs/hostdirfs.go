@@ -552,6 +552,7 @@ func (f *HostDirFS) Remove(dir core.Node, name string, isDir bool) error {
 			return err
 		}
 		if k := d.kids[name]; k != nil {
+			k.removed.Store(true)
 			d.dropKidLocked(name, k)
 		}
 		return nil
@@ -638,6 +639,9 @@ func (n *HostNode) statH() (core.Attr, error) {
 	if a.Kind == core.Symlink {
 		a.Target, _ = n.fs.hh.readlinkH(h)
 	}
+	if a.Kind == core.Dir && h.removed.Load() {
+		a.Nlink = 0 // a host may keep counting a removed directory's own names
+	}
 	applyMeta(&a, n.fs.meta, n.id)
 	return a, nil
 }
@@ -659,7 +663,7 @@ func attrFromHostStat(st HostStat) core.Attr {
 		Gid:     st.gid,
 		Rdev:    st.rdev,
 		Size:    st.size,
-		Nlink:   uint64(st.nlink),
+		Nlink:   uint64(max(st.nlink, nlinkFloor)),
 		Blocks:  st.blocks,
 		Blksize: int64(st.blksize),
 		Atime:   TsNano(st.atime),

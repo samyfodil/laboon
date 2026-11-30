@@ -61,14 +61,16 @@ type hostHandle struct {
 	link atomic.Pointer[hlink] // nil for a root
 	// gone is set once laboon removed the name, or the name is known to reach
 	// another object: a closed descriptor is then never reopened.
-	gone  atomic.Bool
-	refs  atomic.Int32 // holds plus operations in flight; -1 while the descriptor is closed
-	used  atomic.Bool  // reached since the eviction sweep last passed it
-	nodes atomic.Int32 // the nodes that name it
-	seen  atomic.Uint64 // 1 + the trusted tree's epoch its name was last confirmed in
-	perm  bool         // a backend's root, never closed here
-	mu    sync.Mutex   // orders a reopen against a close
-	idx   int          // position in handles.all, -1 when not there; under handles.mu
+	gone atomic.Bool
+	// removed is set once laboon removed the name h was reached by.
+	removed atomic.Bool
+	refs    atomic.Int32  // holds plus operations in flight; -1 while the descriptor is closed
+	used    atomic.Bool   // reached since the eviction sweep last passed it
+	nodes   atomic.Int32  // the nodes that name it
+	seen    atomic.Uint64 // 1 + the trusted tree's epoch its name was last confirmed in
+	perm    bool          // a backend's root, never closed here
+	mu      sync.Mutex    // orders a reopen against a close
+	idx     int           // position in handles.all, -1 when not there; under handles.mu
 
 	kmu  sync.RWMutex
 	kids map[string]*hostHandle // the looked-up names in a directory, under kmu
@@ -374,6 +376,7 @@ func moved(fd *hostHandle, from string, td *hostHandle, to string, exchange bool
 		fd.kids[from] = r
 		return
 	}
+	r.removed.Store(true)
 	r.gone.Store(true)
 	r.closeIdle()
 }
