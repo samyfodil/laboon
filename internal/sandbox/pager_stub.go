@@ -36,7 +36,7 @@ func init() {
 
 // pagerServe does op for the stub's lazy mapping of open-file id. A touch
 // answers the run of ready pages around off, in bytes: before it in the low
-// half, from it on in the high.
+// half, from it on in the high; g holds them (pin) until its next call.
 func (g *dguest) pagerServe(id, off, op, n uint64) int64 {
 	m := g.mp
 	m.mu.Lock()
@@ -66,7 +66,13 @@ func (g *dguest) pagerServe(id, off, op, n uint64) int64 {
 		for q := b; q < f; q++ {
 			sb.opened(q)
 		}
+		// The stub opens the answered pages after this returns: they are held
+		// until the thread's next call, or a reclaim between could drop one
+		// the stub then opens over a hole.
+		pp := pagePin{sb, b, f}
+		sb.pins = append(sb.pins, pp)
 		sb.mu.Unlock()
+		g.pins = append(g.pins, pp)
 		if op == pgOpWrite {
 			m.hold(id, sb, o, o+int64(n), 1)
 		}
