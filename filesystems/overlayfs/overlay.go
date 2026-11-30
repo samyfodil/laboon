@@ -898,5 +898,7 @@ type heldNode struct {
 // CloneNode returns an independent copy, so a resolver cache hit never shares a
 // node that copy-up may rewrite in place.
 func (n *overlayNode) CloneNode() Node {
-	return n.fs.node(n.path(), append([]Node(nil), n.nodes...), n.owner, n.kind)
+	c := &overlayNode{fs: n.fs, nodes: append([]Node(nil), n.nodes...), owner: n.owner, kind: n.kind}
+	c.p.Store(n.p.Load())
+	return c
 }
