@@ -9,13 +9,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
+	"github.com/samyfodil/laboon/filesystems/memfs"
 	"github.com/samyfodil/laboon/filesystems/readonly"
 )
 
 // fchmod, futimens, fstatfs and fsetxattr through a descriptor act on the open
 // object on a host bind, the overlay root and a tmpfs, for a directory, a file,
-// an O_TMPFILE and a memfd, and fail with EROFS through a read-only bind.
+// an O_TMPFILE and a memfd, and fail with EROFS through a read-only host bind
+// and a read-only in-memory mount.
 func TestFdAttr(t *testing.T) {
 	root, exe := guestRoot(t, "fdattr")
 	w, ro := t.TempDir(), t.TempDir()
@@ -24,6 +27,10 @@ func TestFdAttr(t *testing.T) {
 	}
 	before, err := os.Stat(filepath.Join(ro, "f"))
 	if err != nil {
+		t.Fatal(err)
+	}
+	mem := memfs.NewMemFS()
+	if _, err := mem.(core.WriteFileSystem).WriteFile(mem.Root(), "f", core.CreateSpec{Kind: core.Reg, Mode: 0o644}, []byte("x")); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
@@ -35,6 +42,7 @@ func TestFdAttr(t *testing.T) {
 		Mounts: []Mount{
 			{Guest: "/w", FS: hostfs.Dir(w)},
 			{Guest: "/ro", FS: readonly.ReadOnly(hostfs.Dir(ro))},
+			{Guest: "/rom", FS: readonly.ReadOnly(mem)},
 		},
 		Stdout: &out, Stderr: &out,
 	})

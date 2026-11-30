@@ -13,8 +13,9 @@
 // Metadata changes through a descriptor act on the open object itself, through
 // each backend: a directory fd and a file fd on the host bind /w, on the
 // overlay root's /tmp and on a guest tmpfs, an O_TMPFILE and a memfd; a
-// directory fd and a file fd on the read-only bind /ro refuse every change with
-// EROFS. fstatfs answers for each, and for a pipe with pipefs.
+// directory fd and a file fd on the read-only host bind /ro and the read-only
+// in-memory /rom refuse every change with EROFS. fstatfs answers for each, and
+// for a pipe with pipefs.
 static int bad;
 
 static void fail(const char *what, const char *where, int r) {
@@ -103,6 +104,14 @@ int main(void) {
 	fd = open("/ro/f", O_RDONLY);
 	ok("open", "/ro/f", fd);
 	readonly("/ro/f", fd);
+	close(fd);
+	fd = open("/rom", O_RDONLY | O_DIRECTORY);
+	ok("open", "/rom", fd);
+	readonly("/rom", fd);
+	close(fd);
+	fd = open("/rom/f", O_RDONLY);
+	ok("open", "/rom/f", fd);
+	readonly("/rom/f", fd);
 	close(fd);
 
 	fd = memfd_create("fdattr", 0);
