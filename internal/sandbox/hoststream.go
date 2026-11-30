@@ -2,7 +2,13 @@
 
 package sandbox
 
-import "github.com/samyfodil/laboon/core"
+import (
+	"errors"
+	"io"
+	"os"
+
+	"github.com/samyfodil/laboon/core"
+)
 
 // hostStreamOps is a host stream the guest was handed from outside its
 // filesystem: the run's stdio pipe or the caller's own stdio stream, or a
@@ -89,4 +95,116 @@ func (g *dguest) specialStat(d *dfile) (lxStat, lxErrno) {
 	st := nodeStat(a, id)
 	d.attrs().over(&st)
 	return st, 0
+}
+
+// writeHost writes the n bytes at the guest's iovecs v to d's host file, a
+// chunk at a time so a large write does not stage all of it here, each chunk
+// in one host call, as the kernel takes a vector whole: a pipe gets up to
+// PIPE_BUF of it atomically. Where the guest's bytes stop being readable the
+// write goes as far as Linux's would (writeFaulting).
+func (g *dguest) writeHost(d *dfile, v [][2]uint64, n int64) int64 {
+	var total int64
+	for total < n || n == 0 {
+		// A vector gathers into a buffer of its own: the window is where a
+		// copy from guest memory lands first on some hosts (macOS), which an
+		// iovec past the first would overwrite the earlier ones with.
+		buf := g.ioBuf(int(min(n-total, ioChunk)))
+		if len(v) > 1 {
+			buf = g.gbuf(len(buf))
+		}
+		got := g.gatherPrefix(v, int(total), buf)
+		var m int
+		var err error
+		switch nb := d.nonblock.Load(); {
+		case got < len(buf):
+			if m, err = g.writeFaulting(d.f, buf[:got], len(buf)-got, nb); err == errFaultWrite && total == 0 {
+				return sErr(lxEFAULT)
+			}
+		case nb:
+			m, err = writeNonblock(d.f, buf)
+		default:
+			m, err = g.writeIntr(d.f, buf)
+		}
+		if err == errSigIntr && m == 0 && total == 0 {
+			return restartSys
+		}
+		if err != nil && m <= 0 {
+			if total == 0 {
+				return sErr(osErrno(err))
+			}
+			break
+		}
+		total += int64(m)
+		if m < len(buf) || n == 0 {
+			break
+		}
+	}
+	g.modified(d)
+	return total
+}
+
+// readHost reads up to n bytes from d's host file into the guest's iovecs v,
+// in one host call, as the kernel fills a vector from one read. Where the
+// guest's buffer stops being writable the read goes as far as Linux's would
+// (readFaulting): what does not fit stays in the pipe or socket, and a file's
+// offset moves only past what the guest got.
+func (g *dguest) readHost(d *dfile, v [][2]uint64, n int) int64 {
+	buf := g.ioBuf(n)
+	var m int
+	var err error
+	switch p, nb := g.writableVecPrefix(v, n), d.nonblock.Load(); {
+	case p < len(buf):
+		if m, err = g.readFaulting(d.f, buf[:p], len(buf)-p, nb); err == errSigIntr {
+			return restartSys
+		}
+	case nb:
+		if m, err = readNonblockKind(d.f, buf, d.readKind()); err != nil {
+			return sErr(osErrno(err))
+		}
+	default:
+		if m, err = g.readIntr(d.f, buf, d.readKind()); err == errSigIntr {
+			return restartSys
+		}
+	}
+	if m == 0 && err != nil {
+		if errors.Is(err, os.ErrClosed) {
+			return sErr(lxEBADF)
+		}
+		if err != io.EOF {
+			return sErr(osErrno(err))
+		}
+		return 0
+	}
+	if e := g.scatter(v, 0, buf[:m]); e != 0 {
+		return sErr(e)
+	}
+	if m > 0 {
+		g.notifyFd(d, inAccess)
+	}
+	return int64(m)
+}
+
+// hostKRead is kernel_read of a kind whose bytes are its host descriptor's.
+func hostKRead(d *dfile, b []byte, off int64, nonblock bool) (int, error) {
+	switch {
+	case d.f == nil:
+		return 0, lxErr(lxEINVAL)
+	case off >= 0:
+		return noEOF(d.f.ReadAt(b, off))
+	case nonblock || d.nonblock.Load():
+		return readNonblock(d.f, b)
+	}
+	return noEOF(d.f.Read(b))
+}
+
+func hostKWrite(d *dfile, b []byte, off int64, nonblock bool) (int, error) {
+	switch {
+	case d.f == nil:
+		return 0, lxErr(lxEINVAL)
+	case off >= 0 && d.fx.oflags&lxOAppend == 0:
+		return d.f.WriteAt(b, off)
+	case off < 0 && (nonblock || d.nonblock.Load()):
+		return writeNonblock(d.f, b)
+	}
+	return d.f.Write(b)
 }
