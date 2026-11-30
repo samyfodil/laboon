@@ -828,6 +828,12 @@ func (o *walkOpts) forLink(last bool) *walkOpts {
 	return &c
 }
 
+// IsMount is whether a filesystem is mounted at the absolute path p.
+func (ns *Namespace) IsMount(p string) bool {
+	_, ok := ns.mounts["/"+clean(p)]
+	return ok
+}
+
 // MountOf returns the mount point covering the clean absolute path p (the
 // longest at or above it, "/" for the root) and the filesystem mounted there.
 func (ns *Namespace) MountOf(p string) (string, FileSystem) {

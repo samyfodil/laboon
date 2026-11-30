@@ -448,9 +448,9 @@ func (g *dguest) unlinkat(dirfd int64, pathAddr uint64, flags int64) int64 {
 	if errno != 0 {
 		return sErr(errno)
 	}
-	if g.dfs.isNsBind(gp) {
-		// A namespace file is a bind-mount point; like the kernel, refuse to
-		// remove it until it is unmounted (umount2 clears the binding).
+	if g.dfs.isNsBind(gp) || g.vns().IsMount(gp) {
+		// A mount point, a namespace file's bind among them; like the kernel,
+		// refuse to remove it until it is unmounted.
 		return sErr(lxEBUSY)
 	}
 	if r, ok := g.pseudoChange(gp, false); ok {
@@ -549,7 +549,7 @@ func (g *dguest) renameat2(odfd int64, oaddr uint64, ndfd int64, naddr uint64, f
 			return sErr(lxEBUSY)
 		}
 	}
-	if op == "/" || np == "/" {
+	if op == "/" || np == "/" || g.vns().IsMount(op) || g.vns().IsMount(np) {
 		return sErr(lxEBUSY)
 	}
 	sfi, e := g.lstatGuest(op)
@@ -629,6 +629,7 @@ func (g *dguest) renameat2(odfd int64, oaddr uint64, ndfd int64, naddr uint64, f
 			g.dfs.removedDir(np)
 		}
 		g.dfs.moveCwds(op, np, false)
+		g.moveMounts(op, np, false)
 		g.notifyMoved(op, np, sfi.IsDir())
 		return 0
 	}
@@ -655,6 +656,7 @@ func (g *dguest) renameat2(odfd int64, oaddr uint64, ndfd int64, naddr uint64, f
 	}
 	g.ov.retarget(op, np, true)
 	g.dfs.moveCwds(op, np, true)
+	g.moveMounts(op, np, true)
 	g.notifyMoved(op, np, sfi.IsDir())
 	g.notifyMoved(np, op, dfi.IsDir())
 	return 0
