@@ -494,7 +494,7 @@ func (g *dguest) openVirtualDev(gp string, flags int64) int64 {
 func (d *dfile) holdNode(n core.Node) {
 	d.sn = n
 	if h, err := n.Open(os.O_RDONLY); err == nil {
-		if _, host := hostFdOf(h); host {
+		if hostBacked(h) {
 			d.hf = h
 			return
 		}
@@ -548,7 +548,7 @@ func (o *ovState) copiedUp(n core.Node) {
 		if err != nil {
 			return
 		}
-		if _, host := hostFdOf(h); !host || !d.devUp.CompareAndSwap(nil, &h) {
+		if !hostBacked(h) || !d.devUp.CompareAndSwap(nil, &h) {
 			h.Close()
 		}
 	}
@@ -623,12 +623,12 @@ func (g *dguest) openTmpfile(dir string, flags, mode int64) int64 {
 // install tracks a file freshly opened through the Namespace as a new
 // description with the open flags' status bits, honoring O_CLOEXEC and
 // O_NONBLOCK. A regular file is its File alone: its bytes go through it at
-// laboon's offset, whatever backs it, and a host-backed one lends its
-// descriptor only for what needs the host object (mmap, poll, the stub). A host
+// laboon's offset, whatever backs it, and one the host can map lends its object
+// for one mapping at a time (core.Mapper). A host
 // special (a device or socket node) keeps the File as its vfs handle (fstat)
 // and streams through an owned duplicate of its descriptor, as a pipe does.
 func (g *dguest) install(fsys core.FileSystem, node core.Node, nf core.File, gp string, flags int64) int64 {
-	_, host := hostFdOf(nf)
+	host := hostBacked(nf)
 	info, err := nf.Stat()
 	if err != nil {
 		nf.Close()
@@ -665,7 +665,7 @@ func (g *dguest) pinOpen(gp string, node core.Node) *dfile {
 		return nil
 	}
 	d := &dfile{gp: gp, stub: -1, vf: nf, vn: node, fs: g.dfs}
-	if _, host := hostFdOf(nf); host {
+	if hostBacked(nf) {
 		d.hf = nf
 	}
 	d.fx.oflags, d.fx.hasFlags = lxORdonly|lxOLargefile, true

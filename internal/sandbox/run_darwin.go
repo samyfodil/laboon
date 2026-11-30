@@ -1149,11 +1149,18 @@ func (r *progResolver) host(gp string) (string, error) {
 	if !info.Mode().IsRegular() {
 		return "", fmt.Errorf("%s: not a regular file", gp)
 	}
-	fd, ok := hostFdOf(f)
-	if !ok {
-		fd = -1
+	var p string
+	ok, merr := withMapObject(f, false, func(fd int) error {
+		p, err = privateCopy(r.tmp, fd, f, info.Size(), info.Mode().Perm())
+		return nil
+	})
+	switch {
+	case !ok:
+		return privateCopy(r.tmp, -1, f, info.Size(), info.Mode().Perm())
+	case merr != nil:
+		return "", merr
 	}
-	return privateCopy(r.tmp, fd, f, info.Size(), info.Mode().Perm())
+	return p, err
 }
 
 // privateCopy writes a copy of an exec source into dir and returns its path:

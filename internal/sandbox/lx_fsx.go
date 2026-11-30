@@ -1253,7 +1253,7 @@ func (g *dguest) ftruncate(fd int64, length int64) int64 {
 		if e := d.checkSeals(st.size, length, false); e != 0 {
 			return sErr(e)
 		}
-		host := d.hostFd
+		host := hostObj(d.mapObj)
 		if d.vn != nil {
 			host = g.dfs.sharedOf(d.vn, d.vf)
 		}
@@ -1283,7 +1283,7 @@ func (g *dguest) ftruncate(fd int64, length int64) int64 {
 	if d.hf != nil {
 		truncate = d.hf.Truncate
 	}
-	if err := g.truncated(d.hostFd, func() error { return truncate(length) }); err != nil {
+	if err := g.truncated(d.mapObj, func() error { return truncate(length) }); err != nil {
 		return sErr(osErrno(err))
 	}
 	g.modified(d)

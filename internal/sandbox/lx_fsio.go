@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"os"
+
+	"github.com/samyfodil/laboon/core"
 )
 
 // Positional and in-kernel-copy I/O: pread/pwrite and their vector forms,
@@ -59,8 +61,8 @@ func init() {
 	syscalls[lxFallocate] = func(g *dguest, a [6]uint64) int64 {
 		return g.fallocate(int64(a[0]), int64(a[1]), int64(a[2]), int64(a[3]))
 	}
-	syscalls[lxFsync] = func(g *dguest, a [6]uint64) int64 { return g.fsync(int64(a[0])) }
-	syscalls[lxFdatasync] = syscalls[lxFsync]
+	syscalls[lxFsync] = func(g *dguest, a [6]uint64) int64 { return g.fsync(int64(a[0]), false) }
+	syscalls[lxFdatasync] = func(g *dguest, a [6]uint64) int64 { return g.fsync(int64(a[0]), true) }
 	syscalls[lxSync] = func(g *dguest, a [6]uint64) int64 { return 0 }
 	syscalls[lxFadvise64] = func(g *dguest, a [6]uint64) int64 { return g.fadvise(int64(a[0]), int64(a[2]), a[3]) }
 	syscalls[lxSyncfs] = func(g *dguest, a [6]uint64) int64 {
@@ -680,7 +682,7 @@ func (g *dguest) fallocate(fd, mode, off, n int64) int64 {
 	if !d.isRegular() {
 		return sErr(lxENODEV)
 	}
-	return g.fallocateHostFd(d, mode, off, n)
+	return g.fallocateFile(d, mode, off, n)
 }
 
 // editable is a host-backed regular file's content for in-place edits: its
@@ -695,13 +697,41 @@ func (d *dfile) editable() interface {
 	return d.f
 }
 
-// fallocateHostFd services fallocate on a host-backed regular file: a plain
-// allocate extends it, KEEP_SIZE is a no-op, and a zero-range or hole (which must
-// keep the size) zeroes the range — all under the description's seals.
-func (g *dguest) fallocateHostFd(d *dfile, mode, off, n int64) int64 {
+// fallocateFile services fallocate on a host-backed regular file, under the
+// description's seals: a file that manages its own storage (core.Allocator)
+// reserves or punches it; otherwise a plain allocate extends the file,
+// KEEP_SIZE is a no-op, and a hole is zeroes. A zero-range (which must keep the
+// size) zeroes the range.
+func (g *dguest) fallocateFile(d *dfile, mode, off, n int64) int64 {
 	_, size, err := d.hostStat()
 	if err != nil {
 		return sErr(osErrno(err))
+	}
+	if a, ok := d.fsFile().(core.Allocator); ok {
+		switch mode {
+		case 0, lxFallocKeepSize:
+			if mode == 0 && off+n > size {
+				if e := d.checkSeals(size, off+n, false); e != 0 {
+					return sErr(e)
+				}
+			}
+			if err := a.Allocate(off, n, mode != 0); err != nil {
+				return sErr(osErrno(err))
+			}
+			if mode == 0 && off+n > size {
+				g.modified(d)
+			}
+			return 0
+		case lxFallocPunchHole | lxFallocKeepSize:
+			if e := d.checkSeals(0, 0, true); e != 0 {
+				return sErr(e)
+			}
+			if err := a.PunchHole(off, n); err != nil {
+				return sErr(osErrno(err))
+			}
+			g.modified(d)
+			return 0
+		}
 	}
 	switch mode {
 	case 0:
@@ -759,13 +789,14 @@ func (d *dfile) zeroRange(off, end int64) lxErrno {
 	return 0
 }
 
-func (g *dguest) fsync(fd int64) int64 {
+// fsync flushes fd's file, its data alone for fdatasync.
+func (g *dguest) fsync(fd int64, data bool) int64 {
 	d, ok := g.ft.get(int(fd))
 	if !ok || d.fx.opath {
 		return sErr(lxEBADF)
 	}
 	if d.vf != nil { // a regular file, whatever backs it
-		if err := d.vfSync(); err != nil {
+		if err := d.vfSync(data); err != nil {
 			return sErr(osErrno(err))
 		}
 		return 0

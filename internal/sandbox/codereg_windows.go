@@ -200,17 +200,13 @@ func (g *dguest) codeFile(fi os.FileInfo) {}
 // map the file shared and executable cool their hot pages of it.
 func (g *dguest) modified(d *dfile) {
 	g.notifyFd(d, inModify)
-	if fd, ok := d.hostFd(); ok {
-		g.handleModified(fd)
-	}
+	d.mapObj(g.handleModified)
 }
 
 // fileModified cools the hot pages of f's file in the stubs that map it
 // shared and executable.
 func (g *dguest) fileModified(f core.File) {
-	if fd, ok := hostFdOf(f); ok {
-		g.handleModified(fd)
-	}
+	withMapObject(f, false, func(fd int) error { g.handleModified(fd); return nil })
 }
 
 func (g *dguest) handleModified(fd int) {
@@ -232,14 +228,16 @@ const mappedShared = 1
 // refuses to cut a file a view of it maps: then every stub that maps it shared
 // lets its views of it go, to map them again, as far as the file then
 // reaches, when they are touched, and truncate runs again.
-func (g *dguest) truncated(host func() (int, bool), truncate func() error) error {
+func (g *dguest) truncated(host hostObj, truncate func() error) error {
 	err := truncate()
 	w := g.mp.w
-	fd, ok := host()
-	if !errors.Is(err, windows.ERROR_USER_MAPPED_FILE) || w == nil || !ok {
+	if !errors.Is(err, windows.ERROR_USER_MAPPED_FILE) || w == nil {
 		return err
 	}
-	key := futexFileKey(windows.Handle(fd))
+	var key uint64
+	if !host(func(fd int) { key = futexFileKey(windows.Handle(fd)) }) {
+		return err
+	}
 	var body [8]byte
 	binary.LittleEndian.PutUint64(body[:], key)
 	w.run.code.fileTruncating([2]uint64{key, mappedShared}, body[:])

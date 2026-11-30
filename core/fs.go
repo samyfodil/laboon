@@ -53,6 +53,52 @@ type File interface {
 	Stat() (Info, error)
 }
 
+// MapObject is the host object a Mapper's content is mapped from: a descriptor
+// on unix, a handle on Windows. It is valid only inside the WithMapping call
+// that hands it out, and the backend keeps owning it.
+type MapObject uintptr
+
+// A Mapper is a File the host can map itself, Linux's per-filesystem ->mmap:
+// WithMapping calls fn with the object backing the file, which the caller
+// passes straight to the mapping it makes and never keeps past fn. write asks
+// for an object a shared writable mapping may be made from; a backend that
+// cannot be written refuses it (EACCES). A File without Mapper is mapped by
+// the host above this interface, from its ReadAt.
+type Mapper interface {
+	WithMapping(write bool, fn func(obj MapObject) error) error
+}
+
+// A HoleSeeker is a File that knows where its holes are (lseek SEEK_DATA and
+// SEEK_HOLE): the next data or hole at or after off, ENXIO at or past the end.
+// A File without it is all data, its end the only hole.
+type HoleSeeker interface {
+	SeekData(off int64) (int64, error)
+	SeekHole(off int64) (int64, error)
+}
+
+// An Allocator is a File whose storage can be reserved and released
+// (fallocate): Allocate reserves [off, off+n), growing the file unless
+// keepSize; PunchHole deallocates [off, off+n) without changing the size, the
+// range reading as zeros after.
+type Allocator interface {
+	Allocate(off, n int64, keepSize bool) error
+	PunchHole(off, n int64) error
+}
+
+// A Syncer is a File whose writes can be flushed to stable storage: Sync is
+// fsync, DataSync fdatasync.
+type Syncer interface {
+	Sync() error
+	DataSync() error
+}
+
+// An AppendSetter is a File whose append mode lives on the open object, as
+// F_SETFL O_APPEND changes it, so writers outside the sandbox see each of its
+// appends land at the end.
+type AppendSetter interface {
+	SetAppend(on bool) error
+}
+
 // An Appender is a File that can write at its end atomically, as an O_APPEND
 // write does, even against writers outside this process. Append returns the
 // file's end after the write. A File without it is appended to at its Stat size.

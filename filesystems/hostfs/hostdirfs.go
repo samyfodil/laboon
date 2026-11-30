@@ -810,8 +810,8 @@ func (n *HostNode) Open(flags int) (core.File, error) {
 // hostFile is a host file opened through a Node, as a core.File. The descriptor
 // is kept unexported so a caller reaches it only through the File interface
 // (Stat is fstat on the handle) and never by asserting the concrete type past
-// the interface. What needs the host object itself (mmap, poll, the stub) takes
-// the bare descriptor through HostFd — the one deliberate escape hatch. meta is
+// the interface. A mapping takes the host object through WithMapping, for that
+// one call (core.Mapper). meta is
 // the backend's guest-metadata authority, for Stat's overrides.
 type hostFile struct {
 	*os.File
@@ -949,8 +949,10 @@ func (h inheritedFile) SeekSeq(off int64, whence int) (int64, error) {
 func (h hostFile) StatFS() (core.StatFS, error) { return FstatfsOf(h.File) }
 
 // HostFd is the host descriptor behind h, borrowed: h keeps owning it and closes
-// it on Close. It is for what only the host object can do (map it, poll it,
-// lend it to the stub); bytes and metadata go through the File interface.
+// it on Close. It is only for the stream plane of a host special (a directory,
+// FIFO, device or O_PATH pin) whose bytes the supervisor moves itself; a
+// regular file is mapped through WithMapping and read and written through the
+// File interface.
 func (h hostFile) HostFd() uintptr { return fdOf(h.File) }
 
 func HostKind(fi os.FileInfo) core.Kind {

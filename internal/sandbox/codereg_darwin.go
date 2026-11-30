@@ -214,6 +214,6 @@ func (fs *dfs) forkCode(parent, child int) {
 	}
 }
 
-func (g *dguest) truncated(host func() (int, bool), truncate func() error) error {
+func (g *dguest) truncated(host hostObj, truncate func() error) error {
 	return truncate()
 }

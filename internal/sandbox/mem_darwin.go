@@ -158,7 +158,7 @@ func (g *dguest) mmapFd(fd int64, shared, wshared, code bool) int64 {
 			if !d.writable() {
 				obj = sb.ro
 			}
-			sfd, e := g.mp.stubFdOf(g, d, obj) // the mapping is coherent at the inode, across opens
+			sfd, e := g.mp.stubFdOf(g, d, obj, false) // the mapping is coherent at the inode, across opens
 			if e != 0 {
 				return sErr(e)
 			}
@@ -207,7 +207,7 @@ func (g *dguest) mmapFd(fd int64, shared, wshared, code bool) int64 {
 	if code {
 		g.codeFile(fi) // its writes reach the stub's shadows of its pages
 	}
-	sfd, e := g.mp.stubFd(g, d)
+	sfd, e := g.mp.stubFdOf(g, d, nil, wshared)
 	if e != 0 {
 		return sErr(e)
 	}
@@ -459,13 +459,14 @@ func (m *memProc) sync(g *dguest, nrecv int, id uint64) int64 {
 }
 
 // stubFd returns the stub's fd for d, sending it first if the stub lacks one.
-func (m *memProc) stubFd(g *dguest, d *dfile) (int, lxErrno) { return m.stubFdOf(g, d, nil) }
+func (m *memProc) stubFd(g *dguest, d *dfile) (int, lxErrno) { return m.stubFdOf(g, d, nil, false) }
 
 // stubFdOf returns the stub's fd for d, mapping obj (a non-host file's shared
-// backing) when it is not nil. The stub holds one object per open file, so one
+// backing) when it is not nil, else the object d's File lends (core.Mapper),
+// one a shared writable mapping may be made from if write. The stub holds one object per open file, so one
 // it holds that is not what this mapping maps (an evicted backing, or the
 // private copy for a shared mapping) is dropped and the right one sent.
-func (m *memProc) stubFdOf(g *dguest, d *dfile, obj *os.File) (int, lxErrno) {
+func (m *memProc) stubFdOf(g *dguest, d *dfile, obj *os.File, write bool) (int, lxErrno) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	id := stubFiles.id(d, m)
@@ -488,23 +489,24 @@ func (m *memProc) stubFdOf(g *dguest, d *dfile, obj *os.File) (int, lxErrno) {
 	if _, ok := m.sent[id]; !ok {
 		// What the stub maps: a non-host file's shared backing (writable
 		// MAP_SHARED) or materialized private copy, else the file's own
-		// descriptor, borrowed from its File for a host-backed regular file.
-		var fd int
+		// object, lent by its File for the send alone.
 		var fi os.FileInfo
 		var err error
 		switch {
 		case obj != nil:
-			fd = hostFd(obj)
 			fi, err = hostfs.FileStat(obj)
+			if err := m.send(fdOpInstall, id, hostFd(obj)); err != nil {
+				return 0, osErrno(err)
+			}
 		default:
-			var ok bool
-			if fd, ok = d.hostFd(); !ok {
+			fi, err = d.vf.Stat()
+			ok, serr := withMapObject(d.vf, write, func(fd int) error { return m.send(fdOpInstall, id, fd) })
+			if !ok {
 				return 0, lxENODEV
 			}
-			fi, err = d.vf.Stat()
-		}
-		if err := m.send(fdOpInstall, id, fd); err != nil {
-			return 0, osErrno(err)
+			if serr != nil {
+				return 0, osErrno(serr)
+			}
 		}
 		nrecv = 1
 		fn := fileName{path: d.name()}

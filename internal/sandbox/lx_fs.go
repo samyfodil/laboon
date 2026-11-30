@@ -2005,8 +2005,12 @@ func (g *dguest) fcntl(fd, cmd int64, arg uint64) int64 {
 		if d.stub >= 0 {
 			syncStdio()
 		}
-		if fd, ok := d.hostFd(); ok && (d.fx.oflags^int64(arg))&lxOAppend != 0 && d.fx.hasFlags {
-			setHostAppend(fd, arg&lxOAppend != 0)
+		if (d.fx.oflags^int64(arg))&lxOAppend != 0 && d.fx.hasFlags {
+			if a, ok := d.fsFile().(core.AppendSetter); ok {
+				a.SetAppend(arg&lxOAppend != 0)
+			} else if d.f != nil {
+				setHostAppend(hostFd(d.f), arg&lxOAppend != 0)
+			}
 		}
 		if d.fx.hasFlags {
 			d.fx.oflags = d.fx.oflags&^(lxOSetflMask&^lxONonblock) | int64(arg)&(lxOSetflMask&^lxONonblock)
@@ -2051,8 +2055,8 @@ func (g *dguest) fcntl(fd, cmd int64, arg uint64) int64 {
 			if e := d.pipe.io.resize(int32(n)); e != 0 {
 				return sErr(e)
 			}
-		} else if hfd, ok := d.hostFd(); ok {
-			if e := setHostPipeSize(hfd, int(n)); e != 0 {
+		} else if d.f != nil {
+			if e := setHostPipeSize(hostFd(d.f), int(n)); e != 0 {
 				return sErr(e)
 			}
 		}
