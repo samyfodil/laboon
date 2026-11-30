@@ -285,4 +285,3 @@ func (fs *LinuxFS) linkAt(target, dir *hostHandle, name string) error {
 	}
 	return nil
 }
-
