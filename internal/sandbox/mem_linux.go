@@ -48,6 +48,7 @@ type memProc struct {
 	noWrite    vmaSet       // the mapped ranges the guest cannot write (mapped or protected without PROT_WRITE)
 	shMaps     []shMap      // this address space's mappings of non-host files (shmaps_linux.go, pager_linux.go)
 	hadLazy    atomic.Bool  // shMaps has held a lazy mapping
+	lazyOpens  uint64       // lazy pages opened so far: a fault taken before one opened may be stale (pager_linux.go)
 	special    []specialMap // the kernel's special mappings the guest has, in place or moved aside (vdso_linux.go)
 	lay        mmapLayout   // where mappings the guest leaves unplaced go
 	used       int64

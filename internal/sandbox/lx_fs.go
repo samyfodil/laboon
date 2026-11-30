@@ -629,6 +629,7 @@ type dguest struct {
 	rseqReg  [3]uint64 // the thread's registered rseq area, length and signature
 	vcpu     int       // darwin, windows: the CPU its rseq area names + 1, 0 for none (lx_rseq.go)
 	forkTid  int       // a fork child's host pid, before its stub reports it (Linux)
+	lazySeen uint64    // the mapping's lazy opens when this thread's last fault was served (Linux)
 	forkMask []byte    // the forking thread's CPU affinity, for a fork child's first thread (Linux)
 
 	ps     *pstate // process state shared by the thread group (ids, limits, wait)

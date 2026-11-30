@@ -4,7 +4,13 @@
 //   private: a private mapping sees write() until its page is copied
 //   sigbus:  a page wholly past the end faults SIGBUS, also after a truncate
 //   copy:    write() from a mapped page never touched yet
+//   threads: threads touching the same untouched pages at once
+//   regrow:  a store after a truncate shrinks and grows the file stays
+//   fork:    a fork child's shared stores reach the parent, private ones not
+// build: -static-pie -pthread
 #include <fcntl.h>
+#include <pthread.h>
+#include <sys/wait.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
@@ -122,6 +128,10 @@ static int copy(void) {
 		return bad("write");
 	if (write(1, "\n", 1) != 1)
 		return bad("nl");
+	if (p[47 * PG] != 'A' + 47 % 26 || write(1, p + 48 * PG - 4, 8) != 8)
+		return bad("write across into a page not touched yet");
+	if (write(1, "\n", 1) != 1)
+		return bad("nl");
 	int pp[2];
 	char b[8];
 	if (pipe(pp) != 0 || write(pp[1], "PIPEDATA", 8) != 8)
@@ -130,6 +140,103 @@ static int copy(void) {
 	if (s == MAP_FAILED || read(pp[0], s + 50 * PG, 8) != 8 || memcmp(s + 50 * PG, "PIPEDATA", 8) != 0)
 		return bad("read into a mapped page");
 	(void)b;
+	printf("LAZY-OK\n");
+	return 0;
+}
+
+#define NT 8
+static pthread_barrier_t bar;
+static char *tp;
+static long tpages;
+static int tbad;
+
+static void *toucher(void *arg) {
+	long me = (long)arg;
+	pthread_barrier_wait(&bar);
+	for (long k = 0; k < tpages; k++)
+		if (tp[k * PG + me] != 'A' + k % 26)
+			tbad = 1;
+	return 0;
+}
+
+static int threads(void) {
+	int fd = open("/data/f", O_RDONLY);
+	if (fd < 0)
+		return bad("open");
+	tpages = lseek(fd, 0, SEEK_END) / PG;
+	for (int round = 0; round < 20; round++) {
+		int flags = round % 2 ? MAP_SHARED : MAP_PRIVATE;
+		tp = mmap(0, tpages * PG, PROT_READ, flags, fd, 0);
+		if (tp == MAP_FAILED)
+			return bad("mmap");
+		pthread_t t[NT];
+		pthread_barrier_init(&bar, 0, NT);
+		for (long i = 0; i < NT; i++)
+			pthread_create(&t[i], 0, toucher, (void *)i);
+		for (int i = 0; i < NT; i++)
+			pthread_join(t[i], 0);
+		pthread_barrier_destroy(&bar);
+		munmap(tp, tpages * PG);
+		if (tbad)
+			return bad("content");
+	}
+	printf("LAZY-OK\n");
+	return 0;
+}
+
+static int regrow(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0)
+		return bad("open");
+	char *p = mmap(0, 4 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED)
+		return bad("mmap");
+	if (p[0] != 'A')
+		return bad("first page");
+	p[3 * PG] = 'z';
+	if (ftruncate(fd, PG) != 0 || ftruncate(fd, 4 * PG) != 0)
+		return bad("ftruncate");
+	if (p[3 * PG] != 0 || p[2 * PG] != 0)
+		return bad("regrown page not zero");
+	p[3 * PG] = 'y';
+	char b = 0;
+	if (pread(fd, &b, 1, 3 * PG) != 1 || b != 'y')
+		return bad("store after regrow lost to pread");
+	if (p[3 * PG] != 'y')
+		return bad("store after regrow lost");
+	if (msync(p, 4 * PG, MS_SYNC) != 0)
+		return bad("msync");
+	printf("LAZY-OK\n");
+	return 0;
+}
+
+static int forked(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0)
+		return bad("open");
+	char *s = mmap(0, 4 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	char *p = mmap(0, 4 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+	if (s == MAP_FAILED || p == MAP_FAILED)
+		return bad("mmap");
+	if (s[0] != 'A')
+		return bad("first page");
+	pid_t c = fork();
+	if (c == 0) {
+		if (s[2 * PG] != 'C' || p[3 * PG] != 'D')
+			_exit(2);
+		memcpy(s + 2 * PG, "CHILD", 5);
+		p[PG] = 'q';
+		_exit(0);
+	}
+	int st;
+	if (c < 0 || waitpid(c, &st, 0) != c || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+		return bad("child");
+	if (memcmp(s + 2 * PG, "CHILD", 5) != 0 || memcmp(p + 2 * PG, "CHILD", 5) != 0)
+		return bad("child's shared store not seen");
+	if (p[PG] != 'B')
+		return bad("child's private store seen");
+	if (msync(s, 4 * PG, MS_SYNC) != 0)
+		return bad("msync");
 	printf("LAZY-OK\n");
 	return 0;
 }
@@ -145,5 +252,11 @@ int main(int argc, char **argv) {
 		return sigbus();
 	if (!strcmp(m, "copy"))
 		return copy();
+	if (!strcmp(m, "threads"))
+		return threads();
+	if (!strcmp(m, "regrow"))
+		return regrow();
+	if (!strcmp(m, "fork"))
+		return forked();
 	return bad("mode");
 }

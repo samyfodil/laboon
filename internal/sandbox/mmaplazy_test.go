@@ -72,3 +72,19 @@ func wbSize(c *wbFS) int {
 	defer c.file.mu.Unlock()
 	return len(c.file.data)
 }
+
+// Threads touching the same untouched pages at once all read the file: a
+// fault on a page another thread opened meanwhile is retried, not a SIGSEGV.
+func TestMmapLazyThreads(t *testing.T) {
+	runMmapGuest(t, guestPath(t, "mmaplazy"), patternFS(512), "LAZY-OK", "threads")
+}
+
+// A fork child shares the parent's shared mapping of a non-host file (its
+// stores reach the parent and the file) and copies its private one.
+func TestMmapLazyFork(t *testing.T) {
+	c := patternFS(4)
+	runMmapGuest(t, guestPath(t, "mmaplazy"), c, "LAZY-OK", "fork")
+	if got := wbData(c, 2*4096, 5); got != "CHILD" {
+		t.Fatalf("file page 2 = %q, want the child's store", got)
+	}
+}

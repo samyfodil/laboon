@@ -76,6 +76,9 @@ func (g *dguest) setPages(s *shMap, i, j int, st uint8) {
 			k++
 		}
 		if s.st[i] != st {
+			if st != mpClosed {
+				g.mp.lazyOpens++
+			}
 			g.host(unix.SYS_MPROTECT, s.lo+uint64(i)*pageSize, uint64(k-i)*pageSize, s.hostProt(st))
 			for x := i; x < k; x++ {
 				if s.writableShared() {
@@ -139,11 +142,17 @@ func (g *dguest) fillOpen(s *shMap, i, j, d int) error {
 // pagerFault serves a guest fault at addr on a lazy mapping: it reports
 // whether the fault was one (the guest then retries the access), and a signal
 // to deliver instead when the page cannot be read (SIGBUS, as Linux's
-// filemap fault).
+// filemap fault). A fault on a page already open is stale when some page
+// opened after this thread's last fault was served (another thread opened it
+// while this one's fault was on its way), and the access is tried again; with
+// none opened since, the page was open when the guest touched it, and the
+// fault is the guest's own.
 func (g *dguest) pagerFault(addr uint64) (bool, int) {
 	m := g.mp
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	seen := g.lazySeen
+	defer func() { g.lazySeen = m.lazyOpens }()
 	k := m.lazyAt(addr)
 	if k < 0 {
 		return false, 0
@@ -168,7 +177,7 @@ func (g *dguest) pagerFault(addr uint64) (bool, int) {
 			return true, 0
 		}
 	}
-	return false, 0
+	return seen != m.lazyOpens, 0
 }
 
 // pageIn opens every closed lazy page of [lo, hi) the guest's protection
