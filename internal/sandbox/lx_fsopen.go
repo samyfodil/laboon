@@ -354,7 +354,12 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 		if e != 0 {
 			return sErr(e)
 		}
-		d := &dfile{f: f, gp: gp, isDir: true, stub: -1, mem: mem, dn: loc.Node, dfsys: loc.FS}
+		info, err := loc.Node.Stat()
+		if err != nil {
+			f.Close()
+			return sErr(osErrno(err))
+		}
+		d := &dfile{f: f, gp: gp, isDir: true, stub: -1, mem: mem, dinfo: core.FileInfo(path.Base(gp), info, loc.Node.ID())}
 		// Pin the directory's identity so getdents enumerates the directory that
 		// was opened, not whichever one later occupies this path: if the path is
 		// rmdir'd and remade, or another directory is renamed onto it, a fresh
@@ -494,6 +499,22 @@ func (d *dfile) holdNode(n core.Node) {
 
 // metaFile is the handle d's metadata is read and changed through: a lower
 // device's copy-up once it has one, else the vfs handle hf.
+// dirAt is the directory d opened, reached by its current name, which follows
+// a rename, and confirmed to be that directory, with its filesystem. A node is
+// not a handle (a host directory's is its path), so a change or a stat through
+// the descriptor must not reach whatever later took the name: ok is false once
+// the directory is gone from it.
+func (g *dguest) dirAt(d *dfile) (core.FileSystem, core.Node, bool) {
+	if !d.dirIDok {
+		return nil, nil, false
+	}
+	loc, err := g.vns().Resolve(d.name(), false)
+	if err != nil || g.ov.canon(loc.Node.ID()) != d.dirID {
+		return nil, nil, false
+	}
+	return loc.FS, loc.Node, true
+}
+
 func (d *dfile) metaFile() core.File {
 	if up := d.devUp.Load(); up != nil {
 		return *up

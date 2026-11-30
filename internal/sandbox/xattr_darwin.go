@@ -56,7 +56,7 @@ func (g *dguest) xattr(op, kind uint64, a [6]uint64) int64 {
 		if !ok || dd.fx.opath {
 			return sErr(lxEBADF)
 		}
-		if _, ok := dd.xattrFile(); !ok {
+		if _, ok := g.xattrFile(dd); !ok {
 			if op == 0 || op == 3 {
 				return sErr(lxEOPNOTSUPP)
 			}
@@ -102,7 +102,7 @@ func (g *dguest) xattr(op, kind uint64, a [6]uint64) int64 {
 // xattrFile is what an fd-level xattr call on d acts on: its open file's
 // handle, or the node of a directory or a special; false for an object of no
 // filesystem (a pipe, a socket, stub-served stdio).
-func (d *dfile) xattrFile() (core.XattrFile, bool) {
+func (g *dguest) xattrFile(d *dfile) (core.XattrFile, bool) {
 	if h := d.metaFile(); h != nil {
 		x, ok := h.(core.XattrFile)
 		return x, ok
@@ -111,8 +111,8 @@ func (d *dfile) xattrFile() (core.XattrFile, bool) {
 		x, ok := d.vf.(core.XattrFile)
 		return x, ok
 	}
-	if d.dn != nil {
-		x, ok := d.dn.(core.XattrNode)
+	if _, n, ok := g.dirAt(d); ok {
+		x, ok := n.(core.XattrNode)
 		return x, ok
 	}
 	if d.sn != nil {
@@ -128,7 +128,7 @@ func (g *dguest) inPlaceXattr(d *dfile) (core.XattrFile, bool) {
 	if !g.fdInPlace(d) || d.vf == nil && d.sn != nil {
 		return nil, false
 	}
-	return d.xattrFile()
+	return g.xattrFile(d)
 }
 
 func (g *dguest) getxattr(gp string, d *dfile, name string, buf uint64, size int64) int64 {
@@ -145,7 +145,7 @@ func (g *dguest) getxattr(gp string, d *dfile, name string, buf uint64, size int
 		if mode&os.ModeSymlink != 0 && strings.HasPrefix(name, "user.") {
 			return sErr(lxENODATA)
 		}
-		x, ok := d.xattrFile()
+		x, ok := g.xattrFile(d)
 		if !ok {
 			return sErr(lxEOPNOTSUPP)
 		}
@@ -183,7 +183,7 @@ func (g *dguest) listxattr(gp string, d *dfile, buf uint64, size int64) int64 {
 	var raw []byte
 	var err error
 	if d != nil {
-		x, ok := d.xattrFile()
+		x, ok := g.xattrFile(d)
 		if !ok {
 			return 0
 		}

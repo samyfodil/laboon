@@ -707,7 +707,7 @@ func (g *dguest) fdInPlace(d *dfile) bool {
 	if d == nil {
 		return false
 	}
-	if d.dn != nil {
+	if d.dirIDok {
 		return true
 	}
 	if !d.held() {
@@ -735,8 +735,12 @@ func (g *dguest) inPlaceTarget(d *dfile) (attrTarget, lxErrno) {
 		return attrTarget{fi: info}, 0
 	}
 	n := d.sn
-	if n == nil {
-		n = d.dn
+	if n == nil && d.dirIDok {
+		_, dn, ok := g.dirAt(d)
+		if !ok {
+			return attrTarget{}, lxENOENT
+		}
+		n = dn
 	}
 	if n == nil {
 		return attrTarget{}, lxEBADF
@@ -776,8 +780,12 @@ func (g *dguest) inPlaceSetAttr(d *dfile, u core.AttrUpdate) lxErrno {
 		err = d.metaFile().SetAttr(u)
 	case d.sn != nil:
 		err = d.sn.SetAttr(u)
-	case d.dn != nil:
-		err = d.dn.SetAttr(u)
+	case d.dirIDok:
+		_, n, ok := g.dirAt(d)
+		if !ok {
+			return lxENOENT
+		}
+		err = n.SetAttr(u)
 	default:
 		return lxEBADF
 	}
@@ -1248,9 +1256,9 @@ func (g *dguest) fdStatfs(d *dfile) (core.StatFS, error) {
 		}
 		return g.statfsPath(d.name())
 	}
-	if d.dn != nil {
-		if sf, ok := d.dfsys.(core.StatFSer); ok {
-			st, err := sf.StatFS(d.dn)
+	if fsys, n, ok := g.dirAt(d); ok {
+		if sf, ok := fsys.(core.StatFSer); ok {
+			st, err := sf.StatFS(n)
 			if !errors.Is(err, errors.ErrUnsupported) {
 				return st, err
 			}

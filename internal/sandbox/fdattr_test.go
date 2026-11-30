@@ -46,3 +46,21 @@ func TestFdAttr(t *testing.T) {
 		t.Errorf("read-only file changed: %v %v", fi.Mode(), err)
 	}
 }
+
+// A directory descriptor follows its directory across a rename, and on the
+// overlay root it sees the directory's copy-up whichever handle made it.
+func TestFdDirMoved(t *testing.T) {
+	root, exe := guestRoot(t, "fddirmove")
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	code, err := Run(ctx, exe, Config{
+		Args:   []string{exe},
+		RootFS: HostRoot(root),
+		Mounts: []Mount{{Guest: "/w", FS: hostfs.Dir(t.TempDir())}},
+		Stdout: &out, Stderr: &out,
+	})
+	if err != nil || code != 0 || !strings.Contains(out.String(), "FDDIRMOVE-OK") {
+		t.Errorf("code=%d err=%v out=%q", code, err, out.String())
+	}
+}

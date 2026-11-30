@@ -671,17 +671,16 @@ func (g *dguest) rbufOf(n int) []byte {
 // own host fd of that number, which the stub serves itself on the fast path.
 type dfile struct {
 	f       *os.File
-	hf      core.File       // a host-backed file's vfs handle: fstat goes through it (hf.Stat), f is only the borrowed data-plane descriptor; nil for non-host and non-file fds
-	dn      core.Node       // a directory's vfs node: a change to its metadata, statfs and xattrs go through it
-	dfsys   core.FileSystem // dn's filesystem
-	sn      core.Node       // a special's vfs node (a mknod'd device, whose data plane may be a host device): fstat reports its identity, the overlay's across copy-up, and, with no hf, its attributes
-	vf      core.File       // a non-host regular file's backing (in-memory, user-defined); nil for host and non-regular fds
-	vn      core.Node       // its node, for fstat and SEEK_END
-	fs      *dfs            // set with vf/vn: reaches the per-vnode MAP_SHARED backing (sharedback.go)
-	fpos    int64           // its file offset (laboon owns it; the backing has only ReadAt/WriteAt)
-	fmu     sync.Mutex      // serializes fpos across concurrent read/write on a shared description
-	mapf    *os.File        // darwin: an unlinked temp file holding a non-host file's content for the stub to map; nil until first mmap
-	gp      string          // guest path (resolved, rooted), for relative lookups
+	hf      core.File  // a host-backed file's vfs handle: fstat goes through it (hf.Stat), f is only the borrowed data-plane descriptor; nil for non-host and non-file fds
+	dinfo   core.Info  // a directory's stat at open, which fstat reports once the directory is gone from its name (dirAt)
+	sn      core.Node  // a special's vfs node (a mknod'd device, whose data plane may be a host device): fstat reports its identity, the overlay's across copy-up, and, with no hf, its attributes
+	vf      core.File  // a non-host regular file's backing (in-memory, user-defined); nil for host and non-regular fds
+	vn      core.Node  // its node, for fstat and SEEK_END
+	fs      *dfs       // set with vf/vn: reaches the per-vnode MAP_SHARED backing (sharedback.go)
+	fpos    int64      // its file offset (laboon owns it; the backing has only ReadAt/WriteAt)
+	fmu     sync.Mutex // serializes fpos across concurrent read/write on a shared description
+	mapf    *os.File   // darwin: an unlinked temp file holding a non-host file's content for the stub to map; nil until first mmap
+	gp      string     // guest path (resolved, rooted), for relative lookups
 	isDir   bool
 	stub    int         // the stub's host stdio fd this description is, or -1
 	feed    *stdinFeed  // the run's stdin filled by a feed: a read asks it, any other use streams it
@@ -2115,12 +2114,15 @@ func (g *dguest) fdStatOf(d *dfile) (lxStat, lxErrno) {
 		}
 		return st, 0
 	}
-	if d.dn != nil { // a directory: its vfs node's live stat, not the raw directory fd's
-		a, err := d.dn.Stat()
-		if err != nil {
-			return lxStat{}, osErrno(err)
+	if d.dirIDok { // a directory: its vfs node's live stat, not the raw directory fd's
+		st := nodeStat(d.dinfo.Attr(), d.dinfo.ID())
+		if _, n, ok := g.dirAt(d); ok {
+			a, err := n.Stat()
+			if err != nil {
+				return lxStat{}, osErrno(err)
+			}
+			st = nodeStat(a, n.ID())
 		}
-		st := nodeStat(a, d.dn.ID())
 		if p := d.perm().Load(); p&permSet != 0 {
 			st.mode = st.mode&^0o7777 | p&0o7777
 		}
