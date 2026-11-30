@@ -197,6 +197,18 @@ func (fs *LinuxFS) hBindSock(p string, bind func(addr string) error) error {
 	})
 }
 
+func (fs *LinuxFS) bindSockH(d *hostHandle, name string, bind func(addr string) error) error {
+	addr := "/proc/self/fd/" + strconv.Itoa(d.fd) + "/" + name
+	if len(addr) >= sunPathMax {
+		return unix.ENAMETOOLONG
+	}
+	return bind(addr)
+}
+
+func (fs *LinuxFS) reachSockH(h *hostHandle, op func(addr string) error) error {
+	return op("/proc/self/fd/" + strconv.Itoa(h.fd))
+}
+
 // hReachSock reaches the socket file itself through an O_PATH descriptor.
 func (fs *LinuxFS) hReachSock(p string, op func(addr string) error) error {
 	f, err := fs.open2(p, unix.O_PATH|unix.O_NOFOLLOW, 0)
