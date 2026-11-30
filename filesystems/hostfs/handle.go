@@ -69,6 +69,7 @@ type hostHandle struct {
 	nodes   atomic.Int32  // the nodes that name it
 	seen    atomic.Uint64 // 1 + the trusted tree's epoch its name was last confirmed in
 	perm    bool          // a backend's root, never closed here
+	fdless  bool          // the host keeps no descriptor of it (a darwin non-directory): idle at no references
 	mu      sync.Mutex    // orders a reopen against a close
 	idx     int           // position in handles.all, -1 when not there; under handles.mu
 
@@ -269,7 +270,7 @@ func (d *hostHandle) insertLocked(name string, fd int, fi os.FileInfo, epoch *at
 	if k != nil {
 		d.dropKidLocked(name, k)
 	}
-	k = &hostHandle{hh: d.hh, fd: fd, id: id, kind: HostKind(fi), idx: -1}
+	k = &hostHandle{hh: d.hh, fd: fd, id: id, kind: HostKind(fi), idx: -1, fdless: fd < 0}
 	k.link.Store(&hlink{parent: d, name: name})
 	k.refs.Store(1)
 	k.used.Store(true)
@@ -547,7 +548,8 @@ func prune(h *hostHandle) {
 		// A rename holding h's names, which waits on d, keeps h where it is.
 		idle := h.kmu.TryRLock()
 		if idle {
-			idle = h.nodes.Load() == 0 && h.refs.Load() < 0 && len(h.kids) == 0
+			r := h.refs.Load()
+			idle = h.nodes.Load() == 0 && (r < 0 || h.fdless && r == 0) && len(h.kids) == 0
 			h.kmu.RUnlock()
 		}
 		if !idle || d.kids[l.name] != h || h.link.Load() != l {
