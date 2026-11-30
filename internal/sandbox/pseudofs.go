@@ -132,9 +132,17 @@ func (n *pnodeNode) Stat() (core.Attr, error) {
 	return a, nil
 }
 
-func (n *pnodeNode) SetAttr(core.AttrUpdate) error { return pseudoROFS("setattr") }
-func (n *pnodeNode) Readlink() (string, error)     { return n.n.target, nil }
-func (n *pnodeNode) Open(int) (core.File, error)   { return nil, errPseudoOpen }
+// SetAttr refuses a mode change, as proc_setattr does; an owner or time
+// change is accepted and not kept.
+func (n *pnodeNode) SetAttr(u core.AttrUpdate) error {
+	if u.Mode != nil {
+		return lxErr(lxEPERM)
+	}
+	return nil
+}
+
+func (n *pnodeNode) Readlink() (string, error)   { return n.n.target, nil }
+func (n *pnodeNode) Open(int) (core.File, error) { return nil, errPseudoOpen }
 
 // MagicLink makes procfs's links magic: an fd object or a "net:[id]" token
 // resolves to the link itself, an absolute target names its object by its full

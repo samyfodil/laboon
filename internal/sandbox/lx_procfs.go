@@ -771,11 +771,20 @@ func (g *dguest) pseudoOpen(gp string, flags int64) (int64, bool) {
 		if wr {
 			return sErr(lxEISDIR), true
 		}
+		loc, err := g.vns().Resolve(gp, false)
+		if err != nil {
+			return sErr(osErrno(err)), true
+		}
+		info, err := loc.Node.Stat()
+		if err != nil {
+			return sErr(osErrno(err)), true
+		}
 		f, err := g.dfs.openEmpty()
 		if err != nil {
 			return sErr(osErrno(err)), true
 		}
-		d = &dfile{f: f, gp: gp, isDir: true, stub: -1}
+		d = &dfile{f: f, gp: gp, isDir: true, stub: -1, dirNode: loc.Node, dinfo: core.FileInfo(path.Base(gp), info, loc.Node.ID())}
+		d.dirID, d.dirIDok = g.ov.canon(loc.Node.ID()), true
 	case pFile:
 		if wr && !n.write {
 			return sErr(lxEACCES), true
@@ -854,9 +863,8 @@ func (fs *dfs) openEmpty() (*os.File, error) {
 	return os.Open(fs.emptyPath)
 }
 
-// memFile is an open non-host file: it has no host file (dfile.f is nil), so
-// generic fd code treats it as a non-host fd and read, write, lseek and fstat ask
-// memOf. It serves two kinds. A synthetic file (/proc, /sys) generates its bytes
+// memFile is an open non-host file: it has no host file (dfile.f is nil); its
+// I/O is memOps (memops.go). It serves two kinds. A synthetic file (/proc, /sys) generates its bytes
 // on demand from a pnode (n). An in-memory backend file (tmpfs, WithMount) reads and
 // writes real content through a core.File handle (vf) over a core.Node (vn).
 type memFile struct {
@@ -883,13 +891,6 @@ func (m *memFile) accmode() uint64 {
 	return lxORdonly
 }
 
-func (g *dguest) memOf(fd int64) *memFile {
-	if d, ok := g.ft.lookup(int(fd)); ok {
-		return d.mem
-	}
-	return nil
-}
-
 // nsHandle reports whether m is an open namespace link (/proc/<pid>/ns/*),
 // which has no content: Linux fails read on it with EINVAL.
 func (m *memFile) nsHandle() bool { return m.n != nil && m.n.kind == pLink }
@@ -905,103 +906,6 @@ func (m *memFile) readAt(r *dguest, n, off int64) []byte {
 		return nil
 	}
 	return m.data[off:min(off+n, int64(len(m.data)))]
-}
-
-// memRead serves read(2) on a synthetic file; ok is false for any other fd.
-func (g *dguest) memRead(fd int64, bufAddr uint64, n int64) (int64, bool) {
-	m := g.memOf(fd)
-	if m == nil {
-		return 0, false
-	}
-	if !m.rd {
-		return sErr(lxEBADF), true
-	}
-	if n < 0 || m.nsHandle() {
-		return sErr(lxEINVAL), true
-	}
-	m.mu.Lock()
-	if m.memory != nil {
-		r := g.procMemIO(m, bufAddr, n, m.pos, false)
-		if r > 0 {
-			m.pos += r
-		}
-		m.mu.Unlock()
-		return r, true
-	}
-	b := m.readAt(g, n, m.pos)
-	m.pos += int64(len(b))
-	m.mu.Unlock()
-	if err := g.writeMem(bufAddr, b); err != nil {
-		return sErr(lxEFAULT), true
-	}
-	return int64(len(b)), true
-}
-
-// memPread is pread64 on a synthetic file: the caller's offset, the
-// description's left alone.
-func (g *dguest) memPread(fd int64, bufAddr uint64, n, off int64) (int64, bool) {
-	m := g.memOf(fd)
-	if m == nil {
-		return 0, false
-	}
-	if !m.rd {
-		return sErr(lxEBADF), true
-	}
-	if n < 0 || off < 0 || m.nsHandle() {
-		return sErr(lxEINVAL), true
-	}
-	if m.memory != nil {
-		return g.procMemIO(m, bufAddr, n, off, false), true
-	}
-	m.mu.Lock()
-	b := m.readAt(g, n, off)
-	m.mu.Unlock()
-	if err := g.writeMem(bufAddr, b); err != nil {
-		return sErr(lxEFAULT), true
-	}
-	return int64(len(b)), true
-}
-
-// memWrite accepts writes to a writable synthetic file (a tunable such as
-// oom_score_adj) and drops them.
-func (g *dguest) memWrite(fd int64, bufAddr uint64, n int64) (int64, bool) {
-	m := g.memOf(fd)
-	if m == nil {
-		return 0, false
-	}
-	if !m.wr {
-		return sErr(lxEBADF), true
-	}
-	if m.memory != nil {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		r := g.procMemIO(m, bufAddr, n, m.pos, true)
-		if r > 0 {
-			m.pos += r
-		}
-		return r, true
-	}
-	if m.n.put != nil {
-		b, err := g.readMem(bufAddr, int(min(n, 4096)))
-		if err != nil {
-			return sErr(lxEFAULT), true
-		}
-		if e := m.n.put(g, b); e != 0 {
-			return sErr(e), true
-		}
-	}
-	return n, true
-}
-
-func (g *dguest) memPwrite(fd int64, addr uint64, n, off int64) (int64, bool) {
-	m := g.memOf(fd)
-	if m == nil {
-		return 0, false
-	}
-	if m.memory == nil {
-		return 0, false
-	}
-	return g.procMemIO(m, addr, n, off, true), true
 }
 
 func (g *dguest) procMemIO(m *memFile, addr uint64, n, off int64, write bool) int64 {
@@ -1037,37 +941,6 @@ func (g *dguest) procMemIO(m *memFile, addr uint64, n, off int64, write bool) in
 		total += int64(len(b))
 	}
 	return total
-}
-
-func (g *dguest) memLseek(fd, off, whence int64) (int64, bool) {
-	m := g.memOf(fd)
-	if m == nil {
-		return 0, false
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var base int64
-	switch whence {
-	case 0: // SEEK_SET
-	case 1: // SEEK_CUR
-		base = m.pos
-	default: // a synthetic seq_file has no SEEK_END
-		return sErr(lxEINVAL), true
-	}
-	if base+off < 0 {
-		return sErr(lxEINVAL), true
-	}
-	m.pos = base + off
-	return m.pos, true
-}
-
-// memStat is fstat's view of a synthetic file.
-func (g *dguest) memStat(fd int64) (os.FileInfo, bool) {
-	m := g.memOf(fd)
-	if m == nil {
-		return nil, false
-	}
-	return pfi{name: m.name, n: m.n}, true
 }
 
 // ---- /dev --------------------------------------------------------------------

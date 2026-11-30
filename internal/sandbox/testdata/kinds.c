@@ -1,0 +1,103 @@
+// Open files of the remaining kinds behave as Linux's: synthetic /proc files
+// (seq_file reads, tunables, procfs attribute rules) and /proc directories.
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+static int fails;
+#define CHECK(c)                                                         \
+	do {                                                                 \
+		if (!(c)) {                                                      \
+			printf("FAIL %s:%d %s errno=%d\n", what, __LINE__, #c, errno); \
+			fails++;                                                     \
+		}                                                                \
+	} while (0)
+
+static void synth(void) {
+	const char *what = "synth";
+	int fd = open("/proc/self/status", O_RDONLY);
+	CHECK(fd >= 0);
+	char a[64], b[64], c[16];
+	CHECK(read(fd, a, 5) == 5 && memcmp(a, "Name:", 5) == 0);
+	CHECK(lseek(fd, 0, SEEK_CUR) == 5);
+	CHECK(lseek(fd, 0, SEEK_END) == -1 && errno == EINVAL);
+	CHECK(lseek(fd, 0, SEEK_SET) == 0);
+	struct iovec iov[2] = {{b, 3}, {c, 2}};
+	CHECK(readv(fd, iov, 2) == 5 && memcmp(b, "Nam", 3) == 0 && memcmp(c, "e:", 2) == 0);
+	CHECK(pread(fd, a, 4, 1) == 4 && memcmp(a, "ame:", 4) == 0);
+	CHECK(lseek(fd, 0, SEEK_CUR) == 5);
+	CHECK(pread(fd, a, 4, -1) == -1 && errno == EINVAL);
+	CHECK(write(fd, "x", 1) == -1 && errno == EBADF);
+	CHECK(pwrite(fd, "x", 1, 0) == -1 && errno == ESPIPE);
+	CHECK(fsync(fd) == -1 && errno == EINVAL);
+	CHECK(ftruncate(fd, 0) == -1 && errno == EINVAL);
+	CHECK(fallocate(fd, 0, 0, 1) == -1 && errno == EBADF);
+	CHECK(fchmod(fd, 0600) == -1 && errno == EPERM);
+	CHECK(chmod("/proc/self/status", 0600) == -1 && errno == EPERM);
+	CHECK(fchown(fd, getuid(), getgid()) == 0);
+	struct timespec ts[2] = {{1000, 0}, {2000, 0}};
+	CHECK(futimens(fd, ts) == 0);
+	CHECK(syscall(SYS_getdents64, fd, a, sizeof a) == -1 && errno == ENOTDIR);
+	int q = 0;
+	CHECK(ioctl(fd, FIONREAD, &q) == 0 && q == -5);
+	CHECK(ioctl(fd, TCGETS, a) == -1 && errno == ENOTTY);
+	struct stat st;
+	CHECK(fstat(fd, &st) == 0 && S_ISREG(st.st_mode));
+	int ep = epoll_create1(0);
+	struct epoll_event ev = {.events = EPOLLIN};
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev) == -1 && errno == EPERM);
+	close(ep);
+	close(fd);
+
+	fd = open("/proc/self/oom_score_adj", O_RDWR);
+	CHECK(fd >= 0);
+	char v[16] = {0};
+	ssize_t n = read(fd, v, sizeof v - 1);
+	CHECK(n > 0);
+	CHECK(pwrite(fd, v, n, 0) == n);
+	CHECK(pwrite(fd, v, n, 7) == n);
+	CHECK(ftruncate(fd, 0) == 0);
+	CHECK(fallocate(fd, 0, 0, 1) == -1 && errno == EOPNOTSUPP);
+	close(fd);
+}
+
+static void procdir(void) {
+	const char *what = "procdir";
+	int fd = open("/proc/self", O_RDONLY | O_DIRECTORY);
+	CHECK(fd >= 0);
+	struct stat st;
+	CHECK(fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0555);
+	char buf[4096];
+	long n = syscall(SYS_getdents64, fd, buf, sizeof buf);
+	int status = 0;
+	for (long o = 0; o < n;) {
+		struct dirent64 *e = (struct dirent64 *)(buf + o);
+		if (strcmp(e->d_name, "status") == 0)
+			status = 1;
+		o += e->d_reclen;
+	}
+	CHECK(n > 0 && status);
+	CHECK(read(fd, buf, 1) == -1 && errno == EISDIR);
+	CHECK(fchmod(fd, 0755) == -1 && errno == EPERM);
+	CHECK(lseek(fd, 0, SEEK_SET) == 0);
+	int sfd = openat(fd, "status", O_RDONLY);
+	CHECK(sfd >= 0 && read(sfd, buf, 5) == 5 && memcmp(buf, "Name:", 5) == 0);
+	close(sfd);
+	close(fd);
+}
+
+int main(void) {
+	synth();
+	procdir();
+	printf("kinds fails=%d\n", fails);
+	return fails != 0;
+}

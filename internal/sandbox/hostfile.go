@@ -90,9 +90,11 @@ func (d *dfile) mapObj(fn func(fd int)) bool {
 	return ok && err == nil
 }
 
-// held reports whether the supervisor holds d's object (a descriptor or a
-// regular file's backing), which stub-served stdio is not.
-func (d *dfile) held() bool { return d.f != nil || d.vf != nil || d.kio() != nil }
+// held reports whether the supervisor holds d's object (a descriptor, a
+// regular file's backing or a kind of its own), which stub-served stdio is not.
+func (d *dfile) held() bool {
+	return d.f != nil || d.vf != nil || d.ops != nil && !d.fx.opath && d.stub < 0
+}
 
 // fsFile is d's filesystem handle: a host-backed object's, or a non-host
 // regular file's backing; nil for a supervisor-owned object.

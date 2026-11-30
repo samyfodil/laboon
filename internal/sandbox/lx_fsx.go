@@ -1073,7 +1073,7 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 			gid = cur.gid
 		}
 		u := core.AttrUpdate{Uid: &uid, Gid: &gid}
-		if !isSym {
+		if !isSym && perm != cur.mode&0o7777 {
 			u.Mode = &perm
 		}
 		if err := g.setAttrAt(loc.FS, loc.Node, u); err != nil {
@@ -1102,7 +1102,7 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 		gid = cur.gid
 	}
 	u := core.AttrUpdate{Uid: &uid, Gid: &gid}
-	if t.fi.Mode()&os.ModeSymlink == 0 {
+	if t.fi.Mode()&os.ModeSymlink == 0 && perm != cur.mode&0o7777 {
 		u.Mode = &perm
 	}
 	if e := g.inPlaceSetAttr(d, u); e != 0 {

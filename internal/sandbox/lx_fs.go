@@ -1431,9 +1431,6 @@ func (g *dguest) writeFile(fd int64, bufAddr uint64, n int64) int64 {
 	}
 	d, e := g.file(fd)
 	if e != 0 {
-		if r, ok := g.memWrite(fd, bufAddr, n); ok {
-			return r
-		}
 		return sErr(e)
 	}
 	if n < 0 {
@@ -1563,9 +1560,6 @@ func (g *dguest) readAsking(fd int64, bufAddr uint64, n, ask int64) int64 {
 		d, e = nil, lxEBADF
 	}
 	if e != 0 {
-		if r, ok := g.memRead(fd, bufAddr, n); ok {
-			return r
-		}
 		return sErr(e)
 	}
 	if n < 0 {
@@ -1789,9 +1783,6 @@ func (g *dguest) lseek(fd, off, whence int64) int64 {
 	}
 	if d.ops != nil {
 		return d.ops.seek(g, d, off, whence)
-	}
-	if r, ok := g.memLseek(fd, off, whence); ok {
-		return r
 	}
 	if d.f == nil || d.ev != nil || d.ep != nil || d.fx.in != nil || d.served() {
 		return sErr(lxESPIPE)
@@ -2146,9 +2137,6 @@ func (g *dguest) fdStatOf(d *dfile) (lxStat, lxErrno) {
 		return st, 0
 	}
 	if d.f == nil {
-		if d.mem != nil {
-			return g.linuxStat(pfi{name: d.mem.name, n: d.mem.n}), 0
-		}
 		return lxStat{}, lxEBADF
 	}
 	if d.ev != nil || d.ep != nil || d.fx.in != nil || d.pid != 0 || d.sf != nil {

@@ -202,9 +202,6 @@ func (g *dguest) pread(fd int64, bufAddr uint64, n, off int64) int64 {
 	}
 	d, e := g.ioFile(fd)
 	if e != 0 {
-		if r, ok := g.memPread(fd, bufAddr, n, off); ok {
-			return r
-		}
 		return sErr(e)
 	}
 	if d.served() {
@@ -241,9 +238,6 @@ func (g *dguest) pread(fd int64, bufAddr uint64, n, off int64) int64 {
 func (g *dguest) pwrite(fd int64, bufAddr uint64, n, off int64) int64 {
 	if d, ok := g.ft.get(int(fd)); ok && d.ops != nil {
 		return d.ops.pwrite(g, d, oneVec(bufAddr, n), off)
-	}
-	if r, ok := g.memPwrite(fd, bufAddr, n, off); ok {
-		return r
 	}
 	d, e := g.ioFile(fd)
 	if e != 0 {
