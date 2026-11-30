@@ -232,7 +232,7 @@ func (g *dguest) openat2(dirfd int64, pathAddr, howAddr, size uint64) int64 {
 // resolveHow resolves p against dirfd under openat2's RESOLVE_* restrictions.
 // IN_ROOT treats dirfd as the root; BENEATH refuses to leave it; NO_SYMLINKS
 // refuses any symlink and NO_MAGICLINKS a procfs magic link.
-func (g *dguest) resolveHow(dirfd int64, p string, follow bool, resolve uint64) (string, lxErrno) {
+func (g *dguest) resolveHow(dirfd int64, p string, follow bool, resolve uint64) (namespace.Loc, lxErrno) {
 	w := namespace.Walk{
 		Root:       g.rootDir(),
 		InRoot:     resolve&lxResolveInRoot != 0,
@@ -243,16 +243,20 @@ func (g *dguest) resolveHow(dirfd int64, p string, follow bool, resolve uint64) 
 	}
 	if !path.IsAbs(p) {
 		var e lxErrno
-		if w.Start, p, e = g.relStart(dirfd, p); e != 0 {
-			return "", e
+		if w.Start, w.From, p, e = g.relStart(dirfd, p); e != 0 {
+			return namespace.Loc{}, e
 		}
 	} else if w.InRoot || w.Beneath {
 		var e lxErrno
 		if w.Start, e = g.startDir(dirfd); e != 0 {
-			return "", e
+			return namespace.Loc{}, e
 		}
 	}
-	return g.walk(w, p)
+	loc, err := w.Loc(g.vns(), p)
+	if err != nil {
+		return namespace.Loc{}, osErrno(err)
+	}
+	return loc, 0
 }
 
 func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
@@ -278,10 +282,11 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 	excl := creat && flags&lxOExcl != 0
 	slash := strings.HasSuffix(p, "/")
 	follow := (flags&lxONofollow == 0 && !excl) || slash
-	gp, e := g.resolveHow(dirfd, p, follow, how.resolve)
+	wloc, e := g.resolveHow(dirfd, p, follow, how.resolve)
 	if e != 0 {
 		return sErr(e)
 	}
+	gp := wloc.Path
 	if !opath {
 		if fd, ok := g.openTTY(gp, flags); ok {
 			return fd
@@ -296,7 +301,11 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 	if de := g.dacOpen(gp, flags); de != 0 {
 		return sErr(de)
 	}
-	fi, se := g.lstatGuest(gp)
+	var fi os.FileInfo
+	se := lxENOENT
+	if wloc.Node != nil || wloc.Dir == nil {
+		fi, se = g.lstatGuest(gp)
+	}
 	if se != 0 {
 		if se != lxENOENT || !creat {
 			return sErr(se)
@@ -307,7 +316,7 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 		if flags&lxODirectory != 0 {
 			return sErr(lxEINVAL)
 		}
-		fd := g.createFile(gp, flags, int64(how.mode))
+		fd := g.createFile(wloc, flags, int64(how.mode))
 		if fd == sErr(lxEEXIST) && !excl && !how.raced {
 			// Another process made it since the lookup: O_CREAT without
 			// O_EXCL opens what is there, as on Linux.
@@ -337,7 +346,7 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 		}
 		d.isDir = isDir
 		if isDir {
-			d.dirNode = d.path.Node
+			d.dirNode, d.dirFS = d.path.Node, d.path.FS
 		}
 		d.fx.oflags, d.fx.hasFlags = lxOPath, true
 		return g.installD(d, flags)
@@ -395,6 +404,7 @@ func (g *dguest) dirDesc(loc namespace.Loc, gp string) (*dfile, lxErrno) {
 	// canon survives copy-up, so a later write into the directory does not
 	// make it look replaced.
 	d.dirID, d.dirIDok = g.ov.canon(loc.Node.ID()), true
+	d.dirFS, d.dirRel = loc.FS, core.Hold(loc.Node)
 	if mem == nil {
 		d.dh = dirHandle(loc.Node)
 	}
@@ -585,13 +595,18 @@ func (d *dfile) releaseNode() {
 }
 
 // createFile creates gp (which does not exist) in the upper layer.
-func (g *dguest) createFile(gp string, flags, mode int64) int64 {
+func (g *dguest) createFile(at namespace.Loc, flags, mode int64) int64 {
+	gp := at.Path
 	perm := g.createPerm(mode)
 	// Create the empty file in the backend (copy-up of parents, mode floor and
-	// sub-floor override all there), then open it for the fd.
-	ploc, err := g.vns().Resolve(path.Dir(gp), true)
-	if err != nil {
-		return sErr(osErrno(err))
+	// sub-floor override all there), then open it for the fd: in the
+	// directory the walk looked the name up in, whatever was renamed since.
+	ploc := namespace.Loc{FS: at.FS, Node: at.Dir, Path: path.Dir(gp)}
+	if at.Dir == nil {
+		var err error
+		if ploc, err = g.vns().Resolve(path.Dir(gp), true); err != nil {
+			return sErr(osErrno(err))
+		}
 	}
 	c, err := g.create(ploc, gp, core.CreateSpec{Kind: core.Reg, Mode: perm})
 	if err != nil {

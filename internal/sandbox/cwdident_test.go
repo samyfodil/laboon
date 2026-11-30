@@ -35,6 +35,27 @@ func TestCwdIdentity(t *testing.T) {
 	}
 }
 
+// TestCwdSwapRace runs testdata/cwdswap.c in the image root's writable layer
+// and in a host bind: names made relative to the working directory and to a
+// directory descriptor land in that directory while another thread keeps
+// exchanging it with a sibling.
+func TestCwdSwapRace(t *testing.T) {
+	for _, dir := range []string{"/tmp", "/bind"} {
+		root, prog := guestRoot(t, "cwdswap")
+		cfg := Config{
+			Args:   []string{"cwdswap", dir},
+			RootFS: HostRoot(root),
+			Mounts: []Mount{{Guest: "/bind", FS: hostfs.Dir(t.TempDir())}},
+		}
+		var o bytes.Buffer
+		cfg.Stdout, cfg.Stderr = &o, &o
+		code, err := Run(context.Background(), prog, cfg)
+		if err != nil || code != 0 || !strings.Contains(o.String(), "swaps>0 1\ndone fails=0") {
+			t.Errorf("%s: code=%d err=%v\n%s", dir, code, err, o.String())
+		}
+	}
+}
+
 // TestCwdFollowsOutsideRename runs testdata/cwdident.c's outside mode in a
 // host bind: while the guest waits with its working directory in o/p, the host
 // renames o to q, and the guest finds its working directory at q/p, as on

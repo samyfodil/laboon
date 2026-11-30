@@ -275,6 +275,9 @@ type Loc struct {
 	FS   FileSystem
 	Node Node
 	Path string // clean absolute, no trailing slash ("" means "/")
+	// Dir is, when a walk ends at a missing final name, the directory it
+	// looked the name up in, if the walk reached it a name at a time.
+	Dir Node
 }
 
 const maxSymlinkHops = 40
@@ -484,6 +487,11 @@ type Walk struct {
 	NoSymlinks bool   // fail with ErrLoop on any symlink (RESOLVE_NO_SYMLINKS)
 	NoMagic    bool   // fail with ErrLoop on a magic link (RESOLVE_NO_MAGICLINKS)
 	FollowLast bool   // follow a symlink in the final component
+
+	// From is the directory a relative path starts from when its node is
+	// held: the walk begins at the node itself, wherever it is now, and
+	// Start is its path, which ".." and mount crossing go by.
+	From Loc
 }
 
 // walkOpts carries a Walk into walk; a nil one is a plain Resolve.
@@ -514,8 +522,11 @@ func (w Walk) Path(ns *Namespace, p string) (string, error) {
 func (w Walk) Loc(ns *Namespace, p string) (Loc, error) {
 	root := strings.TrimSuffix("/"+clean(w.Root), "/")
 	start := root
-	if w.Start != "" {
+	switch {
+	case w.Start != "":
 		start = strings.TrimSuffix("/"+clean(w.Start), "/")
+	case w.From.Node != nil:
+		start = strings.TrimSuffix("/"+clean(w.From.Path), "/")
 	}
 	o := &walkOpts{root: root, noSymlinks: w.NoSymlinks, noMagic: w.NoMagic, missingOK: true}
 	if w.InRoot || w.Beneath {
@@ -527,6 +538,9 @@ func (w Walk) Loc(ns *Namespace, p string) (Loc, error) {
 		p = "/"
 	}
 	plain := !o.scoped && o.root == "" && !o.noSymlinks && !o.noMagic
+	if w.From.Node != nil && !path.IsAbs(p) {
+		return ns.walkFrom(w, o, start, p, plain)
+	}
 	if plain && !path.IsAbs(p) {
 		// Unscoped and unchrooted, a relative walk is the walk of the joined
 		// absolute string from the namespace root, so it shares that key.
@@ -583,10 +597,86 @@ func absPath(p string) string {
 	return p
 }
 
+// walkFrom is Loc for the relative p from the held directory w.From, whose
+// path is start. The cached resolution of the joined path answers when the
+// path still reaches w.From and nothing changed between the two lookups;
+// otherwise the walk begins at the node.
+func (ns *Namespace) walkFrom(w Walk, o *walkOpts, start, p string, plain bool) (Loc, error) {
+	if plain && ns.genOf != nil {
+		g := ns.genOf()
+		if ns.reaches(start, w.From, g) {
+			loc, err := ns.resolve(start+"/"+p, w.FollowLast, 0)
+			if err == nil && ns.genOf() == g {
+				loc.Path = absPath(loc.Path)
+				return loc, nil
+			}
+		}
+	}
+	from := w.From
+	from.Path = start
+	if a, err := from.Node.Stat(); err == nil && a.Kind == Dir && a.Nlink == 0 {
+		// A removed directory: no name below it resolves, "." is the
+		// directory itself and ".." leaves it for the parent it had.
+		first, rest := "", p
+		for first == "" || first == "." {
+			if rest == "" {
+				first = ""
+				break
+			}
+			first, rest, _ = strings.Cut(rest, "/")
+		}
+		switch first {
+		case "":
+			return from, nil
+		case "..":
+			w.From, w.Start = Loc{}, parent(start)
+			if w.Start == "" {
+				w.Start = "/"
+			}
+			if rest == "" {
+				rest = "."
+			}
+			return w.Loc(ns, rest)
+		}
+		return Loc{}, &fs.PathError{Op: "resolve", Path: p, Err: fs.ErrNotExist}
+	}
+	var st walkState
+	loc, err := ns.walkIn(from, p, w.FollowLast, 0, &st, "", o)
+	if err != nil {
+		return Loc{}, err
+	}
+	loc.Path = absPath(loc.Path)
+	return loc, nil
+}
+
+// reaches is whether the path p reaches the held location l at generation g.
+func (ns *Namespace) reaches(p string, l Loc, g uint64) bool {
+	ns.cacheMu.Lock()
+	e := ns.cache.get(resolveKey{p: p}, g)
+	hit := e != nil && e.err == nil && sameLoc(e.loc, l)
+	ns.cacheMu.Unlock()
+	if e != nil {
+		return hit
+	}
+	r, err := ns.resolve(p, false, 0)
+	return err == nil && sameLoc(r, l)
+}
+
 func (ns *Namespace) walk(p string, followLast bool, hops int, st *walkState, floor string, o *walkOpts) (Loc, error) {
 	best, bestFS := ns.MountOf("/")
 	ns.enter(st, best, ns.srcOf(best))
-	cur := ns.atFrom("/", best, bestFS)
+	return ns.walkIn(ns.atFrom("/", best, bestFS), p, followLast, hops, st, floor, o)
+}
+
+// walkIn walks p from cur, which a relative p starts at.
+func (ns *Namespace) walkIn(cur Loc, p string, followLast bool, hops int, st *walkState, floor string, o *walkOpts) (Loc, error) {
+	if cur.Path != "" {
+		mp := ns.mountPointOf(cur.Path)
+		if mp == "" {
+			mp = "/"
+		}
+		ns.enter(st, mp, ns.srcOf(mp))
+	}
 	// trail is every location the walk has been at, so ".." returns to one it
 	// passed instead of walking down to it again.
 	var trailBuf [16]Loc
@@ -662,7 +752,7 @@ func (ns *Namespace) walk(p string, followLast bool, hops int, st *walkState, fl
 		child, err := cur.FS.Lookup(cur.Node, name)
 		if err != nil {
 			if o != nil && o.missingOK && i >= last && errors.Is(err, fs.ErrNotExist) {
-				return Loc{FS: cur.FS, Path: childPath}, nil
+				return Loc{FS: cur.FS, Path: childPath, Dir: cur.Node}, nil
 			}
 			return Loc{}, err
 		}

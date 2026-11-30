@@ -35,6 +35,9 @@ func (d *dfile) releaseAll() {
 	if up := d.devUp.Load(); up != nil {
 		(*up).Close()
 	}
+	if d.dirRel != nil {
+		d.dirRel()
+	}
 	if d.pathRel != nil {
 		d.pathRel()
 	}

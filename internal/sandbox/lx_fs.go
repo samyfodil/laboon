@@ -705,16 +705,18 @@ type dfile struct {
 	path     namespace.Loc // O_PATH: the object it names, held until the last reference goes
 	pathRel  func()        // releases path's hold
 	dirNode  core.Node     // a directory's node as its open found it, which fchdir enters
-	tfd      *timerfd      // set for a timerfd (f is its readiness pipe's read end)
-	pty      *ptmx         // set for any end of a supervisor terminal (tty.go)
-	mem      *memFile      // set for a synthetic /proc or /sys file (no host file)
-	pipe     *pipeObj      // set for a pipe end: both ends, for reopening via /proc/<pid>/fd
-	fifo     *fifoRv       // set for a named-pipe end: its open rendezvous, to drop its count on close
-	sk       *dsock        // set for a socket (f is the host socket)
-	pid      int           // set for a pidfd: the process it refers to
-	px       *pidExit      // a pidfd's process exit
-	sf       *sigFile      // set for a signalfd (f is its readiness pipe)
-	null     bool          // the run's null device for discarded stdio (windows: the stub serves it)
+	dirFS    core.FileSystem
+	dirRel   func()   // releases a directory description's hold of dirNode
+	tfd      *timerfd // set for a timerfd (f is its readiness pipe's read end)
+	pty      *ptmx    // set for any end of a supervisor terminal (tty.go)
+	mem      *memFile // set for a synthetic /proc or /sys file (no host file)
+	pipe     *pipeObj // set for a pipe end: both ends, for reopening via /proc/<pid>/fd
+	fifo     *fifoRv  // set for a named-pipe end: its open rendezvous, to drop its count on close
+	sk       *dsock   // set for a socket (f is the host socket)
+	pid      int      // set for a pidfd: the process it refers to
+	px       *pidExit // a pidfd's process exit
+	sf       *sigFile // set for a signalfd (f is its readiness pipe)
+	null     bool     // the run's null device for discarded stdio (windows: the stub serves it)
 
 	devUp atomic.Pointer[core.File] // a device opened in a lower layer: a handle on its copy-up, which replaces hf for its metadata
 }
@@ -1164,7 +1166,7 @@ func (g *dguest) walkLocAt(dirfd int64, p string, followLast bool) (namespace.Lo
 	w := namespace.Walk{Root: g.rootDir(), FollowLast: followLast}
 	if !path.IsAbs(p) {
 		var e lxErrno
-		if w.Start, p, e = g.relStart(dirfd, p); e != 0 {
+		if w.Start, w.From, p, e = g.relStart(dirfd, p); e != 0 {
 			return namespace.Loc{}, e
 		}
 	}
@@ -1187,26 +1189,37 @@ func (g *dguest) startDir(dirfd int64) (string, lxErrno) {
 	return d.name(), 0
 }
 
-// relStart is where the relative path p from dirfd starts, and what of p is
-// left to walk from there. Below a removed working directory no name
-// resolves, while ".." leaves it for its parent, as on Linux.
-func (g *dguest) relStart(dirfd int64, p string) (string, string, lxErrno) {
+// relStart is where the relative path p from dirfd starts: the path, the
+// held directory when there is one, which the walk begins at whatever was
+// renamed since, and what of p is left to walk from there. Below a removed
+// working directory no name resolves, while ".." leaves it for its parent,
+// as on Linux.
+func (g *dguest) relStart(dirfd int64, p string) (string, namespace.Loc, string, lxErrno) {
 	if int64(int32(dirfd)) != lxAtFdcwd {
-		start, e := g.startDir(dirfd)
-		return start, p, e
+		d, ok := g.ft.get(int(int32(dirfd)))
+		if !ok {
+			return "", namespace.Loc{}, "", lxEBADF
+		}
+		if d.dirNode != nil && d.dirFS != nil {
+			return d.name(), namespace.Loc{FS: d.dirFS, Node: d.dirNode, Path: d.name()}, p, 0
+		}
+		return d.name(), namespace.Loc{}, p, 0
 	}
 	c, live := g.cwdNow()
+	if c.pin != nil && !c.gone {
+		return c.path(), namespace.Loc{FS: c.loc.FS, Node: c.pin.node, Path: c.path()}, p, 0
+	}
 	if live {
-		return c.path(), p, 0
+		return c.path(), namespace.Loc{}, p, 0
 	}
 	first, rest, _ := strings.Cut(p, "/")
 	if first != ".." {
-		return "", "", lxENOENT
+		return "", namespace.Loc{}, "", lxENOENT
 	}
 	if rest = strings.TrimLeft(rest, "/"); rest == "" {
 		rest = "."
 	}
-	return path.Dir(c.path()), rest, 0
+	return path.Dir(c.path()), namespace.Loc{}, rest, 0
 }
 
 // deadCwd is the working directory itself when p names nothing but it ("."
