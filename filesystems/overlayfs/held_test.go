@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	. "github.com/samyfodil/laboon/core"
+	"github.com/samyfodil/laboon/filesystems/hostfs"
 	"github.com/samyfodil/laboon/filesystems/memfs"
 )
 
@@ -42,5 +43,42 @@ func TestOverlayHeldDirFollowsRename(t *testing.T) {
 	}
 	if p := a.(*overlayNode).path(); p != "b" {
 		t.Errorf("held path %q, want b", p)
+	}
+}
+
+// pathHost hides a host filesystem's handles, so its nodes go by their paths
+// as a Windows host's do.
+type pathHost struct{ hostfs.HostFS }
+
+// TestOverlayHeldFollowsRenamePathBound stats a held FIFO (which a host layer
+// keeps no descriptor of) after a copy-up and a rename through the overlay, on
+// a top layer whose nodes go by their paths: the held node reaches it at its
+// new name.
+func TestOverlayHeldFollowsRenamePathBound(t *testing.T) {
+	dir := t.TempDir()
+	lower := memfs.NewMemFS()
+	if _, err := lower.Create(lower.Root(), "f", CreateSpec{Kind: Fifo, Mode: 0o640}); err != nil {
+		t.Fatal(err)
+	}
+	f := OverlayFS(lower, hostfs.NewHostDirFS(dir, pathHost{hostfs.NewRawHostFS(dir)}))
+	root := f.Root()
+	n, err := f.Lookup(root, "f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Hold(n)()
+	mode := uint32(0o604)
+	if err := n.SetAttr(AttrUpdate{Mode: &mode}); err != nil {
+		t.Fatal(err)
+	}
+	if !IsPathBound(n) {
+		t.Fatal("the copied-up node does not go by its path")
+	}
+	if err := f.Rename(root, "f", root, "g"); err != nil {
+		t.Fatal(err)
+	}
+	a, err := n.Stat()
+	if err != nil || a.Mode&0o7777 != 0o604 {
+		t.Fatalf("held node after rename: mode %o, %v", a.Mode&0o7777, err)
 	}
 }

@@ -155,9 +155,12 @@ func (f *overlay) changedIn(ds ...*overlayNode) {
 }
 
 // moved follows a rename of from to to (and to to from, for an exchange) in
-// the path of every held node at or below them.
+// the path of every held node at or below them. The rename happened in the
+// top layer, so a held node's top node that goes by its path (a host layer
+// that keeps no descriptor of its object) is found again at the new one.
 func (f *overlay) moved(from, to string, exchange bool) {
 	from, to = clean(from), clean(to)
+	top := len(f.layers) - 1
 	f.heldMu.Lock()
 	defer f.heldMu.Unlock()
 	for _, hs := range f.held {
@@ -167,11 +170,32 @@ func (f *overlay) moved(from, to string, exchange bool) {
 			if !ok && exchange {
 				np, ok = under(p, to, from)
 			}
-			if ok {
-				h.n.p.Store(&np)
+			if !ok {
+				continue
+			}
+			h.n.p.Store(&np)
+			if tn := h.n.nodes[top]; tn != nil && IsPathBound(tn) {
+				if c, err := layerPath(f.top(), np); err == nil && c.ID() == tn.ID() {
+					h.n.nodes[top] = c
+				}
 			}
 		}
 	}
+}
+
+// layerPath is the node at the cleaned path p in L, one component at a time.
+func layerPath(L FileSystem, p string) (Node, error) {
+	n := L.Root()
+	for _, c := range strings.Split(p, "/") {
+		if c == "" {
+			continue
+		}
+		var err error
+		if n, err = L.Lookup(n, c); err != nil {
+			return nil, err
+		}
+	}
+	return n, nil
 }
 
 // under maps p from below a to below b.
