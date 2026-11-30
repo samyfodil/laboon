@@ -1,21 +1,41 @@
 package readonly
 
 import (
+	"errors"
 	"syscall"
 
 	. "github.com/samyfodil/laboon/core"
 )
 
-// ReadOnly wraps fs so every namespace mutation — create, link, remove, rename
-// — fails with EROFS, while lookups and reads pass through. File content is not
-// written through the FileSystem interface (the host file is opened directly),
-// so the open path refuses a write-mode open under a read-only mount; IsReadOnly
-// lets it tell.
+// ReadOnly wraps fs so every change fails with EROFS — a namespace mutation
+// (create, link, remove, rename), and a node's or an open file's attributes,
+// content or extended attributes — while lookups and reads pass through.
 func ReadOnly(fs FileSystem) FileSystem { return &readOnlyFS{FileSystem: fs} }
 
 type readOnlyFS struct{ FileSystem }
 
 func (*readOnlyFS) ReadOnlyMount() {}
+
+func (r *readOnlyFS) Root() Node { return wrap(r.FileSystem.Root()) }
+
+func (r *readOnlyFS) Lookup(dir Node, name string) (Node, error) {
+	n, err := r.FileSystem.Lookup(unwrap(dir), name)
+	if err != nil {
+		return nil, err
+	}
+	return wrap(n), nil
+}
+
+func (r *readOnlyFS) ReadDir(dir Node) ([]Dirent, error) { return r.FileSystem.ReadDir(unwrap(dir)) }
+
+// StatFS reports the wrapped filesystem's statfs, when it has one.
+func (r *readOnlyFS) StatFS(n Node) (StatFS, error) {
+	s, ok := r.FileSystem.(StatFSer)
+	if !ok {
+		return StatFS{}, errors.ErrUnsupported
+	}
+	return s.StatFS(unwrap(n))
+}
 
 func (*readOnlyFS) Create(Node, string, CreateSpec) (Node, error) { return nil, syscall.EROFS }
 func (*readOnlyFS) Link(Node, string, Node) (Node, error)         { return nil, syscall.EROFS }
@@ -34,7 +54,11 @@ func (r *readOnlyFS) BindSocket(Node, string, func(string) error) (Node, error) 
 // in one step.
 func (r *readOnlyFS) LookupPath(dir Node, rel string) (Node, error) {
 	if l, ok := r.FileSystem.(PathLooker); ok {
-		return l.LookupPath(dir, rel)
+		n, err := l.LookupPath(unwrap(dir), rel)
+		if err != nil {
+			return nil, err
+		}
+		return wrap(n), nil
 	}
 	return nil, ErrStepwise
 }
@@ -44,5 +68,5 @@ func (r *readOnlyFS) ReachSocket(n Node, op func(addr string) error) error {
 	if !ok {
 		return ErrSocketUnsupported
 	}
-	return s.ReachSocket(n, op)
+	return s.ReachSocket(unwrap(n), op)
 }

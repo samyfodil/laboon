@@ -107,10 +107,10 @@ type dfs struct {
 	netOnce sync.Once
 	net     *dnet // sockets' shared state, set up on first use
 
-	copyOnce sync.Once       // makes copyFS
-	copyFS   hostfs.OwnedDir // where copyUpPinned makes its copies
-	copyErr  error           // copyFS could not be made
-	copySeq  atomic.Uint64   // names the copies
+	anonOnce sync.Once       // makes anonFS
+	anonFS   hostfs.OwnedDir // the run-private layer unnamed files live on (anonFile)
+	anonErr  error           // anonFS could not be made
+	anonSeq  atomic.Uint64   // names the files while they are made
 
 	netReady atomic.Pointer[dnet] // net, for a reader outside netOnce
 	netRefMu sync.Mutex           // guards netRefs
@@ -673,7 +673,7 @@ func (g *dguest) rbufOf(n int) []byte {
 type dfile struct {
 	f       *os.File
 	hf      core.File  // a host-backed file's vfs handle: fstat goes through it (hf.Stat), f is only the borrowed data-plane descriptor; nil for non-host and non-file fds
-	vinfo   core.Info  // a directory's vfs-node stat, taken at open: fstat reports this, not the raw directory fd's
+	dinfo   core.Info  // a directory's stat at open, which fstat reports once the directory is gone from its name (dirAt)
 	sn      core.Node  // a special's vfs node (a mknod'd device, whose data plane may be a host device): fstat reports its identity, the overlay's across copy-up, and, with no hf, its attributes
 	vf      core.File  // a non-host regular file's backing (in-memory, user-defined); nil for host and non-regular fds
 	vn      core.Node  // its node, for fstat and SEEK_END
@@ -2151,8 +2151,15 @@ func (g *dguest) fdStatOf(d *dfile) (lxStat, lxErrno) {
 		}
 		return st, 0
 	}
-	if d.vinfo != nil { // a directory: its vfs-node stat, not the raw directory fd's
-		st := nodeStat(d.vinfo.Attr(), d.vinfo.ID())
+	if d.dirIDok { // a directory: its vfs node's live stat, not the raw directory fd's
+		st := nodeStat(d.dinfo.Attr(), d.dinfo.ID())
+		if _, n, ok := g.dirAt(d); ok {
+			a, err := n.Stat()
+			if err != nil {
+				return lxStat{}, osErrno(err)
+			}
+			st = nodeStat(a, n.ID())
+		}
 		if p := d.perm().Load(); p&permSet != 0 {
 			st.mode = st.mode&^0o7777 | p&0o7777
 		}

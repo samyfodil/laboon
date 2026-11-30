@@ -14,3 +14,10 @@ type StatFS struct {
 type StatFSer interface {
 	StatFS(n Node) (StatFS, error)
 }
+
+// FileStatFSer is the optional capability of a File that reports the statfs of
+// the filesystem holding the open object itself (fstatfs), so it follows the
+// object across a rename or unlink.
+type FileStatFSer interface {
+	StatFS() (StatFS, error)
+}

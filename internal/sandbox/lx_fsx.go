@@ -811,27 +811,31 @@ func (g *dguest) mknodat(dirfd int64, pathAddr uint64, mode uint32, dev uint64) 
 	return 0
 }
 
-// attrTarget is a supervisor-owned anonymous file's descriptor and a stat of it,
-// the in-place target for a metadata change on an O_TMPFILE or memfd (which has
-// no vfs handle to route through). A backend file is changed through its vfs
-// handle instead (inPlaceSetAttr), not this.
+// attrTarget is a stat of an open file's own object, the in-place target for a
+// metadata change on it (fdInPlace).
 type attrTarget struct {
-	f  *os.File
 	fi os.FileInfo
 }
 
 // fdInPlace reports whether a metadata change on the open file d applies to its
 // own object directly. An unnamed (O_TMPFILE/memfd) file is always its own
-// object. A backend regular file (d.hf and d.vf set) is changed in place when it is the
-// writable top — opened for writing, which the overlay has already copied up, or
-// a rootless run where the host is the authority. A special (a device, fifo or
-// socket node) is changed in place when its own node is the writable top: a
-// writable open copies none up, so a lower one routes through the Namespace,
-// which copies it up, and its mode and owner never reach a shared host device
-// serving it. Everything else routes through the Namespace: a read-only
-// lower-backed fd (so it copies up), an O_PATH fd and a pathname.
+// object, as is a directory, whose node a change goes through (a union's copies
+// it up). A backend regular file (d.hf and d.vf set) is changed in place when it
+// is the writable top — opened for writing, which the overlay has already copied
+// up, or a rootless run where the host is the authority. A special (a device,
+// fifo or socket node) is changed in place when its own node is the writable
+// top: a writable open copies none up, so a lower one routes through the
+// Namespace, which copies it up, and its mode and owner never reach a shared
+// host device serving it. Everything else routes through the Namespace: a
+// read-only lower-backed fd (so it copies up), an O_PATH fd and a pathname.
 func (g *dguest) fdInPlace(d *dfile) bool {
-	if d == nil || !d.held() {
+	if d == nil {
+		return false
+	}
+	if d.dirIDok {
+		return true
+	}
+	if !d.held() {
 		return false
 	}
 	if d.fx.unnamed {
@@ -855,18 +859,22 @@ func (g *dguest) inPlaceTarget(d *dfile) (attrTarget, lxErrno) {
 		}
 		return attrTarget{fi: info}, 0
 	}
-	if d.sn != nil {
-		a, err := d.sn.Stat()
-		if err != nil {
-			return attrTarget{}, osErrno(err)
+	n := d.sn
+	if n == nil && d.dirIDok {
+		_, dn, ok := g.dirAt(d)
+		if !ok {
+			return attrTarget{}, lxENOENT
 		}
-		return attrTarget{fi: core.FileInfo(path.Base(d.name()), a, d.sn.ID())}, 0
+		n = dn
 	}
-	fi, err := hostfs.FileStat(d.f)
+	if n == nil {
+		return attrTarget{}, lxEBADF
+	}
+	a, err := n.Stat()
 	if err != nil {
 		return attrTarget{}, osErrno(err)
 	}
-	return attrTarget{f: d.f, fi: fi}, 0
+	return attrTarget{fi: core.FileInfo(path.Base(d.name()), a, n.ID())}, 0
 }
 
 // setAttrAt changes node n of fsys, which fails with EROFS on a read-only
@@ -887,59 +895,27 @@ func (g *dguest) setAttrAt(fsys core.FileSystem, n core.Node, u core.AttrUpdate)
 }
 
 // inPlaceSetAttr applies u to an open file's own object without re-resolving a
-// path. A backend file goes through its vfs handle d.hf, which owns the host
-// change and the shared override store (and, for the overlay, copy-up); a
-// supervisor-owned anonymous file (O_TMPFILE, memfd) has no vfs handle, so its
-// host temp and the override store are changed directly, as d.hf would. t is a
-// prior stat of the owned file, unused for a backend file.
-func (g *dguest) inPlaceSetAttr(d *dfile, t attrTarget, u core.AttrUpdate) lxErrno {
-	if d.roMount {
-		return lxEROFS
+// path: through its vfs handle, which owns the host change and the override
+// store (and, for the overlay, copy-up), or the node of a special or a
+// directory. A read-only mount's handle and node refuse it with EROFS.
+func (g *dguest) inPlaceSetAttr(d *dfile, u core.AttrUpdate) lxErrno {
+	var err error
+	switch {
+	case d.metaFile() != nil:
+		err = d.metaFile().SetAttr(u)
+	case d.sn != nil:
+		err = d.sn.SetAttr(u)
+	case d.dirIDok:
+		_, n, ok := g.dirAt(d)
+		if !ok {
+			return lxENOENT
+		}
+		err = n.SetAttr(u)
+	default:
+		return lxEBADF
 	}
-	if h := d.metaFile(); h != nil {
-		if err := h.SetAttr(u); err != nil {
-			return osErrno(err)
-		}
-		return 0
-	}
-	if d.sn != nil {
-		if err := d.sn.SetAttr(u); err != nil {
-			return osErrno(err)
-		}
-		return 0
-	}
-	if u.Mode != nil {
-		if err := hostfs.FchmodOf(t.f, hostPerm(*u.Mode, t.fi.IsDir())); err != nil {
-			return osErrno(err)
-		}
-		g.ov.update(inodeKey(t.fi), func(m *imeta) {
-			m.hasMode = *u.Mode&0o7777 != hostPerm(*u.Mode, t.fi.IsDir())
-			m.mode = *u.Mode & 0o7777
-		})
-	}
-	if u.Uid != nil || u.Gid != nil {
-		g.ov.update(inodeKey(t.fi), func(m *imeta) {
-			if u.Uid != nil {
-				m.uid = *u.Uid
-			}
-			if u.Gid != nil {
-				m.gid = *u.Gid
-			}
-			m.hasOwner = m.uid != 0 || m.gid != 0
-		})
-	}
-	if u.Atime != nil || u.Mtime != nil {
-		st, _ := hostfs.StatOf(t.fi)
-		ats, mts := st.Atime(), st.Mtime()
-		if u.Atime != nil {
-			ats = syscall.NsecToTimespec(*u.Atime)
-		}
-		if u.Mtime != nil {
-			mts = syscall.NsecToTimespec(*u.Mtime)
-		}
-		if err := hostfs.FutimesOf(t.f, ats, mts); err != nil {
-			return osErrno(err)
-		}
+	if err != nil {
+		return osErrno(err)
 	}
 	return 0
 }
@@ -983,7 +959,7 @@ func (g *dguest) fchmodat(dirfd int64, pathAddr uint64, mode uint32, flags int64
 		return sErr(lxEOPNOTSUPP)
 	}
 	perm := mode & 0o7777
-	if e := g.inPlaceSetAttr(d, t, core.AttrUpdate{Mode: &perm}); e != 0 {
+	if e := g.inPlaceSetAttr(d, core.AttrUpdate{Mode: &perm}); e != 0 {
 		return sErr(e)
 	}
 	g.notify(gp, inAttrib, 0)
@@ -1027,12 +1003,11 @@ func (g *dguest) fchmod(fd int64, mode uint32) int64 {
 		g.notify(d.name(), inAttrib, 0)
 		return 0
 	}
-	t, e := g.inPlaceTarget(d)
-	if e != 0 {
+	if _, e := g.inPlaceTarget(d); e != 0 {
 		return sErr(e)
 	}
 	perm := mode & 0o7777
-	if e := g.inPlaceSetAttr(d, t, core.AttrUpdate{Mode: &perm}); e != 0 {
+	if e := g.inPlaceSetAttr(d, core.AttrUpdate{Mode: &perm}); e != 0 {
 		return sErr(e)
 	}
 	g.notify(d.name(), inAttrib, 0)
@@ -1121,7 +1096,7 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 	if t.fi.Mode()&os.ModeSymlink == 0 {
 		u.Mode = &perm
 	}
-	if e := g.inPlaceSetAttr(d, t, u); e != 0 {
+	if e := g.inPlaceSetAttr(d, u); e != 0 {
 		return sErr(e)
 	}
 	g.notify(gp, inAttrib, 0)
@@ -1196,8 +1171,7 @@ func (g *dguest) utimensat(dirfd int64, pathAddr, timesAddr uint64, flags int64)
 		g.notify(gp, inAttrib, 0)
 		return 0
 	}
-	t, e := g.inPlaceTarget(d)
-	if e != 0 {
+	if _, e := g.inPlaceTarget(d); e != 0 {
 		return sErr(e)
 	}
 	var u core.AttrUpdate
@@ -1209,7 +1183,7 @@ func (g *dguest) utimensat(dirfd int64, pathAddr, timesAddr uint64, flags int64)
 		m := TsNano(ts[1])
 		u.Mtime = &m
 	}
-	if e := g.inPlaceSetAttr(d, t, u); e != 0 {
+	if e := g.inPlaceSetAttr(d, u); e != 0 {
 		return sErr(e)
 	}
 	g.notify(gp, inAttrib, 0)
@@ -1326,16 +1300,10 @@ func (g *dguest) statfs(dirfd int64, pathAddr, bufAddr uint64) int64 {
 		if !ok {
 			return sErr(lxEBADF)
 		}
-		switch {
-		case d.f != nil:
-			s, err = hostfs.FstatfsOf(d.f)
-			fsp = d.name()
-		case d.vf != nil, d.fx.opath:
-			fsp = d.name()
-			s, err = g.statfsPath(fsp)
-		default:
+		fsp = d.name()
+		s, err = g.fdStatfs(d)
+		if !d.held() && !d.fx.opath {
 			fsp = "/dev" // stub-served stdio: the guest's /dev
-			s, err = g.statfsPath(fsp)
 		}
 	} else {
 		gp, e := g.lookup(lxAtFdcwd, pathAddr, true)
@@ -1390,6 +1358,49 @@ func (g *dguest) fsMagic(gp string) uint64 {
 		}
 	}
 	return lxOverlayfsMagic
+}
+
+// Magics of the kernel's internal filesystems an fd of no named object is on.
+const (
+	pipefsMagic    = 0x50495045
+	sockfsMagic    = 0x534f434b
+	anonInodeMagic = 0x09041934
+)
+
+// fdStatfs is fstatfs of an open description: the filesystem holding its open
+// file, or its directory's or its special's node, through the vfs; for an
+// object of no filesystem (a pipe, a socket, an eventfd, epoll, timerfd or
+// signalfd), the kernel-internal filesystem Linux reports for it.
+func (g *dguest) fdStatfs(d *dfile) (core.StatFS, error) {
+	if h := d.fsFile(); h != nil {
+		if sf, ok := h.(core.FileStatFSer); ok {
+			st, err := sf.StatFS()
+			if !errors.Is(err, errors.ErrUnsupported) {
+				return st, err
+			}
+		}
+		return g.statfsPath(d.name())
+	}
+	if fsys, n, ok := g.dirAt(d); ok {
+		if sf, ok := fsys.(core.StatFSer); ok {
+			st, err := sf.StatFS(n)
+			if !errors.Is(err, errors.ErrUnsupported) {
+				return st, err
+			}
+		}
+		return g.statfsPath(d.name())
+	}
+	switch {
+	case d.pipe != nil:
+		return core.StatFS{Bsize: 4096, Type: pipefsMagic}, nil
+	case d.sk != nil:
+		return core.StatFS{Bsize: 4096, Type: sockfsMagic}, nil
+	case d.ev != nil, d.ep != nil, d.tfd != nil, d.sf != nil, d.pid != 0, d.fx.in != nil:
+		return core.StatFS{Bsize: 4096, Type: anonInodeMagic}, nil
+	case d.fx.opath || strings.HasPrefix(d.name(), "/"):
+		return g.statfsPath(d.name())
+	}
+	return g.statfsPath("/dev")
 }
 
 // statfsPath reports the statfs of the filesystem backing gp through the overlay
