@@ -96,8 +96,7 @@ Default budget 512 MiB (100% reclaims).
    pages; but a request already sent when it stops waits until it resumes,
    blocking that reclaim (others skip via TryLock). Truncate's lazyCut has
    the same wait, as fileTell did before.
-5. darwin truncate shrink closes pages only in the calling process; it could
-   send lazyCut through askStubs like Windows.
+5. (fixed in review, beab8a5: a darwin shrink sends lazyCut to every stub.)
 6. darwin refuses a shared executable mapping of a non-host file (ENODEV);
    Linux allows it.
 7. Pre-existing Windows x64: map + mprotect(PROT_EXEC) + call + munmap in a
