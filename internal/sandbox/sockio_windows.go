@@ -827,7 +827,7 @@ func (g *dguest) sockIoctl(d *dfile, req, arg uint64) (int64, bool) {
 		case s.state == skListening:
 			s.n.mu.Unlock()
 			return sErr(lxEINVAL), true
-		case s.typ == lxSockStream:
+		case s.typ == lxSockStream, s.typ == lxSockSeqpacket: // every queued record, as unix_inq_len
 			v = s.rx.n
 		case len(s.rx.segs) > 0:
 			v = len(s.rx.segs[0].b)
