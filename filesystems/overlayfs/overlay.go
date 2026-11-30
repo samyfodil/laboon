@@ -713,6 +713,21 @@ func (n *overlayNode) InPlace() bool {
 	return n.owner == len(n.fs.layers)-1 && WritableInPlace(n.nodes[n.owner])
 }
 
+// Hold holds the object in each layer that backs n.
+func (n *overlayNode) Hold() func() {
+	var rel []func()
+	for _, b := range n.nodes {
+		if b != nil {
+			rel = append(rel, Hold(b))
+		}
+	}
+	return func() {
+		for _, r := range rel {
+			r()
+		}
+	}
+}
+
 // CloneNode returns an independent copy, so a resolver cache hit never shares a
 // node that copy-up may rewrite in place.
 func (n *overlayNode) CloneNode() Node {

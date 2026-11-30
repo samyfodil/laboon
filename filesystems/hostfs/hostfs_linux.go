@@ -333,9 +333,11 @@ func (fs *LinuxFS) hStatfs(dir string) (core.StatFS, error) {
 }
 
 // FstatfsOf is the statfs of the filesystem holding the open file f.
-func FstatfsOf(f *os.File) (core.StatFS, error) {
+func FstatfsOf(f *os.File) (core.StatFS, error) { return fstatfsFd(hostFd(f)) }
+
+func fstatfsFd(fd int) (core.StatFS, error) {
 	var s unix.Statfs_t
-	if err := unix.Fstatfs(hostFd(f), &s); err != nil {
+	if err := unix.Fstatfs(fd, &s); err != nil {
 		return core.StatFS{}, err
 	}
 	return core.StatFS{
@@ -355,7 +357,10 @@ func (fs *LinuxFS) hReadDir(p string) ([]os.FileInfo, error) {
 		return nil, err
 	}
 	defer f.Close()
-	fd := int(hostFd(f))
+	return readDirFd(hostFd(f))
+}
+
+func readDirFd(fd int) ([]os.FileInfo, error) {
 	var out []os.FileInfo
 	buf := make([]byte, 16<<10)
 	for {

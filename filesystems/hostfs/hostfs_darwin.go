@@ -298,6 +298,11 @@ func (fs *DarwinFS) inDir(p string, call func(dir int, name string) error) error
 		return err
 	}
 	defer unix.Close(d)
+	return inDirFd(d, func() error { return call(d, filepath.Base(p)) })
+}
+
+// inDirFd runs call with the process in the directory d (see inDir).
+func inDirFd(d int, call func() error) error {
 	bindMu.Lock()
 	defer bindMu.Unlock()
 	runtime.LockOSThread()
@@ -311,7 +316,7 @@ func (fs *DarwinFS) inDir(p string, call func(dir int, name string) error) error
 		return err
 	}
 	defer unix.Fchdir(cwd)
-	return call(d, filepath.Base(p))
+	return call()
 }
 
 // bindMu serializes the brief process-wide fchdir of inDir.
@@ -401,9 +406,11 @@ func (fs *DarwinFS) hStatfs(dir string) (core.StatFS, error) {
 }
 
 // FstatfsOf is the statfs of the filesystem holding the open file f.
-func FstatfsOf(f *os.File) (core.StatFS, error) {
+func FstatfsOf(f *os.File) (core.StatFS, error) { return fstatfsFd(hostFd(f)) }
+
+func fstatfsFd(fd int) (core.StatFS, error) {
 	var s unix.Statfs_t
-	if err := unix.Fstatfs(hostFd(f), &s); err != nil {
+	if err := unix.Fstatfs(fd, &s); err != nil {
 		return core.StatFS{}, err
 	}
 	return core.StatFS{

@@ -242,7 +242,12 @@ func (g *dguest) resolveHow(dirfd int64, p string, follow bool, resolve uint64) 
 		NoMagic:    resolve&(lxResolveNoMagiclinks|lxResolveNoSymlinks) != 0,
 		FollowLast: follow,
 	}
-	if !path.IsAbs(p) || w.InRoot || w.Beneath {
+	if !path.IsAbs(p) {
+		var e lxErrno
+		if w.Start, p, e = g.relStart(dirfd, p); e != 0 {
+			return "", e
+		}
+	} else if w.InRoot || w.Beneath {
 		var e lxErrno
 		if w.Start, e = g.startDir(dirfd); e != 0 {
 			return "", e
@@ -774,7 +779,7 @@ func (g *dguest) closeRange(first, last, flags uint32) int64 {
 	}
 	if flags&unshare != 0 {
 		t := g.ft.clone()
-		g.release()
+		g.dropFtable()
 		g.ft = t
 	}
 	g.ft.mu.Lock()

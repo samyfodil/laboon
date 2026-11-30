@@ -103,7 +103,7 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 	child := g.fork(cch, idx, gpid)
 	child.rseqReg, child.forkMask = g.rseqReg, g.affinity()
 	if r.flags&cloneFs != 0 && g.pfs != nil {
-		child.pfs = g.pfs // CLONE_FS: share root and cwd, so a chroot here reaches the parent
+		child.setPfs(g.pfs.share()) // CLONE_FS: share root and cwd, so a chroot here reaches the parent
 	}
 	child.mp = g.mp.forkCopy(fs)
 	child.mp.hopPend = h
@@ -424,7 +424,7 @@ func (g *dguest) cloneVMProc(r cloneReq, cfg Config) int {
 		// Without CLONE_FS the child gets its own root and cwd; with it (as the
 		// sandbox's chroot helper uses) child() already shares g's, so a chroot
 		// there reaches this process too.
-		child.pfs = g.pfs.clone()
+		child.setPfs(g.pfs.clone())
 	}
 	child.mp = g.mp.share()
 

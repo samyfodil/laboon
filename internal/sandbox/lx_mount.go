@@ -63,10 +63,7 @@ func (g *dguest) pivotRoot(newAddr uint64) int64 {
 	if !fi.IsDir() {
 		return sErr(lxENOTDIR)
 	}
-	if g.pfs == nil {
-		g.pfs = newProcFs()
-	}
-	g.pfs.root.Store(&gp)
+	g.setRoot(gp)
 	g.pfs.pivoted.Store(true) // the old root is now stacked here, awaiting one umount
 	return 0
 }
