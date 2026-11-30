@@ -957,14 +957,21 @@ func (g *dguest) fork(ch *hostChan, slot, pid int) *dguest {
 	return c
 }
 
-// release drops this guest's reference to its fd table; the last thread out of
-// a shared table closes every fd it still holds (pipe ends, open files).
+// release drops this guest's references to its filesystem context, vcpu,
+// address space and fd table; the last thread out of a shared table closes
+// every fd it still holds (pipe ends, open files).
 func (g *dguest) release() {
 	g.setPfs(nil)
 	g.dropVcpu()
 	if g.mp != nil {
 		g.mp.release(g)
 	}
+	g.dropFtable()
+}
+
+// dropFtable drops g's reference to its fd table; the last closes every fd
+// the table still holds.
+func (g *dguest) dropFtable() {
 	g.ft.mu.Lock()
 	g.ft.refs--
 	last := g.ft.refs == 0

@@ -778,9 +778,9 @@ func (g *dguest) closeRange(first, last, flags uint32) int64 {
 		return sErr(lxEINVAL)
 	}
 	if flags&unshare != 0 {
-		t, pfs := g.ft.clone(), g.pfs.share()
-		g.release()
-		g.ft, g.pfs = t, pfs
+		t := g.ft.clone()
+		g.dropFtable()
+		g.ft = t
 	}
 	g.ft.mu.Lock()
 	var fds []int

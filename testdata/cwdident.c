@@ -12,6 +12,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/shm.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -89,13 +91,33 @@ static void replaced_cwd(void) {
 }
 
 // unshared_fds checks that unsharing the descriptor table (close_range with
-// CLOSE_RANGE_UNSHARE) leaves the working directory where it was.
+// CLOSE_RANGE_UNSHARE) leaves the rest of the process as it was: the working
+// directory, a System V attach, and the address space a shared file mapping
+// goes into.
 static void unshared_fds(void) {
 	char buf[PATH_MAX];
+	struct shmid_ds ds;
 	CHECK(mkdir(at("u"), 0755) == 0, "mkdir u");
 	CHECK(chdir(at("u")) == 0, "chdir u");
+	int id = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600);
+	CHECK(id >= 0, "shmget: %s", strerror(errno));
+	void *seg = shmat(id, 0, 0);
+	CHECK(seg != (void *)-1, "shmat: %s", strerror(errno));
 	CHECK(syscall(436, 3u, ~0u, 2u) == 0, "close_range unshare");
 	CHECK(getcwd(buf, sizeof buf) && strcmp(buf, at("u")) == 0, "getcwd after unsharing fds: %s", buf);
+	CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 1, "shm_nattch after unsharing fds: %d", (int)ds.shm_nattch);
+	shmdt(seg);
+	shmctl(id, IPC_RMID, 0);
+	int fd = open("m", O_RDWR | O_CREAT, 0644);
+	CHECK(fd >= 0 && ftruncate(fd, 4096) == 0, "create m: %s", strerror(errno));
+	char *m = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	CHECK(m != MAP_FAILED, "shared mapping after unsharing fds: %s", strerror(errno));
+	if (m != MAP_FAILED) {
+		memcpy(m, "mapped", 6);
+		CHECK(pread(fd, buf, 6, 0) == 6 && memcmp(buf, "mapped", 6) == 0, "shared mapping writes the file");
+		munmap(m, 4096);
+	}
+	close(fd);
 	CHECK(chdir(base) == 0, "chdir base");
 }
 
