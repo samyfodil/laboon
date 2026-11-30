@@ -718,7 +718,7 @@ func (g *dguest) fdInPlace(d *dfile) bool {
 	if d.hf == nil || d.vf == nil {
 		return false
 	}
-	return g.upperAbs == "" || d.writable()
+	return g.upper == nil || d.writable()
 }
 
 // inPlaceTarget is the in-place target for an open file (see fdInPlace).

@@ -574,7 +574,6 @@ func (g *dguest) bind(fd int64, addr, addrlen uint64) int64 {
 	} else {
 		var e lxErrno
 		host, e = g.bindPath(hfd, sockPath)
-		g.upperChanged()
 		if e != 0 {
 			return sErr(e)
 		}
@@ -629,7 +628,6 @@ func (g *dguest) bindPath(hfd int, name string) (string, lxErrno) {
 			return unix.Bind(hfd, &unix.SockaddrUnix{Name: addr})
 		})
 		if err == nil {
-			g.setWhite(gp, false)
 			g.notify(gp, inCreate, 0)
 			return bound, 0
 		}

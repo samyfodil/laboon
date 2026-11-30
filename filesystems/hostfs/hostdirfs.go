@@ -750,6 +750,32 @@ func (f *HostDirFS) sidecarIDs() func(p string) (core.NodeID, bool) {
 	}
 }
 
+// Persist writes to the tree's sidecar what f's metadata store holds for its
+// files, so a kept writable layer reloads the guest owners, modes and special
+// kinds its host files cannot hold.
+func (f *HostDirFS) Persist() error {
+	if f.meta == nil {
+		return nil
+	}
+	l, err := NewLayer(f.root)
+	if err != nil {
+		return err
+	}
+	if err := l.Persist(f.meta); err != nil {
+		return err
+	}
+	return l.SaveMeta()
+}
+
+// ImageDir is the host directory fs presents as it is, when fs is a host
+// directory backend (Dir); ok is false for any other.
+func ImageDir(fs core.FileSystem) (string, bool) {
+	if hd, ok := fs.(*HostDirFS); ok {
+		return hd.root, true
+	}
+	return "", false
+}
+
 // Persist records in the layer's sidecar what store holds for each file of its
 // tree, keyed by the file's identity, so a kept layer carries the guest owners,
 // modes and fifos past the run.

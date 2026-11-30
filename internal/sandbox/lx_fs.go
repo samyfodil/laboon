@@ -40,10 +40,8 @@ type dfs struct {
 	hostFS    hostfs.HostFS   // platform host ops the overlay's HostDirFS layers run on
 	rootFS    core.FileSystem // Config.RootFS: the guest root as a backend, "" rootAbs — any FileSystem, no host path behind it
 	rootAbs   string          // cleaned absolute Config.Root (lower layer), "" if none
-	upperAbs  string          // ephemeral writable upper dir, "" if no root
-	upper     core.FileSystem // the root union's writable top layer (upperAbs), nil if none
-	workAbs   string          // private dir beside the upper layer for staging host objects
-	keepUpper bool            // upperAbs is the caller's, kept after the run
+	upper     core.FileSystem // the root union's writable top layer, nil if none
+	keepUpper bool            // the upper is the caller's, kept after the run
 	tmpDir    string          // the run's temp directory (newRunTmp)
 	feed      *stdinFeed      // the run's stdin, when it is a reader that is not a file
 	emptyOnce sync.Once
@@ -98,7 +96,6 @@ type dfs struct {
 	run      *runInfo // what starting another stub process needs
 	tmp      []string // temp files to delete at end of run (exec sites)
 
-	top     *hostfs.Layer        // the writable upper layer: the durable metadata sidecar and whiteout markers (the overlay backend does the copy-up)
 	ns      *namespace.Namespace // the shared overlay view (no pseudo mounts); a guest uses its own g.ns built from fs.overlay
 	overlay core.FileSystem      // the overlay backend both ns and each guest's g.ns mount on /
 
@@ -210,10 +207,13 @@ func (fs *dfs) mountHostImage(root, upper string) error {
 		return err
 	}
 	fs.rootAbs = abs
-	dirs := []*string{&fs.upperAbs, &fs.workAbs}
+	// The ephemeral upper and the work directory live in the run's temp
+	// directory and go with it.
+	var upperDir, workDir string
+	dirs := []*string{&upperDir, &workDir}
 	if upper != "" {
-		if fs.upperAbs, err = filepath.Abs(upper); err == nil {
-			fs.upperAbs, err = filepath.EvalSymlinks(fs.upperAbs)
+		if upperDir, err = filepath.Abs(upper); err == nil {
+			upperDir, err = filepath.EvalSymlinks(upperDir)
 		}
 		if err != nil {
 			return err
@@ -224,72 +224,36 @@ func (fs *dfs) mountHostImage(root, upper string) error {
 	for _, d := range dirs {
 		t, err := os.MkdirTemp(fs.tmpDir, "lc-upper-")
 		if err != nil {
-			fs.close()
 			return err
 		}
 		if *d, err = filepath.EvalSymlinks(t); err != nil {
-			os.RemoveAll(t)
-			fs.close()
 			return err
 		}
 	}
-	fs.hostFS = hostfs.NewHostFS(fs.rootAbs, fs.upperAbs, fs.workAbs)
-	// The writable upper as a hostfs.Layer: it owns the on-disk metadata sidecar
-	// (the durable record of the guest owner/mode/special-kind a host file cannot
-	// hold) and the whiteout markers. The overlay backend does the copy-up; this
-	// layer persists and reads back what outlives the run on a kept upper.
-	top, err := hostfs.NewLayer(fs.upperAbs)
-	if err != nil {
-		fs.close()
-		return err
-	}
-	fs.top = top
+	// Both layer backends share the live hostfs.HostFS, whose cache knows the
+	// root as the read-only lower and the upper as the writable one (routed by
+	// path prefix), so the Namespace sees the invalidation every write
+	// triggers: one cache, not a second that would go stale.
+	fs.hostFS = hostfs.NewHostFS(fs.rootAbs, upperDir, workDir)
+	lower := hostfs.NewHostDirFS(fs.rootAbs, fs.hostFS)
+	lower.SetMeta(fs.ov.store)
+	lower.LoadSidecar()
+	up := hostfs.NewHostDirFS(upperDir, fs.hostFS)
+	up.SetConfine(true) // the writable, guest-mutable layer
+	up.SetMeta(fs.ov.store)
+	fs.upper = up
+	fs.overlay = overlayfs.OverlayFS(lower, up)
 	fs.buildNS()
 	return nil
 }
 
-// buildNS composes the guest's filesystem as a vfs Namespace: the overlay union
-// (read-only root as the lower layer, the writable upper on top, sharing the
-// inode-keyed metadata store) mounted on /, each layer backed by the platform
-// HostDirFS so WinFS reparse symlinks and the confined openat2 stay inside the
-// backend. It is the homogeneous view the live ops migrate onto; until a given
-// op is routed it runs beside the helpers, proven equivalent by conformance.
+// buildNS composes the guest's filesystem as a vfs Namespace with the root
+// backend mounted on /: the host image's overlay union, or a backend the
+// embedder supplied with no host path behind it, used as given (a writable
+// one, memFS say, catches writes; a read-only one makes the root read-only).
 func (fs *dfs) buildNS() {
-	// With a host image: the read-only root as the lower layer, the writable
-	// upper on top when there is one, unioned by overlayFS. Both layer backends
-	// share the
-	// live hostfs.HostFS, whose cache knows rootAbs as the read-only lower and upperAbs
-	// as the writable upper (routed by path prefix), so the Namespace sees the
-	// same invalidation the live writes trigger — one cache, not a second that
-	// would go stale against the running overlay.
-	switch {
-	case fs.rootFS != nil:
-		// The root is a backend the embedder supplied, with no host path behind it:
-		// used as the root as given (a writable backend, e.g. memFS, catches writes;
-		// a read-only one makes the root read-only). A configured writable upper still
-		// unions a copy-up layer on top, exactly as for a host-path lower.
-		if fs.upperAbs == "" {
-			fs.overlay = fs.rootFS
-		} else {
-			up := hostfs.NewHostDirFS(fs.upperAbs, fs.hostFS)
-			up.SetConfine(true)
-			up.SetMeta(fs.ov.store) // the leaf and the sandbox share one metadata authority
-			fs.overlay = overlayfs.OverlayFS(fs.rootFS, up)
-			fs.upper = up
-		}
-	default:
-		lower := hostfs.NewHostDirFS(fs.rootAbs, fs.hostFS)
-		lower.SetMeta(fs.ov.store)
-		lower.LoadSidecar()
-		layers := []core.FileSystem{lower}
-		if fs.upperAbs != "" {
-			up := hostfs.NewHostDirFS(fs.upperAbs, fs.hostFS)
-			up.SetConfine(true) // the writable, guest-mutable layer
-			up.SetMeta(fs.ov.store)
-			layers = append(layers, up)
-			fs.upper = up
-		}
-		fs.overlay = overlayfs.OverlayFS(layers...)
+	if fs.overlay == nil {
+		fs.overlay = fs.rootFS
 	}
 	fs.ns = namespace.NewNamespace(fs.overlay)
 }
@@ -446,17 +410,10 @@ func (fs *dfs) close() {
 	fs.flushSharedMem() // write back and release the MAP_SHARED backings of non-host files
 	dropIPC(fs)
 	fs.closeDevices()
-	if fs.keepUpper && fs.top != nil {
-		// The guest's writers have stopped; project the inode-keyed metadata (the
-		// live cache) onto the top layer's path map and persist it to the sidecar,
-		// the durable record. Whiteouts are already on disk (written live).
-		fs.top.Persist(fs.ov.store)
-		fs.top.SaveMeta()
-	}
-	for _, d := range []string{fs.upperAbs, fs.workAbs} {
-		if d != "" && (d != fs.upperAbs || !fs.keepUpper) {
-			os.RemoveAll(d)
-		}
+	if fs.keepUpper {
+		// The guest's writers have stopped; the union persists what its upper
+		// holds only in memory. Whiteouts are already on disk (written live).
+		core.Persist(fs.overlay)
 	}
 	fs.mu.Lock()
 	tmp := fs.tmp
@@ -639,35 +596,6 @@ func (fs *dfs) killAll() {
 		}
 		fs.endServe(tids[i], p.stop, p.ch)
 	}
-}
-
-// isWhite reports whether the lower layer is hidden at gp: gp or one of its
-// ancestors was removed (or renamed away) and possibly recreated in the upper.
-func (fs *dfs) isWhite(gp string) bool {
-	if fs.ns == nil {
-		return false
-	}
-	// Ask the overlay backend, which reads the on-disk whiteout markers — the one
-	// source of truth, consistent with whiteouts the backend itself writes.
-	return fs.ns.Whiteouted(gp)
-}
-
-func (fs *dfs) setWhite(gp string, on bool) {
-	if fs.top == nil {
-		return
-	}
-	if on {
-		fs.top.Whiteout(gp)
-	} else {
-		fs.top.Unwhiteout(gp)
-	}
-	if fs.ns != nil {
-		fs.ns.Invalidate()
-	}
-	// A whiteout is written to the upper outside hostfs.HostFS (and may materialize an
-	// upper directory to hold it), so invalidate the lookup cache: the Namespace
-	// reads these markers from disk and must not see a stale "absent".
-	fs.upperChanged()
 }
 
 // dguest is one guest process: its channel slot, cwd and fd table. Processes

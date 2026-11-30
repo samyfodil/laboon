@@ -49,6 +49,9 @@ func (d *DiskFS) Save() error {
 	return writeMeta(d.root, b)
 }
 
+// Persist is Save, so a union over a DiskFS top persists it.
+func (d *DiskFS) Persist() error { return d.Save() }
+
 // at runs op on the path p through an os.Root of the directory, so a symlink
 // in it cannot carry the call outside.
 func (d *DiskFS) at(p string, op func(r *os.Root, name string) error) error {

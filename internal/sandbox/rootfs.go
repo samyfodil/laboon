@@ -32,10 +32,7 @@ func HostRootPath(fs core.FileSystem) (string, bool) {
 	if hr, ok := fs.(*hostRoot); ok {
 		return hr.path, true
 	}
-	if hd, ok := fs.(*hostfs.HostDirFS); ok {
-		return hd.RootDir(), true
-	}
-	return "", false
+	return hostfs.ImageDir(fs)
 }
 
 func (h *hostRoot) backend() core.FileSystem {
