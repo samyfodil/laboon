@@ -268,6 +268,12 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 	if opath {
 		flags &= lxOPath | lxOCloexec | lxODirectory | lxONofollow
 	}
+	if loc, ok := g.deadCwd(dirfd, p); ok && !opath {
+		if flags&(lxOAccmod|lxOCreat|lxOTrunc|lxOTmpfile) != 0 {
+			return sErr(lxEISDIR)
+		}
+		return g.openDirLoc(loc, loc.Path, flags)
+	}
 	tmpfile := flags&lxOTmpfile != 0
 	creat := flags&lxOCreat != 0 && !tmpfile
 	excl := creat && flags&lxOExcl != 0
@@ -358,33 +364,43 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 		if err != nil {
 			return sErr(osErrno(err))
 		}
-		f, mem, e := g.openDir(loc, gp)
-		if e != 0 {
-			return sErr(e)
-		}
-		info, err := loc.Node.Stat()
-		if err != nil {
-			f.Close()
-			return sErr(osErrno(err))
-		}
-		d := &dfile{f: f, gp: gp, isDir: true, stub: -1, mem: mem, dirNode: loc.Node, dinfo: core.FileInfo(path.Base(gp), info, loc.Node.ID())}
-		// Pin the directory's identity so getdents enumerates the directory that
-		// was opened, not whichever one later occupies this path: if the path is
-		// rmdir'd and remade, or another directory is renamed onto it, a fresh
-		// resolve of the (unchanged) path would otherwise list the impostor.
-		// canon survives copy-up, so a later write into the directory does not
-		// make it look replaced.
-		d.dirID, d.dirIDok = g.ov.canon(loc.Node.ID()), true
-		if mem == nil {
-			d.dh = dirHandle(loc.Node)
-		}
-		return g.installD(d, flags)
+		return g.openDirLoc(loc, gp, flags)
 	}
 	if fi.Mode()&os.ModeNamedPipe != 0 {
 		// A FIFO blocks on open until its peer end is open; run that wait as an
 		// interruptible rendezvous rather than an uncancelable host open.
 		return g.openFifo(gp, flags)
 	}
+	return g.openRest(gp, fi, flags, wr)
+}
+
+// openDirLoc opens the directory at loc, reached at gp, for reading.
+func (g *dguest) openDirLoc(loc namespace.Loc, gp string, flags int64) int64 {
+	f, mem, e := g.openDir(loc, gp)
+	if e != 0 {
+		return sErr(e)
+	}
+	info, err := loc.Node.Stat()
+	if err != nil {
+		f.Close()
+		return sErr(osErrno(err))
+	}
+	d := &dfile{f: f, gp: gp, isDir: true, stub: -1, mem: mem, dirNode: loc.Node, dinfo: core.FileInfo(path.Base(gp), info, loc.Node.ID())}
+	// Pin the directory's identity so getdents enumerates the directory that
+	// was opened, not whichever one later occupies this path: if the path is
+	// rmdir'd and remade, or another directory is renamed onto it, a fresh
+	// resolve of the (unchanged) path would otherwise list the impostor.
+	// canon survives copy-up, so a later write into the directory does not
+	// make it look replaced.
+	d.dirID, d.dirIDok = g.ov.canon(loc.Node.ID()), true
+	if mem == nil {
+		d.dh = dirHandle(loc.Node)
+	}
+	return g.installD(d, flags)
+}
+
+// openRest opens gp, found as fi, which is no directory or FIFO.
+func (g *dguest) openRest(gp string, fi os.FileInfo, flags int64, wr bool) int64 {
 	if fi.Mode()&os.ModeCharDevice != 0 {
 		// A device node the guest made with mknod (a container runtime fills the
 		// container's /dev): the backend holds a placeholder, so open the host

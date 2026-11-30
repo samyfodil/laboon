@@ -56,7 +56,7 @@ func (g *dguest) pivotRoot(newAddr uint64) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
-	g.setRoot(loc.Path, loc.Node)
+	g.setRoot(loc)
 	g.pfs.pivoted.Store(true) // the old root is now stacked here, awaiting one umount
 	return 0
 }

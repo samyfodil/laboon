@@ -431,6 +431,49 @@ func (ns *Namespace) walkMiss(p string, followLast bool) (string, error, bool) {
 	return e.path, e.err, true
 }
 
+// Locate is where the held location l is now: l while its path still reaches
+// its node, else where its filesystem (a Locator) finds the node now, below a
+// point that filesystem is mounted at. false when no path reaches the node.
+func (ns *Namespace) Locate(l Loc) (Loc, bool) {
+	if l.Node == nil {
+		return l, true
+	}
+	if r, err := ns.Resolve(l.Path, false); err == nil && sameLoc(r, l) {
+		r.Path = absPath(r.Path)
+		return r, true
+	}
+	lc, ok := l.FS.(Locator)
+	if !ok {
+		return Loc{}, false
+	}
+	rel, ok := lc.Locate(l.Node)
+	if !ok {
+		return Loc{}, false
+	}
+	var at []string
+	if ns.root == l.FS {
+		at = append(at, "")
+	}
+	for mp, m := range ns.mounts {
+		if m == l.FS {
+			at = append(at, strings.TrimSuffix(mp, "/"))
+		}
+	}
+	for _, mp := range at {
+		p := mp + "/" + rel
+		if r, err := ns.Resolve(p, false); err == nil && sameLoc(r, l) {
+			r.Path = absPath(strings.TrimSuffix(r.Path, "/"))
+			return r, true
+		}
+	}
+	return Loc{}, false
+}
+
+// sameLoc is whether a reaches the object held at b.
+func sameLoc(a, b Loc) bool {
+	return a.Node != nil && (b.FS == nil || a.FS == b.FS) && a.Node.ID() == b.Node.ID()
+}
+
 // A Walk is how a process resolves a path: under its root, from a starting
 // directory, within the limits openat2 can ask for. Walk.Path resolves with it.
 type Walk struct {

@@ -1,0 +1,90 @@
+//go:build darwin || linux
+
+package hostfs
+
+import (
+	"strings"
+
+	"github.com/samyfodil/laboon/core"
+	"golang.org/x/sys/unix"
+)
+
+// maxLocateDepth bounds the ".." chain Locate climbs.
+const maxLocateDepth = 4096
+
+// Locate is where the directory n is now below f's root, whoever moved it: the
+// names its descriptor's ".." chain is found under, up to the root. Each name
+// is the one in its parent that reaches the child's object. false when n was
+// removed, has no descriptor of its own, or is no longer below the root.
+func (f *HostDirFS) Locate(n core.Node) (string, bool) {
+	hn, ok := n.(*HostNode)
+	if !ok || hn.fs != f || hn.ref == nil || hn.kind != core.Dir {
+		return "", false
+	}
+	h := hn.ref.h
+	r, ok := f.rootHandle()
+	if !ok || h.acquire() != nil {
+		return "", false
+	}
+	defer h.unref()
+	if h.id == r.id {
+		return "", true
+	}
+	var names []string
+	child, dfd, own := h.id, h.fd, false
+	defer func() {
+		if own {
+			unix.Close(dfd)
+		}
+	}()
+	for child != r.id {
+		if len(names) == maxLocateDepth {
+			return "", false
+		}
+		p, err := unix.Openat(dfd, "..", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return "", false
+		}
+		if own {
+			unix.Close(dfd)
+		}
+		dfd, own = p, true
+		ph := &hostHandle{hh: f.hh, fd: p, kind: core.Dir, idx: -1}
+		fi, err := f.hh.statH(ph)
+		if err != nil || fileID(fi) == child {
+			return "", false // the host root: n is not below f's root
+		}
+		name, ok := nameOf(f.hh, ph, child)
+		if !ok {
+			return "", false
+		}
+		names = append(names, name)
+		child = fileID(fi)
+	}
+	for i, j := 0, len(names)-1; i < j; i, j = i+1, j-1 {
+		names[i], names[j] = names[j], names[i]
+	}
+	return strings.Join(names, "/"), true
+}
+
+// nameOf is the name in dir that reaches the object id.
+func nameOf(hh handleHost, dir *hostHandle, id core.NodeID) (string, bool) {
+	list, err := hh.readDirH(dir)
+	if err != nil {
+		return "", false
+	}
+	// A listing's inode number can differ from the object's own (a stacked
+	// host filesystem), so a name it matches is tried first, then each name.
+	for _, byIno := range []bool{true, false} {
+		for _, fi := range list {
+			_, ino := HostDevIno(fi)
+			if (ino == id.Ino) != byIno {
+				continue
+			}
+			if got, ok := hh.idAt(dir, fi.Name()); ok && got == id {
+				return fi.Name(), true
+			}
+		}
+	}
+	return "", false
+}

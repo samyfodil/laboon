@@ -243,6 +243,13 @@ func Hold(n Node) (release func()) {
 	return func() {}
 }
 
+// A Locator is a FileSystem that finds where a held directory is now, whoever
+// renamed it or a directory above it: its path below the filesystem's root
+// ("" for the root), false once it is removed or no longer below the root.
+type Locator interface {
+	Locate(n Node) (string, bool)
+}
+
 // A FileSystem owns a tree of objects and the single-component operations on
 // them. The Namespace resolver supplies an already-resolved parent Node and one
 // name; a FileSystem never resolves a multi-component path or a symlink itself.

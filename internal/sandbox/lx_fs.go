@@ -64,7 +64,7 @@ type dfs struct {
 	cond *sync.Cond // signalled when a child exits (for wait4)
 	ov   ovState    // ownership/mode side table, inotify watches
 
-	fifoMu sync.Mutex         // guards fifos
+	fifoMu sync.Mutex              // guards fifos
 	fifos  map[core.NodeID]*fifoRv // FIFO open rendezvous, by the FIFO object
 
 	dynMu     sync.Mutex    // guards dynMounts
@@ -241,10 +241,9 @@ func (fs *dfs) mountHostImage(root, upper string) error {
 	lower := hostfs.NewHostDirFS(fs.rootAbs, fs.hostFS)
 	lower.SetMeta(fs.ov.store)
 	lower.LoadSidecar()
-	up := hostfs.NewHostDirFS(upperDir, fs.hostFS)
-	up.SetConfine(true) // the writable, guest-mutable layer
-	up.SetMeta(fs.ov.store)
-	up.LoadSidecar()
+	up, ud := fs.upperLayer(upperDir)
+	ud.SetMeta(fs.ov.store)
+	ud.LoadSidecar()
 	fs.upper = up
 	fs.overlay = overlayfs.OverlayFS(lower, up)
 	fs.buildNS()
@@ -1164,6 +1163,9 @@ func (g *dguest) walkAt(dirfd int64, p string, followLast bool) (string, lxErrno
 // walkLocAt is walkAt with the location the walk found, which has no node
 // when the final name does not exist.
 func (g *dguest) walkLocAt(dirfd int64, p string, followLast bool) (namespace.Loc, lxErrno) {
+	if loc, ok := g.deadCwd(dirfd, p); ok {
+		return loc, 0
+	}
 	w := namespace.Walk{Root: g.rootDir(), FollowLast: followLast}
 	if !path.IsAbs(p) {
 		var e lxErrno
@@ -1194,13 +1196,13 @@ func (g *dguest) startDir(dirfd int64) (string, lxErrno) {
 // left to walk from there. Below a removed working directory no name
 // resolves, while ".." leaves it for its parent, as on Linux.
 func (g *dguest) relStart(dirfd int64, p string) (string, string, lxErrno) {
-	start, e := g.startDir(dirfd)
-	if e != 0 || int64(int32(dirfd)) != lxAtFdcwd {
+	if int64(int32(dirfd)) != lxAtFdcwd {
+		start, e := g.startDir(dirfd)
 		return start, p, e
 	}
-	c := g.cwdRef()
-	if !c.gone {
-		return start, p, 0
+	c, live := g.cwdNow()
+	if live {
+		return c.path(), p, 0
 	}
 	first, rest, _ := strings.Cut(p, "/")
 	if first != ".." {
@@ -1209,7 +1211,21 @@ func (g *dguest) relStart(dirfd int64, p string) (string, string, lxErrno) {
 	if rest = strings.TrimLeft(rest, "/"); rest == "" {
 		rest = "."
 	}
-	return path.Dir(c.path), rest, 0
+	return path.Dir(c.path()), rest, 0
+}
+
+// deadCwd is the working directory itself when p names nothing but it ("."
+// and "/" alone) and no path reaches it any more: a removed directory, which
+// the walk cannot reach by its path.
+func (g *dguest) deadCwd(dirfd int64, p string) (namespace.Loc, bool) {
+	if int64(int32(dirfd)) != lxAtFdcwd || strings.Trim(p, "./") != "" || strings.Contains(p, "..") || path.IsAbs(p) {
+		return namespace.Loc{}, false
+	}
+	c, live := g.cwdNow()
+	if live || c.pin == nil {
+		return namespace.Loc{}, false
+	}
+	return c.loc, true
 }
 
 // linkTarget reads gp as a symlink through the overlay (upper wins, whiteouts
@@ -2202,7 +2218,11 @@ func (g *dguest) statPath(dirfd int64, pathAddr uint64, flags int64) (lxStat, lx
 			return lxStat{}, lxENOENT
 		}
 		if dirfd == lxAtFdcwd {
-			return g.statGuest(g.getCwd())
+			c, live := g.cwdNow()
+			if !live && c.pin != nil {
+				return g.statLoc(c.loc)
+			}
+			return g.statGuest(c.path())
 		}
 		return g.fdStat(dirfd)
 	}
@@ -2244,7 +2264,7 @@ func (g *dguest) applyInitDir(cfg Config) error {
 	if gp == "" {
 		gp = "/"
 	}
-	g.setCwd(gp, loc.Node)
+	g.setCwd(dirLoc(gp, loc.Node, loc.FS))
 	return nil
 }
 
@@ -2343,12 +2363,16 @@ func HostDevIno(fi os.FileInfo) (dev, ino uint64) {
 }
 
 func (g *dguest) getcwd(bufAddr uint64, n int64) int64 {
-	c := g.cwdRef()
-	cwd := c.path
-	if _, e := g.lstatGuest(cwd); e != 0 || c.gone {
+	c, live := g.cwdNow()
+	if !live {
 		return sErr(lxENOENT) // the cwd was removed
 	}
-	cwd = g.visibleCwd(cwd)
+	if c.pin == nil {
+		if _, e := g.lstatGuest(c.path()); e != 0 {
+			return sErr(lxENOENT)
+		}
+	}
+	cwd := g.visibleCwd(c.path())
 	b := append([]byte(cwd), 0)
 	if int64(len(b)) > n {
 		return sErr(lxERANGE)
@@ -2384,6 +2408,9 @@ func (g *dguest) dirents(d *dfile, bufAddr uint64, count int64) int64 {
 	d.dmu.Lock()
 	defer d.dmu.Unlock()
 	if d.dents == nil {
+		if a, err := statOf(d.dirNode); err == nil && a.Kind == core.Dir && a.Nlink == 0 {
+			return sErr(lxENOENT) // a removed directory lists nothing, as on Linux
+		}
 		d.dents = g.readDirNS(d.name(), d)
 		d.dpos = 0
 	}
@@ -2557,7 +2584,7 @@ func (g *dguest) chdir(pathAddr uint64) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
-	g.setCwd(loc.Path, loc.Node)
+	g.setCwd(loc)
 	return 0
 }
 
@@ -2584,11 +2611,14 @@ func (g *dguest) fchdir(fd int64) int64 {
 	if !d.isDir {
 		return sErr(lxENOTDIR)
 	}
-	n := d.dirNode
-	if n == nil {
-		n = g.pinPath(d.name())
+	loc, err := g.vns().Resolve(d.name(), true)
+	switch {
+	case d.dirNode != nil && (err != nil || loc.Node.ID() != d.dirNode.ID()):
+		loc = namespace.Loc{Node: d.dirNode}
+	case err != nil:
+		loc = namespace.Loc{}
 	}
-	g.setCwd(d.name(), n)
+	g.setCwd(dirLoc(d.name(), loc.Node, loc.FS))
 	return 0
 }
 
@@ -2634,4 +2664,12 @@ func put32(b []byte, v uint32) {
 func put64(b []byte, v uint64) {
 	put32(b, uint32(v))
 	put32(b[4:], uint32(v>>32))
+}
+
+// statOf is n's attributes; a nil node has none.
+func statOf(n core.Node) (core.Attr, error) {
+	if n == nil {
+		return core.Attr{}, os.ErrNotExist
+	}
+	return n.Stat()
 }
