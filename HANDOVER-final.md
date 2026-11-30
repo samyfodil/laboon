@@ -28,11 +28,11 @@
   301 pass, 3 fail. Both: TestMmapLazyPrivate, TestMmapLazySigbus,
   TestMmapLazyFork, deterministic when rerun alone.
 - windows/arm64: 273 pass, 3 fail (the same three TestMmapLazy*).
-- windows/amd64: the same three TestMmapLazy* plus TestSysVIPC ("SEM_UNDO
-  reverted at exit") in the full run.
+- windows/amd64: 277 pass; the same three TestMmapLazy* plus TestSysVIPC
+  ("SEM_UNDO reverted at exit") in the full run; TestSysVIPC alone 5/5 pass.
 - linux/arm64 (TCG VM, go test ./... ./cmd/laboon/...): still running at
   handover, log ~/wfv-final/la64-all.log on the VM (a64ssh.sh).
-- Logs: scratchpad/fin/{da64,dx64,wa64}.log.
+- Logs: scratchpad/fin/{da64,dx64,wa64,wx64}.log.
 
 ## Open failures
 
@@ -41,7 +41,7 @@
    (HANDOVER-pager.md steps 1-2: the eager sharedBacking copies a private
    mapping at mmap time, gives no SIGBUS past EOF, and a fork child's shared
    store is not seen). Not merge breakage; needs the pager port.
-2. windows/amd64 TestSysVIPC SEM_UNDO-at-exit: a race present on main
+2. windows/amd64 TestSysVIPC SEM_UNDO-at-exit (flake, full run only): a race present on main
    8d8c784 too. proc_windows.go reaps a child with fs.childDone (the
    parent's wait returns) before child.mp.undoSems applies its SEM_UNDO
    adjustments; Linux runs exit_sem in do_exit before exit_notify. Fix: settle
@@ -51,5 +51,6 @@
 
 - Finish the arm64 glibc restage, rerun the remaining suites, the sweeps on
   other platforms if the Docker Hub budget allows.
-- Remote dirs: mac:~/wfv-final (guests kept), C:\Users\samy\wfv-final on both
-  Windows VMs (guests in g\ kept), VM ~/wfv-final.
+- Remote dirs left: staged guests only (mac:~/wfv-final/{ga64,gx64},
+  C:\Users\samy\wfv-final\g on both Windows VMs); arm64 VM ~/wfv-final still
+  holds the running linux/arm64 suite (src, gb, logs): remove src when done.
