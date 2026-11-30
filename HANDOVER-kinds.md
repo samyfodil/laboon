@@ -5,6 +5,57 @@ track). Branch wf/vfs4-kinds, base wf/vfs-complete 164ff8e. Read the brief's
 done criteria; this file says where the work stands. HANDOVER-kind-io.md and
 HANDOVER-kind-event.md are folded in here (their open items are below).
 
+## Adversarial review (round 6, after 66a8bd7)
+
+Confirmed against native Linux (`unshare -Ur`), each with a failing test first:
+
+- e012763 read/write of an anon file not open for it is EBADF (inotify write
+  was EINVAL); `anonOps` read/write -> `noIO` (eventops.go). eventkinds.c.
+- 9eb5e7a pty side opened O_RDONLY accepted writes, O_WRONLY blocked in read:
+  ptyOps checks `accessOK` (tty.go). kinds.c pty().
+- b9b85be fdinfo `flags:` printed generic open bits (x86-64 memfd showed
+  O_NOFOLLOW): `guestABI.oflagsOut` (lx_abi*.go), used by fdinfo. kinds.c.
+- d047706 splice from an empty unix stream socket ignored SPLICE_F_NONBLOCK
+  and blocked uninterruptibly in a host read (not even SIGKILL of the guest's
+  supervisor via timeout ended it): kread gets the flag and each kind decides
+  (pipe, host-stream pipe, AF_UNIX stream socket); `hostKRead`/`hostKWrite`
+  block through `readIntr`/`writeIntr` (EINTR/restart on a signal). kinds.c
+  `splices()` (periodic ITIMER_REAL makes the signal land during the wait).
+
+Gates at d047706 (plus this file):
+- linux/amd64 full ./internal/sandbox green (scratchpad/rk/full1.log, 78 s).
+- darwin/arm64 targeted set (k5 regex) 62 PASS, 0 FAIL (mac ~/wfv4-kinds-rev/d1.log).
+- windows/amd64 and windows/arm64: 55 PASS, TestKinds FAILS only on
+  `splices()` lines 359/367/369 (errno 22): Windows sockets have no kernelIO,
+  so any splice to/from a socket is EINVAL. This is next-step 3 below, now
+  with a test; it is the first thing to do (sockOps kread over `g.recv` with
+  MSG_DONTWAIT for a unix stream + nonblock; kwrite needs a byte-slice source
+  for unixSend/tcpSend/loopSend/udpSend, which gather guest iovecs today).
+- TestEpollClose flake: not reproduced, 1200/1200 (8 parallel x 150) on this
+  host under load 6-27.
+- Scripts: scratchpad/rk/{vet.sh,darwin.sh,run.ps1,prep.ps1,fails.ps1};
+  guests rk/gx64, rk/ga64 (kinds, eventkinds, kindio rebuilt).
+
+Found, not fixed (native Linux differs):
+- tee(2) is ENOSYS (no handler at all); Linux tees between pipes.
+- fd xattr calls on a pipe/socket are EOPNOTSUPP; Linux: get ENODATA, set
+  EPERM (user.* on a non-regular inode). memfd user.* xattrs (tmpfs, 6.6+)
+  EOPNOTSUPP. Part of the all-OS xattr item (8).
+- fdinfo: eventfd-id is 0; epoll tfd line `sdev` differs from the anon
+  inode's st_dev reported by fstat on the host kernel (laboon d, host f);
+  unix socket has no `scm_fds:`; inotify has no `inotify wd:` lines.
+- open("/dev/tty") succeeds under cmd/laboon with no controlling terminal
+  (stdin /dev/null, stdout a file); Linux ENXIO.
+- Done criterion 2 judgement hits besides the plumbing class: device_unix.go:76
+  (an attached WithDevice backing dup'd per open) and lx_fsopen.go:630
+  (`install` dups the host descriptor of a non-regular host node in the
+  generic open path, not in a kind file). Raw unix fd calls outside kind
+  files are stub/hop plumbing (run_*, fork_*, exec_darwin, pool_darwin,
+  stubexit_darwin, mem_*, mmap_linux), signal wake pipes (signal_unix.go),
+  eventfd_unix.go 149/164 (the kind's own), terminal probes (stdio_*,
+  console_unix.go), WithNet/BindSocket (lx_portpub, unixpath_*, netos_*,
+  netlink_unix), O_PATH (opath_linux.go, handles track).
+
 ## Done
 
 - Rounds 1-2: an ops type per kind (memOps, dirOps, ptyOps, hostStreamOps,
