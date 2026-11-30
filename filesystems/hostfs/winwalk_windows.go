@@ -313,6 +313,9 @@ func (fs *WinFS) atID(base, tok string, parent bool, op func(pl winPlace) error)
 		vol = h
 	}
 	d, err := openByID(vol, id, dirAccess)
+	if err == windows.ERROR_INVALID_PARAMETER {
+		return windows.ERROR_FILE_NOT_FOUND // no object has the id any more
+	}
 	if err != nil {
 		return err
 	}

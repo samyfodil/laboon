@@ -574,7 +574,11 @@ func (n *HostNode) handle() (*hostHandle, error) {
 // Hold pins n's object until the release.
 func (n *HostNode) Hold() func() {
 	if n.ref == nil {
-		return n.fs.held.hold(n)
+		release := n.fs.held.hold(n)
+		if n.fs.ir != nil && n.kind == core.Dir {
+			n.Stat() // records what the directory is, in case another program destroys it
+		}
+		return release
 	}
 	h, err := n.handle()
 	if err != nil {

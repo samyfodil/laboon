@@ -656,6 +656,9 @@ func (n *HostNode) Stat() (core.Attr, error) {
 			applyMeta(&a, n.fs.meta, n.id)
 			return a, nil
 		}
+		if a, ok := n.fs.held.lost(n.id); ok && err != nil {
+			return a, nil
+		}
 	}
 	if err != nil {
 		return core.Attr{}, err
@@ -668,6 +671,9 @@ func (n *HostNode) Stat() (core.Attr, error) {
 		a.Target, _ = n.fs.h.hReadlink(hp)
 	}
 	applyMeta(&a, n.fs.meta, n.id)
+	if n.fs.ir != nil && n.kind == core.Dir {
+		n.fs.held.seen(n.id, a)
+	}
 	return a, nil
 }
 

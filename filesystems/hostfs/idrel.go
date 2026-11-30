@@ -109,6 +109,11 @@ func (d idDir) Stat() (info core.Info, err error) {
 		}
 		return serr
 	})
+	if err != nil {
+		if a, ok := d.fs.held.lost(d.id); ok {
+			return core.FileInfo(d.name, a, d.id), nil
+		}
+	}
 	return info, err
 }
 

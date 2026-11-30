@@ -28,6 +28,7 @@ type heldPin struct {
 	f     *os.File // nil for a directory kept by identity
 	write bool
 	refs  int
+	last  *core.Attr // a directory kept by identity: its attributes when last seen
 }
 
 // hold pins n's object until the release.
@@ -92,6 +93,38 @@ func (p *heldPins) file(id core.NodeID, use func(f *os.File)) bool {
 	}
 	use(pin.f)
 	return true
+}
+
+// seen records a, the attributes of id, a directory kept by identity, when
+// held.
+func (p *heldPins) seen(id core.NodeID, a core.Attr) {
+	if p.n.Load() == 0 {
+		return
+	}
+	p.mu.Lock()
+	if pin := p.m[id]; pin != nil && pin.f == nil {
+		pin.last = &a
+	}
+	p.mu.Unlock()
+}
+
+// lost is, for id, a held directory kept by identity that the host destroyed
+// (it was removed by another program, so no descriptor kept it), its
+// attributes when last seen with no names left, as Linux reports an unlinked
+// directory a process still holds.
+func (p *heldPins) lost(id core.NodeID) (core.Attr, bool) {
+	if p.n.Load() == 0 {
+		return core.Attr{}, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pin := p.m[id]
+	if pin == nil || pin.last == nil {
+		return core.Attr{}, false
+	}
+	a := *pin.last
+	a.Nlink = 0
+	return a, true
 }
 
 // holds is whether id is held.
