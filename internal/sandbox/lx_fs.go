@@ -671,7 +671,9 @@ func (g *dguest) rbufOf(n int) []byte {
 // when the last reference goes. A stdio entry (stub >= 0) is also the stub's
 // own host fd of that number, which the stub serves itself on the fast path.
 type dfile struct {
+	ops     fileOps // what the description does (fileops.go); nil for a kind still on legacyOps
 	f       *os.File
+	dh      core.File  // a directory's handle, held from open when its node is changed in place, so fstat and attribute changes follow the opened directory wherever its name goes
 	hf      core.File  // a host-backed file's vfs handle: fstat goes through it (hf.Stat), f is only the borrowed data-plane descriptor; nil for non-host and non-file fds
 	dinfo   core.Info  // a directory's stat at open, which fstat reports once the directory is gone from its name (dirAt)
 	sn      core.Node  // a special's vfs node (a mknod'd device, whose data plane may be a host device): fstat reports its identity, the overlay's across copy-up, and, with no hf, its attributes
@@ -811,6 +813,9 @@ func (t *ftable) allocLocked(min int) int {
 func (t *ftable) installAt(fd int, d *dfile) {
 	d.refs.Add(1)
 	t.mu.Lock()
+	if d.ops == nil {
+		d.ops = opsFor(d)
+	}
 	t.fds[fd] = d
 	t.mu.Unlock()
 }
@@ -820,6 +825,9 @@ func (t *ftable) installAt(fd int, d *dfile) {
 func (t *ftable) add(d *dfile, min int) int {
 	d.refs.Add(1)
 	t.mu.Lock()
+	if d.ops == nil {
+		d.ops = opsFor(d)
+	}
 	fd := t.allocLocked(min)
 	if fd >= 0 {
 		t.fds[fd] = d
@@ -1405,11 +1413,8 @@ func (g *dguest) stubFd(fd int64) int {
 }
 
 func (g *dguest) writeFile(fd int64, bufAddr uint64, n int64) int64 {
-	if d, ok := g.ft.get(int(fd)); ok && d.vf != nil {
-		if n < 0 {
-			return sErr(lxEINVAL)
-		}
-		return g.regWrite(d, [][2]uint64{{bufAddr, uint64(n)}}, -1)
+	if d, ok := g.ft.get(int(fd)); ok && d.ops != nil {
+		return d.ops.write(g, d, oneVec(bufAddr, n))
 	}
 	d, e := g.file(fd)
 	if e != 0 {
@@ -1549,11 +1554,8 @@ func (g *dguest) read(fd int64, bufAddr uint64, n int64) int64 {
 // bytes: the first part of a readv asks for the whole vector.
 func (g *dguest) readAsking(fd int64, bufAddr uint64, n, ask int64) int64 {
 	d, ok := g.ft.lookup(int(fd))
-	if ok && d.vf != nil {
-		if n < 0 {
-			return sErr(lxEINVAL)
-		}
-		return g.regRead(d, [][2]uint64{{bufAddr, uint64(n)}}, -1)
+	if ok && d.ops != nil {
+		return d.ops.read(g, d, oneVec(bufAddr, n), ask)
 	}
 	var e lxErrno
 	if !ok || d.f == nil {
@@ -1729,8 +1731,8 @@ func (g *dguest) writev(fd int64, iov uint64, cnt int64) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
-	if d, ok := g.ft.get(int(fd)); ok && d.vf != nil {
-		return g.regWrite(d, v, -1)
+	if d, ok := g.ft.get(int(fd)); ok && d.ops != nil {
+		return d.ops.write(g, d, v)
 	}
 	if d, ok := g.ft.get(int(fd)); ok && d.sk != nil {
 		return g.sockWrite(d, v) // one send: a datagram is the whole vector
@@ -1766,8 +1768,8 @@ func (g *dguest) readv(fd int64, iov uint64, cnt int64) int64 {
 		return sErr(e)
 	}
 	d, ok := g.ft.lookup(int(fd))
-	if ok && d.vf != nil {
-		return g.regRead(d, v, -1)
+	if ok && d.ops != nil {
+		return d.ops.read(g, d, v, int64(iovTotal(v)))
 	}
 	if ok && d.sk != nil {
 		return g.sockRead(d, v)
@@ -1812,12 +1814,8 @@ func (g *dguest) lseek(fd, off, whence int64) int64 {
 	if !ok || d.fx.opath {
 		return sErr(lxEBADF)
 	}
-	if d.vf != nil { // a regular file, whatever backs it
-		r, err := d.vfSeek(off, int(whence))
-		if err != nil {
-			return sErr(osErrno(err))
-		}
-		return r
+	if d.ops != nil {
+		return d.ops.seek(g, d, off, whence)
 	}
 	if r, ok := g.memLseek(fd, off, whence); ok {
 		return r
@@ -2005,7 +2003,9 @@ func (g *dguest) fcntl(fd, cmd int64, arg uint64) int64 {
 		if d.stub >= 0 {
 			syncStdio()
 		}
-		if fd, ok := d.hostFd(); ok && (d.fx.oflags^int64(arg))&lxOAppend != 0 && d.fx.hasFlags {
+		if d.ops != nil {
+			d.ops.setFlags(g, d, int64(arg))
+		} else if fd, ok := d.hostFd(); ok && (d.fx.oflags^int64(arg))&lxOAppend != 0 && d.fx.hasFlags {
 			setHostAppend(fd, arg&lxOAppend != 0)
 		}
 		if d.fx.hasFlags {
@@ -2109,6 +2109,9 @@ func (g *dguest) fdStat(fd int64) (lxStat, lxErrno) {
 // /proc/<pid>/fd/<n>, whose magic link references this same object rather than
 // re-resolving the name it displays.
 func (g *dguest) fdStatOf(d *dfile) (lxStat, lxErrno) {
+	if d.ops != nil {
+		return d.ops.stat(g, d)
+	}
 	if d.fx.opath {
 		return g.statGuest(d.name())
 	}
@@ -2394,9 +2397,17 @@ func (g *dguest) getdents64(fd int64, bufAddr uint64, count int64) int64 {
 	if d.fx.opath {
 		return sErr(lxEBADF)
 	}
+	if d.ops != nil {
+		return d.ops.getdents(g, d, bufAddr, count)
+	}
 	if !d.isDir {
 		return sErr(lxENOTDIR)
 	}
+	return g.dirents(d, bufAddr, count)
+}
+
+// dirents fills a getdents64 buffer from the directory's merged listing.
+func (g *dguest) dirents(d *dfile, bufAddr uint64, count int64) int64 {
 	d.dmu.Lock()
 	defer d.dmu.Unlock()
 	if d.dents == nil {

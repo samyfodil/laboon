@@ -189,11 +189,8 @@ func (d *dfile) sealCheckWrite(off int64, n int) lxErrno {
 }
 
 func (g *dguest) pread(fd int64, bufAddr uint64, n, off int64) int64 {
-	if d, ok := g.ft.get(int(fd)); ok && d.vf != nil {
-		if n < 0 || off < 0 {
-			return sErr(lxEINVAL)
-		}
-		return g.regRead(d, [][2]uint64{{bufAddr, uint64(n)}}, off)
+	if d, ok := g.ft.get(int(fd)); ok && d.ops != nil {
+		return d.ops.pread(g, d, oneVec(bufAddr, n), off)
 	}
 	d, e := g.ioFile(fd)
 	if e != 0 {
@@ -234,11 +231,8 @@ func (g *dguest) pread(fd int64, bufAddr uint64, n, off int64) int64 {
 }
 
 func (g *dguest) pwrite(fd int64, bufAddr uint64, n, off int64) int64 {
-	if d, ok := g.ft.get(int(fd)); ok && d.vf != nil {
-		if n < 0 || off < 0 {
-			return sErr(lxEINVAL)
-		}
-		return g.regWrite(d, [][2]uint64{{bufAddr, uint64(n)}}, off)
+	if d, ok := g.ft.get(int(fd)); ok && d.ops != nil {
+		return d.ops.pwrite(g, d, oneVec(bufAddr, n), off)
 	}
 	if r, ok := g.memPwrite(fd, bufAddr, n, off); ok {
 		return r
@@ -296,11 +290,8 @@ func (g *dguest) preadv(fd int64, iov uint64, cnt, off int64, rwf uint64) int64 
 	if e != 0 {
 		return sErr(e)
 	}
-	if d, ok := g.ft.get(int(fd)); ok && d.vf != nil {
-		if off < 0 {
-			return sErr(lxEINVAL)
-		}
-		return g.regRead(d, v, off)
+	if d, ok := g.ft.get(int(fd)); ok && d.ops != nil {
+		return d.ops.pread(g, d, v, off)
 	}
 	var total int64
 	for _, x := range v {
@@ -333,11 +324,8 @@ func (g *dguest) pwritev(fd int64, iov uint64, cnt, off int64, rwf uint64) int64
 	if e != 0 {
 		return sErr(e)
 	}
-	if d, ok := g.ft.get(int(fd)); ok && d.vf != nil {
-		if off < 0 {
-			return sErr(lxEINVAL)
-		}
-		return g.regWrite(d, v, off)
+	if d, ok := g.ft.get(int(fd)); ok && d.ops != nil {
+		return d.ops.pwrite(g, d, v, off)
 	}
 	var total int64
 	for _, x := range v {
@@ -665,6 +653,9 @@ func (g *dguest) fallocate(fd, mode, off, n int64) int64 {
 	if off < 0 || n <= 0 {
 		return sErr(lxEINVAL)
 	}
+	if d.ops != nil {
+		return d.ops.fallocate(g, d, mode, off, n)
+	}
 	if d.isDir {
 		return sErr(lxEISDIR)
 	}
@@ -764,11 +755,8 @@ func (g *dguest) fsync(fd int64) int64 {
 	if !ok || d.fx.opath {
 		return sErr(lxEBADF)
 	}
-	if d.vf != nil { // a regular file, whatever backs it
-		if err := d.vfSync(); err != nil {
-			return sErr(osErrno(err))
-		}
-		return 0
+	if d.ops != nil {
+		return d.ops.fsync(g, d)
 	}
 	if d.f == nil || d.ev != nil || d.ep != nil || d.fx.in != nil || d.isPipe() {
 		return sErr(lxEINVAL)

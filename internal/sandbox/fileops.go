@@ -1,0 +1,342 @@
+//go:build darwin || linux || windows
+
+package sandbox
+
+import (
+	"io"
+	"os"
+	"sync"
+
+	"github.com/samyfodil/laboon/core"
+)
+
+// fileOps is what an open file description does, Linux's file_operations: the
+// syscall handlers find the description and call only these. Results are a
+// syscall's (a count, or a negative errno). v is the guest's iovecs, already
+// checked; read, write and seek act at the description's offset, pread and
+// pwrite at off without moving it.
+//
+// regOps (any regular file, every backend) and dirOps (a directory opened by
+// openat) implement it. A description of any other kind has no ops (nil): it
+// keeps its state in dfile's per-kind fields, and each handler's code after
+// its ops dispatch is the legacy per-kind path it runs through, until the kind
+// gets an implementation of its own.
+type fileOps interface {
+	read(g *dguest, d *dfile, v [][2]uint64, ask int64) int64
+	write(g *dguest, d *dfile, v [][2]uint64) int64
+	pread(g *dguest, d *dfile, v [][2]uint64, off int64) int64
+	pwrite(g *dguest, d *dfile, v [][2]uint64, off int64) int64
+	seek(g *dguest, d *dfile, off, whence int64) int64
+	getdents(g *dguest, d *dfile, buf uint64, count int64) int64
+	ioctl(g *dguest, d *dfile, req, arg uint64) int64
+	// poll reports the file's readiness (lxPoll* bits); with w set and nothing
+	// ready a blocking kind queues w on its wait queue. A legacy kind's
+	// readiness is its host descriptors' (pollHost), which the host wait
+	// watches (pollReqOf).
+	poll(g *dguest, d *dfile, w *waiter) (uint16, pollKind)
+	stat(g *dguest, d *dfile) (lxStat, lxErrno)
+	setattr(g *dguest, d *dfile, u core.AttrUpdate) lxErrno
+	statfs(g *dguest, d *dfile) (core.StatFS, error)
+	truncate(g *dguest, d *dfile, size int64) int64
+	fallocate(g *dguest, d *dfile, mode, off, n int64) int64
+	fsync(g *dguest, d *dfile) int64
+	// setFlags applies a change of the F_SETFL status flags, after the
+	// description's own copy (fx.oflags) is checked and before it is updated.
+	setFlags(g *dguest, d *dfile, flags int64)
+	release(d *dfile)
+}
+
+// pollKind says how a poll result was made.
+type pollKind uint8
+
+const (
+	pollFixed pollKind = iota // no poll of its own: always readable and writable, and epoll refuses it (EPERM), as Linux's DEFAULT_POLLMASK
+	pollQueue                 // a readiness of its own, signalled through a wait queue
+	pollHost                  // legacy: the readiness of its host descriptors
+)
+
+const pollDefaultMask = lxPollIn | lxPollOut | lxPollRdnorm | lxPollWrnorm
+
+// waiter is one wait (a poll, select or epoll) queued on the files it watches:
+// wake runs, from whatever goroutine changes a file's readiness, when any of
+// them may have become ready, and the wait then asks each poll again.
+type waiter struct {
+	wake func()
+}
+
+// waitQueue is a file's list of waiters, Linux's wait_queue_head_t.
+type waitQueue struct {
+	mu sync.Mutex
+	ws map[*waiter]struct{}
+}
+
+func (q *waitQueue) add(w *waiter) {
+	q.mu.Lock()
+	if q.ws == nil {
+		q.ws = map[*waiter]struct{}{}
+	}
+	q.ws[w] = struct{}{}
+	q.mu.Unlock()
+}
+
+func (q *waitQueue) remove(w *waiter) {
+	q.mu.Lock()
+	delete(q.ws, w)
+	q.mu.Unlock()
+}
+
+// wakeAll wakes every queued waiter, as wake_up does.
+func (q *waitQueue) wakeAll() {
+	q.mu.Lock()
+	ws := make([]*waiter, 0, len(q.ws))
+	for w := range q.ws {
+		ws = append(ws, w)
+	}
+	q.mu.Unlock()
+	for _, w := range ws {
+		w.wake()
+	}
+}
+
+// opsFor is the implementation a new description runs through, fixed when it
+// is first installed.
+func opsFor(d *dfile) fileOps {
+	switch {
+	case d.fx.opath:
+		return nil
+	case d.vf != nil:
+		return regOps{}
+	case d.isDir && d.dirIDok:
+		return dirOps{}
+	}
+	return nil
+}
+
+// oneVec is a single buffer as an iovec list; a negative n stays negative in it.
+func oneVec(addr uint64, n int64) [][2]uint64 { return [][2]uint64{{addr, uint64(n)}} }
+
+func badLen(v [][2]uint64) bool { return len(v) == 1 && int64(v[0][1]) < 0 }
+
+// regOps is a regular file, whatever backs it: its bytes go through its
+// core.File at laboon's offset (regfile.go).
+type regOps struct{}
+
+func (regOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 {
+	if badLen(v) {
+		return sErr(lxEINVAL)
+	}
+	return g.regRead(d, v, -1)
+}
+
+func (regOps) write(g *dguest, d *dfile, v [][2]uint64) int64 {
+	if badLen(v) {
+		return sErr(lxEINVAL)
+	}
+	return g.regWrite(d, v, -1)
+}
+
+func (regOps) pread(g *dguest, d *dfile, v [][2]uint64, off int64) int64 {
+	if badLen(v) || off < 0 {
+		return sErr(lxEINVAL)
+	}
+	return g.regRead(d, v, off)
+}
+
+func (regOps) pwrite(g *dguest, d *dfile, v [][2]uint64, off int64) int64 {
+	if badLen(v) || off < 0 {
+		return sErr(lxEINVAL)
+	}
+	return g.regWrite(d, v, off)
+}
+
+func (regOps) seek(g *dguest, d *dfile, off, whence int64) int64 {
+	r, err := d.vfSeek(off, int(whence))
+	if err != nil {
+		return sErr(osErrno(err))
+	}
+	return r
+}
+
+func (regOps) getdents(*dguest, *dfile, uint64, int64) int64 { return sErr(lxENOTDIR) }
+
+// ioctl answers FIONREAD with what is left before end of file, as Linux does
+// for a regular file; anything else is not a regular file's.
+func (regOps) ioctl(g *dguest, d *dfile, req, arg uint64) int64 {
+	if req != lxFIONREAD {
+		return sErr(lxENOTTY)
+	}
+	size, err := d.size0()
+	if err != nil {
+		return sErr(osErrno(err))
+	}
+	pos, err := d.tell()
+	if err != nil {
+		return sErr(osErrno(err))
+	}
+	var b [4]byte
+	put32(b[:], uint32(int32(max(size-pos, 0))))
+	return g.putMem(arg, b[:])
+}
+
+func (regOps) poll(*dguest, *dfile, *waiter) (uint16, pollKind) { return pollDefaultMask, pollFixed }
+
+func (regOps) stat(g *dguest, d *dfile) (lxStat, lxErrno) { return g.vfFstat(d) }
+
+func (regOps) setattr(g *dguest, d *dfile, u core.AttrUpdate) lxErrno {
+	return g.handleSetAttr(d, u)
+}
+
+func (regOps) statfs(g *dguest, d *dfile) (core.StatFS, error) { return g.statfsOf(d) }
+
+func (regOps) truncate(g *dguest, d *dfile, length int64) int64 {
+	st, e := g.vfFstat(d)
+	if e != 0 {
+		return sErr(e)
+	}
+	if e := d.checkSeals(st.size, length, false); e != 0 {
+		return sErr(e)
+	}
+	host := d.hostFd
+	if d.vn != nil {
+		host = g.dfs.sharedOf(d.vn, d.vf)
+	}
+	if err := g.truncated(host, func() error { return d.vfTruncate(length) }); err != nil {
+		return sErr(osErrno(err))
+	}
+	g.modified(d)
+	return 0
+}
+
+func (regOps) fallocate(g *dguest, d *dfile, mode, off, n int64) int64 {
+	if d.nonHost() {
+		return g.vfFallocate(d, mode, off, n)
+	}
+	return g.fallocateHostFd(d, mode, off, n)
+}
+
+func (regOps) fsync(g *dguest, d *dfile) int64 {
+	if err := d.vfSync(); err != nil {
+		return sErr(osErrno(err))
+	}
+	return 0
+}
+
+func (regOps) setFlags(g *dguest, d *dfile, flags int64) {
+	if fd, ok := d.hostFd(); ok && (d.fx.oflags^flags)&lxOAppend != 0 && d.fx.hasFlags {
+		setHostAppend(fd, flags&lxOAppend != 0)
+	}
+}
+
+func (regOps) release(d *dfile) { d.releaseAll() }
+
+// dirOps is a directory opened by openat: its stream is the merged listing of
+// the directory it opened (dirID), and its metadata that directory's.
+type dirOps struct{}
+
+func (dirOps) read(*dguest, *dfile, [][2]uint64, int64) int64          { return sErr(lxEISDIR) }
+func (dirOps) write(*dguest, *dfile, [][2]uint64) int64                { return sErr(lxEBADF) }
+func (dirOps) pread(*dguest, *dfile, [][2]uint64, int64) int64         { return sErr(lxEISDIR) }
+func (dirOps) pwrite(*dguest, *dfile, [][2]uint64, int64) int64        { return sErr(lxEBADF) }
+func (dirOps) ioctl(*dguest, *dfile, uint64, uint64) int64             { return sErr(lxENOTTY) }
+func (dirOps) truncate(*dguest, *dfile, int64) int64                   { return sErr(lxEINVAL) }
+func (dirOps) fallocate(*dguest, *dfile, int64, int64, int64) int64    { return sErr(lxEISDIR) }
+func (dirOps) setFlags(*dguest, *dfile, int64)                         {}
+func (dirOps) release(d *dfile)                                        { d.releaseAll() }
+func (dirOps) poll(*dguest, *dfile, *waiter) (uint16, pollKind)        { return pollDefaultMask, pollFixed }
+func (dirOps) statfs(g *dguest, d *dfile) (core.StatFS, error)         { return g.statfsOf(d) }
+func (dirOps) stat(g *dguest, d *dfile) (lxStat, lxErrno)              { return g.dirStat(d) }
+func (dirOps) setattr(g *dguest, d *dfile, u core.AttrUpdate) lxErrno  { return g.dirSetAttr(d, u) }
+func (dirOps) getdents(g *dguest, d *dfile, buf uint64, n int64) int64 { return g.dirents(d, buf, n) }
+
+// seek moves the merged listing's cursor, the resume token getdents64 reports
+// as d_off; 0 rewinds and re-reads the directory.
+func (dirOps) seek(g *dguest, d *dfile, off, whence int64) int64 {
+	d.dmu.Lock()
+	defer d.dmu.Unlock()
+	switch {
+	case whence == io.SeekStart && off >= 0:
+	case whence == io.SeekCurrent && off == 0:
+		return int64(d.dpos)
+	default:
+		return sErr(lxEINVAL)
+	}
+	if off == 0 {
+		d.dents = nil
+	}
+	d.dpos = int(off)
+	return off
+}
+
+func (dirOps) fsync(g *dguest, d *dfile) int64 {
+	if d.dh != nil {
+		if s, ok := d.dh.(interface{ Sync() error }); ok {
+			if err := s.Sync(); err != nil {
+				return sErr(osErrno(err))
+			}
+		}
+	}
+	return 0
+}
+
+// dirStat is fstat of an opened directory: through its handle, which follows
+// it after it is renamed or removed, else its vfs node reached by its current
+// name (dirAt) while that is still the same directory, else its stat at open.
+// Its identity is the node's from open (the overlay's, stable across copy-up).
+func (g *dguest) dirStat(d *dfile) (lxStat, lxErrno) {
+	st := nodeStat(d.dinfo.Attr(), d.dinfo.ID())
+	if d.dh != nil {
+		info, err := d.dh.Stat()
+		if err != nil {
+			return lxStat{}, osErrno(err)
+		}
+		st = nodeStat(info.Attr(), d.dinfo.ID())
+	} else if _, n, ok := g.dirAt(d); ok {
+		a, err := n.Stat()
+		if err != nil {
+			return lxStat{}, osErrno(err)
+		}
+		st = nodeStat(a, n.ID())
+	}
+	if p := d.perm().Load(); p&permSet != 0 {
+		st.mode = st.mode&^0o7777 | p&0o7777
+	}
+	return st, 0
+}
+
+// dirSetAttr changes an opened directory's attributes through its handle, else
+// its node while its name still reaches it; ENOENT once it is gone.
+func (g *dguest) dirSetAttr(d *dfile, u core.AttrUpdate) lxErrno {
+	var err error
+	if d.dh != nil {
+		err = d.dh.SetAttr(u)
+	} else {
+		_, n, ok := g.dirAt(d)
+		if !ok {
+			return lxENOENT
+		}
+		err = n.SetAttr(u)
+	}
+	if err != nil {
+		return osErrno(err)
+	}
+	return 0
+}
+
+// dirHandle is a handle on the directory node n opened, when its changes are
+// made in place (its handle stays the directory's whatever happens to its
+// name): nil for a directory a union would copy up first, whose changes must
+// go through its node.
+func dirHandle(n core.Node) core.File {
+	if !core.WritableInPlace(n) {
+		return nil
+	}
+	h, err := n.Open(os.O_RDONLY)
+	if err != nil {
+		return nil
+	}
+	if _, host := hostFdOf(h); !host {
+		h.Close()
+		return nil
+	}
+	return h
+}

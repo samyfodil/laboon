@@ -852,7 +852,11 @@ func (g *dguest) fdInPlace(d *dfile) bool {
 
 // inPlaceTarget is the in-place target for an open file (see fdInPlace).
 func (g *dguest) inPlaceTarget(d *dfile) (attrTarget, lxErrno) {
-	if h := d.metaFile(); h != nil {
+	h := d.metaFile()
+	if h == nil {
+		h = d.dh
+	}
+	if h != nil {
 		info, err := h.Stat()
 		if err != nil {
 			return attrTarget{}, osErrno(err)
@@ -899,6 +903,14 @@ func (g *dguest) setAttrAt(fsys core.FileSystem, n core.Node, u core.AttrUpdate)
 // store (and, for the overlay, copy-up), or the node of a special or a
 // directory. A read-only mount's handle and node refuse it with EROFS.
 func (g *dguest) inPlaceSetAttr(d *dfile, u core.AttrUpdate) lxErrno {
+	if d.ops != nil {
+		return d.ops.setattr(g, d, u)
+	}
+	return g.handleSetAttr(d, u)
+}
+
+// handleSetAttr applies u through the description's vfs handle or node.
+func (g *dguest) handleSetAttr(d *dfile, u core.AttrUpdate) lxErrno {
 	var err error
 	switch {
 	case d.metaFile() != nil:
@@ -1245,23 +1257,8 @@ func (g *dguest) ftruncate(fd int64, length int64) int64 {
 	if d.isDir || !d.writable() {
 		return sErr(lxEINVAL)
 	}
-	if d.vf != nil { // a regular file, whatever backs it
-		st, e := g.vfFstat(d)
-		if e != 0 {
-			return sErr(e)
-		}
-		if e := d.checkSeals(st.size, length, false); e != 0 {
-			return sErr(e)
-		}
-		host := d.hostFd
-		if d.vn != nil {
-			host = g.dfs.sharedOf(d.vn, d.vf)
-		}
-		if err := g.truncated(host, func() error { return d.vfTruncate(length) }); err != nil {
-			return sErr(osErrno(err))
-		}
-		g.modified(d)
-		return 0
+	if d.ops != nil {
+		return d.ops.truncate(g, d, length)
 	}
 	if d.f == nil {
 		return sErr(lxEINVAL)
@@ -1372,6 +1369,14 @@ const (
 // object of no filesystem (a pipe, a socket, an eventfd, epoll, timerfd or
 // signalfd), the kernel-internal filesystem Linux reports for it.
 func (g *dguest) fdStatfs(d *dfile) (core.StatFS, error) {
+	if d.ops != nil {
+		return d.ops.statfs(g, d)
+	}
+	return g.statfsOf(d)
+}
+
+// statfsOf is fstatfs through the open file, its directory or its kind.
+func (g *dguest) statfsOf(d *dfile) (core.StatFS, error) {
 	if h := d.fsFile(); h != nil {
 		if sf, ok := h.(core.FileStatFSer); ok {
 			st, err := sf.StatFS()

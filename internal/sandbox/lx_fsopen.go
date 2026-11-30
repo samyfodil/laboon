@@ -372,6 +372,9 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 		// canon survives copy-up, so a later write into the directory does not
 		// make it look replaced.
 		d.dirID, d.dirIDok = g.ov.canon(loc.Node.ID()), true
+		if mem == nil {
+			d.dh = dirHandle(loc.Node)
+		}
 		return g.installD(d, flags)
 	}
 	if fi.Mode()&os.ModeNamedPipe != 0 {

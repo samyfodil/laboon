@@ -10,6 +10,16 @@ func (d *dfile) unref() {
 	if d.refs.Add(-1) != 0 {
 		return
 	}
+	if d.ops != nil {
+		d.ops.release(d)
+		return
+	}
+	d.releaseAll()
+}
+
+// releaseAll drops everything the description holds, once its last reference
+// is gone.
+func (d *dfile) releaseAll() {
 	d.epollRelease()
 	if d.pipe != nil && d.pipe.io != nil {
 		d.pipe.io.close(d.fx.oflags & lxOAccmod)
@@ -61,6 +71,9 @@ func (d *dfile) unref() {
 	if d.sf != nil {
 		d.sf.close()
 	}
+	if d.dh != nil {
+		d.dh.Close()
+	}
 }
 
 func (g *dguest) ioctl(fd int64, req, arg uint64) int64 {
@@ -98,6 +111,9 @@ func (g *dguest) ioctl(fd int64, req, arg uint64) int64 {
 			}
 		}
 		return 0
+	}
+	if d.ops != nil {
+		return d.ops.ioctl(g, d, uint64(uint32(req)), arg) // the kernel takes an unsigned int; musl's sign-extends
 	}
 	if r, ok := g.sockIoctl(d, req, arg); ok {
 		return r

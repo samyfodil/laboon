@@ -10,7 +10,8 @@
 // A directory descriptor names the directory it opened, not a path: after the
 // directory is renamed and another made at its old name, fstat, fchmod,
 // futimens and fstatfs through the descriptor, and through its reopening by
-// /proc/self/fd, act on the renamed one (host bind /w). On the overlay root, a lower directory's descriptor sees a change
+// /proc/self/fd, act on the renamed one (host bind /w); after it is removed
+// they still act on it. On the overlay root, a lower directory's descriptor sees a change
 // made to it by path (its copy-up), and a change through it shows by path.
 static int bad;
 
@@ -57,6 +58,18 @@ int main(void) {
 	check("fchmod reopened reached the moved dir", modeOf("/w/b") == 0710);
 	check("fchmod reopened spared the impostor", modeOf("/w/a") == 0755);
 	close(fd2);
+	close(fd);
+
+	check("mkdir /w/c", mkdir("/w/c", 0755) == 0);
+	fd = open("/w/c", O_RDONLY | O_DIRECTORY);
+	check("open /w/c", fd >= 0);
+	check("fstat /w/c", fstat(fd, &st) == 0);
+	check("rmdir /w/c", rmdir("/w/c") == 0);
+	check("fstat removed", fstat(fd, &st2) == 0 && st2.st_ino == st.st_ino && S_ISDIR(st2.st_mode));
+	check("fchmod removed", fchmod(fd, 0700) == 0);
+	check("fstat removed mode", fstat(fd, &st2) == 0 && (st2.st_mode & 07777) == 0700);
+	check("futimens removed", futimens(fd, ts) == 0);
+	check("fstat removed mtime", fstat(fd, &st2) == 0 && st2.st_mtim.tv_sec == 2000);
 	close(fd);
 
 	fd = open("/mnt", O_RDONLY | O_DIRECTORY);
