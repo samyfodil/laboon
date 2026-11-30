@@ -82,8 +82,14 @@ done criteria; this file says where the work stands.
   pager not ported, HANDOVER-pager step 1) and TestNode (testdata not staged).
   mac ~/wfv4-kinds removed.
 - windows/arm64: targeted set (scratchpad/kinds3/run.ps1) 38 PASS at f9940fc
-  (C:\Users\samy\wfv4-kinds\run3.log). windows/amd64: see the round-3 final
-  report (homelab .11 at load 15-18; sandbox3.test.exe, run4.log). Windows
+  (C:\Users\samy\wfv4-kinds\run3.log). windows/amd64: the same 38 PASS at
+  f9940fc (sandbox3.test.exe, run4.log; homelab .11 at load 15-18). An
+  overlapping x64 run of the f5da0e4 exe (run3.log) failed TestKinds and
+  TestEventKinds (their guests were restaged mid-run with checks that exe
+  lacked), TestFifoReuse (120 s timeout, the known load flake) and
+  TestWindowsConsole (two suites at once on 4 loaded vCPUs); all four pass
+  in run4. A sandbox.test.exe process (pid 330876, high CPU) seen on the x64
+  VM was not started by this round and was left alone. Windows
   code changed only by: kindpoll_windows.go (streamOps/epOps poll = pollHost,
   moved), hostwatch_windows.go (no-op), epoll fdinfo and nesting check,
   pipeKind, g.sock via ops. C:\Users\samy\wfv4-kinds left on both VMs.
