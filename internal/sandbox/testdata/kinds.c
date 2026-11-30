@@ -4,6 +4,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/epoll.h>
@@ -95,9 +97,47 @@ static void procdir(void) {
 	close(fd);
 }
 
+static void pty(void) {
+	const char *what = "pty";
+	int m = posix_openpt(O_RDWR | O_NOCTTY);
+	CHECK(m >= 0);
+	CHECK(grantpt(m) == 0 && unlockpt(m) == 0);
+	int s = open(ptsname(m), O_RDWR | O_NOCTTY);
+	CHECK(s >= 0);
+	struct pollfd p = {.fd = m, .events = POLLIN | POLLOUT};
+	CHECK(poll(&p, 1, 0) == 1 && p.revents == POLLOUT);
+	int ep = epoll_create1(0);
+	struct epoll_event ev = {.events = EPOLLIN | EPOLLET, .data.fd = m}, out;
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, m, &ev) == 0);
+	CHECK(epoll_wait(ep, &out, 1, 0) == 0);
+	struct iovec w[2] = {{"ab", 2}, {"c\n", 2}};
+	CHECK(writev(s, w, 2) == 4);
+	CHECK(epoll_wait(ep, &out, 1, 1000) == 1 && out.data.fd == m && (out.events & EPOLLIN));
+	CHECK(epoll_wait(ep, &out, 1, 0) == 0);
+	p.revents = 0;
+	CHECK(poll(&p, 1, 1000) == 1 && (p.revents & POLLIN));
+	int q = 0;
+	CHECK(ioctl(m, FIONREAD, &q) == 0 && q > 0);
+	char b[16];
+	CHECK(read(m, b, sizeof b) >= 4);
+	CHECK(lseek(m, 0, SEEK_SET) == -1 && errno == ESPIPE);
+	CHECK(pread(s, b, 1, 0) == -1 && errno == ESPIPE);
+	CHECK(fsync(s) == -1 && errno == EINVAL);
+	CHECK(ftruncate(s, 0) == -1 && errno == EINVAL);
+	CHECK(fallocate(s, 0, 0, 1) == -1 && errno == ENODEV);
+	struct stat st, sn;
+	CHECK(fstat(s, &st) == 0 && S_ISCHR(st.st_mode) && stat(ptsname(m), &sn) == 0 && st.st_rdev == sn.st_rdev);
+	close(s);
+	p.revents = 0;
+	CHECK(poll(&p, 1, 1000) == 1 && (p.revents & POLLHUP));
+	close(ep);
+	close(m);
+}
+
 int main(void) {
 	synth();
 	procdir();
+	pty();
 	printf("kinds fails=%d\n", fails);
 	return fails != 0;
 }

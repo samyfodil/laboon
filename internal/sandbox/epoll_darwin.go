@@ -427,11 +427,7 @@ func (ep *epoll) collect(g *dguest, kev []unix.Kevent_t, max int) []pendEv {
 					}
 				}
 			}
-			if r.d.pty != nil { // a terminal's pipes only wake the wait
-				if ev = uint32(r.d.pty.pollState().mask) & (r.events | lxEpollErr | lxEpollHup); ev == 0 {
-					continue
-				}
-			} else if st, ok := ringPollState(r.d); ok { // so do a supervisor pipe's
+			if st, ok := ringPollState(r.d); ok { // a supervisor pipe's ring only wakes the wait
 				if ev = uint32(st.mask) & (r.events | lxEpollErr | lxEpollHup); ev == 0 {
 					continue
 				}

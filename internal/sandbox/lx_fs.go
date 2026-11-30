@@ -688,7 +688,6 @@ type dfile struct {
 	isDir   bool
 	stub    int         // the stub's host stdio fd this description is, or -1
 	feed    *stdinFeed  // the run's stdin filled by a feed: a read asks it, any other use streams it
-	tty     bool        // a host terminal
 	dents   []dirent    // merged directory listing, built on first getdents64
 	dpos    int         // cursor into dents
 	dmu     sync.Mutex  // guards dents/dpos: a description is shared across threads and forks
@@ -1419,7 +1418,7 @@ func (g *dguest) file(fd int64) (*dfile, lxErrno) {
 // do the IO on, or -1 when the supervisor must: not stdio, O_NONBLOCK (the
 // host fd is blocking), or a terminal (the stub's background reads stop it).
 func (g *dguest) stubFd(fd int64) int {
-	if d, ok := g.ft.lookup(int(fd)); ok && d.stub >= 0 && !d.tty && !d.nonblock.Load() && d.feed == nil {
+	if d, ok := g.ft.lookup(int(fd)); ok && d.stub >= 0 && !d.nonblock.Load() && d.feed == nil {
 		return d.stub
 	}
 	return -1
@@ -1435,9 +1434,6 @@ func (g *dguest) writeFile(fd int64, bufAddr uint64, n int64) int64 {
 	}
 	if n < 0 {
 		return sErr(lxEINVAL)
-	}
-	if r, ok := g.termWrite(d, bufAddr, n); ok {
-		return r
 	}
 	if d.fx.in != nil || d.tfd != nil || d.pid != 0 {
 		return sErr(lxEINVAL)
@@ -1570,9 +1566,6 @@ func (g *dguest) readAsking(fd int64, bufAddr uint64, n, ask int64) int64 {
 	if d.pid != 0 {
 		return sErr(lxEINVAL)
 	}
-	if r, ok := g.termRead(d, bufAddr, n); ok {
-		return r
-	}
 	if d.stub >= 0 {
 		return g.stdioRead(d, bufAddr, n, min(max(ask, n), ioChunk))
 	}
@@ -1630,13 +1623,13 @@ func (g *dguest) readHost(d *dfile, v [][2]uint64, n int) int64 {
 // fills a whole vector at once: not a special file read serves itself.
 func (g *dguest) plainRead(d *dfile) bool {
 	return d.f != nil && d.sf == nil && d.ev == nil && d.pid == 0 &&
-		d.pty == nil && d.fx.in == nil && d.tfd == nil && d.stub < 0 && !d.isDir && !d.tty && !d.fillsReads()
+		d.pty == nil && d.fx.in == nil && d.tfd == nil && d.stub < 0 && !d.isDir && !d.fillsReads()
 }
 
 // fillsReads reports whether a read on d returns all it asks for unless it
 // hits end of file, as Linux reads a regular file or a zero-like device.
 func (d *dfile) fillsReads() bool {
-	if d.f == nil || d.pipe != nil || d.tty || d.pty != nil || d.mem != nil {
+	if d.f == nil || d.pipe != nil || d.pty != nil || d.mem != nil {
 		return false
 	}
 	mode, _, err := d.hostStat()

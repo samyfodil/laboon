@@ -177,9 +177,6 @@ func pollRevents(r pollRes, ev uint16, d *dfile) uint16 {
 	if r.q {
 		return r.mask & (ev | lxPollHup | lxPollErr)
 	}
-	if d != nil && d.pty != nil {
-		return d.pty.pollState().mask & (ev | lxPollHup | lxPollErr)
-	}
 	var rev uint16
 	if r.in {
 		rev |= ev & (lxPollIn | lxPollRdnorm)

@@ -157,6 +157,8 @@ func opsFor(d *dfile) fileOps {
 		return dirOps{}
 	case d.mem != nil && !d.isDir:
 		return memOps{}
+	case d.pty != nil:
+		return ptyOps{}
 	case d.pipe != nil, d.fifo != nil:
 		return pipeOps{}
 	case d.sk != nil:

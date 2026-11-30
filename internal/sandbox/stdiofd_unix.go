@@ -74,7 +74,7 @@ func (g *dguest) stdioMask() uint64 {
 			continue
 		}
 		m |= 1 << (stdioWriteBits + i)
-		if !d.tty && d.feed == nil {
+		if d.feed == nil {
 			m |= 1 << (stdioReadBits + i)
 		}
 	}
@@ -87,9 +87,7 @@ func (g *dguest) stdioMask() uint64 {
 // and a blocking read waits in slices so a torn-down guest does not leave this
 // goroutine parked in the kernel.
 //
-// A regular file never waits. Neither does a blocking read of a terminal in
-// non-canonical mode with VMIN 0: the host read applies VTIME itself.
-// A read of a feed's empty pipe asks the feed for ask bytes while it waits.
+// A regular file never waits. A read of a feed's empty pipe asks the feed for ask bytes while it waits.
 // Only the feed writes the pipe, so a read that finds bytes there does not
 // wait and asks for nothing: a want left standing after it took them would
 // have the feed read more.
@@ -107,11 +105,6 @@ func (g *dguest) stdioReadHost(d *dfile, bufAddr uint64, n int64) int64 {
 	fd := hostFd(d.f)
 	r, watch := pollReqOf(d)
 	nonblock := d.nonblock.Load()
-	if watch && d.tty && !nonblock {
-		if t, err := unix.IoctlGetTermios(fd, ioctlGetTermios); err == nil && t.Lflag&unix.ICANON == 0 && t.Cc[unix.VMIN] == 0 {
-			watch = false
-		}
-	}
 	if watch {
 		timeout := time.Duration(-1)
 		if nonblock {

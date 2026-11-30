@@ -215,9 +215,6 @@ func pollRevents(r pollRes, ev uint16, d *dfile) uint16 {
 	if r.q {
 		return r.mask & (ev | lxPollHup | lxPollErr)
 	}
-	if d != nil && d.pty != nil {
-		return d.pty.pollState().mask & (ev | lxPollHup | lxPollErr)
-	}
 	if st, ok := ringPollState(d); ok {
 		return st.mask & (ev | lxPollHup | lxPollErr)
 	}

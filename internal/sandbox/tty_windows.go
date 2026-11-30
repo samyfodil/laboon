@@ -42,11 +42,8 @@ func (g *dguest) newTTY() (*ttyDev, lxErrno) {
 	return g.term.newDev(g.dfs, &ttyHub{n: g.netState()}, -1), 0
 }
 
-// sideFile is the host file behind a terminal description: a placeholder,
-// since the device is served from the supervisor.
-func (d *ttyDev) sideFile(master bool, gp string) (*os.File, lxErrno) {
-	return hostless(gp)
-}
+// poll is the side's readiness; a Windows wait watches the run's bus.
+func (p *ptmx) poll(*waiter) (uint16, pollKind) { return p.pollState().mask, pollHost }
 
 // ptsDir is a devpts instance: ptmx and the run's terminals.
 func (g *dguest) ptsDir() *pnode {

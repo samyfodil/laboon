@@ -104,7 +104,7 @@ func pollReqOf(d *dfile) (pollReq, bool) {
 	}
 	rfd, wfd := kqFds(d)
 	r := pollReq{rfd: rfd, wfd: wfd, xfd: vloFd(d)}
-	if _, ring := ringOf(d); d.ep == nil && d.ev == nil && d.tfd == nil && d.pty == nil && !ring {
+	if _, ring := ringOf(d); d.ep == nil && d.ev == nil && d.tfd == nil && !ring {
 		var st unix.Stat_t
 		if unix.Fstat(rfd, &st) == nil {
 			switch st.Mode & unix.S_IFMT {
@@ -344,11 +344,8 @@ func (g *dguest) selectFor(nfds int64, rAddr, wAddr, xAddr uint64, timeout time.
 }
 
 // kqFds returns the host fds a kqueue watches for d's read and write
-// readiness: a terminal's are its side's two pipes (tty_unix.go).
+// readiness.
 func kqFds(d *dfile) (rfd, wfd int) {
-	if d.pty != nil {
-		return hostFd(d.f), d.pty.readyOut()
-	}
 	if r, w, ok := ringFds(d); ok {
 		return r, w
 	}

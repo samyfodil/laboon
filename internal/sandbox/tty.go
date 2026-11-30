@@ -4,6 +4,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/samyfodil/laboon/core"
 )
 
 // Guest terminals are supervisor objects: a pty pair (/dev/ptmx, /dev/pts/N)
@@ -226,13 +228,7 @@ func (g *dguest) openPtmx(flags int64) int64 {
 	d.mu.Lock()
 	d.locked, d.masters = true, 1
 	d.mu.Unlock()
-	p := &ptmx{dev: d, master: true}
-	f, e := d.sideFile(true, "/dev/ptmx")
-	if e != 0 {
-		p.close()
-		return sErr(e)
-	}
-	return g.installTTY(&dfile{f: f, gp: "/dev/ptmx", stub: -1, tty: true, pty: p}, flags)
+	return g.installTTY(&dfile{gp: "/dev/ptmx", stub: -1, pty: &ptmx{dev: d, master: true}}, flags)
 }
 
 // openSlave opens a slave side of d named gp. Without O_NOCTTY a session
@@ -247,13 +243,7 @@ func (g *dguest) openSlave(d *ttyDev, gp string, flags int64) int64 {
 	d.slaveSeen = true
 	d.touch()
 	d.mu.Unlock()
-	p := &ptmx{dev: d}
-	f, e := d.sideFile(false, gp)
-	if e != 0 {
-		p.close()
-		return sErr(e)
-	}
-	fd := g.installTTY(&dfile{f: f, gp: gp, stub: -1, tty: true, pty: p}, flags)
+	fd := g.installTTY(&dfile{gp: gp, stub: -1, pty: &ptmx{dev: d}}, flags)
 	if fd >= 0 && flags&lxONoctty == 0 {
 		g.acquireCtty(d, false)
 	}
@@ -293,6 +283,61 @@ func (g *dguest) acquireCtty(d *ttyDev, steal bool) lxErrno {
 	return 0
 }
 
+// ptyOps is an open terminal side, Linux's tty_fops: the line discipline's
+// read and write, one buffer of a vector at a time as the legacy loop did, the
+// terminal ioctls, and the side's readiness.
+type ptyOps struct{ streamOps }
+
+func (ptyOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 {
+	if badLen(v) {
+		return sErr(lxEINVAL)
+	}
+	return eachVec(v, func(x [][2]uint64) int64 {
+		n := int64(min(x[0][1], ioChunk))
+		if d.pty.master {
+			return g.masterRead(d, x[0][0], n)
+		}
+		return g.slaveRead(d, x[0][0], n)
+	})
+}
+
+func (ptyOps) write(g *dguest, d *dfile, v [][2]uint64) int64 {
+	if badLen(v) {
+		return sErr(lxEINVAL)
+	}
+	if len(v) == 1 && v[0][1] == 0 {
+		return 0
+	}
+	return eachVec(v, func(x [][2]uint64) int64 {
+		if d.pty.master {
+			return g.masterWrite(d, x[0][0], int64(x[0][1]))
+		}
+		return g.slaveWrite(d, x[0][0], int64(x[0][1]))
+	})
+}
+
+func (ptyOps) ioctl(g *dguest, d *dfile, req, arg uint64) int64 { return g.ptyIoctl(d, req, arg) }
+func (ptyOps) stat(g *dguest, d *dfile) (lxStat, lxErrno)       { return g.ptyStat(d) }
+func (ptyOps) fallocate(*dguest, *dfile, int64, int64, int64) int64 {
+	return sErr(lxENODEV)
+}
+
+func (ptyOps) poll(_ *dguest, d *dfile, w *waiter) (uint16, pollKind) { return d.pty.poll(w) }
+
+// setattr changes the terminal's device node, which its name reaches.
+func (ptyOps) setattr(g *dguest, d *dfile, u core.AttrUpdate) lxErrno {
+	loc, err := g.vns().Resolve(d.name(), false)
+	if err != nil {
+		return osErrno(err)
+	}
+	if err := g.setAttrAt(loc.FS, loc.Node, u); err != nil {
+		return osErrno(err)
+	}
+	return 0
+}
+
+func (ptyOps) release(d *dfile) { d.releaseAll() }
+
 // ptyStat is fstat of a terminal description: the device its name resolves
 // to, so it matches stat of that name (ttyname compares the two).
 func (g *dguest) ptyStat(d *dfile) (lxStat, lxErrno) {
@@ -331,26 +376,6 @@ func (g *dguest) jobCheck(d *ttyDev, sig int) (r int64, ok bool) {
 }
 
 // ---- reading and writing ----------------------------------------------------------
-
-func (g *dguest) termRead(df *dfile, bufAddr uint64, n int64) (int64, bool) {
-	if df.pty == nil {
-		return 0, false
-	}
-	if df.pty.master {
-		return g.masterRead(df, bufAddr, n), true
-	}
-	return g.slaveRead(df, bufAddr, n), true
-}
-
-func (g *dguest) termWrite(df *dfile, bufAddr uint64, n int64) (int64, bool) {
-	if df.pty == nil {
-		return 0, false
-	}
-	if df.pty.master {
-		return g.masterWrite(df, bufAddr, n), true
-	}
-	return g.slaveWrite(df, bufAddr, n), true
-}
 
 // waitErr turns a terminal wait's result into a read or write's.
 func waitErr(e lxErrno) int64 {
