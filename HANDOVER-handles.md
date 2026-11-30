@@ -1,132 +1,168 @@
-# Handover: wf/vfs4-handles (stage 1), after round 6
+# Handover: wf/vfs4-handles (stage 1), after round 7
 
 Branch wf/vfs4-handles, based on wf/vfs-complete 164ff8e.
 
-- Rounds 1-5 and the review: c58e342 .. a4516c7 (handle tree, FIFO identity,
-  held cwd/root, O_PATH holds its node, Windows held pins, POLLNVAL for O_PATH,
-  mounts stay on their directory, relative walks begin at the held node, an
-  open acts on the object its walk found, TestHandleCountStable). Details are
-  in git log.
-- Round 6 (this one):
-  - 28bc36e sandbox: unlink, rename, link and the creates act in the
-    directory their walk found.
-  - efa0814 namespace: a walk from a held directory answers from the cache
-    when that is sound.
-  - 7499eef, b95231d: test fixes for darwin (symlink-free root) and Windows
-    (the test holds its node, as the Holder contract asks).
+- Rounds 1-6 and the review: c58e342 .. ff580d5. These cover the handle tree,
+  FIFO identity, held cwd/root, O_PATH holding its node, Windows held pins,
+  relative walks from the held node, opens acting on the walk's object,
+  Walk.Parent for name changes, the heldFast cache rule and
+  TestHandleCountStable. See git log.
+- Round 7 (this one):
+  - 83c4b6a: a mount holds the directory it is on and follows it.
+  - eab21a3: /proc/<pid>/fd links and linkat reach the open object.
+  - 43958b9: a walk from a directory fd starts where the directory is now.
+  - 1707679 (hostfs, darwin): chmod, utimes and readlink act on the
+    object's own descriptor. Unnamed fd-less handles are pruned.
+  - 4af4ee9: TestDirFdFollowsOutsideRename split out of
+    TestCwdFollowsOutsideRename.
 
-## How it works now
+## How it works now (round 7 parts)
 
-Parent walks (`internal/namespace/namespace.go`, `Walk.Parent`,
-`Walk.parentLoc`):
-- The walk resolves the final name's directory (an ordinary walk, cached for
-  plain paths), then looks the name up in it. `Loc.Dir` is that directory
-  (in `Loc.FS`), for an existing name and a missing one. A mount point as the
-  final name gives the mount's root and no Dir. A final ".", ".." or a
-  symlink to follow falls back to the ordinary walk (Dir may be nil).
-- A missing name in a removed held directory is ENOENT.
-- Sandbox (`lx_fs.go` `walkLoc`/`lookupAt`/`lookupParent`; `lx_fsopen.go`
-  `lstatFound`, `dirOf`, `emptyDir`; `lx_dac.go` `dacCreateIn`,
-  `dacUnlinkIn`; `lx_fsx.go` `createIn`, `pathArgLoc`):
-  unlinkat, renameat2, linkat, mkdirat, symlinkat and mknodat check
-  existence, kind, DAC, sticky and emptiness on the walk's nodes and call
-  FS.Remove/Rename/RenameExchange/Link/Create on the walk's directory node.
-  `dirOf` falls back to resolving `path.Dir` only when the walk gave no Dir.
-  `create` takes the setgid group from the directory node.
-  linkat with AT_EMPTY_PATH uses an O_PATH description's held node.
+Mounts (`internal/sandbox/lx_mount.go`, `lx_fs.go` guestNS,
+`internal/namespace/namespace.go` MountOn/held/heldFS/OnMountMoved):
+- `dynMount` holds `pt` (the directory it is mounted on, `core.Hold`).
+  The hold is released by umount2, dropMntnsMounts and detachMounts.
+  `mountOn` is the single mount(2) entry; mountBind, mountOverlay,
+  mountPseudo and mountMem all go through it.
+- A mount on another mount's root (for example tmpfs over /proc) keeps a
+  path-only pt. Each view places its own /proc etc. by path, so the mount
+  stacks there.
+- guestNS places every mount at `ns.Locate(pt)`. A pt no path reaches has
+  been detached. When a view finds a mount elsewhere, it updates the table
+  through `relocated`.
+- A rename through laboon (`moveMounts`) moves the mounts of every mount
+  namespace and the Config.Mounts binds (`fs.binds` is now under dynMu).
+- `detachMounts` is called after rmdir, and after a rename over a
+  directory. It drops the mounts of any namespace on the removed object and
+  the mounts below them, as Linux does.
+- umount2 finds the mount whose root the target reaches (identity), not a
+  path match.
+- Namespace: `MountOn(pt, mfs)` records pt for a filesystem the namespace
+  does not own (not the cached root, not OwnedNames), such as a host bind.
+  In such a filesystem:
+  - the walk checks a held mount point still reaches pt (`stillOn`);
+  - a walk that meets pt's object under another name enters the mount
+    there (`heldOn`);
+  - lookupRest goes stepwise;
+  - either case calls OnMountMoved, which bumps dynGen so every view
+    relocates.
+  Owned filesystems change only through laboon, so moveMounts keeps them
+  right.
+- /proc/<pid>/fd/N (`fdNode`, lx_procfs.go):
+  - A plain symlink only while the name reaches the open object
+    (`sameObject`: fstat dev/ino of the description against stat of the
+    name).
+  - A directory description is found by Locate.
+  - Otherwise it is the "(deleted)" pFdObj.
+- linkat through /proc/self/fd/N refuses (ENOENT) when the name no longer
+  reaches the open object. It never links an impostor.
+- relStart (lx_fs.go): a dirfd walk starts at `Locate` of the directory, so
+  ".." follows outside renames, as the cwd already did through `now`.
+- darwin hostfs (`withObject` in handle_darwin.go, `freadlink` in
+  futimens_darwin.go):
+  - chmod, utimes and readlink of a non-directory use its pin, or a
+    descriptor opened through its checked name and confirmed by sameObject:
+    O_RDONLY, then O_EVTONLY; a symlink with O_SYMLINK.
+  - FIFOs, sockets and devices are never opened for this (an open releases
+    a waiting FIFO opener), and neither is a file that cannot be opened
+    (EACCES/EPERM). These still go by name after the check (a
+    one-component window).
+- `hostHandle.fdless` lets `prune` drop an idle darwin non-directory
+  handle (refs 0, no nodes, no kids).
 
-Held walk fast path (`heldFast`/`heldHit`/`covers`):
-- The cached walk of `start/p` answers a walk of p from the held directory
-  when the cached entry of `start` reached the held object (sameLoc) and
-  every version stamp of the start entry is in the joined entry at the same
-  value. Only the joined entry must be fresh. Only existing objects are
-  answered; misses take the walk from the node.
-- Soundness needs a change to be invisible to a walk that ran during it:
-  the overlay (`changing`) and HostDirFS (`changing`) now bump the
-  directories' versions both before and after a name change.
-- Not used for PathBound nodes (Windows), chrooted/scoped walks or
-  NoSymlinks/NoMagic.
+## Gates (head 4af4ee9)
 
-## Gates (head b95231d)
-
-Logs: `/tmp/claude-1000/-home-samy-Documents-laboon/e75e51a8-f5dd-4382-82c3-345c816bc966/scratchpad/r5`
-(sb1.log, sb2.log linux; winx64.out, winarm-hc.out).
-- vet on 6 targets: clean apart from the existing mem_windows.go:525.
-- linux/amd64: full ./internal/sandbox ok (sb2.log, 138 s at load 6);
-  ./internal/namespace and ./filesystems/... ok.
-  - TestCwdSwapRace now also runs mkdirat, unlinkat(AT_REMOVEDIR),
-    symlinkat, mknodat, linkat, unlink, renameat and rename against the
-    exchanging cwd (testdata/cwdswap.c, passes natively). With the Parent
-    walk disabled it fails 14 checks; with it, it passes.
-  - New namespace tests: TestWalkParent, TestWalkHeldCached (fails when the
-    identity check of the fast path is removed).
-- darwin/arm64 (mac:~/wfv4-handles, removed after): hostfs and namespace
-  PASS. TestCwd* (incl. TestCwdSwapRace), TestFifo*, TestHandleCountStable,
-  TestMountMove, TestOPath*, TestChrootConfined, TestProcExe PASS. Full
-  sandbox suite: only TestMmapLazyPrivate/Sigbus/Fork (pre-existing at
-  a4516c7, pager track) and TestNode (needs ../../testdata/node in the run
-  dir) fail.
-- windows/arm64 (C:\Users\samy\wfv4-handles, w.ps1): hostfs and namespace
-  PASS. TestChrootConfined, TestCwdIdentity, TestCwdFollowsOutsideRename,
-  TestFifo*, TestMountMove, TestOPath*, TestProcExe PASS. TestCwdSwapRace
-  FAILS (expected: Windows identity creates, next step 1).
-  TestHandleCountStable PASS (152 s; descriptors [198 205], [206 210]).
-- windows/amd64 (VM, C:\Users\samy\wfv4-handles, w.ps1; host .11 at load
-  about 5): hostfs and namespace PASS. TestChrootConfined, TestCwdIdentity,
-  TestCwdFollowsOutsideRename, TestFifo* (TestFifoReuse 9.8 s, so the
-  earlier 120 s failure was the overloaded VM), TestMountMove, TestOPath*,
-  TestProcExe PASS. TestCwdSwapRace FAILS (expected, 445 s).
-  TestHandleCountStable did not finish in 32 min (host .11 at load 9-10,
-  another agent's sandbox.test also running); this round stopped its own
-  run. It passes on windows/arm64 in 152 s. Next: a cheaper Windows run
-  (lower N in testdata/handlecount.c via an argument the test passes on
-  every platform, or fewer files kept), then rerun on x64.
-- Benchmark (namespace, linux/amd64, load 4-6): `relativeHeld` about
-  730-850 ns against 620-670 ns for `relative` (was 2850 ns), same allocs;
-  interleaved runs at higher load: 1140 against 1080 ns.
+Logs: `/tmp/claude-1000/-home-samy-Documents-laboon/e75e51a8-f5dd-4382-82c3-345c816bc966/scratchpad/r7`
+(sb2.log, sb3.log: linux; hc-x64.out: windows/amd64 handle count).
+- vet on 6 targets: clean, apart from the existing mem_windows.go:525.
+- linux/amd64: full ./internal/sandbox ok (100 s); namespace and
+  filesystems/... ok.
+- Native Linux checks of the new probes: mountfollow ns, outside and bind
+  modes (unshare -rm); linkfd; cwdident outside-fd. All pass natively, and
+  the sandbox tests fail without the fixes.
+- darwin/arm64 (mac:~/wfv4-handles, removed after):
+  - hostfs and namespace PASS.
+  - Full sandbox suite: only TestMmapLazyPrivate, TestMmapLazySigbus and
+    TestMmapLazyFork fail (pager track, pre-existing), plus TestNode (no
+    testdata/node in the run dir).
+  - Targeted: TestCwd* (TestCwdSwapRace included), TestDirFd*, TestFifo*,
+    TestHandleCountStable (25 s), TestLinkProcFd, TestMount* (Follows,
+    Move, Dispatch, NamespaceIsolation), TestBindFollowsRename,
+    TestOPath*, TestChrootConfined and TestProcExe all PASS.
+- windows/arm64 (C:\Users\samy\wfv4-handles; tg.ps1, hn.ps1, hc.ps1):
+  - hostfs and namespace PASS.
+  - Targeted PASS (list below), and TestHandleCountStable PASS (172 s;
+    [207 219], [212 212]).
+  - TestDirFdFollowsOutsideRename FAILS (expected, open step 2).
+  - TestCwdSwapRace was not run (expected to fail, step 1).
+- windows/amd64 (same dir and scripts):
+  - hostfs and namespace PASS. Targeted PASS. TestDirFdFollowsOutsideRename
+    FAILS (expected).
+  - Targeted list: TestChrootConfined, TestUmountSeq, TestCwdIdentity,
+    TestCwdFollowsOutsideRename, TestFifo*, TestLinkProcFd,
+    TestMountNamespaceIsolation, TestMountBind, TestMountDispatch,
+    TestMountFollows*, TestBindFollowsRename, TestMountMove,
+    TestMountTmpfs, TestOPath*, TestProcExe.
+  - TestHandleCountStable: see hc-x64.out (final report).
+  - A process started through WMI (Win32_Process Create) fails "start stub:
+    The system cannot find the file specified". Run tests from an ssh
+    session (a background ssh for long ones).
+- Benchmark (namespace, linux/amd64, interleaved against ff580d5):
+  head and ff580d5 are equal within noise.
+  - absolute: 468-475 ns (ff580d5: 459-503 ns)
+  - relative: 605-620 ns (ff580d5: 593-660 ns)
+  - relativeHeld: 676-694 ns (ff580d5: 703-706 ns)
+- Grep evidence on Linux/darwin:
+  - In hostdirfs.go, every `hp(n.p)` or `hp(path.Join(...))` call is on a
+    `ref == nil` or `h == nil` branch. Those branches are taken only by a
+    backend that is not a handleHost; LinuxFS and DarwinFS are both
+    handleHosts.
+  - `grep -rn "pathFD\|roMount" internal/sandbox` finds 0 outside tests.
 
 ## Not done (done criteria still open), in order
 
-1. Windows identity creates: a by-path node acts by path. Create relative to
+1. Windows identity creates. A by-path node acts by path. Create relative to
    a directory handle opened transiently by file id (OpenFileById +
-   NtCreateFile RootDirectory) without holding it open (NTFS refuses renames
-   above an open directory). Then TestCwdSwapRace can pass on Windows.
-2. Mounts hold no node (`dynMount{at, mfs, ns}` in lx_mount.go, path-keyed;
-   `moveMounts` moves only the caller's namespace's and ns 0's):
-   - hold the mountpoint node in dynMount (core.Hold, released on umount and
-     dropMntnsMounts);
-   - on a rename through laboon, move a mount of any namespace whose held
-     node is the renamed object or below it (compare by sameLoc at the new
-     path), not just the caller's;
-   - an outside (host) rename of a bind's ancestor is not seen: no change
-     bumps dynGen. Relocate with ns.Locate when building a view, or say
-     why not.
-   - Config binds are static mounts and never move.
-3. /proc/<pid>/fd links of directory descriptions show the name at open
-   time; chrootRoot()/Locators; the overlay follows only renames made
-   through it (`moved`).
-4. Paths reported after a held walk are the held start's path string; when
-   the cwd was moved from outside, loc.Path (used by notify, retarget,
-   moveCwds, moveMounts) is stale. The node operations are right.
-5. darwin: a fd-less non-directory handle is never pruned from `kids`
-   (memory only). chmodH/utimesH/readlinkH on a non-directory are
-   check-then-act by name in withName (one-component window), like linkAt.
-6. windows/amd64 TestHandleCountStable is too slow to finish on the shared
-   VM (above).
-7. The /proc/<pid>/fd/N source of linkat for a named description still
-   resolves `d.name()`.
+   NtCreateFile RootDirectory), without holding it open: NTFS refuses
+   renames above an open directory. After that, TestCwdSwapRace can pass on
+   Windows.
+2. Windows directory descriptions hold a host directory handle open, so a
+   host rename of the directory or an ancestor fails (Access denied).
+   TestDirFdFollowsOutsideRename fails on both Windows arches for this
+   reason. Fix: a directory description keeps its file id and reopens by id
+   for each use, the way heldPins treat the cwd.
+3. The done criterion "procFs cwd/root and O_PATH hold node references
+   only" is not met literally. `dirRef.loc.Path` and `d.name()` are still
+   path strings, used as "where last found" hints, re-validated by Locate
+   (cwd: `now`; dirfd: relStart) and moved by moveCwds/`moved`. Removing
+   them needs every consumer to take the Loc: getcwd, "..", notify,
+   retarget and moveCwds.
+4. A mount stacked on a dyn mount's root keeps a path-only pt. If the lower
+   mount moves by an outside rename, the upper one stays at the old path.
+   It should take the lower mount's identity instead. chrootRoot()/Locators
+   are unchanged. The overlay follows only renames made through it
+   (`moved`), which is its OwnedNames contract.
+5. darwin: chmod, utimes and readlink of a FIFO, socket, device, or an
+   unopenable file are still check-then-act by name (one-component window).
+6. Non-host-backed descriptions (memfs regular files, synthetic files) do
+   not hold a node. `sameObject` compares their stat identity.
 
 ## Decisions
 
 - Linux overlayfs semantics: a refused copy-up is EEXIST.
-- Held objects are followed by identity (hostfs handle tree on Linux/darwin,
-  overlay held registry, darwin pins, Windows heldPins).
-- A walk begins at the held node, unless the node is PathBound; then at the
-  node its path reaches now (Locate).
+- Held objects are followed by identity (hostfs handle tree on
+  Linux/darwin, overlay held registry, darwin pins, Windows heldPins).
+- A walk begins at the held node, unless the node is PathBound; then it
+  begins at the node its path reaches now (Locate).
 - Name-changing operations take the directory from their own walk
   (Walk.Parent), never from a second resolution of the path.
 - A cached answer stands for a held walk only through version equality of
-  the start's directories (no epoch-only check); filesystems bump versions
-  before and after a name change.
-- Windows never holds a live directory open.
+  the start's directories. Filesystems bump versions before and after a
+  name change.
+- A mount is identified by its mount point's object. Only mounts on
+  filesystems the namespace does not own are checked on each walk; owned
+  ones move with laboon's renames.
+- Windows never holds a live directory open for the cwd or a mount.
 - select on an O_PATH fd reports it ready; poll gives POLLNVAL.
+- A /proc fd link or a linkat through it never reaches an object other
+  than the open one: when unsure, the result is "(deleted)" or ENOENT.
