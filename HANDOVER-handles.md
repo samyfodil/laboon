@@ -122,16 +122,15 @@ Logs: `/tmp/claude-1000/-home-samy-Documents-laboon/e75e51a8-f5dd-4382-82c3-345c
 
 ## Not done (done criteria still open), in order
 
-1. Windows identity creates. A by-path node acts by path. Create relative to
-   a directory handle opened transiently by file id (OpenFileById +
-   NtCreateFile RootDirectory), without holding it open: NTFS refuses
-   renames above an open directory. After that, TestCwdSwapRace can pass on
-   Windows.
-2. Windows directory descriptions hold a host directory handle open, so a
-   host rename of the directory or an ancestor fails (Access denied).
-   TestDirFdFollowsOutsideRename fails on both Windows arches for this
-   reason. Fix: a directory description keeps its file id and reopens by id
-   for each use, the way heldPins treat the cwd.
+1. DONE on wf/vfs-complete (d16ef93): Windows identity creates. A held
+   directory, and every name found below it, is reached through a handle
+   opened by the directory's file id for each call (hostfs idrel.go,
+   WinFS.atID). TestCwdSwapRace passes on both Windows arches.
+2. DONE on wf/vfs-complete (d16ef93): a Windows directory description is an
+   idDir, which keeps no host handle. TestDirFdFollowsOutsideRename passes
+   on both Windows arches. Its O_PATH and read-file part moved to
+   TestFileFollowsOutsideRename (darwin, linux): NTFS refuses to rename a
+   directory above any open file, whatever its share mode.
 3. The done criterion "procFs cwd/root and O_PATH hold node references
    only" is not met literally. `dirRef.loc.Path` and `d.name()` are still
    path strings, used as "where last found" hints, re-validated by Locate

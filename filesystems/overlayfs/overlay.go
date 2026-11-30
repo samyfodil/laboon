@@ -402,6 +402,19 @@ func (f *overlay) topOf(n *overlayNode) Node {
 	return n.nodes[len(f.layers)-1]
 }
 
+// topOnly is whether n is in no layer below the top, so nothing below it is
+// either: a lookup searches only the layers its directory is in.
+func (f *overlay) topOnly(n *overlayNode) bool {
+	f.heldMu.Lock()
+	defer f.heldMu.Unlock()
+	for _, b := range n.nodes[:len(f.layers)-1] {
+		if b != nil {
+			return false
+		}
+	}
+	return true
+}
+
 // setTop gives n, and every held node of the same object, its copy tn in the
 // top layer.
 func (f *overlay) setTop(n *overlayNode, tn Node) {
@@ -631,7 +644,7 @@ func (f *overlay) deepCopyUp(n *overlayNode) error {
 	if _, err := f.copyUp(n); err != nil {
 		return err
 	}
-	if n.kind != Dir {
+	if n.kind != Dir || f.topOnly(n) {
 		return nil
 	}
 	ents, err := f.ReadDir(n)

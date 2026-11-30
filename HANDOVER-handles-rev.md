@@ -63,11 +63,8 @@ Logs: /tmp/claude-1000/-home-samy-Documents-laboon/e75e51a8-f5dd-4382-82c3-345c8
 
 ## Not done (criteria still open), in order
 
-1. Windows identity creates (HANDOVER-handles.md step 1): TestCwdSwapRace
-   fails on both Windows arches.
-2. Windows directory descriptions hold a directory handle, so a host
-   rename above them is denied: TestDirFdFollowsOutsideRename fails on
-   both Windows arches.
+1. DONE (d16ef93): Windows identity creates.
+2. DONE (d16ef93): Windows directory descriptions keep no handle.
 3. "procFs cwd/root and O_PATH hold node references only" is not literally
    met: dirRef.loc.Path, d.path.Path and d.name() remain path hints
    re-checked by namespace.Locate (whose first step is a Resolve of the
