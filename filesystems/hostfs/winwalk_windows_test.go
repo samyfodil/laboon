@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
@@ -325,5 +326,29 @@ func TestWalkSocket(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// TestExchangeKeepsTempName proves the name an exchange parks a file under on
+// a raw bind never replaces an entry the guest already has by that name.
+func TestExchangeKeepsTempName(t *testing.T) {
+	root := t.TempDir()
+	a, d := filepath.Join(root, "a"), filepath.Join(root, "d")
+	for _, f := range []string{a, d} {
+		if err := os.WriteFile(f, []byte(filepath.Base(f)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	taken := filepath.Join(root, ".xchg-"+strconv.FormatUint(hostSeq.Load()+1, 10))
+	if err := os.WriteFile(taken, []byte("mine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewRawHostFS(root).hRename(a, d, true); err != nil {
+		t.Fatal(err)
+	}
+	for f, want := range map[string]string{a: "d", d: "a", taken: "mine"} {
+		if b, err := os.ReadFile(f); err != nil || string(b) != want {
+			t.Errorf("%s = %q, %v; want %q", filepath.Base(f), b, err, want)
+		}
 	}
 }

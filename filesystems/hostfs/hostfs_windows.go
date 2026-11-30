@@ -808,17 +808,21 @@ const (
 	dispositionIgnoreRdonl = 0x10
 )
 
-// renameAt renames the open file h to pl, replacing what is there, with POSIX
-// semantics where the volume has them: open handles to the replaced file stay
-// valid.
-func renameAt(h windows.Handle, pl winPlace) error {
-	buf, err := nameInfo(renameReplaceIfExists|renamePosixSemantics|renameIgnoreReadonly, pl.dir, pl.base)
+// renameAt renames the open file h to pl, replacing what is there when
+// replace is set, with POSIX semantics where the volume has them: open handles
+// to the replaced file stay valid.
+func renameAt(h windows.Handle, pl winPlace, replace bool) error {
+	var flags, legacy uint32
+	if replace {
+		flags, legacy = renameReplaceIfExists, 1 // ReplaceIfExists
+	}
+	buf, err := nameInfo(flags|renamePosixSemantics|renameIgnoreReadonly, pl.dir, pl.base)
 	if err != nil {
 		return err
 	}
 	err = setInfo(h, fileRenameInformationEx, buf)
 	if err == windows.ERROR_INVALID_PARAMETER || err == windows.ERROR_NOT_SUPPORTED || err == windows.ERROR_INVALID_FUNCTION {
-		(*fileRenameInfoEx)(unsafe.Pointer(&buf[0])).flags = 1 // ReplaceIfExists
+		(*fileRenameInfoEx)(unsafe.Pointer(&buf[0])).flags = legacy
 		err = setInfo(h, windows.FileRenameInformation, buf)
 	}
 	return err
@@ -837,18 +841,35 @@ func removeDirAt(pl winPlace) (bool, error) {
 	return true, deleteHandle(h)
 }
 
+// hRename has no atomic exchange to call: it parks from under a temporary
+// name, in the work directory or, on a raw bind without one, beside from.
 func (fs *WinFS) hRename(from, to string, exchange bool) error {
-	if exchange {
-		tmp := filepath.Join(fs.workAbs, "xchg-"+strconv.FormatUint(hostSeq.Add(1), 10))
-		if err := fs.hRename(from, tmp, false); err != nil {
-			return err
-		}
-		if err := fs.hRename(to, from, false); err != nil {
-			fs.hRename(tmp, from, false)
-			return err
-		}
-		return fs.hRename(tmp, to, false)
+	if !exchange {
+		return fs.rename(from, to, true)
 	}
+	dir := fs.workAbs
+	if dir == "" {
+		dir = filepath.Dir(from)
+	}
+	var tmp string
+	for {
+		tmp = filepath.Join(dir, ".xchg-"+strconv.FormatUint(hostSeq.Add(1), 10))
+		err := fs.rename(from, tmp, false)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+			return err
+		}
+	}
+	if err := fs.rename(to, from, true); err != nil {
+		fs.rename(tmp, from, true)
+		return err
+	}
+	return fs.rename(tmp, to, true)
+}
+
+func (fs *WinFS) rename(from, to string, replace bool) error {
 	err := fs.openObj(from, windows.DELETE, shareAll, 0, func(h windows.Handle, _ *windows.ByHandleFileInformation, pl winPlace) error {
 		if pl.base == "" {
 			return lxEBUSY
@@ -857,12 +878,12 @@ func (fs *WinFS) hRename(from, to string, exchange bool) error {
 			if tl.base == "" {
 				return lxEBUSY
 			}
-			err := renameAt(h, tl)
-			if err == windows.ERROR_ACCESS_DENIED {
+			err := renameAt(h, tl, replace)
+			if err == windows.ERROR_ACCESS_DENIED && replace {
 				// A directory cannot replace one; Linux allows it over an empty one.
 				if isDir, derr := removeDirAt(tl); isDir {
 					if err = derr; err == nil {
-						err = renameAt(h, tl)
+						err = renameAt(h, tl, true)
 					}
 				}
 			}
