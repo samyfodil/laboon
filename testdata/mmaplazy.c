@@ -7,6 +7,8 @@
 //   threads: threads touching the same untouched pages at once
 //   regrow:  a store after a truncate shrinks and grows the file stays
 //   fork:    a fork child's shared stores reach the parent, private ones not
+//   exec:    code written to the file runs from a mapping made executable,
+//            rewritten before it can run
 // build: -static-pie -pthread
 #include <fcntl.h>
 #include <pthread.h>
@@ -242,6 +244,29 @@ static int forked(void) {
 	return 0;
 }
 
+#if defined(__x86_64__)
+static const unsigned char code[] = {0xb8, 0x27, 0, 0, 0, 0x0f, 0x05, 0xc3}; // getpid
+#else
+static const unsigned int code[] = {0xd2801588, 0xd4000001, 0xd65f03c0}; // getpid
+#endif
+static int lazyexec(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0 || pwrite(fd, code, sizeof code, 0) != sizeof code)
+		return bad("write code");
+	for (int i = 0; i < 100; i++) {
+		char *p = mmap(0, PG, PROT_READ, i % 2 ? MAP_SHARED : MAP_PRIVATE, fd, 0);
+		if (p == MAP_FAILED)
+			return bad("mmap");
+		if (mprotect(p, PG, PROT_READ | PROT_EXEC) != 0)
+			return bad("mprotect");
+		if (((long (*)(void))p)() != getpid())
+			return bad("code");
+		munmap(p, PG);
+	}
+	printf("LAZY-OK\n");
+	return 0;
+}
+
 int main(int argc, char **argv) {
 	setvbuf(stdout, 0, _IONBF, 0);
 	const char *m = argc > 1 ? argv[1] : "sparse";
@@ -259,5 +284,7 @@ int main(int argc, char **argv) {
 		return regrow();
 	if (!strcmp(m, "fork"))
 		return forked();
+	if (!strcmp(m, "exec"))
+		return lazyexec();
 	return bad("mode");
 }

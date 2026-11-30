@@ -241,7 +241,8 @@ func (g *dguest) pageInOut(addr, n uint64) {
 // rest of the range gets prot from the host; the lazy pages close, to reopen
 // at prot on their next touch, so none is ever open over bytes not yet read.
 // Made executable, they are filled and opened now instead, for the code to
-// be rewritten. A shared mapping through a descriptor not open for writing
+// be rewritten, and nothing of the range is executable yet: the caller makes
+// it so once rewritten. A shared mapping through a descriptor not open for writing
 // refuses write, as the host would. g.mp.mu held.
 func (g *dguest) reprotLazy(lo, hi, prot uint64) int64 {
 	m := g.mp
@@ -263,7 +264,7 @@ func (g *dguest) reprotLazy(lo, hi, prot uint64) int64 {
 			next = min(next, s.lo)
 		}
 		if k < 0 {
-			if r := g.host(unix.SYS_MPROTECT, at, next-at, prot); r < 0 {
+			if r := g.host(unix.SYS_MPROTECT, at, next-at, prot&^unix.PROT_EXEC); r < 0 {
 				return r
 			}
 			at = next
@@ -293,7 +294,9 @@ func (g *dguest) reprotLazy(lo, hi, prot uint64) int64 {
 		if r := g.host(unix.SYS_MPROTECT, at, end-at, unix.PROT_NONE); r < 0 {
 			return r
 		}
-		p.prot = prot
+		// Made executable, the range is filled and opened without execute:
+		// the caller rewrites it before any of it runs.
+		p.prot = prot &^ unix.PROT_EXEC
 		if prot&unix.PROT_EXEC != 0 {
 			g.fillOpen(p, 0, len(p.st), -1)
 			for x := range p.st {
@@ -302,6 +305,7 @@ func (g *dguest) reprotLazy(lo, hi, prot uint64) int64 {
 				}
 			}
 		}
+		p.prot = prot
 		at = end
 	}
 	return 0

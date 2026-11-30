@@ -74,13 +74,22 @@ func (g *wguest) mapFile(dg *dguest, fd uint64) (*dfile, lxErrno) {
 	return d, 0
 }
 
-func (g *wguest) mapFill(dg *dguest, fd, off, n, addr uint64) int64 {
+// mapFill fills private anonymous memory at addr from [off, off+n) of guest
+// fd's file. With lazy set, a non-host file is not copied: the reply is the
+// section of a copy-on-write mapping of its backing instead (backingSection),
+// which the stub maps in the memory's place.
+func (g *wguest) mapFill(dg *dguest, fd, off, n, addr, lazy uint64) int64 {
+	dg.ch.page.args[4] = 0
 	d, e := g.mapFile(dg, fd)
 	if e != 0 {
 		return sErr(e)
 	}
 	if d.isZeroDev() {
 		return 0 // the stub's fresh memory is already zero
+	}
+	if lazy != 0 && d.nonHost() {
+		dg.ch.page.args[2], dg.ch.page.args[3] = 0, 0
+		return g.backingSection(dg, d, off, n, true)
 	}
 	buf := make([]byte, min(n, 1<<20))
 	for done := uint64(0); done < n; {
@@ -113,7 +122,7 @@ func (g *wguest) mapSection(dg *dguest, fd, off, n, prot uint64) int64 {
 	var sec windows.Handle
 	var key, size uint64
 	var err error
-	dg.ch.page.args[2], dg.ch.page.args[3] = 0, 0
+	dg.ch.page.args[2], dg.ch.page.args[3], dg.ch.page.args[4] = 0, 0, 0
 	if fd != ^uint64(0) {
 		if d, e := g.mapFile(dg, fd); e != 0 {
 			return sErr(e)
@@ -139,44 +148,11 @@ func (g *wguest) mapSection(dg *dguest, fd, off, n, prot uint64) int64 {
 			dg.ch.page.args[3] = 1
 		}
 		if d.nonHost() {
-			// A non-host file (in-memory, user-defined, network): the guest never
-			// touches the real backing. Every shared mapping maps the one
-			// per-vnode backing (sharedback.go) through a file-backed section, so
-			// every mapping and fork child is coherent and its stores are written
-			// back to the file; its views and the supervisor's reads of the file
-			// share the page cache. A reader's section is read-only. An executable
-			// mapping is rewritten elsewhere, so refuse it here.
+			// An executable mapping is rewritten elsewhere, so refuse it here.
 			if prot&lxProtExec != 0 {
 				return sErr(lxENODEV)
 			}
-			end := off + n
-			sb, e := dg.sharedBackingWindows(d)
-			if e != 0 {
-				return sErr(e)
-			}
-			// The backing file is as long as the file, and the mapping is
-			// made as a host file's is: the section reaches only as far as
-			// the file, and the stub holds the backing file for the part past
-			// its end, which raises SIGBUS until the file grows to reach it
-			// (eofGrow) and lets its views go for a truncate (detachFile).
-			h := windows.Handle(sb.f.Fd())
-			if e := g.fileToStub(dg, h, d.writable()); e != 0 {
-				dg.dfs.release(sb, 1) // the mapping did not take: undo the reservation
-				return sErr(e)
-			}
-			dg.mp.recordBacking(sb) // so the stub's msync/munmap reach it (syncBacking/dropBacking)
-			fend := min(end, uint64(sb.size0()))
-			if fend <= off {
-				dg.ch.page.args[0], dg.ch.page.args[1] = sb.key, fend
-				return 0
-			}
-			sec, err = windows.CreateFileMapping(h, nil, page, uint32(fend>>32), uint32(fend), nil)
-			if err != nil {
-				dg.mp.unrecordBacking(sb) // the mapping did not take: undo the reservation
-				dg.dfs.release(sb, 1)
-				return sErr(osErrno(err))
-			}
-			key, size = sb.key, fend
+			return g.backingSection(dg, d, off, n, false)
 		} else {
 			// The section reaches only as far into the file as the view does:
 			// one spanning the whole of a large sparse file is beyond the kernel
@@ -200,6 +176,53 @@ func (g *wguest) mapSection(dg *dguest, fd, off, n, prot uint64) int64 {
 		return sErr(osErrno(err))
 	}
 	return g.sectionToStub(dg, sec, key, size)
+}
+
+// backingSection makes the section of a mapping of [off, off+n) of d, a
+// non-host file (in-memory, user-defined, network), whose bytes the guest
+// never touches in the real file. Every mapping of the vnode, shared or
+// private, maps the one per-vnode backing (sharedback.go), filled on demand
+// (pager.go): a shared one so every mapping and fork child is coherent and its
+// stores are written back to the file, a private one copy-on-write, so it sees
+// the file's changes until it stores to a page, as Linux's does. Its pages
+// start closed in the stub, which asks lcPager to fill and open them. A
+// reader's or a private mapping's section and file are read-only.
+//
+// The backing file is as long as the file, and the mapping is made as a host
+// file's is: the section reaches only as far as the file, and the stub holds
+// the backing file for the part past its end, which raises SIGBUS until the
+// file grows to reach it (eofGrow). args[4] is 1: the mapping is lazy.
+func (g *wguest) backingSection(dg *dguest, d *dfile, off, n uint64, private bool) int64 {
+	sb, e := dg.sharedBackingWindows(d)
+	if e != 0 {
+		return sErr(e)
+	}
+	write := d.writable() && !private
+	page := uint32(windows.PAGE_READONLY)
+	if write {
+		page = windows.PAGE_READWRITE
+		dg.ch.page.args[3] = 1
+	}
+	h := windows.Handle(sb.f.Fd())
+	if e := g.fileToStub(dg, h, write); e != 0 {
+		dg.dfs.release(sb, 1) // the mapping did not take: undo the reservation
+		return sErr(e)
+	}
+	dg.mp.recordBacking(sb) // so the stub's msync/munmap and faults reach it
+	dg.mp.hadLazy.Store(true)
+	dg.ch.page.args[4] = 1
+	fend := min(off+n, uint64(sb.size0()))
+	if fend <= off {
+		dg.ch.page.args[0], dg.ch.page.args[1] = sb.key, fend
+		return 0
+	}
+	sec, err := windows.CreateFileMapping(h, nil, page, uint32(fend>>32), uint32(fend), nil)
+	if err != nil {
+		dg.mp.unrecordBacking(sb) // the mapping did not take: undo the reservation
+		dg.dfs.release(sb, 1)
+		return sErr(osErrno(err))
+	}
+	return g.sectionToStub(dg, sec, sb.key, fend)
 }
 
 // mapHostSection makes the section for a mapping of [off, off+n) of host file
@@ -259,12 +282,12 @@ func (g *wguest) sectionToStub(dg *dguest, sec windows.Handle, key, size uint64)
 	return int64(h)
 }
 
-// sharedBackingWindows returns the one host object every MAP_SHARED mapping
-// of d's vnode maps: a temp file holding the whole content, filled from
-// the file. A file-backed section over it is coherent across opens and fork
-// children, and sharedback.go writes its stores back to the file. Windows cannot
-// unlink an open file, so the path is kept and removed on release. Every mapping
-// of the vnode uses the same shared-futex key.
+// sharedBackingWindows returns the one host object every mapping of d's vnode
+// maps: a sparse temp file as long as the content, filled on demand
+// (pager.go). A file-backed section over it is coherent across opens and fork
+// children, and sharedback.go writes its stores back to the file. Windows
+// cannot unlink an open file, so the path is kept and removed on release. Every
+// mapping of the vnode uses the same shared-futex key.
 func (dg *dguest) sharedBackingWindows(d *dfile) (*shBacking, lxErrno) {
 	fs := dg.dfs
 	id := d.vn.ID()
@@ -285,28 +308,57 @@ func (dg *dguest) sharedBackingWindows(d *dfile) (*shBacking, lxErrno) {
 	if err != nil {
 		return nil, osErrno(err)
 	}
-	if a.Size > 0 {
-		if err := tf.Truncate(a.Size); err != nil {
-			tf.Close()
-			os.Remove(tf.Name())
-			return nil, osErrno(err)
-		}
-		if err := fillFrom(tf, d.vf, a.Size); err != nil {
-			tf.Close()
-			os.Remove(tf.Name())
-			return nil, osErrno(err)
-		}
-	}
-	sb, err := newShBacking(d, tf, a.Size, a.Size)
-	if err != nil {
+	fail := func(err error) (*shBacking, lxErrno) {
 		tf.Close()
 		os.Remove(tf.Name())
 		return nil, osErrno(err)
 	}
+	var got uint32
+	if err := windows.DeviceIoControl(windows.Handle(tf.Fd()), windows.FSCTL_SET_SPARSE, nil, 0, nil, 0, &got, nil); err != nil {
+		return fail(err)
+	}
+	if err := tf.Truncate(a.Size); err != nil {
+		return fail(err)
+	}
+	sb, err := newShBacking(d, tf, a.Size, a.Size)
+	if err != nil {
+		return fail(err)
+	}
+	sb.lazy = true
 	sb.path, sb.key = tf.Name(), futexFileKey(windows.Handle(tf.Fd()))
+	if w := dg.mp.w; w != nil {
+		reg, key := &w.run.code, sb.key
+		sb.closePast = func(off int64) {
+			var body [16]byte
+			binary.LittleEndian.PutUint64(body[:], key)
+			binary.LittleEndian.PutUint64(body[8:], uint64(off))
+			reg.fileTell([2]uint64{key, mappedShared}, codeCloseFile, body[:])
+		}
+	}
 	sb.reserve(1) // as above
 	fs.putBacking(id, sb)
 	return sb, 0
+}
+
+// resizeLocked makes the backing object hold size bytes. A view of it keeps
+// Windows from cutting it, so a shrink zeroes the object past the end and
+// keeps its length (the pages there deallocated: it is sparse); the pager
+// faults SIGBUS past the end, and the caller has every mapping close its open
+// pages there (closePast). sb.mu held.
+func (sb *shBacking) resizeLocked(size int64) (bool, error) {
+	if size >= sb.size || !sb.lazy {
+		if err := sb.f.Truncate(size); err != nil {
+			return false, err
+		}
+		sb.size = size
+		return false, nil
+	}
+	z := struct{ off, end int64 }{size, sb.size}
+	var got uint32
+	if err := windows.DeviceIoControl(windows.Handle(sb.f.Fd()), windows.FSCTL_SET_ZERO_DATA, (*byte)(unsafe.Pointer(&z)), uint32(unsafe.Sizeof(z)), nil, 0, &got, nil); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // backingRef is one address space's hold on a shared backing: the backing and
@@ -363,6 +415,9 @@ func (dg *dguest) dropBacking(key uint64) int64 {
 	m.mu.Lock()
 	r := m.backing[key]
 	delete(m.backing, key)
+	if r != nil {
+		m.letGoLocked(key, r.sb)
+	}
 	m.mu.Unlock()
 	if r != nil {
 		dg.dfs.release(r.sb, int64(r.refs))
@@ -375,16 +430,23 @@ func (dg *dguest) dropBacking(key uint64) int64 {
 func (m *memProc) forkBacking(parent *memProc) {
 	parent.mu.Lock()
 	defer parent.mu.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	for key, r := range parent.backing {
 		m.backing[key] = &backingRef{sb: r.sb, refs: r.refs}
 		r.sb.reserve(int64(r.refs))
 	}
+	parent.adoptHeld(m)
+	m.hadLazy.Store(parent.hadLazy.Load())
 }
 
 // dropBackings releases every backing this address space held, at teardown.
 func (m *memProc) dropBackings(fs *dfs) {
 	m.mu.Lock()
 	refs := m.backing
+	for key, r := range refs {
+		m.letGoLocked(key, r.sb)
+	}
 	m.backing = map[uint64]*backingRef{}
 	m.mu.Unlock()
 	for _, r := range refs {

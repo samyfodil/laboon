@@ -37,6 +37,8 @@ type shBacking struct {
 	path  string       // the backing file to delete on release (Windows, which cannot unlink an open file); empty when already unlinked
 	key   uint64       // the shared-futex key every mapping of this backing uses (Windows)
 
+	closePast func(off int64) // closes every mapping's lazy pages from off on, after a shrink kept the object's length (Windows)
+
 	lazy  bool            // filled on demand, page by page (pager.go); else filled whole when made
 	pg    []uint8         // per page: pgReady, pgDirty (lazy)
 	wopen map[int64]int32 // per page: the mappings holding it writable (lazy)
@@ -168,22 +170,32 @@ func (sb *shBacking) writeAtLocked(p []byte, off int64) (int, error) {
 // end reads zeros), and the logical end moves.
 func (sb *shBacking) truncate(size int64) error {
 	sb.mu.Lock()
-	defer sb.mu.Unlock()
+	kept, err := sb.truncateLocked(size)
+	sb.mu.Unlock()
+	if kept && sb.closePast != nil {
+		sb.closePast(size)
+	}
+	return err
+}
+
+// truncateLocked is truncate under sb.mu; kept reports an object that kept
+// its length for a shrink (resizeLocked), whose mappings close past the end.
+func (sb *shBacking) truncateLocked(size int64) (kept bool, err error) {
 	if sb.gone {
-		return errEvicted
+		return false, errEvicted
 	}
 	if err := sb.writableLocked(); err != nil {
-		return err
+		return false, err
 	}
 	if err := sb.vf.Truncate(size); err != nil {
-		return err
+		return false, err
 	}
-	if err := sb.f.Truncate(size); err != nil {
-		return err
+	if kept, err = sb.resizeLocked(size); err != nil {
+		return false, err
 	}
 	sb.truncPagesLocked(size)
-	sb.size, sb.eof = size, size
-	return nil
+	sb.eof = size
+	return kept, nil
 }
 
 // size0 is the current logical size (for SEEK_END, O_APPEND and fstat). An
@@ -272,26 +284,6 @@ func (sb *shBacking) syncRange(lo, hi int64) error {
 	}
 	if s, ok := sb.vf.(interface{ Sync() error }); ok && sb.rw {
 		return s.Sync()
-	}
-	return nil
-}
-
-// fillFrom copies size bytes of r into w at the same offsets, for filling a
-// fresh backing from its file. Bytes past the content stay zero.
-func fillFrom(w *os.File, r io.ReaderAt, size int64) error {
-	buf := make([]byte, min(size, 1<<20))
-	for pos := int64(0); pos < size; {
-		b := buf[:min(size-pos, int64(len(buf)))]
-		n, err := r.ReadAt(b, pos)
-		if n > 0 {
-			if _, werr := w.WriteAt(b[:n], pos); werr != nil {
-				return werr
-			}
-			pos += int64(n)
-		}
-		if err != nil || n == 0 {
-			break
-		}
 	}
 	return nil
 }

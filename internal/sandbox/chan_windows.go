@@ -217,11 +217,15 @@ func (g *dguest) readMem(addr uint64, n int) ([]byte, error) {
 	if n == 0 {
 		return out, nil
 	}
-	var got uintptr
-	if err := windows.ReadProcessMemory(g.ch.proc, uintptr(addr), &out[0], uintptr(n), &got); err != nil || int(got) != n {
-		return nil, errFault
+	for {
+		var got uintptr
+		if err := windows.ReadProcessMemory(g.ch.proc, uintptr(addr), &out[0], uintptr(n), &got); err == nil && int(got) == n {
+			return out, nil
+		}
+		if !g.pageIn(addr, uint64(n), false) {
+			return nil, errFault
+		}
 	}
-	return out, nil
 }
 
 // writeMem copies data into guest memory at addr as the guest's own write
@@ -233,6 +237,11 @@ func (g *dguest) readMem(addr uint64, n int) ([]byte, error) {
 func (g *dguest) writeMem(addr uint64, data []byte) error {
 	if len(data) == 0 || ntWrite(g.ch.proc, addr, data) {
 		return nil
+	}
+	for g.pageIn(addr, uint64(len(data)), true) {
+		if ntWrite(g.ch.proc, addr, data) {
+			return nil
+		}
 	}
 	cool := func(x objPage) {
 		if w := g.mp.w; w != nil {
@@ -340,11 +349,15 @@ func (g *dguest) getBuf(addr uint64, b []byte) error {
 			return err
 		}
 	}
-	var got uintptr
-	if err := windows.ReadProcessMemory(g.ch.proc, uintptr(addr), &b[0], uintptr(len(b)), &got); err != nil || int(got) != len(b) {
-		return errFault
+	for {
+		var got uintptr
+		if err := windows.ReadProcessMemory(g.ch.proc, uintptr(addr), &b[0], uintptr(len(b)), &got); err == nil && int(got) == len(b) {
+			return nil
+		}
+		if !g.pageIn(addr, uint64(len(b)), false) {
+			return errFault
+		}
 	}
-	return nil
 }
 
 // winOffset reports where b starts in the slot window, if it lies within it.

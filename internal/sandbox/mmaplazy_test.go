@@ -25,9 +25,6 @@ func TestMmapLazySparse(t *testing.T) {
 	if string(c.file.data[3000*4096:3000*4096+6]) != "STORED" {
 		t.Fatalf("store not written back")
 	}
-	if !lazyBacking {
-		return
-	}
 	var read int64
 	for _, r := range c.file.reads {
 		read += r[1]
@@ -97,4 +94,10 @@ func TestMmapLazyFork(t *testing.T) {
 	if got := wbData(c, 2*4096, 5); got != "CHILD" {
 		t.Fatalf("file page 2 = %q, want the child's store", got)
 	}
+}
+
+// Code written to a non-host file runs from a mapping of it made executable
+// (private and shared), its syscall rewritten before any of it can run.
+func TestMmapLazyExec(t *testing.T) {
+	runMmapGuest(t, guestPath(t, "mmaplazy"), patternFS(4), "LAZY-OK", "exec")
 }

@@ -42,15 +42,14 @@ func TestMmapSharedCrossPlatform(t *testing.T) {
 // An msync of a shared mapping writes the backing back to the composed
 // filesystem then, not only at teardown. The guest msyncs; the supervisor's
 // write-back goes through vf.WriteAt, so counting those shows the msync produced
-// a write-back of its own (one for the msync, one at teardown) rather than a
-// single flush at the end. The guest's own stores go to the host backing, not
-// here, so they are not counted.
+// a write-back of its own, which leaves no dirty page for teardown. The
+// guest's own stores go to the host backing, not here, so they are not counted.
 func TestMmapMsyncWriteBack(t *testing.T) {
 	exe := mmapGuestBin(t)
 	cfs := newWBFS(4096)
 	runMmapGuest(t, exe, cfs, "MMAP-OK")
-	if n := cfs.file.writes.Load(); n < 1 || n > 2 || lazyBacking && n != 1 {
-		t.Fatalf("vf write-backs = %d, want 1 for the msync, which leaves no dirty page (plus one at teardown where the backing is filled whole)", n)
+	if n := cfs.file.writes.Load(); n != 1 {
+		t.Fatalf("vf write-backs = %d, want 1 for the msync, which leaves no dirty page", n)
 	}
 	cfs.file.mu.Lock()
 	got := string(cfs.file.data[:14])

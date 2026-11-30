@@ -341,8 +341,8 @@ type memProc struct {
 	shm    map[uint64]*shmAttach  // SysV segments attached, by address
 	semadj map[int]map[uint16]int // SEM_UNDO adjustments, by set and semaphore
 
-	backing map[uint64]*backingRef // open-file id -> the backing the stub maps for it (sharedback.go)
-	held    map[uint64]map[int64]int32 // open-file id -> backing page -> its mappings here holding it writable (pager_darwin.go)
+	backing map[uint64]*backingRef     // open-file id -> the backing the stub maps for it (sharedback.go)
+	held    map[uint64]map[int64]int32 // open-file id -> backing page -> its mappings here holding it writable (pager_stub.go)
 	hadLazy atomic.Bool                // the stub has mapped a backing filled on demand
 
 	anon anonCode // what is known of its code made executable at run time (anoncode.go)

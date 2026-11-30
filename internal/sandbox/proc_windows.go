@@ -759,6 +759,7 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 		windows.TerminateProcess(old.sp.proc, 0)
 		windows.WaitForSingleObject(old.sp.proc, windows.INFINITE)
 		dg.mp.detachAll(dg) // exec detaches every SysV segment; SEM_UNDO adjustments carry over
+		dg.mp.dropBackings(fs)
 		fs.mu.Lock()
 		dg.ps.ruPrev = dg.ps.ruPrev.plus(ru)
 		fs.mu.Unlock()

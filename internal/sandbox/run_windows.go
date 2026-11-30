@@ -1001,7 +1001,9 @@ func (g *wguest) mapImage(img *wimage, brk bool) error {
 func (g *wguest) syscall(dg *dguest, nr uint64, a [6]uint64) int64 {
 	switch nr {
 	case lcMapFill:
-		return g.mapFill(dg, a[0], a[1], a[2], a[3])
+		return g.mapFill(dg, a[0], a[1], a[2], a[3], a[4])
+	case lcPager:
+		return dg.pagerServe(a[0], a[1], a[2], a[3])
 	case lcMapSection:
 		return g.mapSection(dg, a[0], a[1], a[2], a[3])
 	case lcSyncBacking:

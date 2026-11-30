@@ -49,6 +49,7 @@ fn word(addr: u64) *u32 {
 // and the wait goes on to the same deadline.
 fn wait(addr: u64, val: u32, timeout: u64, absolute: bool) u64 {
     if (addr & 3 != 0) return neg(EINVAL);
+    _ = stub.mem.lazyTouch(addr, false);
     if ((stub.arch.guestLoad32(addr) orelse return neg(EFAULT)) != val) return neg(EAGAIN);
     var deadline: i64 = 0;
     if (timeout != 0) {
@@ -80,6 +81,7 @@ fn wakeOp(uaddr: u64, n: u32, n2: u32, uaddr2: u64, enc: u32) u64 {
     const cmparg: i32 = @intCast(enc & 0xfff);
     if ((enc >> 31) != 0) oparg = @as(u32, 1) << @intCast(oparg & 31);
     if (uaddr2 & 3 != 0) return neg(EINVAL);
+    _ = stub.mem.lazyTouch(uaddr2, true);
     if (stub.arch.guestLoad32(uaddr2) == null) return neg(EFAULT);
     const p = word(uaddr2);
     var old = @atomicLoad(u32, p, .seq_cst);
