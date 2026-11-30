@@ -13,6 +13,12 @@ describes the handle machinery and its decisions.
     RESOLVE_BENEATH|NO_SYMLINKS, and the opened descriptor's dev/ino must be
     the node's, or the open is dropped. Non-fifos open O_NONBLOCK first, so
     an impostor fifo cannot block the open, and the flag is cleared after.
+    O_TRUNC is held back from the name open and applied (ftruncate, or a
+    checked writable open for O_RDONLY|O_TRUNC) only once the descriptor is
+    the node's; a name open that fails while the name reaches another object
+    counts as ENOENT, so the /proc fallback still reaches the node's file
+    (reviewer fixes 2151035, c4cc8bf; tests TestTruncatingOpenSparesImpostor,
+    TestTruncatingOpen, TestOpenPastFifoImpostor).
     Only when the name no longer reaches the object (renamed or unlinked)
     does it fall back to the /proc magic link, which is what a reopen of
     /proc/self/fd/N does on Linux. With no /proc that case fails ENOENT.
@@ -31,7 +37,10 @@ describes the handle machinery and its decisions.
     O_NONBLOCK-first rule.
   - Test: `TestFileSwapNeverActsOnImpostor` (linux + darwin).
 - sandbox: setCwd/setRoot take the node, and the check's node is the one
-  pinned. There is no second resolution.
+  pinned. There is no second resolution, except an O_PATH directory open,
+  whose dirNode is a second Resolve of its path (the whole open path is still
+  path-based). dirNode is a bare Node, not held: the hold is taken at fchdir,
+  so it belongs with the O_PATH node-pin step below.
   - chdir, chroot and pivot_root use `enterable` (one lookupLoc plus a Kind
     check).
   - applyInitDir does one Resolve.
