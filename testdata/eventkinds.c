@@ -155,14 +155,17 @@ static int timerfds(void) {
 	struct timespec now;
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	struct itimerspec its = { .it_value = now };
+	its.it_value.tv_sec += 3600;
+	CHECK(timerfd_settime(t, TFD_TIMER_ABSTIME, &its, NULL) == 0);
+	uint64_t n;
+	CHECK(read(t, &n, 8) < 0 && errno == EAGAIN);
+	its.it_value = now;
 	its.it_value.tv_nsec += 20000000;
 	if (its.it_value.tv_nsec >= 1000000000) {
 		its.it_value.tv_sec++;
 		its.it_value.tv_nsec -= 1000000000;
 	}
 	CHECK(timerfd_settime(t, TFD_TIMER_ABSTIME, &its, NULL) == 0);
-	uint64_t n;
-	CHECK(read(t, &n, 8) < 0 && errno == EAGAIN);
 	int ep = epoll_create1(0);
 	struct epoll_event ev = { .events = EPOLLIN | EPOLLET }, out;
 	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, t, &ev) == 0);

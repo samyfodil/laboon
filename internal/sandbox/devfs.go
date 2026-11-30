@@ -48,21 +48,6 @@ func (d *dfile) isZeroDev() bool {
 	return ok && dv.m == devZero
 }
 
-// kernelIO is a description's data plane for the copies the supervisor makes
-// itself (sendfile, splice), Linux's kernel_read and kernel_write.
-type kernelIO interface {
-	kread(b []byte) (int, error)
-	kwrite(b []byte) (int, error)
-}
-
-// hasData reports whether d has a data plane the supervisor's copies can use.
-func (d *dfile) hasData() bool { return d.f != nil || d.vf != nil || d.kio() != nil }
-
-func (d *dfile) kio() kernelIO {
-	k, _ := d.ops.(kernelIO)
-	return k
-}
-
 // devOps is an open memory device, Linux's null_fops, zero_fops, full_fops and
 // the random devices' fops.
 type devOps struct{ m memDev }
@@ -76,7 +61,7 @@ func (o devOps) fill(b []byte) {
 	}
 }
 
-func (o devOps) kread(b []byte) (int, error) {
+func (o devOps) kread(_ *dguest, _ *dfile, b []byte, _ int64, _ bool) (int, error) {
 	if o.m == devNull {
 		return 0, nil
 	}
@@ -84,7 +69,7 @@ func (o devOps) kread(b []byte) (int, error) {
 	return len(b), nil
 }
 
-func (o devOps) kwrite(b []byte) (int, error) {
+func (o devOps) kwrite(_ *dguest, _ *dfile, b []byte, _ int64, _ bool) (int, error) {
 	if o.m == devFull {
 		return 0, lxErr(lxENOSPC)
 	}

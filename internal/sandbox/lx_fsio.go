@@ -94,82 +94,6 @@ func ioErrno(err error) lxErrno {
 	return osErrno(err)
 }
 
-// readAt reads at off without moving the file offset; EOF is a short count.
-func (d *dfile) readAt(buf []byte, off int64) (int, error) {
-	if d.pipe != nil && d.pipe.io != nil {
-		return 0, lxErr(lxESPIPE)
-	}
-	if d.vf != nil {
-		return d.vfReadAt(buf, off)
-	}
-	if k := d.kio(); k != nil {
-		return k.kread(buf)
-	}
-	n, err := d.f.ReadAt(buf, off)
-	if err == io.EOF {
-		err = nil
-	}
-	return n, err
-}
-
-// writeAt writes at off without moving the file offset. An O_APPEND
-// description appends regardless, as Linux's pwrite does.
-func (d *dfile) writeAt(buf []byte, off int64) (int, error) {
-	if d.pipe != nil && d.pipe.io != nil {
-		return 0, lxErr(lxESPIPE)
-	}
-	if k := d.kio(); k != nil {
-		return k.kwrite(buf)
-	}
-	if d.vf != nil {
-		if d.fx.oflags&lxOAppend != 0 {
-			return d.vfWrite(buf)
-		}
-		return d.vfWriteAt(buf, off)
-	}
-	if d.fx.oflags&lxOAppend != 0 {
-		return d.f.Write(buf)
-	}
-	return d.f.WriteAt(buf, off)
-}
-
-// readSome reads once at the current offset (a pipe read returns what is there).
-func (g *dguest) readSome(d *dfile, buf []byte, nonblock bool) (int, error) {
-	if d.vf != nil {
-		return d.vfRead(buf)
-	}
-	if k := d.kio(); k != nil {
-		return k.kread(buf)
-	}
-	if d.pipe != nil && d.pipe.io != nil {
-		return d.pipe.io.read(g, d, buf, nonblock || d.nonblock.Load(), false)
-	}
-	if nonblock || d.nonblock.Load() {
-		return readNonblock(d.f, buf)
-	}
-	n, err := d.f.Read(buf)
-	if err == io.EOF {
-		err = nil
-	}
-	return n, err
-}
-
-func (g *dguest) writeAll(d *dfile, buf []byte, nonblock bool) (int, error) {
-	if d.vf != nil {
-		return d.vfWrite(buf)
-	}
-	if d.pipe != nil && d.pipe.io != nil {
-		return d.pipe.io.write(g, d, buf, nonblock || d.nonblock.Load())
-	}
-	if k := d.kio(); k != nil {
-		return k.kwrite(buf)
-	}
-	if nonblock || d.nonblock.Load() {
-		return writeNonblock(d.f, buf)
-	}
-	return d.f.Write(buf)
-}
-
 func (d *dfile) sealCheckWrite(off int64, n int) lxErrno {
 	if !d.fx.memfd || d.fx.seals.Load() == 0 {
 		return 0
@@ -321,7 +245,7 @@ func (g *dguest) sendfile(outFd, inFd int64, offAddr uint64, count int64) int64 
 	}
 	// The source is a regular file (host or in-memory); the destination any
 	// writable, non-append fd.
-	if !in.isRegular() && in.kio() == nil || !out.hasData() || out.fx.oflags&lxOAppend != 0 || out.served() {
+	if !in.positional() || !out.hasData() || out.fx.oflags&lxOAppend != 0 || out.served() {
 		return sErr(lxEINVAL)
 	}
 	if count < 0 {
@@ -341,9 +265,9 @@ func (g *dguest) sendfile(outFd, inFd int64, offAddr uint64, count int64) int64 
 		var n int
 		var err error
 		if off >= 0 {
-			n, err = in.readAt(chunk, off+total)
+			n, err = g.kread(in, chunk, off+total, false)
 		} else {
-			n, err = in.seqRead(chunk)
+			n, err = g.kread(in, chunk, -1, false)
 		}
 		if err != nil && n == 0 {
 			if total > 0 {
@@ -354,9 +278,9 @@ func (g *dguest) sendfile(outFd, inFd int64, offAddr uint64, count int64) int64 
 		if n == 0 {
 			break
 		}
-		w, werr := g.writeAll(out, chunk[:n], false)
+		w, werr := g.kwrite(out, chunk[:n], -1, false)
 		if w < n && off < 0 { // give back what was not written
-			in.seek(int64(max(w, 0)-n), io.SeekCurrent)
+			in.ops.seek(g, in, int64(max(w, 0)-n), io.SeekCurrent)
 		}
 		total += int64(max(w, 0))
 		if werr != nil || w < n {
@@ -429,7 +353,7 @@ func (g *dguest) copyFileRange(inFd int64, offInAddr uint64, outFd int64, offOut
 	buf := make([]byte, min(n, ioChunk))
 	for total < n {
 		chunk := buf[:min(int64(len(buf)), n-total)]
-		r, err := in.readAt(chunk, ioff+total)
+		r, err := g.kread(in, chunk, ioff+total, false)
 		if err != nil && r == 0 {
 			if total > 0 {
 				break
@@ -439,7 +363,7 @@ func (g *dguest) copyFileRange(inFd int64, offInAddr uint64, outFd int64, offOut
 		if r == 0 {
 			break
 		}
-		w, err := out.writeAt(chunk[:r], ooff+total)
+		w, err := g.kwrite(out, chunk[:r], ooff+total, false)
 		total += int64(w)
 		if err != nil {
 			if total == 0 {
@@ -513,11 +437,9 @@ func (g *dguest) splice(inFd int64, offInAddr uint64, outFd int64, offOutAddr ui
 	var err error
 	switch {
 	case ioff >= 0:
-		r, err = in.readAt(buf, ioff)
-	case inPipe:
-		r, err = g.readSome(in, buf, nb)
+		r, err = g.kread(in, buf, ioff, false)
 	default:
-		r, err = in.seqRead(buf)
+		r, err = g.kread(in, buf, -1, nb && inPipe)
 	}
 	if err != nil && r == 0 {
 		return sErr(ioErrno(err))
@@ -527,12 +449,12 @@ func (g *dguest) splice(inFd int64, offInAddr uint64, outFd int64, offOutAddr ui
 	}
 	var w int
 	if ooff >= 0 {
-		w, err = out.writeAt(buf[:r], ooff)
+		w, err = g.kwrite(out, buf[:r], ooff, false)
 	} else {
-		w, err = g.writeAll(out, buf[:r], nb && outPipe)
+		w, err = g.kwrite(out, buf[:r], -1, nb && outPipe)
 	}
 	if w < r && !inPipe && ioff < 0 {
-		in.seek(int64(max(w, 0)-r), io.SeekCurrent)
+		in.ops.seek(g, in, int64(max(w, 0)-r), io.SeekCurrent)
 	}
 	if err != nil && w <= 0 {
 		return sErr(ioErrno(err))

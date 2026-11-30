@@ -1,0 +1,93 @@
+//go:build darwin || linux || windows
+
+package sandbox
+
+// kernelIO is a kind's data plane for the copies the supervisor makes itself
+// (sendfile, splice, copy_file_range), Linux's kernel_read and kernel_write
+// through the file's read_iter and write_iter; a kind without one has none
+// (EINVAL). off >= 0 reads or writes there (ESPIPE for a stream), off < 0 at
+// the description's offset, moving it; nonblock adds O_NONBLOCK for the call.
+// End of file is a short count with no error.
+type kernelIO interface {
+	kread(g *dguest, d *dfile, b []byte, off int64, nonblock bool) (int, error)
+	kwrite(g *dguest, d *dfile, b []byte, off int64, nonblock bool) (int, error)
+}
+
+func (d *dfile) kio() kernelIO {
+	k, _ := d.ops.(kernelIO)
+	return k
+}
+
+// hasData reports whether d has a data plane the supervisor's copies can use.
+func (d *dfile) hasData() bool { return d.kio() != nil }
+
+// positional reports whether d's bytes can be read at any offset, as a
+// sendfile source's must.
+func (d *dfile) positional() bool {
+	switch d.ops.(type) {
+	case regOps, devOps:
+		return true
+	}
+	return d.isRegular()
+}
+
+func (g *dguest) kread(d *dfile, b []byte, off int64, nonblock bool) (int, error) {
+	k := d.kio()
+	if k == nil {
+		return 0, lxErr(lxEINVAL)
+	}
+	return k.kread(g, d, b, off, nonblock)
+}
+
+func (g *dguest) kwrite(d *dfile, b []byte, off int64, nonblock bool) (int, error) {
+	k := d.kio()
+	if k == nil {
+		return 0, lxErr(lxEINVAL)
+	}
+	return k.kwrite(g, d, b, off, nonblock)
+}
+
+func (regOps) kread(_ *dguest, d *dfile, b []byte, off int64, _ bool) (int, error) {
+	if off >= 0 {
+		return d.vfReadAt(b, off)
+	}
+	return d.vfRead(b)
+}
+
+// kwrite of an O_APPEND description appends wherever off is, as Linux's
+// pwrite does.
+func (regOps) kwrite(_ *dguest, d *dfile, b []byte, off int64, _ bool) (int, error) {
+	if off < 0 || d.fx.oflags&lxOAppend != 0 {
+		return d.vfWrite(b)
+	}
+	return d.vfWriteAt(b, off)
+}
+
+// kread of a pipe end is its supervisor pipe's, or its host pipe's.
+func (pipeOps) kread(g *dguest, d *dfile, b []byte, off int64, nonblock bool) (int, error) {
+	if off >= 0 {
+		return 0, lxErr(lxESPIPE)
+	}
+	if d.pipe != nil && d.pipe.io != nil {
+		return d.pipe.io.read(g, d, b, nonblock || d.nonblock.Load(), false)
+	}
+	return hostKRead(d, b, -1, nonblock)
+}
+
+func (pipeOps) kwrite(g *dguest, d *dfile, b []byte, off int64, nonblock bool) (int, error) {
+	if off >= 0 {
+		return 0, lxErr(lxESPIPE)
+	}
+	if d.pipe != nil && d.pipe.io != nil {
+		return d.pipe.io.write(g, d, b, nonblock || d.nonblock.Load())
+	}
+	return hostKWrite(d, b, -1, nonblock)
+}
+
+func (hostStreamOps) kread(_ *dguest, d *dfile, b []byte, off int64, nonblock bool) (int, error) {
+	return hostKRead(d, b, off, nonblock)
+}
+
+func (hostStreamOps) kwrite(_ *dguest, d *dfile, b []byte, off int64, nonblock bool) (int, error) {
+	return hostKWrite(d, b, off, nonblock)
+}
