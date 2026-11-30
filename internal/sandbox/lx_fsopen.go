@@ -304,7 +304,7 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 	var fi os.FileInfo
 	se := lxENOENT
 	if wloc.Node != nil || wloc.Dir == nil {
-		fi, se = g.lstatGuest(gp)
+		fi, se = g.lstatLoc(wloc)
 	}
 	if se != 0 {
 		if se != lxENOENT || !creat {
@@ -336,14 +336,12 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 	case slash && !isDir:
 		return sErr(lxENOTDIR)
 	}
+	loc, le := g.found(wloc)
+	if le != 0 {
+		return sErr(le)
+	}
 	if opath {
-		var d *dfile
-		if loc, err := g.vns().Resolve(gp, false); err == nil {
-			d = pathDesc(loc, gp)
-		} else {
-			d = &dfile{gp: gp, stub: -1}
-			d.fx.opath = true
-		}
+		d := pathDesc(loc, gp)
 		d.isDir = isDir
 		if isDir {
 			d.dirNode, d.dirFS = d.path.Node, d.path.FS
@@ -362,18 +360,48 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 		if wr || creat {
 			return sErr(lxEISDIR)
 		}
-		loc, err := g.vns().Resolve(gp, false)
-		if err != nil {
-			return sErr(osErrno(err))
-		}
 		return g.openDirLoc(loc, gp, flags)
 	}
 	if fi.Mode()&os.ModeNamedPipe != 0 {
 		// A FIFO blocks on open until its peer end is open; run that wait as an
 		// interruptible rendezvous rather than an uncancelable host open.
-		return g.openFifo(gp, flags)
+		d, e := g.fifoDesc(loc, gp, flags)
+		if e != 0 {
+			return sErr(e)
+		}
+		return g.installD(d, flags)
 	}
-	return g.openRest(gp, fi, flags, wr)
+	return g.openRest(loc, fi, flags, wr)
+}
+
+// found is the location the walk found: the object itself, or, for a walk
+// that kept no node, the object its path reaches now.
+func (g *dguest) found(wloc namespace.Loc) (namespace.Loc, lxErrno) {
+	if wloc.Node != nil {
+		return wloc, 0
+	}
+	loc, err := g.vns().Resolve(wloc.Path, false)
+	if err != nil {
+		return namespace.Loc{}, osErrno(err)
+	}
+	return loc, 0
+}
+
+// lstatLoc is lstatGuest of the object the walk found.
+func (g *dguest) lstatLoc(wloc namespace.Loc) (os.FileInfo, lxErrno) {
+	gp := wloc.Path
+	if wloc.Node == nil {
+		return g.lstatGuest(gp)
+	}
+	if fi, e, ok := g.ttyLstat(gp); ok {
+		return fi, e
+	}
+	g.ov.mk.await(gp)
+	a, err := wloc.Node.Stat()
+	if err != nil {
+		return nil, osErrno(err)
+	}
+	return core.FileInfo(path.Base(gp), a, wloc.Node.ID()), 0
 }
 
 // openDirLoc opens the directory at loc, reached at gp, for reading.
@@ -412,12 +440,13 @@ func (g *dguest) dirDesc(loc namespace.Loc, gp string) (*dfile, lxErrno) {
 }
 
 // openRest opens gp, found as fi, which is no directory or FIFO.
-func (g *dguest) openRest(gp string, fi os.FileInfo, flags int64, wr bool) int64 {
+func (g *dguest) openRest(loc namespace.Loc, fi os.FileInfo, flags int64, wr bool) int64 {
+	gp := loc.Path
 	if fi.Mode()&os.ModeCharDevice != 0 {
 		// A device node the guest made with mknod (a container runtime fills the
 		// container's /dev): the backend holds a placeholder, so open the host
 		// device its number maps to, as the synthetic /dev nodes do.
-		return g.openVirtualDev(gp, flags)
+		return g.openVirtualDev(loc, flags)
 	}
 	if !fi.Mode().IsRegular() {
 		// Other specials (devices, sockets) are opened in place through the
@@ -426,10 +455,6 @@ func (g *dguest) openRest(gp string, fi os.FileInfo, flags int64, wr bool) int64
 		hf := goOpenFlags(flags) &^ (os.O_CREATE | os.O_EXCL | os.O_TRUNC)
 		if flags&lxONonblock != 0 {
 			hf |= hostfs.HostONonblock
-		}
-		loc, err := g.vns().Resolve(gp, false)
-		if err != nil {
-			return sErr(osErrno(err))
 		}
 		nf, err := loc.Node.Open(hf)
 		if err != nil {
@@ -440,10 +465,6 @@ func (g *dguest) openRest(gp string, fi os.FileInfo, flags int64, wr bool) int64
 	if wr || flags&lxOTrunc != 0 {
 		// A writable open copies the file up and opens the top copy, in the
 		// backend (ovNode.Open on a write flag copies up first).
-		loc, err := g.vns().Resolve(gp, true)
-		if err != nil {
-			return sErr(osErrno(err))
-		}
 		nf, err := loc.Node.Open(goOpenFlags(flags) &^ (os.O_CREATE | os.O_EXCL))
 		if err != nil {
 			return sErr(osErrno(err))
@@ -472,10 +493,6 @@ func (g *dguest) openRest(gp string, fi os.FileInfo, flags int64, wr bool) int64
 	// A read-only open of a regular file (dirs, fifos, devices and writable opens
 	// are handled above). A host backend returns an *os.File; an in-memory backend
 	// (tmpfs, WithMount) returns a core.File served through the vfs interface.
-	loc, err := g.vns().Resolve(gp, false)
-	if err != nil {
-		return sErr(osErrno(err))
-	}
 	nf, err := loc.Node.Open(goOpenFlags(flags) &^ (os.O_CREATE | os.O_EXCL | os.O_TRUNC))
 	if err != nil {
 		return sErr(osErrno(err))
@@ -493,11 +510,8 @@ func (g *dguest) readOnlyMount(gp string) bool {
 // openVirtualDev opens a mknod'd char device by its number, as the kernel
 // picks a driver: a memory device or a terminal laboon serves, or an attached
 // Device; any other number has no driver (ENXIO).
-func (g *dguest) openVirtualDev(gp string, flags int64) int64 {
-	loc, err := g.vns().Resolve(gp, false)
-	if err != nil {
-		return sErr(osErrno(err))
-	}
+func (g *dguest) openVirtualDev(loc namespace.Loc, flags int64) int64 {
+	gp := loc.Path
 	a, err := loc.Node.Stat()
 	if err != nil {
 		return sErr(osErrno(err))

@@ -1,6 +1,8 @@
 // cwdswap: a name made relative to the working directory, or to a directory
 // descriptor, is made in that directory, while another thread keeps
-// exchanging it with a sibling (renameat2 RENAME_EXCHANGE). Runs below the
+// exchanging it with a sibling (renameat2 RENAME_EXCHANGE); an existing name
+// opened, O_PATH-opened or stat'ed relative to it is the one in that
+// directory, never the sibling's same name. Runs below the
 // directory given as argv[1] (default /tmp). Prints the first failed checks
 // and "done fails=N".
 #define _GNU_SOURCE
@@ -57,6 +59,21 @@ int main(int argc, char **argv) {
 	CHECK(dfd >= 0, "open .");
 	struct stat self;
 	CHECK(fstat(dfd, &self) == 0, "fstat .");
+	ino_t same[2] = {0, 0};
+	const char *dirs[2] = {pa, pb};
+	for (int k = 0; k < 2; k++) {
+		char n[300];
+		struct stat st;
+		snprintf(n, sizeof n, "%s/same", dirs[k]);
+		int fd = open(n, O_CREAT | O_EXCL | O_WRONLY, 0644);
+		CHECK(fd >= 0 && fstat(fd, &st) == 0, "create %s", n);
+		same[k] = st.st_ino;
+		close(fd);
+		snprintf(n, sizeof n, "%s/sub", dirs[k]);
+		CHECK(mkdir(n, 0755) == 0, "mkdir %s", n);
+	}
+	struct stat sub;
+	CHECK(stat("sub", &sub) == 0, "stat sub");
 
 	pthread_t th;
 	CHECK(pthread_create(&th, 0, swapper, 0) == 0, "pthread_create");
@@ -70,6 +87,18 @@ int main(int argc, char **argv) {
 		snprintf(n, sizeof n, "d%d", i);
 		fd = openat(dfd, n, O_CREAT | O_EXCL | O_WRONLY, 0644);
 		CHECK(fd >= 0, "create at %s", n);
+		if (fd >= 0)
+			close(fd);
+		struct stat st;
+		const char *how[] = {"open", "O_PATH open", "open at"};
+		int fds[] = {open("same", O_RDONLY), open("same", O_PATH), openat(dfd, "same", O_WRONLY)};
+		for (int k = 0; k < 3; k++) {
+			CHECK(fds[k] >= 0 && fstat(fds[k], &st) == 0 && st.st_ino == same[0], "%s of same reached another file", how[k]);
+			if (fds[k] >= 0)
+				close(fds[k]);
+		}
+		fd = open("sub", O_RDONLY | O_DIRECTORY);
+		CHECK(fd >= 0 && fstat(fd, &st) == 0 && st.st_ino == sub.st_ino, "open of sub reached another directory");
 		if (fd >= 0)
 			close(fd);
 	}
