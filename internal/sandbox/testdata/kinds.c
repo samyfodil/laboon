@@ -83,7 +83,7 @@ static void procdir(void) {
 	long n = syscall(SYS_getdents64, fd, buf, sizeof buf);
 	int status = 0;
 	for (long o = 0; o < n;) {
-		struct dirent64 *e = (struct dirent64 *)(buf + o);
+		struct dirent *e = (struct dirent *)(buf + o);
 		if (strcmp(e->d_name, "status") == 0)
 			status = 1;
 		o += e->d_reclen;
