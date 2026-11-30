@@ -113,6 +113,9 @@ func (d *dfile) readAt(buf []byte, off int64) (int, error) {
 	if d.vf != nil {
 		return d.vfReadAt(buf, off)
 	}
+	if k := d.kio(); k != nil {
+		return k.kread(buf)
+	}
 	n, err := d.f.ReadAt(buf, off)
 	if err == io.EOF {
 		err = nil
@@ -126,8 +129,8 @@ func (d *dfile) writeAt(buf []byte, off int64) (int, error) {
 	if d.pipe != nil && d.pipe.io != nil {
 		return 0, lxErr(lxESPIPE)
 	}
-	if d.full {
-		return 0, lxErr(lxENOSPC)
+	if k := d.kio(); k != nil {
+		return k.kwrite(buf)
 	}
 	if d.vf != nil {
 		if d.fx.oflags&lxOAppend != 0 {
@@ -145,6 +148,9 @@ func (d *dfile) writeAt(buf []byte, off int64) (int, error) {
 func (g *dguest) readSome(d *dfile, buf []byte, nonblock bool) (int, error) {
 	if d.vf != nil {
 		return d.vfRead(buf)
+	}
+	if k := d.kio(); k != nil {
+		return k.kread(buf)
 	}
 	if d.pipe != nil && d.pipe.io != nil {
 		return d.pipe.io.read(g, d, buf, nonblock || d.nonblock.Load(), false)
@@ -166,8 +172,8 @@ func (g *dguest) writeAll(d *dfile, buf []byte, nonblock bool) (int, error) {
 	if d.pipe != nil && d.pipe.io != nil {
 		return d.pipe.io.write(g, d, buf, nonblock || d.nonblock.Load())
 	}
-	if d.full {
-		return 0, lxErr(lxENOSPC)
+	if k := d.kio(); k != nil {
+		return k.kwrite(buf)
 	}
 	if nonblock || d.nonblock.Load() {
 		return writeNonblock(d.f, buf)
@@ -396,7 +402,7 @@ func (g *dguest) writeOff(addr uint64, off int64) lxErrno {
 func (g *dguest) sendfile(outFd, inFd int64, offAddr uint64, count int64) int64 {
 	in, ok := g.ft.get(int(inFd))
 	out, ok2 := g.ft.get(int(outFd))
-	if !ok || !ok2 || (in.f == nil && in.vf == nil && in.stub < 0) || in.fx.opath || out.fx.opath {
+	if !ok || !ok2 || (!in.hasData() && in.stub < 0) || in.fx.opath || out.fx.opath {
 		return sErr(lxEBADF)
 	}
 	if !out.writable() || (in.fx.hasFlags && in.fx.oflags&lxOAccmod == lxOWronly) {
@@ -404,7 +410,7 @@ func (g *dguest) sendfile(outFd, inFd int64, offAddr uint64, count int64) int64 
 	}
 	// The source is a regular file (host or in-memory); the destination any
 	// writable, non-append fd.
-	if !in.isRegular() || (out.f == nil && out.vf == nil) || out.fx.oflags&lxOAppend != 0 || out.served() {
+	if !in.isRegular() && in.kio() == nil || !out.hasData() || out.fx.oflags&lxOAppend != 0 || out.served() {
 		return sErr(lxEINVAL)
 	}
 	if count < 0 {
@@ -565,7 +571,7 @@ func (g *dguest) splice(inFd int64, offInAddr uint64, outFd int64, offOutAddr ui
 	if !out.writable() || in.fx.hasFlags && in.fx.oflags&lxOAccmod == lxOWronly {
 		return sErr(lxEBADF)
 	}
-	if (in.f == nil && in.vf == nil) || (out.f == nil && out.vf == nil) || in.served() || out.served() {
+	if !in.hasData() || !out.hasData() || in.served() || out.served() {
 		return sErr(lxEINVAL)
 	}
 	inPipe, outPipe := in.isPipe(), out.isPipe()

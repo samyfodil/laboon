@@ -196,6 +196,9 @@ func (d *dfile) seek(off int64, whence int) (int64, error) {
 	if d.vf != nil {
 		return d.vfSeek(off, whence)
 	}
+	if d.kio() != nil {
+		return 0, nil
+	}
 	return d.f.Seek(off, whence)
 }
 
@@ -204,6 +207,9 @@ func (d *dfile) seek(off int64, whence int) (int64, error) {
 func (d *dfile) seqRead(p []byte) (int, error) {
 	if d.vf != nil {
 		return d.vfRead(p)
+	}
+	if k := d.kio(); k != nil {
+		return k.kread(p)
 	}
 	return noEOF(d.f.Read(p))
 }

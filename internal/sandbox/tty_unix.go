@@ -194,34 +194,6 @@ func (p *ptmx) readyOut() int {
 	return hostFd(p.dev.side[1].outW)
 }
 
-// openTTY opens the guest terminal device gp, reporting false when gp is not
-// one of them. A terminal is told by the device the path resolves to, as the
-// kernel picks a driver by device number: the pty multiplexor, the controlling
-// terminal, or a pty slave.
-func (g *dguest) openTTY(gp string, flags int64) (int64, bool) {
-	n, e, ok := g.pseudo(gp)
-	if !ok || e != 0 || n.kind != pDev {
-		return 0, false
-	}
-	switch major, minor := lxMajor(n.rdev), lxMinor(n.rdev); {
-	case major == 5 && minor == 2:
-		return g.openPtmx(flags), true
-	case major == 5 && minor == 0:
-		d := g.term.cttyOf(g.mySid())
-		if d == nil {
-			return sErr(lxENXIO), true
-		}
-		return g.openSlave(d, "/dev/tty", flags|lxONoctty), true
-	case major == 136:
-		d := g.term.dev(int(minor))
-		if d == nil {
-			return sErr(lxENOENT), true
-		}
-		return g.openSlave(d, "/dev/pts/"+strconv.Itoa(int(minor)), flags), true
-	}
-	return 0, false
-}
-
 func (g *dguest) ttyLstat(gp string) (os.FileInfo, lxErrno, bool) { return nil, 0, false }
 
 // ptsDir is a devpts instance: ptmx and the run's terminals.

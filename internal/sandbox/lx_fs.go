@@ -714,7 +714,6 @@ type dfile struct {
 	sk       *dsock      // set for a socket (f is the host socket)
 	pid      int         // set for a pidfd: the process it refers to
 	sf       *sigFile    // set for a signalfd (f is its readiness pipe)
-	full     bool        // /dev/full: writes fail with ENOSPC
 	null     bool        // the run's null device for discarded stdio (windows: the stub serves it)
 
 	roMount  bool                    // opened through a read-only mount: changing the file through this fd fails with EROFS
@@ -1454,9 +1453,6 @@ func (g *dguest) writeFile(fd int64, bufAddr uint64, n int64) int64 {
 	if d.fx.in != nil || d.tfd != nil || d.pid != 0 {
 		return sErr(lxEINVAL)
 	}
-	if d.full {
-		return sErr(lxENOSPC)
-	}
 	if d.fx.memfd {
 		if e := d.sealCheckWrite(-1, int(n)); e != 0 {
 			return sErr(e)
@@ -1470,7 +1466,7 @@ func (g *dguest) writeFile(fd int64, bufAddr uint64, n int64) int64 {
 func (g *dguest) plainHost(fd int64, d *dfile) bool {
 	_, e := g.file(fd)
 	return e == 0 && (d.pipe == nil || d.pipe.io == nil) && d.ev == nil && d.sk == nil && d.pty == nil &&
-		d.fx.in == nil && d.tfd == nil && d.pid == 0 && !d.full && !d.fx.memfd
+		d.fx.in == nil && d.tfd == nil && d.pid == 0 && !d.fx.memfd
 }
 
 // writeHost writes the n bytes at the guest's iovecs v to d's host file, a
@@ -1672,10 +1668,6 @@ func (g *dguest) plainRead(d *dfile) bool {
 // fillsReads reports whether a read on d returns all it asks for unless it
 // hits end of file, as Linux reads a regular file or a zero-like device.
 func (d *dfile) fillsReads() bool {
-	switch d.gp {
-	case "/dev/zero", "/dev/full", "/dev/urandom", "/dev/random":
-		return true
-	}
 	if d.f == nil || d.pipe != nil || d.tty || d.pty != nil || d.mem != nil {
 		return false
 	}

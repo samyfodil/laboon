@@ -122,7 +122,7 @@ func (g *dguest) mmapFd(fd int64, shared, wshared, code bool) int64 {
 	if !ok {
 		return sErr(lxEBADF)
 	}
-	if d.gp == "/dev/zero" {
+	if d.isZeroDev() {
 		return kindZero << 32
 	}
 	if d.nonHost() {
@@ -185,7 +185,7 @@ func (g *dguest) mmapFd(fd int64, shared, wshared, code bool) int64 {
 		}
 		return int64(sfd)
 	}
-	if !d.held() || d.ev != nil || d.ep != nil {
+	if !d.held() || d.ev != nil || d.ep != nil || d.kio() != nil {
 		return sErr(lxENODEV)
 	}
 	var fi os.FileInfo

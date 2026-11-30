@@ -3,7 +3,6 @@
 package sandbox
 
 import (
-	"crypto/rand"
 	"io"
 	"os"
 	"sync"
@@ -158,38 +157,6 @@ func hostPipe(size uint32) (r, w *os.File, err error) {
 // through (captured stdio, /dev/zero): enough that the guest never waits for
 // the copier to wake.
 const copyPipeCap = 1 << 20
-
-// hostDevOpen opens what stands in for a host device behind a synthetic /dev
-// node: NUL for /dev/null; for /dev/zero and the random devices, a pipe a
-// goroutine keeps full of zeros or random bytes until the reader closes it.
-func hostDevOpen(name string, flag int) (*os.File, error) {
-	switch name {
-	case "/dev/null":
-		return os.OpenFile("NUL", flag, 0)
-	case "/dev/zero", "/dev/random", "/dev/urandom":
-		if flag&(os.O_WRONLY|os.O_RDWR) != 0 {
-			return os.OpenFile("NUL", flag, 0) // writes are discarded
-		}
-		r, w, err := hostPipe(copyPipeCap)
-		if err != nil {
-			return nil, err
-		}
-		go func() {
-			defer w.Close()
-			b := make([]byte, 64<<10)
-			for {
-				if name != "/dev/zero" {
-					rand.Read(b)
-				}
-				if _, err := w.Write(b); err != nil {
-					return
-				}
-			}
-		}()
-		return r, nil
-	}
-	return nil, os.ErrNotExist
-}
 
 // readNonblockKind is readNonblock: a Windows read has no kind to tell.
 func readNonblockKind(f *os.File, buf []byte, k readKind) (int, error) { return readNonblock(f, buf) }

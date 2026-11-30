@@ -152,7 +152,15 @@ func (g *dguest) mmap(a [6]uint64) (r int64) {
 		}
 	}
 	if flags&unix.MAP_ANONYMOUS == 0 {
-		return g.mmapFile(a)
+		d, ok := g.ft.get(int(int32(a[4])))
+		if !ok || !d.isZeroDev() {
+			return g.mmapFile(a)
+		}
+		// A mapping of /dev/zero is anonymous memory, shared or private.
+		if !d.accessOK(false) || flags&unix.MAP_SHARED != 0 && prot&unix.PROT_WRITE != 0 && !d.writable() {
+			return sErr(lxEACCES)
+		}
+		flags |= unix.MAP_ANONYMOUS
 	}
 	g.dropFileCode(addr, length)
 	// Anonymous memory starts zeroed, so it holds no code to rewrite.
