@@ -442,6 +442,12 @@ func StatOf(fi os.FileInfo) (HostStat, bool) {
 // fdOf is f's handle.
 func fdOf(f *os.File) uintptr { return f.Fd() }
 
+// writeAtFd writes p at off on f's handle.
+func writeAtFd(f *os.File, p []byte, off int64) (int, error) { return f.WriteAt(p, off) }
+
+// reopenOf is a second handle on f's file for another description of it.
+func reopenOf(f *os.File) (*os.File, error) { return dupOf(f) }
+
 // dupOf is an owned duplicate of f's handle.
 func dupOf(f *os.File) (*os.File, error) {
 	p := windows.CurrentProcess()

@@ -7,6 +7,8 @@
 //   stdiofile apart: fds 1 and 2 are two opens of one empty file (>f 2>f).
 //   stdiofile in: fd 0 is "0123456789", open for reading at offset 2.
 //   stdiofile reopen: fd 1 is "hello world\n", open for writing at offset 3.
+//   stdiofile unappend: fd 1 is "pre\n", open to append.
+//   stdiofile reopenappend: fd 1 is "pre\n", open to append.
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <string.h>
@@ -106,6 +108,20 @@ static void reopen(void) {
     EXPECT(85, pos(fd) == 2 && pos(1) == 3 && size(1) == 2);
 }
 
+static void unappend(void) {
+    EXPECT(90, fcntl(1, F_SETFL, O_WRONLY) == 0 && !(fcntl(1, F_GETFL) & O_APPEND));
+    EXPECT(91, pwrite(1, "Z", 1, 1) == 1 && pos(1) == 0);
+    EXPECT(92, write(1, "q", 1) == 1 && pos(1) == 1 && size(1) == 4);
+}
+
+static void reopenappend(void) {
+    int fd = open("/dev/stdout", O_WRONLY);
+    EXPECT(100, fd >= 0 && !(fcntl(fd, F_GETFL) & O_APPEND));
+    EXPECT(101, pwrite(fd, "Z", 1, 1) == 1 && pos(fd) == 0);
+    EXPECT(102, write(fd, "q", 1) == 1 && pos(fd) == 1 && size(fd) == 4);
+    EXPECT(103, write(1, "!", 1) == 1 && size(1) == 5);
+}
+
 int main(int argc, char **argv) {
     if (argc < 2)
         return 2;
@@ -121,6 +137,10 @@ int main(int argc, char **argv) {
         in();
     else if (!strcmp(argv[1], "reopen"))
         reopen();
+    else if (!strcmp(argv[1], "unappend"))
+        unappend();
+    else if (!strcmp(argv[1], "reopenappend"))
+        reopenappend();
     else
         return 2;
     return 0;

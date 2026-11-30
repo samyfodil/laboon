@@ -247,6 +247,22 @@ func (fs *LinuxFS) hChmod(p string, mode uint32) error {
 
 func procFdPath(fd int) string { return "/proc/self/fd/" + strconv.Itoa(fd) }
 
+// reopenOf is a new open file description of f's file, with f's access mode
+// but an offset and status flags of its own, as an open of its
+// /proc/<pid>/fd link is. A file that will not open again is shared instead.
+func reopenOf(f *os.File) (*os.File, error) {
+	fd := int(fdOf(f))
+	fl, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
+	if err != nil {
+		return nil, err
+	}
+	nfd, err := unix.Open(procFdPath(fd), fl&unix.O_ACCMODE|unix.O_CLOEXEC|unix.O_NOCTTY, 0)
+	if err != nil {
+		return dupOf(f)
+	}
+	return os.NewFile(uintptr(nfd), f.Name()), nil
+}
+
 func (fs *LinuxFS) hUtimes(p string, atime, mtime syscall.Timespec) error {
 	ts := []unix.Timespec{unix.Timespec(atime), unix.Timespec(mtime)}
 	return fs.atParent(p, func(d int, base string) error {

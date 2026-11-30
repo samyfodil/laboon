@@ -665,6 +665,23 @@ func Inherited(f *os.File) core.File { return inheritedFile{hostFile{File: f, na
 
 type inheritedFile struct{ hostFile }
 
+func (h inheritedFile) WriteAt(p []byte, off int64) (int, error) { return writeAtFd(h.File, p, off) }
+
+// Dup is a new description of h's file (a reopen through /proc/<pid>/fd), with
+// an offset and flags of its own where the host can open it again.
+func (h inheritedFile) Dup() (core.File, error) {
+	f, err := reopenOf(h.File)
+	if err != nil {
+		return nil, err
+	}
+	return reopenedFile{hostFile{File: f, name: h.name}}, nil
+}
+
+// reopenedFile is a second description of an inherited file.
+type reopenedFile struct{ hostFile }
+
+func (h reopenedFile) WriteAt(p []byte, off int64) (int, error) { return writeAtFd(h.File, p, off) }
+
 func (h inheritedFile) ReadSeq(p []byte) (int, error)  { return h.File.Read(p) }
 func (h inheritedFile) WriteSeq(p []byte) (int, error) { return h.File.Write(p) }
 func (h inheritedFile) SeekSeq(off int64, whence int) (int64, error) {
