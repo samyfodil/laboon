@@ -18,6 +18,7 @@ type guestABI struct {
 	mmapRndBits                      uint64 // the kernel's default vm.mmap_rnd_bits
 	stat                             func(*lxStat) []byte
 	oflags                           func(uint64) uint64 // open flags to the shared table's generic values
+	oflagsOut                        func(uint64) uint64 // generic open flags to the guest's, as F_GETFL and fdinfo show them
 }
 
 // The arm64 (asm-generic) ABI.
@@ -38,6 +39,7 @@ var abiA64 = guestABI{
 	mmapRndBits: a64MmapRndBits,
 	stat:        statA64,
 	oflags:      func(f uint64) uint64 { return f },
+	oflagsOut:   func(f uint64) uint64 { return f },
 }
 
 // statA64 is a Linux arm64 (asm-generic) struct stat.

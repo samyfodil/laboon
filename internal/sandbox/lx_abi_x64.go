@@ -24,7 +24,8 @@ var abiX64 = guestABI{
 	stat:        statX64,
 	// open and openat get this swap through toGeneric on their register
 	// argument; openat2's flags come from a struct in guest memory.
-	oflags: func(f uint64) uint64 { return swapOFlags(f, true) },
+	oflags:    func(f uint64) uint64 { return swapOFlags(f, true) },
+	oflagsOut: func(f uint64) uint64 { return swapOFlags(f, false) },
 }
 
 // statX64 is a Linux x86-64 struct stat.

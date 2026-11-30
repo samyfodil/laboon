@@ -838,7 +838,7 @@ func fdinfo(p *dguest, fd int) []byte {
 	if p.ft.isCloexec(fd) {
 		flags |= lxOCloexec
 	}
-	return []byte(fmt.Sprintf("pos:\t%d\nflags:\t0%o\nmnt_id:\t21\nino:\t%d\n%s", pos, flags, ino, more))
+	return []byte(fmt.Sprintf("pos:\t%d\nflags:\t0%o\nmnt_id:\t21\nino:\t%d\n%s", pos, p.abi().oflagsOut(flags), ino, more))
 }
 
 // ---- /sys --------------------------------------------------------------------

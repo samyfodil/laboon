@@ -303,6 +303,11 @@ static void fdinfos(void) {
 	int p[2];
 	CHECK(pipe(p) == 0 && fdinfo(p[0], b, sizeof b) > 0 && strstr(b, "flags:\t00\n"));
 	CHECK(fdinfo(p[1], b, sizeof b) > 0 && strstr(b, "flags:\t01\n"));
+	/* flags are the guest architecture's own bits, as F_GETFL gives them */
+	int mf = memfd_create("fi", 0);
+	snprintf(want, sizeof want, "flags:\t0%o\n", fcntl(mf, F_GETFL));
+	CHECK(mf >= 0 && fdinfo(mf, b, sizeof b) > 0 && strstr(b, want));
+	close(mf);
 	close(ev), close(sf), close(tf), close(in), close(pf), close(p[0]), close(p[1]);
 }
 
