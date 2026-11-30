@@ -113,7 +113,7 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 		ch.awaitGone()
 	}
 	dg.execDone(t.comm)
-	dg.noteExec(t.gp, t.comm, argv, dg.exePin(&t, pf.node))
+	dg.noteExec(t.gp, t.comm, argv, dg.exePin(&t, pf.loc))
 	dg.mp.detachAll(dg) // exec detaches every SysV segment
 	m := dg.mp
 	m.mu.Lock()

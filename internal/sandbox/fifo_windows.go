@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/samyfodil/laboon/core"
+	"github.com/samyfodil/laboon/internal/namespace"
 )
 
 // A FIFO node on Windows holds no pipe of its own, so the run keeps one for it:
@@ -35,14 +36,24 @@ func (g *dguest) openFifo(gp string, flags int64) int64 {
 	if err != nil {
 		return sErr(osErrno(err))
 	}
+	d, e := g.fifoDesc(loc, gp, flags)
+	if e != 0 {
+		return sErr(e)
+	}
+	return g.installD(d, flags)
+}
+
+// fifoDesc opens the FIFO at loc, reached at gp: a new description of it once
+// its peer end is open.
+func (g *dguest) fifoDesc(loc namespace.Loc, gp string, flags int64) (*dfile, lxErrno) {
 	nf, err := loc.Node.Open(os.O_RDONLY)
 	if err != nil {
-		return sErr(osErrno(err))
+		return nil, osErrno(err)
 	}
 	of, e := hostless("fifo:")
 	if e != 0 {
 		nf.Close()
-		return sErr(e)
+		return nil, e
 	}
 	n := g.netState()
 	po := n.fifo(loc.Node.ID())
@@ -57,7 +68,7 @@ func (g *dguest) openFifo(gp string, flags int64) int64 {
 		n.mu.Unlock()
 		of.Close()
 		nf.Close()
-		return sErr(lxENXIO)
+		return nil, lxENXIO
 	}
 	if acc != lxOWronly {
 		p.readers++
@@ -83,7 +94,7 @@ func (g *dguest) openFifo(gp string, flags int64) int64 {
 		p.close(acc)
 		of.Close()
 		nf.Close()
-		return sErr(e)
+		return nil, e
 	}
-	return g.installD(&dfile{f: of, hf: nf, sn: loc.Node, gp: gp, stub: -1, pipe: po}, flags)
+	return &dfile{f: of, hf: nf, sn: loc.Node, gp: gp, stub: -1, pipe: po}, 0
 }

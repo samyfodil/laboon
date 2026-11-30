@@ -28,7 +28,7 @@ func TestExecImageSource(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return progOpen{f: f, node: n, own: true}
+		return progOpen{f: f, own: true}
 	}
 	tmp := t.TempDir()
 	lc := func() []string {

@@ -158,7 +158,7 @@ func (g *dguest) pollFor(fdsAddr, nfds uint64, timeout time.Duration, tmo uint64
 			continue
 		}
 		d, ok := g.ft.get(int(fd))
-		if !ok {
+		if !ok || d.fx.opath {
 			nval = append(nval, i)
 			skip[i], always[i] = true, true
 			continue

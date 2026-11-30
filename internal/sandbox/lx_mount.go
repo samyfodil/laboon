@@ -3,6 +3,7 @@ package sandbox
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -56,7 +57,7 @@ func (g *dguest) pivotRoot(newAddr uint64) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
-	g.setRoot(loc.Path, loc.Node)
+	g.setRoot(loc)
 	g.pfs.pivoted.Store(true) // the old root is now stacked here, awaiting one umount
 	return 0
 }
@@ -259,6 +260,36 @@ func (g *dguest) addDynMount(at string, mfs core.FileSystem) {
 	fs.dynMounts = append(fs.dynMounts, dynMount{at: at, mfs: mfs, ns: g.ps.mntns})
 	fs.dynMu.Unlock()
 	fs.dynGen.Add(1)
+}
+
+// moveMounts carries the mount(2) mounts g sees below op to np (and below
+// np to op, for an exchange) once g renamed op to np: a mount stays on its
+// directory wherever a rename above it takes it.
+func (g *dguest) moveMounts(op, np string, exchange bool) {
+	fs := g.dfs
+	changed := false
+	fs.dynMu.Lock()
+	moved := slices.Clone(fs.dynMounts) // a view being built may still read the old table
+	for i, m := range moved {
+		if m.ns != g.ps.mntns && m.ns != 0 {
+			continue
+		}
+		n, ok := movedPath(m.at, op, np)
+		if !ok && exchange {
+			n, ok = movedPath(m.at, np, op)
+		}
+		if ok {
+			moved[i].at = n
+			changed = true
+		}
+	}
+	if changed {
+		fs.dynMounts = moved
+	}
+	fs.dynMu.Unlock()
+	if changed {
+		fs.dynGen.Add(1)
+	}
 }
 
 // dropMntnsMounts tears down the mounts a mount namespace created once its last

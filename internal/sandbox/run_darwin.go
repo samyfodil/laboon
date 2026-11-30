@@ -1122,7 +1122,7 @@ func (r *progResolver) open(gp string) (execSrc, error) {
 	if err != nil {
 		return execSrc{}, err
 	}
-	s, err := openExecSrc(r.tmp, progOpen{f: f, node: loc.Node, own: true}, nil)
+	s, err := openExecSrc(r.tmp, progOpen{f: f, loc: loc, own: true}, nil)
 	if err == errNotRegular {
 		return execSrc{}, fmt.Errorf("%s: not a regular file", gp)
 	}

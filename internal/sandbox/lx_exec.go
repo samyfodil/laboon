@@ -9,7 +9,7 @@ import (
 	"path"
 	"strings"
 
-	"github.com/samyfodil/laboon/core"
+	"github.com/samyfodil/laboon/internal/namespace"
 )
 
 // execve's host-neutral half: resolving the program (and its #! chain), the
@@ -35,32 +35,30 @@ func (t *execTarget) drop() {
 	}
 }
 
-// exePin is what /proc/<pid>/exe holds of the program an exec ran: the
-// descriptor's file when it ran one (its name may be gone), else node, the
-// file the loader opened, or the file at the ELF's path, opened for reading.
+// exePin is what /proc/<pid>/exe holds of the program an exec ran: an O_PATH
+// description of the descriptor's file when it ran one (its name may be gone),
+// else of loc, the file the loader opened, else of the file at the ELF's path.
 // nil leaves the link path-based.
-func (g *dguest) exePin(t *execTarget, node core.Node) *dfile {
+func (g *dguest) exePin(t *execTarget, loc namespace.Loc) *dfile {
+	var p *dfile
 	if d := t.from; d != nil {
 		t.from = nil
-		if p := d.pin(); p != nil {
-			p.refs.Add(1)
-			d.unref()
-			d = p
+		switch {
+		case d.path.Node != nil:
+			p = pathDesc(d.path, d.gp)
+		case d.vn != nil:
+			p = pathDesc(namespace.Loc{Node: d.vn, Path: d.gp}, d.gp)
 		}
-		if d.vf == nil && d.pathFD == nil && d.f == nil {
-			d.unref()
-			return nil
-		}
-		return d
+		d.unref()
+	} else if loc.Node != nil {
+		p = pathDesc(loc, t.elf)
+	} else if loc, err := g.vns().Resolve(t.elf, true); err == nil {
+		p = pathDesc(loc, t.elf)
 	}
-	if node != nil {
-		return g.pinOpen(t.elf, node)
+	if p != nil {
+		p.refs.Store(1)
 	}
-	loc, err := g.vns().Resolve(t.elf, true)
-	if err != nil {
-		return nil
-	}
-	return g.pinOpen(t.elf, loc.Node)
+	return p
 }
 
 const maxArgStrlen = 32 * 4096 // Linux's MAX_ARG_STRLEN
@@ -266,9 +264,6 @@ func (g *dguest) execDirSuffix(dirfd int64, prog string) lxErrno {
 // that may already be gone (crun bind-mounts its binary, O_PATHs it, then
 // unmounts and unlinks the name before execing the fd).
 func (g *dguest) descExec(d *dfile) (progOpen, lxErrno) {
-	if p := d.pin(); p != nil {
-		return g.descExec(p)
-	}
 	if d.isDir || d.ev != nil || d.ep != nil || d.sk != nil || d.sf != nil || d.tfd != nil || d.pid != 0 {
 		return progOpen{}, lxEACCES
 	}

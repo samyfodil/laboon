@@ -95,7 +95,7 @@ func (g *dguest) exeNode(exe string, pin *dfile) *pnode {
 		return plink(exe)
 	}
 	target := exe
-	if _, e := g.lstatGuest(exe); e == lxENOENT {
+	if pin.path.Node != nil && !g.reaches(exe, pin.path.Node) {
 		target += " (deleted)"
 	}
 	return &pnode{kind: pFdObj, perm: 0o777, fd: pin, target: target}
@@ -595,44 +595,8 @@ func (g *dguest) reopen(d *dfile, flags int64) (*dfile, lxErrno) {
 		}
 		return nil, lxENXIO
 	}
-	if d.pinned != nil {
-		if acc != lxORdonly && d.roMount {
-			return nil, lxEROFS
-		}
-		p := d.pin()
-		if acc != lxORdonly && d.pinLower {
-			var e lxErrno
-			if p, e = g.copyUpPinned(d); e != 0 {
-				return nil, e
-			}
-		}
-		return g.reopen(p, flags)
-	}
-	if d.pathFD != nil {
-		// A pinned O_PATH handle (an O_PATH fd or /proc/<pid>/exe): re-open the
-		// object it holds, with the requested access mode, surviving its name
-		// being removed (a runtime reopens its unlinked exec fifo O_WRONLY here).
-		if acc != lxORdonly && d.roMount {
-			return nil, lxEROFS
-		}
-		pin := d.pathFD
-		if up := d.pinUp.Load(); up != nil {
-			pin = up
-		} else if acc != lxORdonly && d.pinLower {
-			var e lxErrno
-			if pin, e = g.copyUpPin(d); e != 0 {
-				return nil, e
-			}
-		}
-		hf := goOpenFlags(flags)
-		if flags&lxONonblock != 0 {
-			hf |= hostfs.HostONonblock
-		}
-		rf, e := reopenMode(pin, hf)
-		if e != 0 {
-			return nil, e
-		}
-		return &dfile{f: rf, gp: d.gp, stub: -1}, 0
+	if d.path.Node != nil {
+		return g.reopenPath(d, flags)
 	}
 	if d.vf != nil {
 		// A regular file: a new description of the same open file, with an offset
@@ -1199,7 +1163,7 @@ func (t *dguest) fdNode(d *dfile) *pnode {
 		if t.pseudoMount(name) {
 			return plink(name)
 		}
-		if d.fx.opath && (d.pathFD != nil || d.pinned != nil) {
+		if d.fx.opath && d.path.Node != nil && !d.isDir {
 			// An O_PATH fd pins its inode; /proc/<pid>/fd/<n> is the kernel's magic
 			// link to that open object, not a re-resolution of the name it shows.
 			// Open reopens the pinned descriptor, so it still works when the name is
@@ -1209,7 +1173,7 @@ func (t *dguest) fdNode(d *dfile) *pnode {
 			// stat reports the object's own identity (fdLinkStat), so fstat(fd) and
 			// stat(/proc/self/fd/<n>) agree the way a runtime's fifo check expects.
 			del := ""
-			if _, e := t.lstatGuest(name); e == lxENOENT {
+			if !t.reaches(name, d.path.Node) {
 				del = " (deleted)"
 			}
 			return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: name + del}

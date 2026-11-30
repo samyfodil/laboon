@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/samyfodil/laboon/internal/namespace"
 	"golang.org/x/sys/unix"
 )
 
@@ -116,7 +117,7 @@ func (g *dguest) execve(dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	execHook(g)
 	g.endRseq()
 	g.execDone(t.comm)
-	g.noteExec(gp, t.comm, argv, g.exePin(&t, nil))
+	g.noteExec(gp, t.comm, argv, g.exePin(&t, namespace.Loc{}))
 	g.dfs.mu.Lock()
 	c := g.ps.cred
 	g.dfs.mu.Unlock()
@@ -321,7 +322,7 @@ func (g *dguest) execRespawn(t *execTarget, main, interp *execSrc, mainSites, in
 	}
 	g.takeOverGroup()
 	g.execDone(t.comm)
-	g.noteExec(gp, t.comm, argv, g.exePin(t, nil))
+	g.noteExec(gp, t.comm, argv, g.exePin(t, namespace.Loc{}))
 
 	fs.mu.Lock()
 	c := g.ps.cred

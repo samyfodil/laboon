@@ -1,8 +1,12 @@
 package sandbox
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -21,6 +25,71 @@ func TestCwdIdentity(t *testing.T) {
 			Args:   []string{"cwdident", dir},
 			RootFS: HostRoot(root),
 			Mounts: []Mount{{Guest: "/bind", FS: hostfs.Dir(t.TempDir())}, {Guest: "/mem", FS: memfs.NewMemFS()}},
+		}
+		var o bytes.Buffer
+		cfg.Stdout, cfg.Stderr = &o, &o
+		code, err := Run(context.Background(), prog, cfg)
+		if err != nil || code != 0 || !strings.Contains(o.String(), "done fails=0") {
+			t.Errorf("%s: code=%d err=%v\n%s", dir, code, err, o.String())
+		}
+	}
+}
+
+// TestCwdFollowsOutsideRename runs testdata/cwdident.c's outside mode in a
+// host bind: while the guest waits with its working directory in o/p, the host
+// renames o to q, and the guest finds its working directory at q/p, as on
+// Linux.
+func TestCwdFollowsOutsideRename(t *testing.T) {
+	root, prog := guestRoot(t, "cwdident")
+	host := t.TempDir()
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	cfg := Config{
+		Args:   []string{"cwdident", "/bind", "outside"},
+		RootFS: HostRoot(root),
+		Mounts: []Mount{{Guest: "/bind", FS: hostfs.Dir(host)}},
+		Stdin:  inR,
+		Stdout: outW,
+		Stderr: outW,
+	}
+	type result struct {
+		code int
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		code, err := Run(context.Background(), prog, cfg)
+		outW.Close()
+		done <- result{code, err}
+	}()
+	sc := bufio.NewScanner(outR)
+	var o strings.Builder
+	for sc.Scan() {
+		o.WriteString(sc.Text() + "\n")
+		if sc.Text() == "ready" {
+			if err := os.Rename(filepath.Join(host, "cwdident", "o"), filepath.Join(host, "cwdident", "q")); err != nil {
+				t.Error(err)
+			}
+			inW.Write([]byte("\n"))
+		}
+	}
+	inW.Close()
+	r := <-done
+	if r.err != nil || r.code != 0 || !strings.Contains(o.String(), "done fails=0") {
+		t.Errorf("code=%d err=%v\n%s", r.code, r.err, o.String())
+	}
+}
+
+// TestFifoIdentity runs testdata/fifoident.c in the image root's writable
+// layer and in a host bind: a FIFO open meets the FIFO object through any of
+// its names, and never the FIFO that later takes one of them.
+func TestFifoIdentity(t *testing.T) {
+	for _, dir := range []string{"/tmp", "/bind"} {
+		root, prog := guestRoot(t, "fifoident")
+		cfg := Config{
+			Args:   []string{"fifoident", dir},
+			RootFS: HostRoot(root),
+			Mounts: []Mount{{Guest: "/bind", FS: hostfs.Dir(t.TempDir())}},
 		}
 		var o bytes.Buffer
 		cfg.Stdout, cfg.Stderr = &o, &o

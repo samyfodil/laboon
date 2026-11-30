@@ -405,8 +405,9 @@ func (g *dguest) pidDir(t *dguest, task bool) *pnode {
 		pi.mu.Lock()
 		exe, exePin, argv, env := pi.exe, pi.exePin, pi.argv, pi.env
 		pi.mu.Unlock()
-		cwd := p.getCwd()
-		if p.cwdRef().gone {
+		c, live := p.cwdNow()
+		cwd := c.path()
+		if !live {
 			cwd += " (deleted)"
 		}
 		kids := []pchild{

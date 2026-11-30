@@ -50,29 +50,58 @@ int main(void) {
 	close(fd);
 
 	// A file of the copy-on-write root: writing it copies it up, so the lower
-	// file stays as it was, also after its name is unlinked.
-	for (int del = 0; del < 2; del++) {
-		const char *name = del ? "/lower2" : "/lower1";
+	// file stays as it was. The copy is made at the file's name, as overlayfs
+	// does: after a rename at the new one, and once the name is unlinked the
+	// copy fails EEXIST while a read still reaches the file.
+	for (int how = 0; how < 3; how++) {
+		const char *name = how == 0 ? "/lower1" : how == 1 ? "/lower2" : "/lower3";
 		int lp = open(name, O_PATH);
 		if (lp < 0) {
 			perror(name);
 			return 1;
 		}
-		if (del && unlink(name)) {
+		if (how == 1 && unlink(name)) {
 			perror("unlink");
 			bad = 1;
 		}
+		if (how == 2 && rename(name, "/lower3b")) {
+			perror("rename");
+			bad = 1;
+		}
+		char c[16] = {0};
+		fd = reopen(lp, O_RDONLY);
+		if (fd < 0 || read(fd, c, sizeof c - 1) != 8 || strcmp(c, "original")) {
+			printf("%s: read reopen: fd %d got %s\n", name, fd, c);
+			bad = 1;
+		}
+		close(fd);
 		fd = reopen(lp, O_RDWR);
+		if (how == 1) {
+			if (fd >= 0 || errno != EEXIST) {
+				printf("%s: write reopen of an unlinked lower file: fd %d errno %d, want EEXIST\n", name, fd, errno);
+				bad = 1;
+			}
+			close(fd);
+			close(lp);
+			continue;
+		}
 		if (fd < 0 || write(fd, "fresh", 5) != 5) {
 			printf("%s: write reopen fd %d errno %d\n", name, fd, errno);
 			bad = 1;
 		}
 		close(fd);
-		// The write went to the copy, which a later reopen sees.
-		char c[16] = {0};
+		// The write went to the copy, which a later reopen and the name see.
+		memset(c, 0, sizeof c);
 		fd = reopen(lp, O_RDONLY);
 		if (fd < 0 || read(fd, c, sizeof c - 1) != 8 || strcmp(c, "freshnal")) {
 			printf("%s: reopen after write: fd %d got %s\n", name, fd, c);
+			bad = 1;
+		}
+		close(fd);
+		memset(c, 0, sizeof c);
+		fd = open(how == 2 ? "/lower3b" : name, O_RDONLY);
+		if (fd < 0 || read(fd, c, sizeof c - 1) != 8 || strcmp(c, "freshnal")) {
+			printf("%s: by name after write: fd %d got %s\n", name, fd, c);
 			bad = 1;
 		}
 		close(fd);

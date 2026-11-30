@@ -10,6 +10,7 @@ import (
 	"io"
 	"sync/atomic"
 
+	"github.com/samyfodil/laboon/internal/namespace"
 	"golang.org/x/sys/windows"
 )
 
@@ -765,7 +766,7 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	dg.ps.shared, dg.ps.forked = false, false
 	fs.mu.Unlock()
 	dg.execDone(t.comm)
-	dg.noteExec(t.gp, t.comm, argv, dg.exePin(&t, nil))
+	dg.noteExec(t.gp, t.comm, argv, dg.exePin(&t, namespace.Loc{}))
 	// A tracer sees the exec stop and the call's exit with the new image in
 	// place, before its first instruction.
 	w, err := old.run.boot(dg, src, argv, envv, func(entry, sp uint64) { dg.ptraceExec(oldTid, entry, sp) })

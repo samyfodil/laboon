@@ -55,18 +55,41 @@ static void follows_rename(void) {
 	CHECK(chdir(base) == 0, "chdir base");
 }
 
+// dead_dot checks that "." and an empty path name the removed working
+// directory itself: it stats with no links, opens, and lists nothing.
+static void dead_dot(ino_t ino, const char *when) {
+	struct stat st;
+	char dents[512];
+	CHECK(stat(".", &st) == 0 && st.st_ino == ino && st.st_nlink == 0, "stat . of a removed cwd %s: ino %d nlink %d", when, (int)st.st_ino, (int)st.st_nlink);
+	CHECK(fstatat(AT_FDCWD, "", &st, AT_EMPTY_PATH) == 0 && st.st_ino == ino, "AT_EMPTY_PATH of a removed cwd %s", when);
+	CHECK(access(".", F_OK) == 0, "access . of a removed cwd %s", when);
+	errno = 0;
+	CHECK(stat("./x", &st) < 0 && errno == ENOENT, "./x in a removed cwd %s", when);
+	errno = 0;
+	CHECK(mkdir("d", 0755) < 0 && errno == ENOENT, "mkdir in a removed cwd %s", when);
+	int fd = open(".", O_RDONLY | O_DIRECTORY);
+	CHECK(fd >= 0 && fstat(fd, &st) == 0 && st.st_ino == ino, "open . of a removed cwd %s", when);
+	errno = 0;
+	CHECK(syscall(SYS_getdents64, fd, dents, sizeof dents) < 0 && errno == ENOENT, "getdents of a removed cwd %s", when);
+	close(fd);
+}
+
 static void removed_cwd(void) {
 	char buf[PATH_MAX];
 	struct stat parent, dotdot, st;
 	CHECK(mkdir(at("r"), 0755) == 0, "mkdir r");
 	CHECK(chdir(at("r")) == 0, "chdir r");
+	CHECK(stat(".", &st) == 0, "stat r");
+	ino_t ino = st.st_ino;
 	CHECK(rmdir(at("r")) == 0, "rmdir r");
 	errno = 0;
 	CHECK(getcwd(buf, sizeof buf) == NULL && errno == ENOENT, "getcwd of a removed cwd");
 	CHECK(open("x", O_CREAT | O_WRONLY, 0644) < 0 && errno == ENOENT, "create in a removed cwd");
+	dead_dot(ino, "");
 	CHECK(mkdir(at("r"), 0755) == 0, "mkdir r again");
 	CHECK(open("x", O_CREAT | O_WRONLY, 0644) < 0 && errno == ENOENT, "create reached the new r");
 	CHECK(stat(at("r/x"), &st) < 0, "a file appeared in the new r");
+	dead_dot(ino, "after a new r");
 	errno = 0;
 	CHECK(getcwd(buf, sizeof buf) == NULL && errno == ENOENT, "getcwd took the new r: %s", buf);
 	char link[PATH_MAX];
@@ -121,11 +144,39 @@ static void unshared_fds(void) {
 	CHECK(chdir(base) == 0, "chdir base");
 }
 
+// moved_outside checks that the working directory follows a rename made by
+// someone else: it prints "ready" and waits for a line on stdin, while which
+// the caller renames base/o to base/q.
+static void moved_outside(void) {
+	char buf[PATH_MAX], c;
+	struct stat st;
+	CHECK(mkdir(at("o"), 0755) == 0, "mkdir o");
+	CHECK(mkdir(at("o/p"), 0755) == 0, "mkdir o/p");
+	CHECK(chdir(at("o/p")) == 0, "chdir o/p");
+	printf("ready\n");
+	fflush(stdout);
+	CHECK(read(0, &c, 1) == 1, "read the go-ahead");
+	CHECK(getcwd(buf, sizeof buf) && strcmp(buf, at("q/p")) == 0, "getcwd after an outside rename: %s", buf);
+	int fd = open("f", O_CREAT | O_WRONLY, 0644);
+	CHECK(fd >= 0, "create in a cwd moved outside");
+	close(fd);
+	CHECK(stat(at("q/p/f"), &st) == 0, "file landed in the cwd moved outside");
+	struct stat q;
+	CHECK(stat("..", &st) == 0 && stat(at("q"), &q) == 0 && st.st_ino == q.st_ino, "stat .. of a cwd moved outside");
+	CHECK(chdir("..") == 0 && getcwd(buf, sizeof buf) && strcmp(buf, at("q")) == 0, "chdir .. of a cwd moved outside: %s", buf);
+	CHECK(chdir(base) == 0, "chdir base");
+}
+
 int main(int argc, char **argv) {
 	snprintf(base, sizeof base, "%s/cwdident", argc > 1 ? argv[1] : "/tmp");
 	if (mkdir(base, 0755) != 0) {
 		perror("mkdir base");
 		return 1;
+	}
+	if (argc > 2 && strcmp(argv[2], "outside") == 0) {
+		moved_outside();
+		printf("done fails=%d\n", fails);
+		return fails != 0;
 	}
 	follows_rename();
 	removed_cwd();

@@ -14,6 +14,7 @@ import (
 
 	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
+	"github.com/samyfodil/laboon/internal/namespace"
 )
 
 // Namespace-changing and attribute syscalls over the overlay: rename, link,
@@ -72,13 +73,47 @@ type procFs struct {
 	users   atomic.Int32           // the guests sharing it
 }
 
-// dirRef is a directory a process keeps. Once the directory is removed (gone),
-// no name below it resolves, and ".." still leaves it for its parent as the
-// path last reached it.
+// dirRef is a directory a process keeps: the object, held, and where it was
+// last found, which a rename by anyone moves along (now finds it again by
+// identity). Once the directory is removed (gone), no name below it resolves,
+// "." is the dead directory itself, and ".." still leaves it for its parent as
+// the path last reached it.
 type dirRef struct {
-	path string
+	loc  namespace.Loc
 	gone bool
 	pin  *dirPin
+}
+
+func (r *dirRef) path() string { return r.loc.Path }
+
+// now is r where it is now, and whether a path still reaches it.
+func (r *dirRef) now(g *dguest, at *atomic.Pointer[dirRef]) (*dirRef, bool) {
+	if r.gone {
+		return r, false
+	}
+	if r.pin == nil {
+		return r, true
+	}
+	l, ok := g.vns().Locate(r.loc)
+	if !ok {
+		return r, false
+	}
+	if l.Path != r.loc.Path {
+		c := *r
+		c.loc.Path = l.Path
+		if at.CompareAndSwap(r, &c) {
+			return &c, true
+		}
+	}
+	return r, true
+}
+
+// dirLoc is the location a held directory d enters at path gp.
+func dirLoc(gp string, n core.Node, fsys core.FileSystem) namespace.Loc {
+	if gp == "" {
+		gp = "/"
+	}
+	return namespace.Loc{FS: fsys, Node: n, Path: gp}
 }
 
 // dirPin holds the directory's node for one procFs.
@@ -115,7 +150,7 @@ func (r *dirRef) again() *dirRef {
 func newProcFs() *procFs {
 	p := &procFs{}
 	p.umask.Store(0o022)
-	p.cwd.Store(&dirRef{path: "/"})
+	p.cwd.Store(&dirRef{loc: namespace.Loc{Path: "/"}})
 	p.users.Store(1)
 	return p
 }
@@ -158,12 +193,12 @@ func (g *dguest) setPfs(p *procFs) {
 	old.drop()
 }
 
-// setRoot makes the directory n, at gp, g's root.
-func (g *dguest) setRoot(gp string, n core.Node) {
+// setRoot makes the directory at loc g's root.
+func (g *dguest) setRoot(loc namespace.Loc) {
 	if g.pfs == nil {
 		g.pfs = newProcFs()
 	}
-	if old := g.pfs.root.Swap(&dirRef{path: gp, pin: pinDir(n)}); old != nil {
+	if old := g.pfs.root.Swap(&dirRef{loc: dirLoc(loc.Path, loc.Node, loc.FS), pin: pinDir(loc.Node)}); old != nil {
 		old.pin.drop()
 	}
 }
@@ -183,8 +218,8 @@ func (g *dguest) chrootRoot() string {
 	if g.pfs == nil {
 		return ""
 	}
-	if r := g.pfs.root.Load(); r != nil && r.path != "/" {
-		return r.path
+	if r := g.pfs.root.Load(); r != nil && r.path() != "/" {
+		return r.path()
 	}
 	return ""
 }
@@ -202,7 +237,7 @@ func (g *dguest) chroot(pathAddr uint64) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
-	g.setRoot(loc.Path, loc.Node)
+	g.setRoot(loc)
 	return 0
 }
 
@@ -230,8 +265,12 @@ func (g *dguest) capableFs(cap uint) bool {
 	return g.ps.cred.capable(cap)
 }
 
-// getCwd is g's working directory, always rooted ("/").
-func (g *dguest) getCwd() string { return g.cwdRef().path }
+// getCwd is the path of g's working directory, always rooted ("/"): where it
+// is now, or the path it was last reached by once none reaches it.
+func (g *dguest) getCwd() string {
+	c, _ := g.cwdNow()
+	return c.path()
+}
 
 func (g *dguest) cwdRef() *dirRef {
 	if g.pfs != nil {
@@ -239,15 +278,25 @@ func (g *dguest) cwdRef() *dirRef {
 			return c
 		}
 	}
-	return &dirRef{path: "/"}
+	return &dirRef{loc: namespace.Loc{Path: "/"}}
 }
 
-// setCwd makes the directory n, at gp, g's working directory.
-func (g *dguest) setCwd(gp string, n core.Node) {
+// cwdNow is g's working directory where it is now, and whether a path still
+// reaches it.
+func (g *dguest) cwdNow() (*dirRef, bool) {
+	c := g.cwdRef()
+	if g.pfs == nil {
+		return c, true
+	}
+	return c.now(g, &g.pfs.cwd)
+}
+
+// setCwd makes the directory at loc g's working directory.
+func (g *dguest) setCwd(loc namespace.Loc) {
 	if g.pfs == nil {
 		g.pfs = newProcFs()
 	}
-	if old := g.pfs.cwd.Swap(&dirRef{path: gp, pin: pinDir(n)}); old != nil {
+	if old := g.pfs.cwd.Swap(&dirRef{loc: dirLoc(loc.Path, loc.Node, loc.FS), pin: pinDir(loc.Node)}); old != nil {
 		old.pin.drop()
 	}
 }
@@ -275,13 +324,13 @@ func (fs *dfs) moveCwds(op, np string, exchange bool) {
 		if r == nil {
 			return
 		}
-		n, ok := movedPath(r.path, op, np)
+		n, ok := movedPath(r.path(), op, np)
 		if !ok && exchange {
-			n, ok = movedPath(r.path, np, op)
+			n, ok = movedPath(r.path(), np, op)
 		}
 		if ok {
 			c := *r
-			c.path = n
+			c.loc.Path = n
 			at.CompareAndSwap(r, &c)
 		}
 	})
@@ -291,7 +340,7 @@ func (fs *dfs) moveCwds(op, np string, exchange bool) {
 // was as gone.
 func (fs *dfs) removedDir(gp string) {
 	fs.dirRefs(func(at *atomic.Pointer[dirRef]) {
-		if r := at.Load(); r != nil && r.path == gp && !r.gone {
+		if r := at.Load(); r != nil && r.path() == gp && !r.gone {
 			c := *r
 			c.gone = true
 			at.CompareAndSwap(r, &c)
@@ -399,9 +448,9 @@ func (g *dguest) unlinkat(dirfd int64, pathAddr uint64, flags int64) int64 {
 	if errno != 0 {
 		return sErr(errno)
 	}
-	if g.dfs.isNsBind(gp) {
-		// A namespace file is a bind-mount point; like the kernel, refuse to
-		// remove it until it is unmounted (umount2 clears the binding).
+	if g.dfs.isNsBind(gp) || g.vns().IsMount(gp) {
+		// A mount point, a namespace file's bind among them; like the kernel,
+		// refuse to remove it until it is unmounted.
 		return sErr(lxEBUSY)
 	}
 	if r, ok := g.pseudoChange(gp, false); ok {
@@ -500,7 +549,7 @@ func (g *dguest) renameat2(odfd int64, oaddr uint64, ndfd int64, naddr uint64, f
 			return sErr(lxEBUSY)
 		}
 	}
-	if op == "/" || np == "/" {
+	if op == "/" || np == "/" || g.vns().IsMount(op) || g.vns().IsMount(np) {
 		return sErr(lxEBUSY)
 	}
 	sfi, e := g.lstatGuest(op)
@@ -580,6 +629,7 @@ func (g *dguest) renameat2(odfd int64, oaddr uint64, ndfd int64, naddr uint64, f
 			g.dfs.removedDir(np)
 		}
 		g.dfs.moveCwds(op, np, false)
+		g.moveMounts(op, np, false)
 		g.notifyMoved(op, np, sfi.IsDir())
 		return 0
 	}
@@ -606,6 +656,7 @@ func (g *dguest) renameat2(odfd int64, oaddr uint64, ndfd int64, naddr uint64, f
 	}
 	g.ov.retarget(op, np, true)
 	g.dfs.moveCwds(op, np, true)
+	g.moveMounts(op, np, true)
 	g.notifyMoved(op, np, sfi.IsDir())
 	g.notifyMoved(np, op, dfi.IsDir())
 	return 0
@@ -1437,6 +1488,15 @@ func (g *dguest) statfsPath(gp string) (core.StatFS, error) {
 func (g *dguest) faccessat2(dirfd int64, pathAddr uint64, mode, flags int64) int64 {
 	if mode&^7 != 0 || flags&^(lxAtEaccess|lxAtSymlinkNofollow|lxAtEmptyPath) != 0 {
 		return sErr(lxEINVAL)
+	}
+	if p := g.rawPath(pathAddr); pathAddr != 0 && (p != "" || flags&lxAtEmptyPath != 0) {
+		if loc, ok := g.deadCwd(dirfd, p); ok {
+			a, err := loc.Node.Stat()
+			if err != nil {
+				return sErr(osErrno(err))
+			}
+			return sErr(g.dacAccessInfo(core.FileInfo(".", a, loc.Node.ID()), mode, flags))
+		}
 	}
 	gp, d, e := g.pathArg(dirfd, pathAddr, flags&lxAtSymlinkNofollow == 0, flags)
 	if e != 0 {

@@ -64,8 +64,8 @@ type dfs struct {
 	cond *sync.Cond // signalled when a child exits (for wait4)
 	ov   ovState    // ownership/mode side table, inotify watches
 
-	fifoMu sync.Mutex         // guards fifos
-	fifos  map[string]*fifoRv // FIFO open rendezvous, by resolved guest path
+	fifoMu sync.Mutex              // guards fifos
+	fifos  map[core.NodeID]*fifoRv // FIFO open rendezvous, by the FIFO object
 
 	dynMu     sync.Mutex    // guards dynMounts
 	dynMounts []dynMount    // mount(2) mounts, replayed into each guest namespace
@@ -241,10 +241,9 @@ func (fs *dfs) mountHostImage(root, upper string) error {
 	lower := hostfs.NewHostDirFS(fs.rootAbs, fs.hostFS)
 	lower.SetMeta(fs.ov.store)
 	lower.LoadSidecar()
-	up := hostfs.NewHostDirFS(upperDir, fs.hostFS)
-	up.SetConfine(true) // the writable, guest-mutable layer
-	up.SetMeta(fs.ov.store)
-	up.LoadSidecar()
+	up, ud := fs.upperLayer(upperDir)
+	ud.SetMeta(fs.ov.store)
+	ud.LoadSidecar()
 	fs.upper = up
 	fs.overlay = overlayfs.OverlayFS(lower, up)
 	fs.buildNS()
@@ -698,29 +697,24 @@ type dfile struct {
 
 	rkind atomic.Uint32 // the host file's readKind, once asked
 
-	nonblock atomic.Bool // O_NONBLOCK: a status flag of the description, as on Linux
-	ev       *eventfd    // set for an eventfd (f is its readiness pipe's read end)
-	ep       *epoll      // set for an epoll instance (f is its kqueue)
-	epw      epWatch     // the epolls this description is registered in
-	fx       fileX       // status flags, O_PATH, memfd seals, inotify, locks
-	pathFD   *os.File    // O_PATH: a confined host O_PATH handle pinning the object (f stays nil), so it survives its name being removed and can be re-opened for exec/stat
-	dirNode  core.Node   // a directory's node as its open found it, which fchdir enters
-	pinned   *dfile      // O_PATH where the host has no such handle: the regular file held open for reading, for the same
-	tfd      *timerfd    // set for a timerfd (f is its readiness pipe's read end)
-	pty      *ptmx       // set for any end of a supervisor terminal (tty.go)
-	mem      *memFile    // set for a synthetic /proc or /sys file (no host file)
-	pipe     *pipeObj    // set for a pipe end: both ends, for reopening via /proc/<pid>/fd
-	fifo     *fifoRv     // set for a named-pipe end: its open rendezvous, to drop its count on close
-	sk       *dsock      // set for a socket (f is the host socket)
-	pid      int         // set for a pidfd: the process it refers to
-	px       *pidExit    // a pidfd's process exit
-	sf       *sigFile    // set for a signalfd (f is its readiness pipe)
-	null     bool        // the run's null device for discarded stdio (windows: the stub serves it)
-
-	roMount  bool                    // opened through a read-only mount: changing the file through this fd fails with EROFS
-	pinLower bool                    // the O_PATH pin is a regular file in a layer below a union's writable top, never written in place
-	pinUp    atomic.Pointer[os.File] // pinLower: the private copy the first write reopen made, which every later reopen opens
-	pinCopy  atomic.Pointer[dfile]   // pinLower without pathFD: the same private copy, of pinned
+	nonblock atomic.Bool   // O_NONBLOCK: a status flag of the description, as on Linux
+	ev       *eventfd      // set for an eventfd (f is its readiness pipe's read end)
+	ep       *epoll        // set for an epoll instance (f is its kqueue)
+	epw      epWatch       // the epolls this description is registered in
+	fx       fileX         // status flags, O_PATH, memfd seals, inotify, locks
+	path     namespace.Loc // O_PATH: the object it names, held until the last reference goes
+	pathRel  func()        // releases path's hold
+	dirNode  core.Node     // a directory's node as its open found it, which fchdir enters
+	tfd      *timerfd      // set for a timerfd (f is its readiness pipe's read end)
+	pty      *ptmx         // set for any end of a supervisor terminal (tty.go)
+	mem      *memFile      // set for a synthetic /proc or /sys file (no host file)
+	pipe     *pipeObj      // set for a pipe end: both ends, for reopening via /proc/<pid>/fd
+	fifo     *fifoRv       // set for a named-pipe end: its open rendezvous, to drop its count on close
+	sk       *dsock        // set for a socket (f is the host socket)
+	pid      int           // set for a pidfd: the process it refers to
+	px       *pidExit      // a pidfd's process exit
+	sf       *sigFile      // set for a signalfd (f is its readiness pipe)
+	null     bool          // the run's null device for discarded stdio (windows: the stub serves it)
 
 	devUp atomic.Pointer[core.File] // a device opened in a lower layer: a handle on its copy-up, which replaces hf for its metadata
 }
@@ -1164,6 +1158,9 @@ func (g *dguest) walkAt(dirfd int64, p string, followLast bool) (string, lxErrno
 // walkLocAt is walkAt with the location the walk found, which has no node
 // when the final name does not exist.
 func (g *dguest) walkLocAt(dirfd int64, p string, followLast bool) (namespace.Loc, lxErrno) {
+	if loc, ok := g.deadCwd(dirfd, p); ok {
+		return loc, 0
+	}
 	w := namespace.Walk{Root: g.rootDir(), FollowLast: followLast}
 	if !path.IsAbs(p) {
 		var e lxErrno
@@ -1194,13 +1191,13 @@ func (g *dguest) startDir(dirfd int64) (string, lxErrno) {
 // left to walk from there. Below a removed working directory no name
 // resolves, while ".." leaves it for its parent, as on Linux.
 func (g *dguest) relStart(dirfd int64, p string) (string, string, lxErrno) {
-	start, e := g.startDir(dirfd)
-	if e != 0 || int64(int32(dirfd)) != lxAtFdcwd {
+	if int64(int32(dirfd)) != lxAtFdcwd {
+		start, e := g.startDir(dirfd)
 		return start, p, e
 	}
-	c := g.cwdRef()
-	if !c.gone {
-		return start, p, 0
+	c, live := g.cwdNow()
+	if live {
+		return c.path(), p, 0
 	}
 	first, rest, _ := strings.Cut(p, "/")
 	if first != ".." {
@@ -1209,7 +1206,21 @@ func (g *dguest) relStart(dirfd int64, p string) (string, string, lxErrno) {
 	if rest = strings.TrimLeft(rest, "/"); rest == "" {
 		rest = "."
 	}
-	return path.Dir(c.path), rest, 0
+	return path.Dir(c.path()), rest, 0
+}
+
+// deadCwd is the working directory itself when p names nothing but it ("."
+// and "/" alone) and no path reaches it any more: a removed directory, which
+// the walk cannot reach by its path.
+func (g *dguest) deadCwd(dirfd int64, p string) (namespace.Loc, bool) {
+	if int64(int32(dirfd)) != lxAtFdcwd || strings.Trim(p, "./") != "" || strings.Contains(p, "..") || path.IsAbs(p) {
+		return namespace.Loc{}, false
+	}
+	c, live := g.cwdNow()
+	if live || c.pin == nil {
+		return namespace.Loc{}, false
+	}
+	return c.loc, true
 }
 
 // linkTarget reads gp as a symlink through the overlay (upper wins, whiteouts
@@ -2101,7 +2112,11 @@ func (g *dguest) statPath(dirfd int64, pathAddr uint64, flags int64) (lxStat, lx
 			return lxStat{}, lxENOENT
 		}
 		if dirfd == lxAtFdcwd {
-			return g.statGuest(g.getCwd())
+			c, live := g.cwdNow()
+			if !live && c.pin != nil {
+				return g.statLoc(c.loc)
+			}
+			return g.statGuest(c.path())
 		}
 		return g.fdStat(dirfd)
 	}
@@ -2143,7 +2158,7 @@ func (g *dguest) applyInitDir(cfg Config) error {
 	if gp == "" {
 		gp = "/"
 	}
-	g.setCwd(gp, loc.Node)
+	g.setCwd(dirLoc(gp, loc.Node, loc.FS))
 	return nil
 }
 
@@ -2242,12 +2257,16 @@ func HostDevIno(fi os.FileInfo) (dev, ino uint64) {
 }
 
 func (g *dguest) getcwd(bufAddr uint64, n int64) int64 {
-	c := g.cwdRef()
-	cwd := c.path
-	if _, e := g.lstatGuest(cwd); e != 0 || c.gone {
+	c, live := g.cwdNow()
+	if !live {
 		return sErr(lxENOENT) // the cwd was removed
 	}
-	cwd = g.visibleCwd(cwd)
+	if c.pin == nil {
+		if _, e := g.lstatGuest(c.path()); e != 0 {
+			return sErr(lxENOENT)
+		}
+	}
+	cwd := g.visibleCwd(c.path())
 	b := append([]byte(cwd), 0)
 	if int64(len(b)) > n {
 		return sErr(lxERANGE)
@@ -2283,6 +2302,9 @@ func (g *dguest) dirents(d *dfile, bufAddr uint64, count int64) int64 {
 	d.dmu.Lock()
 	defer d.dmu.Unlock()
 	if d.dents == nil {
+		if a, err := statOf(d.dirNode); err == nil && a.Kind == core.Dir && a.Nlink == 0 {
+			return sErr(lxENOENT) // a removed directory lists nothing, as on Linux
+		}
 		d.dents = g.readDirNS(d.name(), d)
 		d.dpos = 0
 	}
@@ -2386,23 +2408,39 @@ func (g *dguest) readlinkat(dirfd int64, pathAddr, bufAddr uint64, bufsiz int64)
 	if bufsiz <= 0 {
 		return sErr(lxEINVAL)
 	}
-	var gp string
+	var target string
 	if g.rawPath(pathAddr) == "" {
 		// "" names the dirfd itself, which must be an O_PATH|O_NOFOLLOW symlink.
 		d, ok := g.ft.get(int(dirfd))
 		if !ok || !d.fx.opath {
 			return sErr(lxENOENT)
 		}
-		gp = d.name()
+		if n := d.path.Node; n != nil {
+			if n.Kind() != core.Symlink {
+				return sErr(lxENOENT)
+			}
+			t, err := n.Readlink()
+			if err != nil {
+				return sErr(osErrno(err))
+			}
+			target = t
+		} else {
+			t, e := g.readlinkGuest(d.name())
+			if e != 0 {
+				return sErr(e)
+			}
+			target = t
+		}
 	} else {
-		var errno lxErrno
-		if gp, errno = g.lookup(dirfd, pathAddr, false); errno != 0 {
+		gp, errno := g.lookup(dirfd, pathAddr, false)
+		if errno != 0 {
 			return sErr(errno)
 		}
-	}
-	target, lerr := g.readlinkGuest(gp)
-	if lerr != 0 {
-		return sErr(lerr)
+		t, e := g.readlinkGuest(gp)
+		if e != 0 {
+			return sErr(e)
+		}
+		target = t
 	}
 	b := []byte(target)
 	if int64(len(b)) > bufsiz {
@@ -2456,7 +2494,7 @@ func (g *dguest) chdir(pathAddr uint64) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
-	g.setCwd(loc.Path, loc.Node)
+	g.setCwd(loc)
 	return 0
 }
 
@@ -2483,11 +2521,14 @@ func (g *dguest) fchdir(fd int64) int64 {
 	if !d.isDir {
 		return sErr(lxENOTDIR)
 	}
-	n := d.dirNode
-	if n == nil {
-		n = g.pinPath(d.name())
+	loc, err := g.vns().Resolve(d.name(), true)
+	switch {
+	case d.dirNode != nil && (err != nil || loc.Node.ID() != d.dirNode.ID()):
+		loc = namespace.Loc{Node: d.dirNode}
+	case err != nil:
+		loc = namespace.Loc{}
 	}
-	g.setCwd(d.name(), n)
+	g.setCwd(dirLoc(d.name(), loc.Node, loc.FS))
 	return 0
 }
 
@@ -2533,4 +2574,12 @@ func put32(b []byte, v uint32) {
 func put64(b []byte, v uint64) {
 	put32(b, uint32(v))
 	put32(b[4:], uint32(v>>32))
+}
+
+// statOf is n's attributes; a nil node has none.
+func statOf(n core.Node) (core.Attr, error) {
+	if n == nil {
+		return core.Attr{}, os.ErrNotExist
+	}
+	return n.Stat()
 }

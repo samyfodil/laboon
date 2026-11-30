@@ -52,7 +52,7 @@ type memNode struct {
 
 	kids  map[string]*memNode // directory entries
 	data  []byte              // regular-file content
-	nlink uint32              // names pointing here (for non-directories)
+	nlink uint32              // names pointing here (a directory's one name)
 }
 
 func memNow() int64 { return time.Now().UnixNano() }
@@ -190,7 +190,7 @@ func (f *memFS) Remove(dir Node, name string, isDir bool) error {
 		return syscall.EISDIR
 	}
 	delete(d.kids, name)
-	if c.kind != Dir && c.nlink > 0 {
+	if c.nlink > 0 {
 		c.nlink--
 		c.ctime = memNow()
 	}
@@ -228,7 +228,7 @@ func (f *memFS) Rename(fromDir Node, from string, toDir Node, to string) error {
 		case dst.kind == Dir && len(dst.kids) > 0:
 			return syscall.ENOTEMPTY
 		}
-		if dst.kind != Dir && dst.nlink > 0 {
+		if dst.nlink > 0 {
 			dst.nlink--
 		}
 	}
@@ -289,6 +289,9 @@ func (n *memNode) Stat() (Attr, error) {
 			}
 		}
 		a.Nlink = 2 + sub // ".", "..", and each subdirectory's ".."
+		if n.nlink == 0 {
+			a.Nlink = 0 // removed
+		}
 	default:
 		a.Nlink = uint64(n.nlink)
 	}
