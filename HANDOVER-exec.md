@@ -1,4 +1,4 @@
-# wf/vfs4-exec handover (round 3)
+# wf/vfs4-exec handover (round 4)
 
 Track: exec loading through the vfs on all three OSes, HostFd() gone,
 Allocator/HoleSeeker everywhere, Windows SEM_UNDO ordering.
@@ -42,7 +42,40 @@ Round 3 (0aa82d9): darwin never spills a program with no host file.
 - Test: TestExecImageSource (darwin unit: memfs program -> no lc-exec-* file,
   pipe carries the exact bytes; host program -> one clone, same bytes).
 
-## Gates (round 3, at 0aa82d9 / d1d8af7)
+Round 4 (eaf5b2b): HostFd is down to the Linux O_PATH pin.
+- `core.FifoStreamer` (core/fs.go): an open host FIFO hands the supervisor
+  its stream (owned dup), FIFOs only (anything else ErrUnsupported).
+  hostfs `hostFile.Stream` (hostfile_caps_unix.go); readonly passes it
+  through (roStreamFile/roMapStreamFile). fifo_unix.go openFifoHost uses it.
+- HostFd now exists only on linux: hostfs/hostfile_caps_linux.go and the
+  readonly forwarders in readonly/pin_linux.go, used only by
+  opath_linux.go pinPathFD. hostDupOf/hostStreamer are gone.
+- anonDesc (memfd, O_TMPFILE): a vf File through regOps, seals checked in
+  regWrite, linkUnnamed reads od.vf (the same hunks as wf/vfs4-kinds 9dd4da0).
+- A read-only mount opens a FIFO for writing (Linux sb_permission refuses
+  only REG/DIR/LNK): readonly roNode.Open and sandbox readOnlyMount check the
+  node kind. Verified natively (unshare -Urm, ro bind remount).
+- Renamed mmapHostFd -> mmapObject, adoptHostFd -> adoptRecvFd.
+- Tests: TestReadOnlyMountFifo (unix; testdata/rofifo.c), TestMemfdSeals
+  (all OSes; testdata/memfdseal.c, native-checked), readonly
+  TestReadOnlyFifoStream (unix).
+
+## Gates (round 4, at eaf5b2b)
+
+- linux/amd64 full `go test ./internal/sandbox/`: ok (77 s).
+- Set = TestExecSources (32 subtests), TestHostMap*, TestProcExe,
+  TestSpecialOpen, TestMemfdSeals, TestMemfdExec, TestReadOnlyMount*,
+  TestOPath*, TestFifo*, TestSysV* (+ TestExecImageSource on darwin):
+  darwin/arm64 17/17, darwin/amd64 17/17, windows/amd64 14/14 + TestSysVIPC
+  20/20 (homelab .11 at load 16-18), windows/arm64 14/14 + TestSysVIPC 20/20,
+  linux/arm64 13/13. hostfs allocate/seek + readonly tests pass on all.
+- go vet all six targets clean except the pre-existing windows
+  mem_windows.go:525 warning.
+- Trial merges (aborted, nothing committed): wf/vfs4-handles conflicts in
+  exec_linux.go, fifo_windows.go, lx_exec.go, lx_fsopen.go, opath_linux.go;
+  wf/vfs4-kinds only in lx_fsopen.go (anonDesc, identical intent).
+
+## Gates (round 3, at 0aa82d9 / d1d8af7, historical)
 
 - linux/amd64 full `go test ./internal/sandbox/`: ok at d1d8af7 (98 s).
 - darwin/arm64 + darwin/amd64: TestExecImageSource, TestExecSources (32
@@ -71,30 +104,31 @@ Round 3 (0aa82d9): darwin never spills a program with no host file.
 
 ## Not done: next steps
 
-1. HostFd still exists (the done criterion "no HostFd in non-test code" is
-   NOT met). Remaining users on this branch (`git grep -n 'hostDupOf('`):
-   - fifo_unix.go openFifoHost: the unix FIFO data plane is a dup of the host
-     FIFO. Nobody has taken this yet. It needs the kinds track's host poller
-     (HANDOVER-kinds item 1, decision 2a) so hostfs can serve the FIFO stream
-     and arm its own fd, or a FIFO becomes a supervisor pipe object keyed by
-     node identity as on Windows (Linux's pipe_inode_info belongs to the
-     inode). wf/vfs4-handles 510b637 rewrote openFifo: do it after that merge.
-   - opath_linux.go pinPathFD: already removed on wf/vfs4-handles (32ad946).
-   - lx_fsopen.go anonDesc: already removed on wf/vfs4-kinds (9dd4da0).
-   After those merges and the FIFO: delete hostDupOf/hostStreamer
-   (hostfile.go), HostFd on hostfs.hostFile (hostdirfs.go ~956) and
-   roHostFile/roMapHostFile in readonly/node.go (wrapFile keeps
-   roMapFile/roFile). Rename mmap_linux.go `mmapHostFd` and msg_unix.go
-   `adoptHostFd` (supervisor-owned fds, but the done grep matches them).
-2. Optional: Linux non-host program segments are copied eagerly (writeMem);
+1. Done criterion "no HostFd in non-test code" is NOT met: the only users
+   are the Linux O_PATH pin (opath_linux.go pinPathFD) and its two shims
+   (hostfs/hostfile_caps_linux.go HostFd, readonly/pin_linux.go). wf/vfs4-
+   handles 32ad946 deletes opath_linux.go and the pin. At integration, after
+   merging handles: take handles' side of opath_linux.go (delete), then
+   delete hostfile_caps_linux.go's HostFd func and readonly/pin_linux.go;
+   `git grep -n HostFd -- '*.go'` must be empty. For lx_fsopen.go anonDesc
+   take kinds' version (same content).
+2. Open (not this track): mmap of a memfd ignores seals on every OS
+   (MAP_SHARED+PROT_WRITE with F_SEAL_WRITE succeeds; Linux EPERM; also
+   mprotect EACCES and F_ADD_SEALS EBUSY with a writable shared mapping).
+   A FIFO on a non-host filesystem (memfs/tmpfs) on unix fails EINVAL in
+   openFifoHost (no FifoStreamer); Linux needs a supervisor pipe keyed by
+   node identity there, as fifo_windows.go does.
+3. Optional: Linux non-host program segments are copied eagerly (writeMem);
    the lazy pager could serve them. Measure first.
+4. TestFifoReuse on windows/amd64 timed out at 120 s in round 3 under load;
+   not rerun this round (passes on linux, darwin, linux/arm64).
 
 ## Logs / files
 
 - Local: /dev/shm/wfv4-exec/{macfull3.log, out/} (RAM), gocache
   /dev/shm/wfv4-exec/gocache (delete when done), TMPDIR /tmp/wfv4-exec-tmp
   (short path: a long one breaks sun_path tests).
-- Scripts: scratchpad/wfv4/{build.sh (worktree -11), mac.sh RUNREGEX,
+- Scripts: scratchpad/wfv4/{build.sh (worktree -13; also builds readonly.test), mac.sh RUNREGEX,
   macfull.sh, w.sh x64|a64, r2.ps1 -G gx64|ga64 -Run REGEX (+ TestSysVIPC
   x20)}; scratchpad/wfv4r3/a64.sh RUNREGEX (linux/arm64 VM: syncs source to
   ~/wfv4-exec/src, runs the cross-built test there).
@@ -113,3 +147,7 @@ Round 3 (0aa82d9): darwin never spills a program with no host file.
 - Sockets and block devices are never opened in place on the host: Linux
   gives ENXIO for both, and devices are served by the supervisor.
 - Windows Allocate never sets FileAllocationInfo on a sparse file.
+- A host FIFO's data plane is its stream, handed by its open file
+  (core.FifoStreamer), FIFOs only: the AGENTS.md exception list names it next
+  to BindSocket/ReachSocket. No generic host-descriptor accessor remains
+  outside the Linux O_PATH pin.
