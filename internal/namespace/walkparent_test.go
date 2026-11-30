@@ -33,6 +33,7 @@ func TestWalkHeldCached(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer Hold(held.Node)()
 	want, err := ns.Resolve("/top/a/f", false)
 	if err != nil {
 		t.Fatal(err)
