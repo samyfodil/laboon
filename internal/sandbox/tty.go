@@ -285,6 +285,9 @@ func (ptyOps) xattrs(g *dguest, d *dfile) (core.XattrFile, bool) {
 }
 
 func (ptyOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 {
+	if !d.accessOK(false) {
+		return sErr(lxEBADF)
+	}
 	if badLen(v) {
 		return sErr(lxEINVAL)
 	}
@@ -298,6 +301,9 @@ func (ptyOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 {
 }
 
 func (ptyOps) write(g *dguest, d *dfile, v [][2]uint64) int64 {
+	if !d.accessOK(true) {
+		return sErr(lxEBADF)
+	}
 	if badLen(v) {
 		return sErr(lxEINVAL)
 	}

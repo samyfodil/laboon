@@ -133,6 +133,14 @@ static void pty(void) {
 	CHECK(fsync(s) == -1 && errno == EINVAL);
 	CHECK(ftruncate(s, 0) == -1 && errno == EINVAL);
 	CHECK(fallocate(s, 0, 0, 1) == -1 && errno == ENODEV);
+	int ro = open(ptsname(m), O_RDONLY | O_NOCTTY), wo = open(ptsname(m), O_WRONLY | O_NOCTTY | O_NONBLOCK);
+	CHECK(ro >= 0 && wo >= 0);
+	errno = 0;
+	CHECK(write(ro, "x", 1) == -1 && errno == EBADF);
+	errno = 0;
+	CHECK(read(wo, b, 1) == -1 && errno == EBADF);
+	close(ro);
+	close(wo);
 	struct stat st, sn;
 	CHECK(fstat(s, &st) == 0 && S_ISCHR(st.st_mode) && stat(ptsname(m), &sn) == 0 && st.st_rdev == sn.st_rdev);
 	close(s);
