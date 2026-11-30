@@ -149,8 +149,7 @@ func (g *dguest) mmapFd(fd int64, wshared, code bool) int64 {
 			if e != 0 {
 				return sErr(e)
 			}
-			d.shbf = sb.f // the stub maps this; the mapping is coherent at the inode, across opens
-			sfd, e := g.mp.stubFd(g, d)
+			sfd, e := g.mp.stubFdOf(g, d, sb.f) // the mapping is coherent at the inode, across opens
 			if e != 0 {
 				return sErr(e)
 			}
@@ -316,6 +315,7 @@ type memProc struct {
 	mu     sync.Mutex
 	sock   int                 // the supervisor's end
 	sent   map[uint64]int32    // open-file id -> the stub's fd for it
+	sentf  map[uint64]*os.File // open-file id -> the object that fd is, when not the file's own descriptor
 	names  map[uint64]fileName // open-file id -> what /proc/<pid>/maps shows for it
 	closed []uint64            // ids to drop at the next sync
 	refs   int
@@ -347,7 +347,7 @@ func newMemProc() (*memProc, *os.File, error) {
 	}
 	unix.CloseOnExec(fds[0])
 	unix.CloseOnExec(fds[1])
-	m := &memProc{sock: fds[0], sent: map[uint64]int32{}, names: map[uint64]fileName{}, refs: 1, shm: map[uint64]*shmAttach{}, semadj: map[int]map[uint16]int{}, backing: map[uint64]*backingRef{}}
+	m := &memProc{sock: fds[0], sent: map[uint64]int32{}, sentf: map[uint64]*os.File{}, names: map[uint64]fileName{}, refs: 1, shm: map[uint64]*shmAttach{}, semadj: map[int]map[uint16]int{}, backing: map[uint64]*backingRef{}}
 	return m, os.NewFile(uintptr(fds[1]), "fdlink"), nil
 }
 
@@ -386,7 +386,7 @@ func (m *memProc) release(g *dguest) {
 	ipc := len(m.shm) > 0 || len(m.semadj) > 0
 	var refs []*backingRef
 	if last {
-		m.sent = nil
+		m.sent, m.sentf = nil, nil
 		unix.Close(m.sock)
 		for _, r := range m.backing {
 			refs = append(refs, r)
@@ -441,31 +441,43 @@ func (m *memProc) sync(g *dguest, nrecv int, id uint64) int64 {
 }
 
 // stubFd returns the stub's fd for d, sending it first if the stub lacks one.
-func (m *memProc) stubFd(g *dguest, d *dfile) (int, lxErrno) {
+func (m *memProc) stubFd(g *dguest, d *dfile) (int, lxErrno) { return m.stubFdOf(g, d, nil) }
+
+// stubFdOf returns the stub's fd for d, mapping obj (a non-host file's shared
+// backing) when it is not nil. The stub holds one object per open file, so one
+// it holds that is not what this mapping maps (an evicted backing, or the
+// private copy for a shared mapping) is dropped and the right one sent.
+func (m *memProc) stubFdOf(g *dguest, d *dfile, obj *os.File) (int, lxErrno) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	id := stubFiles.id(d, m)
+	if obj == nil {
+		switch {
+		case d.f != nil:
+			obj = d.f
+		case d.mapf != nil && d.nonHost():
+			obj = d.mapf
+		}
+	}
+	if _, ok := m.sent[id]; ok && m.sentf[id] != obj {
+		delete(m.sent, id)
+		m.closed = append(m.closed, id)
+	}
 	if sfd, ok := m.sent[id]; ok && len(m.closed) == 0 {
 		return int(sfd), 0
 	}
 	nrecv := 0
 	if _, ok := m.sent[id]; !ok {
-		// What the stub maps: a non-host file's shared backing (mmapFd, writable
+		// What the stub maps: a non-host file's shared backing (writable
 		// MAP_SHARED) or materialized private copy, else the file's own
 		// descriptor, borrowed from its File for a host-backed regular file.
 		var fd int
 		var fi os.FileInfo
 		var err error
 		switch {
-		case d.shbf != nil:
-			fd = hostFd(d.shbf)
-			fi, err = hostfs.FileStat(d.shbf)
-		case d.f != nil:
-			fd = hostFd(d.f)
-			fi, err = hostfs.FileStat(d.f)
-		case d.mapf != nil && d.nonHost():
-			fd = hostFd(d.mapf)
-			fi, err = hostfs.FileStat(d.mapf)
+		case obj != nil:
+			fd = hostFd(obj)
+			fi, err = hostfs.FileStat(obj)
 		default:
 			var ok bool
 			if fd, ok = d.hostFd(); !ok {
@@ -486,9 +498,10 @@ func (m *memProc) stubFd(g *dguest, d *dfile) (int, lxErrno) {
 	r := m.sync(g, nrecv, id)
 	if r < 0 {
 		delete(m.sent, id)
+		delete(m.sentf, id)
 		return 0, hostErrno(unix.Errno(-r))
 	}
-	m.sent[id] = int32(r)
+	m.sent[id], m.sentf[id] = int32(r), obj
 	return int(r), 0
 }
 
@@ -504,7 +517,7 @@ func (m *memProc) adopt(c *memProc, g *dguest) error {
 	}
 	c.mu.Lock()
 	for id, fd := range m.sent {
-		c.sent[id] = fd
+		c.sent[id], c.sentf[id] = fd, m.sentf[id]
 	}
 	for id, fn := range m.names {
 		c.names[id] = fn
@@ -579,6 +592,7 @@ func (r *fileRegistry) closed(d *dfile) {
 		m.mu.Lock()
 		if _, held := m.sent[id]; held {
 			delete(m.sent, id)
+			delete(m.sentf, id)
 			m.closed = append(m.closed, id)
 		}
 		m.mu.Unlock()

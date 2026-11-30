@@ -144,6 +144,17 @@ func TestMmapSharedOTrunc(t *testing.T) {
 	}
 }
 
+// A descriptor mapped again after its first mapping's backing was evicted maps
+// the file's new backing, not the evicted one, and its private and shared
+// mappings each map what they should.
+func TestMmapSharedRemapFd(t *testing.T) {
+	cfs := newWBFS(4096)
+	runMmapGuest(t, mmapGuestBin(t), cfs, "MMAP-OK", "remapfd")
+	if got := wbData(cfs, 0, 5); got != "THIRD" {
+		t.Fatalf("file = %q, want the last shared store THIRD", got)
+	}
+}
+
 func wbData(c *wbFS, off, n int) string {
 	c.file.mu.Lock()
 	defer c.file.mu.Unlock()

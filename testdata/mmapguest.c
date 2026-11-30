@@ -349,6 +349,66 @@ static int otrunc(void) {
 	return 0;
 }
 
+// remapfd maps, writes and unmaps twice through one descriptor: the second
+// mapping maps the file's new backing, so it sees the first store and its own
+// store reaches read() and the file. A private mapping through the descriptor
+// then sees that content, and a shared one made after it is the file's again.
+static int remapfd(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0) {
+		return 1;
+	}
+	char *p = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED) {
+		return 2;
+	}
+	memcpy(p, "FIRST-STORE", 11);
+	if (munmap(p, 4096) != 0) {
+		return 3;
+	}
+	p = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED) {
+		return 4;
+	}
+	if (memcmp(p, "FIRST-STORE", 11) != 0) {
+		say("REMAP-STALE\n");
+		return 5;
+	}
+	memcpy(p, "SECOND-STOR", 11);
+	char b[11];
+	if (pread(fd, b, sizeof b, 0) != sizeof b || memcmp(b, "SECOND-STOR", 11) != 0) {
+		say("REMAP-INCOHERENT\n");
+		return 6;
+	}
+	if (munmap(p, 4096) != 0) {
+		return 7;
+	}
+	p = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+	if (p == MAP_FAILED) {
+		say("PRIVATE-MMAP-FAIL\n");
+		return 8;
+	}
+	if (memcmp(p, "SECOND-STOR", 11) != 0) {
+		say("PRIVATE-STALE\n");
+		return 9;
+	}
+	p[0] = 'P';
+	char *q = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (q == MAP_FAILED) {
+		return 10;
+	}
+	memcpy(q, "THIRD", 5);
+	if (pread(fd, b, 5, 0) != 5 || memcmp(b, "THIRD", 5) != 0) {
+		say("SHARED-AFTER-PRIVATE-INCOHERENT\n");
+		return 11;
+	}
+	munmap(q, 4096);
+	munmap(p, 4096);
+	close(fd);
+	say("MMAP-OK\n");
+	return 0;
+}
+
 int main(int argc, char **argv) {
 	const char *mode = argc > 1 ? argv[1] : "coherence";
 	if (strcmp(mode, "closefd") == 0) {
@@ -362,6 +422,9 @@ int main(int argc, char **argv) {
 	}
 	if (strcmp(mode, "msyncerr") == 0) {
 		_exit(msyncerr());
+	}
+	if (strcmp(mode, "remapfd") == 0) {
+		_exit(remapfd());
 	}
 	if (strcmp(mode, "otrunc") == 0) {
 		_exit(otrunc());
