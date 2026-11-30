@@ -74,12 +74,17 @@ func TestStdioTerminalUntouched(t *testing.T) {
 func TestStdioTerminalOutput(t *testing.T) {
 	m, s := hostPty(t)
 	for _, take := range []bool{false, true} {
-		code, err := Run(context.Background(), guestPath(t, "hello"), Config{
-			Args: []string{"hello"}, Stdout: s, Stderr: s, HostTerminal: take,
-		})
-		if err != nil || code != 7 {
-			t.Fatalf("HostTerminal %v: code %d err %v", take, code, err)
+		type result struct {
+			code int
+			err  error
 		}
+		done := make(chan result, 1)
+		go func() {
+			code, err := Run(context.Background(), guestPath(t, "hello"), Config{
+				Args: []string{"hello"}, Stdout: s, Stderr: s, HostTerminal: take,
+			})
+			done <- result{code, err}
+		}()
 		var out []byte
 		buf := make([]byte, 256)
 		for !bytes.HasSuffix(out, []byte("\n")) {
@@ -88,6 +93,9 @@ func TestStdioTerminalOutput(t *testing.T) {
 				t.Fatalf("HostTerminal %v: output %q: %v", take, out, err)
 			}
 			out = append(out, buf[:n]...)
+		}
+		if r := <-done; r.err != nil || r.code != 7 {
+			t.Fatalf("HostTerminal %v: code %d err %v", take, r.code, r.err)
 		}
 		if !bytes.HasSuffix(out, []byte("(none)\r\n")) {
 			t.Fatalf("HostTerminal %v: output %q, want one CR LF", take, out)
