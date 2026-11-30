@@ -11,12 +11,24 @@ import (
 	"github.com/samyfodil/laboon/filesystems/overlayfs"
 )
 
+// realDir is a fresh temporary directory by a path without symlinks, as the
+// sandbox resolves its layer directories (macOS's temp directory is reached
+// through /var, a symlink).
+func realDir(t *testing.T) string {
+	t.Helper()
+	d, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
 // hostUnion is the guest root a sandbox composes over a host image: the image
 // directory as the read-only lower, a host directory as the writable upper,
 // one metadata store between them.
 func hostUnion(t *testing.T, lowerDir, upperDir string) core.FileSystem {
 	t.Helper()
-	h := NewHostFS(lowerDir, upperDir, t.TempDir())
+	h := NewHostFS(lowerDir, upperDir, realDir(t))
 	store := core.NewMetaStore()
 	lower := NewHostDirFS(lowerDir, h)
 	lower.SetMeta(store)
@@ -31,7 +43,7 @@ func hostUnion(t *testing.T, lowerDir, upperDir string) core.FileSystem {
 // overlayfs makes a new upper entry over a whiteout: the name is the socket,
 // listed once, reachable, and the upper holds no marker for it.
 func TestSocketBindOverWhiteout(t *testing.T) {
-	lowerDir, upperDir := t.TempDir(), t.TempDir()
+	lowerDir, upperDir := realDir(t), realDir(t)
 	if err := os.MkdirAll(filepath.Join(lowerDir, "w", "olddir"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +116,7 @@ func TestSocketBindOverWhiteout(t *testing.T) {
 // Persisting the union writes its upper's in-memory guest metadata to the
 // upper's sidecar, so a union over the kept upper reads it back.
 func TestUnionPersistUpper(t *testing.T) {
-	lowerDir, upperDir := t.TempDir(), t.TempDir()
+	lowerDir, upperDir := realDir(t), realDir(t)
 	ov := hostUnion(t, lowerDir, upperDir)
 	if _, err := ov.Create(ov.Root(), "owned", core.CreateSpec{Kind: core.Reg, Mode: 0o640, Uid: 1000, Gid: 1001}); err != nil {
 		t.Fatal(err)
