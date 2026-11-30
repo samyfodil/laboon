@@ -241,6 +241,7 @@ func (fs *dfs) mountHostImage(root, upper string) error {
 	up := hostfs.NewHostDirFS(upperDir, fs.hostFS)
 	up.SetConfine(true) // the writable, guest-mutable layer
 	up.SetMeta(fs.ov.store)
+	up.LoadSidecar()
 	fs.upper = up
 	fs.overlay = overlayfs.OverlayFS(lower, up)
 	fs.buildNS()
