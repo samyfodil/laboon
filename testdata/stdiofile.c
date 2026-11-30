@@ -6,6 +6,7 @@
 //   stdiofile shared: fds 1 and 2 are one open file (2>&1), empty.
 //   stdiofile apart: fds 1 and 2 are two opens of one empty file (>f 2>f).
 //   stdiofile in: fd 0 is "0123456789", open for reading at offset 2.
+//   stdiofile reopen: fd 1 is "hello world\n", open for writing at offset 3.
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <string.h>
@@ -94,6 +95,17 @@ static void in(void) {
     EXPECT(70, pos(0) == 8);
 }
 
+static void reopen(void) {
+    struct stat a, b;
+    EXPECT(80, fstat(1, &a) == 0 && stat("/dev/stdout", &b) == 0);
+    EXPECT(81, a.st_dev == b.st_dev && a.st_ino == b.st_ino && S_ISREG(b.st_mode));
+    int fd = open("/dev/stdout", O_WRONLY | O_TRUNC);
+    EXPECT(82, fd >= 0 && fstat(fd, &b) == 0);
+    EXPECT(83, a.st_dev == b.st_dev && a.st_ino == b.st_ino && b.st_size == 0);
+    EXPECT(84, write(fd, "XY", 2) == 2);
+    EXPECT(85, pos(fd) == 2 && pos(1) == 3 && size(1) == 2);
+}
+
 int main(int argc, char **argv) {
     if (argc < 2)
         return 2;
@@ -107,6 +119,8 @@ int main(int argc, char **argv) {
         apart();
     else if (!strcmp(argv[1], "in"))
         in();
+    else if (!strcmp(argv[1], "reopen"))
+        reopen();
     else
         return 2;
     return 0;
