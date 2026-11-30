@@ -65,7 +65,7 @@ type dfs struct {
 	ov   ovState    // ownership/mode side table, inotify watches
 
 	fifoMu sync.Mutex         // guards fifos
-	fifos  map[string]*fifoRv // FIFO open rendezvous, by resolved guest path
+	fifos  map[core.NodeID]*fifoRv // FIFO open rendezvous, by the FIFO object
 
 	dynMu     sync.Mutex    // guards dynMounts
 	dynMounts []dynMount    // mount(2) mounts, replayed into each guest namespace
