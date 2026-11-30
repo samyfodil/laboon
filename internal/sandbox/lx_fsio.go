@@ -255,14 +255,37 @@ func (d *dfile) isRegular() bool {
 }
 
 func (d *dfile) isPipe() bool {
-	if d.f == nil || d.ev != nil || d.ep != nil || d.fx.in != nil || d.pty != nil {
-		return false
+	p, ok := d.ops.(pipeKind)
+	return ok && p.isPipe(d)
+}
+
+// pipeKind is a kind that may be a pipe, Linux's get_pipe_info: F_GETPIPE_SZ,
+// F_SETPIPE_SZ, splice, tee and vmsplice act on one.
+type pipeKind interface {
+	isPipe(d *dfile) bool
+	// setPipeSize sets the capacity of the pipe behind d to n bytes.
+	setPipeSize(d *dfile, n int64) lxErrno
+}
+
+func (pipeOps) isPipe(*dfile) bool { return true }
+
+func (pipeOps) setPipeSize(d *dfile, n int64) lxErrno {
+	if d.pipe != nil && d.pipe.io != nil {
+		d.pipe.mu.Lock()
+		defer d.pipe.mu.Unlock()
+		return d.pipe.io.resize(int32(n))
 	}
-	if d.name() == "pipe:" {
-		return true
-	}
+	return setHostPipeSize(hostFd(d.f), int(n))
+}
+
+// isPipe of a host stream: a host pipe or FIFO the guest was handed.
+func (hostStreamOps) isPipe(d *dfile) bool {
 	mode, _, err := d.hostStat()
 	return err == nil && mode&os.ModeNamedPipe != 0
+}
+
+func (hostStreamOps) setPipeSize(d *dfile, n int64) lxErrno {
+	return setHostPipeSize(hostFd(d.f), int(n))
 }
 
 func (g *dguest) readOff(addr uint64) (int64, lxErrno) {
@@ -529,10 +552,7 @@ func (g *dguest) splice(inFd int64, offInAddr uint64, outFd int64, offOutAddr ui
 // vmsplice on a pipe's write end is writev into it; on its read end, readv.
 func (g *dguest) vmsplice(fd int64, iov uint64, cnt int64) int64 {
 	d, ok := g.ft.get(int(fd))
-	if !ok || d.f == nil {
-		return sErr(lxEBADF)
-	}
-	if !d.isPipe() {
+	if !ok || !d.isPipe() {
 		return sErr(lxEBADF)
 	}
 	if d.writable() && d.fx.oflags&lxOAccmod == lxOWronly {

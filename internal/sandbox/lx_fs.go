@@ -1804,16 +1804,8 @@ func (g *dguest) fcntl(fd, cmd int64, arg uint64) int64 {
 		for n < int64(arg) {
 			n <<= 1
 		}
-		if d.pipe != nil && d.pipe.io != nil {
-			d.pipe.mu.Lock()
-			defer d.pipe.mu.Unlock()
-			if e := d.pipe.io.resize(int32(n)); e != 0 {
-				return sErr(e)
-			}
-		} else if d.f != nil {
-			if e := setHostPipeSize(hostFd(d.f), int(n)); e != 0 {
-				return sErr(e)
-			}
+		if e := d.ops.(pipeKind).setPipeSize(d, n); e != 0 {
+			return sErr(e)
 		}
 		d.pipeSize().Store(int32(n))
 		return n
