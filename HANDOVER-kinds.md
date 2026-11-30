@@ -33,7 +33,7 @@ done criteria; this file says where the work stands.
   pnodeFS/devFS `born` time for synthetic node times. /proc/self/fd/N reopen
   of an anon kind EACCES (anonOps.anonInode). sigFile.pidfd and the
   lx_procsig.go setArmed loop deleted.
-- (this commit) fdinfo (lx_procgen.go) through ops: pos via ops.seek, ino via
+- 9e4dc77: fdinfo (lx_procgen.go) through ops: pos via ops.seek, ino via
   ops.stat, flags from fx.oflags (no forced O_LARGEFILE), per-kind lines via
   the `fdinfoer` interface (eventops.go): eventfd count/id/semaphore (unix
   and windows evOps), signalfd sigmask, timerfd clockid/ticks/settime flags/
@@ -47,12 +47,15 @@ done criteria; this file says where the work stands.
   and at the fdinfo commit (logs scratchpad/kinds2/full{1,2,3}.log).
 - darwin/arm64 targeted set (41 tests, regex in the gate command of
   scratchpad/kinds/run.ps1 plus Inotify) all PASS at the fdinfo tree.
-- windows/amd64 and windows/arm64: see the final report of round 2 (runs of
-  scratchpad/kinds2/run.ps1 on C:\Users\samy\wfv4-kinds, logs run1.log there).
+- windows/amd64 and windows/arm64: the same targeted set, 38 PASS each at
+  9e4dc77 (C:\Users\samy\wfv4-kinds\run1.log). An earlier x64 run at
+  8cf1b54 had TestFifoReuse time out (120 s, stub status 0x82) while homelab
+  .11 was at load 28; it passed on the rerun. Watch it.
 - go vet six GOOS/GOARCH clean (scratchpad/kinds2/vet.sh).
 - Guests: kinds rebuilt in scratchpad/kinds2/{ga64,gx64}; restage into
   g3a64/g3x64 (or copy over g/kinds) before a mac/windows run.
-- Mac ~/wfv4-kinds removed at the end. Windows C:\Users\samy\wfv4-kinds left
+- HANDOVER-kind-dev.md deleted (all its items done). Mac ~/wfv4-kinds
+  removed at the end. Windows C:\Users\samy\wfv4-kinds left
   on BOTH VMs (test exe + guests) for the next round.
 
 ## Done-criteria status
