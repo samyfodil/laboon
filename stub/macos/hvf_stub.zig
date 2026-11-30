@@ -113,8 +113,14 @@ const Loaded = struct { entry: u64, brk: u64, phdr: u64, phnum: u64, phent: u64 
 // An image that does not end below limit -- for the main program, the
 // first-GiB arena's stack, which the page tables and the vectors follow -- fits
 // no layout here and is refused.
+// path is a host path (the run's clone of a host program) or "fd:<fd>:<size>"
+// (hex), an inherited pipe carrying the bytes of a program with no host file.
 fn loadGuestAt(ram: []u8, path: [*:0]const u8, base: u64, slide: u64, limit: u64, kind: u64) !Loaded {
-    const f = try std.fs.cwd().openFileZ(path, .{});
+    const p = std.mem.span(path);
+    const f = if (std.mem.startsWith(u8, p, "fd:")) blk: {
+        var it = std.mem.splitScalar(u8, p[3..], ':');
+        break :blk std.fs.File{ .handle = try std.fmt.parseInt(i32, it.next() orelse return error.BadElf, 16) };
+    } else try std.fs.cwd().openFileZ(path, .{});
     defer f.close();
     const bytes = try f.readToEndAlloc(heap, 1 << 30);
     if (bytes.len < @sizeOf(Ehdr)) return error.BadElf;

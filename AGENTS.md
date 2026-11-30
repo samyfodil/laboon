@@ -75,7 +75,8 @@ become an I/O engine.
   `fileOps` and the `core.File`/`core.Node` behind it. A backend's host
   descriptor or host path is used only inside that backend's implementation.
   The fixed exceptions are: binding and reaching a host AF_UNIX socket
-  (`BindSocket`/`ReachSocket`); a `core.Mapper` handing its host object to
+  (`BindSocket`/`ReachSocket`); a host FIFO's open end handing its FIFO
+  kind its stream (`core.FifoStreamer`); a `core.Mapper` handing its host object to
   the hop thread or stub for one mapping; the stub channel, the hop thread's
   descriptors and the bridge objects (shared backings, the image cache)
   mapped into the stub; host sockets under `WithNet`; and the host terminal

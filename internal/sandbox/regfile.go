@@ -1,7 +1,6 @@
 package sandbox
 
 import (
-	"errors"
 	"io"
 	"math"
 	"syscall"
@@ -256,6 +255,9 @@ func (d *dfile) vfSeek(off int64, whence int) (int64, error) {
 // map of its holes (core.HoleSeeker), else the whole file is data and its end
 // the only hole.
 func (d *dfile) seekDataHole(off int64, hole bool) (int64, error) {
+	if off < 0 {
+		return 0, lxErr(lxENXIO)
+	}
 	if h, ok := d.fsFile().(core.HoleSeeker); ok && d.shared() == nil {
 		seek := h.SeekData
 		if hole {
@@ -263,7 +265,7 @@ func (d *dfile) seekDataHole(off int64, hole bool) (int64, error) {
 		}
 		p, err := seek(off)
 		if err != nil {
-			if errors.Is(err, syscall.ENXIO) {
+			if osErrno(err) == lxENXIO {
 				return 0, lxErr(lxENXIO)
 			}
 			return 0, lxErr(lxEINVAL)
@@ -355,18 +357,51 @@ func (g *dguest) vfFstat(d *dfile) (lxStat, lxErrno) {
 	return st, 0
 }
 
-// vfFallocate allocates or zeroes a range on a vfs.File backing. A plain
-// allocation past the end extends via Truncate; KEEP_SIZE and the hole/zero
-// modes are hints on a backing that has no sparse representation here.
+// vfFallocate serves fallocate on a file with no host object, as tmpfs does:
+// a plain allocation extends the file, KEEP_SIZE reserves nothing more, and a
+// punched hole reads back as zeros, written through the description so a
+// shared mapping sees them. Other modes are refused.
 func (g *dguest) vfFallocate(d *dfile, mode, off, length int64) int64 {
-	if mode == 0 {
-		if size, e := d.size0(); e == nil && off+length > size {
-			if te := d.vfTruncate(off + length); te != nil {
-				return sErr(osErrno(te))
-			}
-		}
+	if off+length < 0 {
+		return sErr(lxEFBIG)
 	}
-	return 0
+	size, err := d.size0()
+	if err != nil {
+		return sErr(osErrno(err))
+	}
+	end := off + length
+	switch mode {
+	case 0:
+		if end <= size {
+			return 0
+		}
+		if e := d.checkSeals(size, end, false); e != 0 {
+			return sErr(e)
+		}
+		if err := d.vfTruncate(end); err != nil {
+			return sErr(osErrno(err))
+		}
+		g.modified(d)
+		return 0
+	case lxFallocKeepSize:
+		return 0
+	case lxFallocPunchHole | lxFallocKeepSize:
+		if e := d.checkSeals(0, 0, true); e != 0 {
+			return sErr(e)
+		}
+		hi := min(end, size)
+		z := make([]byte, min(max(hi-off, 0), ioChunk))
+		for p := off; p < hi; {
+			n, err := d.vfWriteAt(z[:min(int64(len(z)), hi-p)], p)
+			if err != nil {
+				return sErr(osErrno(err))
+			}
+			p += int64(n)
+		}
+		g.modified(d)
+		return 0
+	}
+	return sErr(lxEOPNOTSUPP)
 }
 
 // accessOK reports whether d's access mode allows a read (write false) or a
@@ -470,6 +505,11 @@ func (g *dguest) regWrite(d *dfile, v [][2]uint64, off int64) int64 {
 	}
 	if seq {
 		off = d.fpos
+	}
+	if n > 0 {
+		if e := d.sealCheckWrite(off, n); e != 0 {
+			return sErr(e)
+		}
 	}
 	// A vector gathers into a buffer of its own (see writeHost).
 	buf := g.ioBuf(min(n, ioChunk))

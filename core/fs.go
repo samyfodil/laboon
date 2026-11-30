@@ -68,6 +68,15 @@ type Mapper interface {
 	WithMapping(write bool, fn func(obj MapObject) error) error
 }
 
+// A FifoStreamer is an open FIFO whose bytes pass through a host FIFO, where
+// processes outside the sandbox meet the guest as they do at a host AF_UNIX
+// socket (SocketFS). Stream hands the caller its own descriptor of this open
+// end, which the caller's FIFO reads, writes, polls and closes as a pipe end's.
+// Any other open file refuses it (errors.ErrUnsupported).
+type FifoStreamer interface {
+	Stream() (*os.File, error)
+}
+
 // A HoleSeeker is a File that knows where its holes are (lseek SEEK_DATA and
 // SEEK_HOLE): the next data or hole at or after off, ENXIO at or past the end.
 // A File without it is all data, its end the only hole.
@@ -241,6 +250,13 @@ func Hold(n Node) (release func()) {
 		return h.Hold()
 	}
 	return func() {}
+}
+
+// A Locator is a FileSystem that finds where a held directory is now, whoever
+// renamed it or a directory above it: its path below the filesystem's root
+// ("" for the root), false once it is removed or no longer below the root.
+type Locator interface {
+	Locate(n Node) (string, bool)
 }
 
 // A FileSystem owns a tree of objects and the single-component operations on

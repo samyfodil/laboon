@@ -208,10 +208,18 @@ func (g *dguest) dacOwn(id core.NodeID, uid, gid uint32) {
 // X_OK, checked with the real ids unless AT_EACCESS; with the real ids a
 // non-root caller has no capabilities and root has its permitted set.
 func (g *dguest) dacAccess(gp string, mode, flags int64) lxErrno {
-	const atEaccess = 0x200
 	fi, e := g.lstatGuest(gp)
-	if e != 0 || mode == 0 {
+	if e != 0 {
 		return e
+	}
+	return g.dacAccessInfo(fi, mode, flags)
+}
+
+// dacAccessInfo is access(2) of the object found as fi.
+func (g *dguest) dacAccessInfo(fi os.FileInfo, mode, flags int64) lxErrno {
+	const atEaccess = 0x200
+	if mode == 0 {
+		return 0
 	}
 	var c dacCred
 	fs := g.dfs

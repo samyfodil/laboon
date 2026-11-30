@@ -15,7 +15,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"sync"
 	"syscall"
 
@@ -297,16 +296,17 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 	// the guest's own paths do: through the run's filesystem and its mounts.
 	res := &progResolver{tmp: rtmp, ns: fs.progNS(cfg.Mounts)}
 	gp := path
-	guestPath, err := res.host(gp)
+	prog, err := res.open(gp)
 	if err != nil {
 		return 0, fmt.Errorf("laboon: guest program: %w", err)
 	}
+	defer func() { prog.release() }()
 	// Follow a #! script chain to its interpreter before the ELF load, as
 	// execve does: an OCI ENTRYPOINT is often docker-entrypoint.sh (#!/bin/sh),
 	// which is a script, not an ELF. argv becomes
 	// [interp, optional-arg, script-guest-path, original-args[1:]...].
 	for depth := 0; ; depth++ {
-		head, err := headBytes(guestPath, binprmBuf)
+		head, err := prog.head()
 		if err != nil {
 			return 0, fmt.Errorf("laboon: read guest program: %w", err)
 		}
@@ -334,24 +334,34 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 		}
 		cfg.Args = append(append(np, gp), rest...)
 		gp = interp
-		guestPath, err = res.host(interp)
+		prog.release()
+		prog, err = res.open(interp)
 		if err != nil {
 			return 0, fmt.Errorf("laboon: #! interpreter %s: %w", interp, err)
 		}
 	}
 
 	// A dynamically-linked guest names its interpreter in PT_INTERP (e.g.
-	// /lib/ld-musl-aarch64.so.1). Resolve it to a host path within the rootfs
-	// so the stub can load it as a second image; "" means a static executable.
-	interpHost, err := resolveInterp(guestPath, res.host)
+	// /lib/ld-musl-aarch64.so.1). It resolves through the root as the program
+	// did, and the stub loads it as a second image.
+	ip, err := prog.interp()
 	if err != nil {
 		return 0, err
+	}
+	var interp *execSrc
+	if ip != "" {
+		s, err := res.open(ip)
+		if err != nil {
+			return 0, fmt.Errorf("laboon: dynamic linker %q: %w", ip, err)
+		}
+		defer s.release()
+		interp = &s
 	}
 
 	// Recursive-descent svc sites for each image, passed to the stub so it
 	// rewrites real syscalls only (never a 0xd4000001 data word in a literal
 	// pool or reloc table — common in real binaries).
-	mainSites, err := computeSites(cfg.Cache, guestPath)
+	mainSites, err := computeSitesFile(cfg.Cache, &prog, prog.fi)
 	if err != nil {
 		return 0, fmt.Errorf("laboon: analyze guest: %w", err)
 	}
@@ -361,8 +371,8 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 	}
 	defer cleanMain()
 	interpSitesPath := ""
-	if interpHost != "" {
-		interpSites, err := computeSites(cfg.Cache, interpHost)
+	if interp != nil {
+		interpSites, err := computeSitesFile(cfg.Cache, interp, interp.fi)
 		if err != nil {
 			return 0, fmt.Errorf("laboon: analyze dynamic linker: %w", err)
 		}
@@ -383,7 +393,7 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 	// entry uses the one its binary needs; a later execve that crosses into the
 	// other -- a native tree running a non-PIE static tool (gcc -> cc1), say --
 	// respawns with it (see execve's per-exec handoff).
-	guestX64, err := guestIsX64(guestPath)
+	guestX64, err := guestIsX64(&prog)
 	if err != nil {
 		return 0, err
 	}
@@ -395,7 +405,7 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	entryHvf := needsHvf(guestPath) // false for an x86-64 guest: it maps+rewrites, no HVF VM
+	entryHvf := needsHvf(&prog) // false for an x86-64 guest: it maps+rewrites, no HVF VM
 	stubPath := guestStub
 	if entryHvf {
 		stubPath = hvfStub
@@ -408,6 +418,16 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 	guestArgv := cfg.Args
 	if len(guestArgv) == 0 {
 		guestArgv = []string{path}
+	}
+	link := imgLink{base: stubImageFd}
+	defer link.done()
+	guestPath, err := link.add(&prog)
+	if err != nil {
+		return 0, err
+	}
+	interpHost, err := link.add(interp)
+	if err != nil {
+		return 0, err
 	}
 	stubArgv := append([]string{"lc-stub", chanFile.Name(), guestPath, interpHost, mainSitesPath, interpSitesPath}, guestArgv...)
 	// The stub goes in a process group of its own; every guest it forks
@@ -444,13 +464,15 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 	}
 	defer lifeR.Close()
 	defer lifeW.Close()
-	cmd.Files = []*os.File{stdin, stdout, stderr, linkEnd, lifeR} // fd 3: the stub's fdlink end
+	cmd.Files = append([]*os.File{stdin, stdout, stderr, linkEnd, lifeR}, link.files...) // fd 3: the stub's fdlink end
 	err = cmd.Start()
 	linkEnd.Close()
 	if err != nil {
 		unix.Close(mp.sock)
 		return 0, err
 	}
+	link.commit()
+	link.done()
 	defer context.AfterFunc(ctx, func() { cmd.Process.Kill() })()
 
 	defer fs.term.close()
@@ -1003,33 +1025,6 @@ const pageZeroSize = 4 << 30
 // pages are Linux's 4 KiB.
 const hostPage = 16 << 10
 
-// needsHvf reports whether the arm64 guest at elfPath must run in the VM: a
-// non-PIE low-linked ET_EXEC, which the native (map-and-rewrite) stub cannot
-// load, or a PIE linked for 4 KiB pages. Any other PIE, or a high-linked
-// ET_EXEC, loads the native way and returns false.
-func needsHvf(elfPath string) bool {
-	f, err := elf.Open(elfPath)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	if f.Machine == elf.EM_X86_64 {
-		return false // the x86-64 stub maps and rewrites the guest; there is no HVF backend for it
-	}
-	for _, p := range f.Progs {
-		if p.Type != elf.PT_LOAD {
-			continue
-		}
-		if f.Type == elf.ET_EXEC && p.Vaddr < pageZeroSize {
-			return true
-		}
-		if f.Type == elf.ET_DYN && (p.Vaddr-p.Off)%hostPage != 0 {
-			return true
-		}
-	}
-	return false
-}
-
 // patchStub returns a copy of the stub Mach-O edited before the ad-hoc
 // re-sign. Its LC_BUILD_VERSION minos and sdk drop to macOS 10.12: Linux arm64
 // code uses x18 as an ordinary register, and Darwin zeroes x18 on context
@@ -1108,119 +1103,28 @@ func patchStub(bin []byte) ([]byte, error) {
 	return b, nil
 }
 
-// headBytes reads up to n leading bytes of the host file at p, for the #! check.
-func headBytes(p string, n int) ([]byte, error) {
-	f, err := os.Open(p)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	b := make([]byte, n)
-	m, err := f.Read(b)
-	if err != nil && m == 0 {
-		return nil, err
-	}
-	return b[:m], nil
-}
-
-// progResolver gives the stub a guest program or interpreter to map: resolved
-// and opened through the root's Namespace, then a private copy of that open
-// file in the run's temp dir (tmp), which the Seatbelt profile grants. The stub
-// never maps a path inside the root, and the guest never supplies a host path.
+// progResolver opens a guest program or interpreter for the stub to load:
+// resolved and opened through the root's Namespace, then handed over as the
+// run's clone of its host object, in the run's temp dir (tmp), which the
+// Seatbelt profile grants, or as its bytes (imgLink). The stub never maps a
+// path inside the root, and the guest never supplies a host path.
 type progResolver struct {
 	tmp string
 	ns  *namespace.Namespace
 }
 
-func (r *progResolver) host(gp string) (string, error) {
+func (r *progResolver) open(gp string) (execSrc, error) {
 	loc, err := r.ns.Resolve(gp, true)
 	if err != nil {
-		return "", err
+		return execSrc{}, err
 	}
 	f, err := loc.Node.Open(os.O_RDONLY)
 	if err != nil {
-		return "", err
+		return execSrc{}, err
 	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return "", err
+	s, err := openExecSrc(r.tmp, progOpen{f: f, loc: loc, own: true}, nil)
+	if err == errNotRegular {
+		return execSrc{}, fmt.Errorf("%s: not a regular file", gp)
 	}
-	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("%s: not a regular file", gp)
-	}
-	var p string
-	ok, merr := withMapObject(f, false, func(fd int) error {
-		p, err = privateCopy(r.tmp, fd, f, info.Size(), info.Mode().Perm())
-		return nil
-	})
-	switch {
-	case !ok:
-		return privateCopy(r.tmp, -1, f, info.Size(), info.Mode().Perm())
-	case merr != nil:
-		return "", merr
-	}
-	return p, err
-}
-
-// privateCopy writes a copy of an exec source into dir and returns its path:
-// an APFS clone of host descriptor fd when it can be (fd < 0: none), else the
-// size bytes read through r.
-func privateCopy(dir string, fd int, r io.ReaderAt, size int64, perm os.FileMode) (string, error) {
-	tmp, err := os.CreateTemp(dir, "lc-exec-*")
-	if err != nil {
-		return "", err
-	}
-	p := tmp.Name()
-	tmp.Close()
-	os.Remove(p)
-	if fd >= 0 && unix.Fclonefileat(fd, unix.AT_FDCWD, p, 0) == nil {
-		return p, nil
-	}
-	out, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm|0o600)
-	if err != nil {
-		return "", err
-	}
-	_, err = io.Copy(out, io.NewSectionReader(r, 0, size))
-	if cerr := out.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		os.Remove(p)
-		return "", err
-	}
-	return p, nil
-}
-
-// resolveInterp reads the guest ELF's PT_INTERP and maps the interpreter's guest
-// path to a host path through hostOf (the same resolution as the program path,
-// so a non-host root's dynamic linker is spilled too). It returns "" for a
-// static executable.
-func resolveInterp(elfPath string, hostOf func(string) (string, error)) (string, error) {
-	f, err := elf.Open(elfPath)
-	if err != nil {
-		return "", fmt.Errorf("laboon: read guest ELF: %w", err)
-	}
-	defer f.Close()
-
-	var interp string
-	for _, p := range f.Progs {
-		if p.Type != elf.PT_INTERP {
-			continue
-		}
-		b := make([]byte, p.Filesz)
-		if _, err := p.ReadAt(b, 0); err != nil {
-			return "", fmt.Errorf("laboon: read PT_INTERP: %w", err)
-		}
-		interp = strings.TrimRight(string(b), "\x00")
-		break
-	}
-	if interp == "" {
-		return "", nil // static executable
-	}
-	host, err := hostOf(interp)
-	if err != nil {
-		return "", fmt.Errorf("laboon: dynamic linker %q: %w", interp, err)
-	}
-	return host, nil
+	return s, err
 }

@@ -462,8 +462,8 @@ func serveChild(fs *dfs, child *dguest, gpid int, cfg Config) {
 // temp file the stub reads during lcExec. The file is deleted at end of run
 // (the stub reads it after the repExec reply), not inline.
 // One file serves every exec of the same program in a run.
-func (g *dguest) writeExecSites(host string) (string, error) {
-	sites, err := computeSites(g.cfg.Cache, host)
+func (g *dguest) writeExecSites(s *execSrc) (string, error) {
+	sites, err := computeSitesFile(g.cfg.Cache, s, s.fi)
 	if err != nil {
 		return "", err
 	}

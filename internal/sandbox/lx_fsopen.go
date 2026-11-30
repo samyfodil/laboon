@@ -3,7 +3,6 @@
 package sandbox
 
 import (
-	"io"
 	"os"
 	"path"
 	"strconv"
@@ -268,6 +267,12 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 	if opath {
 		flags &= lxOPath | lxOCloexec | lxODirectory | lxONofollow
 	}
+	if loc, ok := g.deadCwd(dirfd, p); ok && !opath {
+		if flags&(lxOAccmod|lxOCreat|lxOTrunc|lxOTmpfile) != 0 {
+			return sErr(lxEISDIR)
+		}
+		return g.openDirLoc(loc, loc.Path, flags)
+	}
 	tmpfile := flags&lxOTmpfile != 0
 	creat := flags&lxOCreat != 0 && !tmpfile
 	excl := creat && flags&lxOExcl != 0
@@ -323,24 +328,18 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 		return sErr(lxENOTDIR)
 	}
 	if opath {
-		d := &dfile{gp: gp, stub: -1, isDir: isDir}
+		var d *dfile
+		if loc, err := g.vns().Resolve(gp, false); err == nil {
+			d = pathDesc(loc, gp)
+		} else {
+			d = &dfile{gp: gp, stub: -1}
+			d.fx.opath = true
+		}
+		d.isDir = isDir
 		if isDir {
-			d.dirNode = g.pinPath(gp)
+			d.dirNode = d.path.Node
 		}
-		d.fx.opath = true
 		d.fx.oflags, d.fx.hasFlags = lxOPath, true
-		if !isDir {
-			// Pin the object so the descriptor survives its name being removed
-			// and can be re-opened for exec (fexecve) or stat, as Linux O_PATH
-			// does. A pseudo/synthetic node has no host file and stays path-based.
-			if loc, err := g.vns().Resolve(gp, false); err == nil {
-				d.roMount = core.IsReadOnly(loc.FS)
-				if d.pathFD = pinPathFD(loc.Node); d.pathFD == nil {
-					d.pinned = g.pinOpen(gp, loc.Node)
-				}
-				d.pinLower = (d.pathFD != nil || d.pinned != nil) && loc.Node.Kind() == core.Reg && !core.WritableInPlace(loc.Node)
-			}
-		}
 		return g.installD(d, flags)
 	}
 	if tmpfile {
@@ -358,33 +357,52 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 		if err != nil {
 			return sErr(osErrno(err))
 		}
-		f, mem, e := g.openDir(loc, gp)
-		if e != 0 {
-			return sErr(e)
-		}
-		info, err := loc.Node.Stat()
-		if err != nil {
-			f.Close()
-			return sErr(osErrno(err))
-		}
-		d := &dfile{f: f, gp: gp, isDir: true, stub: -1, mem: mem, dirNode: loc.Node, dinfo: core.FileInfo(path.Base(gp), info, loc.Node.ID())}
-		// Pin the directory's identity so getdents enumerates the directory that
-		// was opened, not whichever one later occupies this path: if the path is
-		// rmdir'd and remade, or another directory is renamed onto it, a fresh
-		// resolve of the (unchanged) path would otherwise list the impostor.
-		// canon survives copy-up, so a later write into the directory does not
-		// make it look replaced.
-		d.dirID, d.dirIDok = g.ov.canon(loc.Node.ID()), true
-		if mem == nil {
-			d.dh = dirHandle(loc.Node)
-		}
-		return g.installD(d, flags)
+		return g.openDirLoc(loc, gp, flags)
 	}
 	if fi.Mode()&os.ModeNamedPipe != 0 {
 		// A FIFO blocks on open until its peer end is open; run that wait as an
 		// interruptible rendezvous rather than an uncancelable host open.
 		return g.openFifo(gp, flags)
 	}
+	return g.openRest(gp, fi, flags, wr)
+}
+
+// openDirLoc opens the directory at loc, reached at gp, for reading.
+func (g *dguest) openDirLoc(loc namespace.Loc, gp string, flags int64) int64 {
+	d, e := g.dirDesc(loc, gp)
+	if e != 0 {
+		return sErr(e)
+	}
+	return g.installD(d, flags)
+}
+
+// dirDesc is a new description of the directory at loc, reached at gp.
+func (g *dguest) dirDesc(loc namespace.Loc, gp string) (*dfile, lxErrno) {
+	f, mem, e := g.openDir(loc, gp)
+	if e != 0 {
+		return nil, e
+	}
+	info, err := loc.Node.Stat()
+	if err != nil {
+		f.Close()
+		return nil, osErrno(err)
+	}
+	d := &dfile{f: f, gp: gp, isDir: true, stub: -1, mem: mem, dirNode: loc.Node, dinfo: core.FileInfo(path.Base(gp), info, loc.Node.ID())}
+	// Pin the directory's identity so getdents enumerates the directory that
+	// was opened, not whichever one later occupies this path: if the path is
+	// rmdir'd and remade, or another directory is renamed onto it, a fresh
+	// resolve of the (unchanged) path would otherwise list the impostor.
+	// canon survives copy-up, so a later write into the directory does not
+	// make it look replaced.
+	d.dirID, d.dirIDok = g.ov.canon(loc.Node.ID()), true
+	if mem == nil {
+		d.dh = dirHandle(loc.Node)
+	}
+	return d, 0
+}
+
+// openRest opens gp, found as fi, which is no directory or FIFO.
+func (g *dguest) openRest(gp string, fi os.FileInfo, flags int64, wr bool) int64 {
 	if fi.Mode()&os.ModeCharDevice != 0 {
 		// A device node the guest made with mknod (a container runtime fills the
 		// container's /dev): the backend holds a placeholder, so open the host
@@ -392,22 +410,10 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 		return g.openVirtualDev(gp, flags)
 	}
 	if !fi.Mode().IsRegular() {
-		// Other specials (devices, sockets) are opened in place through the
-		// backend (a special node is not copied up); writing one does not
-		// modify the file.
-		hf := goOpenFlags(flags) &^ (os.O_CREATE | os.O_EXCL | os.O_TRUNC)
-		if flags&lxONonblock != 0 {
-			hf |= hostfs.HostONonblock
-		}
-		loc, err := g.vns().Resolve(gp, false)
-		if err != nil {
-			return sErr(osErrno(err))
-		}
-		nf, err := loc.Node.Open(hf)
-		if err != nil {
-			return sErr(osErrno(err))
-		}
-		return g.install(loc.FS, loc.Node, nf, gp, flags)
+		// A socket opens as nothing (sock_no_open), and a block device has no
+		// driver laboon serves: both ENXIO, as Linux gives for a device with
+		// no device behind it.
+		return sErr(lxENXIO)
 	}
 	if wr || flags&lxOTrunc != 0 {
 		// A writable open copies the file up and opens the top copy, in the
@@ -455,11 +461,19 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 	return g.install(loc.FS, loc.Node, nf, gp, flags)
 }
 
-// readOnlyMount reports whether gp resolves into a read-only bind mount, so a
-// write-mode open there is refused with EROFS.
+// readOnlyMount reports whether gp resolves into a read-only bind mount to a
+// regular file, directory or symlink, so a write-mode open there is refused
+// with EROFS; a special's data is not the mount's (Linux's sb_permission).
 func (g *dguest) readOnlyMount(gp string) bool {
 	loc, err := g.vns().Resolve(gp, false)
-	return err == nil && core.IsReadOnly(loc.FS)
+	if err != nil || !core.IsReadOnly(loc.FS) {
+		return false
+	}
+	switch loc.Node.Kind() {
+	case core.Reg, core.Dir, core.Symlink:
+		return true
+	}
+	return false
 }
 
 // openVirtualDev opens a mknod'd char device by its number, as the kernel
@@ -607,93 +621,81 @@ func (g *dguest) openTmpfile(dir string, flags, mode int64) int64 {
 // description with the open flags' status bits, honoring O_CLOEXEC and
 // O_NONBLOCK. A regular file is its File alone: its bytes go through it at
 // laboon's offset, whatever backs it, and one the host can map lends its object
-// for one mapping at a time (core.Mapper). A host
-// special (a device or socket node) keeps the File as its vfs handle (fstat)
-// and streams through an owned duplicate of its descriptor, as a pipe does.
+// for one mapping at a time (core.Mapper).
 func (g *dguest) install(fsys core.FileSystem, node core.Node, nf core.File, gp string, flags int64) int64 {
-	host := hostBacked(nf)
-	info, err := nf.Stat()
-	if err != nil {
-		nf.Close()
-		return sErr(osErrno(err))
-	}
-	d := &dfile{gp: gp, isDir: info.IsDir(), stub: -1}
-	switch {
-	case info.Mode().IsRegular() || !host:
-		d.vf, d.vn, d.fs = nf, node, g.dfs
-		if host {
-			d.hf = nf
-		}
-	default:
-		f, ok := hostDupOf(nf, gp)
-		if !ok {
-			nf.Close()
-			return sErr(lxEBADF)
-		}
-		d.f, d.hf, d.sn = f, nf, node
+	d, e := g.describe(node, nf, gp)
+	if e != 0 {
+		return sErr(e)
 	}
 	return g.installD(d, flags)
 }
 
-// pinOpen opens the regular file node at gp for reading, in no fd table: what
-// an O_PATH descriptor or /proc/<pid>/exe holds where the host cannot pin a
-// file without opening it. Each reopen of it is a description of its own (a
-// Dup); nil if node is not a regular file or will not open for reading.
-func (g *dguest) pinOpen(gp string, node core.Node) *dfile {
-	if node.Kind() != core.Reg {
-		return nil
-	}
-	nf, err := node.Open(os.O_RDONLY)
+// describe is a new description of the regular file nf, opened through node at
+// gp.
+func (g *dguest) describe(node core.Node, nf core.File, gp string) (*dfile, lxErrno) {
+	info, err := nf.Stat()
 	if err != nil {
-		return nil
+		nf.Close()
+		return nil, osErrno(err)
+	}
+	if !info.Mode().IsRegular() {
+		nf.Close()
+		return nil, lxENXIO // the name was given to a special since its lookup
 	}
 	d := &dfile{gp: gp, stub: -1, vf: nf, vn: node, fs: g.dfs}
 	if hostBacked(nf) {
 		d.hf = nf
 	}
-	d.fx.oflags, d.fx.hasFlags = lxORdonly|lxOLargefile, true
-	d.refs.Store(1)
+	return d, 0
+}
+
+// reopenPath opens the object the O_PATH description d holds, as open(2) of
+// its /proc/<pid>/fd link does: the object itself, whatever its name reaches
+// now. A node that refuses the access (a read-only mount's) refuses the
+// reopen too.
+func (g *dguest) reopenPath(d *dfile, flags int64) (*dfile, lxErrno) {
+	loc := d.path
+	switch loc.Node.Kind() {
+	case core.Symlink:
+		return nil, lxELOOP
+	case core.Socket:
+		return nil, lxENXIO
+	case core.Fifo:
+		return g.fifoDesc(loc, d.gp, flags)
+	case core.Dir:
+		if flags&(lxOAccmod|lxOCreat) != 0 {
+			return nil, lxEISDIR
+		}
+		return g.dirDesc(loc, d.gp)
+	case core.Chardev, core.Blockdev:
+		a, err := loc.Node.Stat()
+		if err != nil {
+			return nil, osErrno(err)
+		}
+		if m, ok := memDevOf(a.Rdev); ok {
+			return g.openMemDev(m, loc.Node, d.gp), 0
+		}
+		return nil, lxENXIO
+	}
+	hf := goOpenFlags(flags) &^ (os.O_CREATE | os.O_EXCL | os.O_TRUNC)
+	if flags&lxONonblock != 0 {
+		hf |= hostfs.HostONonblock
+	}
+	nf, err := loc.Node.Open(hf)
+	if err != nil {
+		return nil, osErrno(err)
+	}
+	return g.describe(loc.Node, nf, d.gp)
+}
+
+// pathDesc is an O_PATH description of the object at loc, reached at gp: it
+// holds the node, so the description names that object whatever is renamed
+// onto or away from its name, and a reopen opens the object itself.
+func pathDesc(loc namespace.Loc, gp string) *dfile {
+	d := &dfile{gp: gp, stub: -1, path: loc, pathRel: core.Hold(loc.Node)}
+	d.fx.opath = true
+	d.fx.oflags, d.fx.hasFlags = lxOPath, true
 	return d
-}
-
-// pin is the regular file an O_PATH description without a host handle holds:
-// the private copy once a write reopen made one, else the file itself.
-func (d *dfile) pin() *dfile {
-	if c := d.pinCopy.Load(); c != nil {
-		return c
-	}
-	return d.pinned
-}
-
-// copyUpPinned is copyUpPin where the host has no O_PATH: the private copy of
-// the pinned lower-layer file a write reopen opens, made once with the
-// source's mode and owner. It is a file of the run's copy directory whose name
-// goes once it is open, so its space goes with its last description, each of
-// which reads and writes at an offset of its own.
-func (g *dguest) copyUpPinned(d *dfile) (*dfile, lxErrno) {
-	if c := d.pinCopy.Load(); c != nil {
-		return c, 0
-	}
-	src := d.pinned
-	a, err := src.vn.Stat()
-	if err != nil {
-		return nil, osErrno(err)
-	}
-	n, f, err := g.dfs.anonFile(core.CreateSpec{Kind: core.Reg, Mode: a.Mode & 0o7777, Uid: a.Uid, Gid: a.Gid})
-	if err != nil {
-		return nil, osErrno(err)
-	}
-	if _, err := io.Copy(io.NewOffsetWriter(f, 0), io.NewSectionReader(src.vf, 0, 1<<62)); err != nil {
-		f.Close()
-		return nil, osErrno(err)
-	}
-	c := &dfile{gp: src.gp, stub: -1, vf: f, vn: n, hf: f, fs: g.dfs}
-	c.fx.oflags, c.fx.hasFlags = lxORdwr|lxOLargefile, true
-	c.refs.Store(1)
-	if !d.pinCopy.CompareAndSwap(nil, c) {
-		c.unref()
-	}
-	return d.pinCopy.Load(), 0
 }
 
 // anonFile is a regular file with no name, made on the run's private layer and
@@ -721,22 +723,17 @@ func (fs *dfs) anonFile(spec core.CreateSpec) (core.Node, core.File, error) {
 	return n, f, nil
 }
 
-// anonDesc is a description of a new unnamed file with mode perm, owned by the
-// caller: its File for metadata, and a descriptor of it as its data plane.
+// anonDesc is a description of a new unnamed regular file with mode perm,
+// owned by the caller, read and written through its File like any other.
 func (g *dguest) anonDesc(gp string, perm uint32) (*dfile, lxErrno) {
 	g.dfs.mu.Lock()
 	uid, gid := g.ps.cred.fsuid, g.ps.cred.fsgid
 	g.dfs.mu.Unlock()
-	_, nf, err := g.dfs.anonFile(core.CreateSpec{Kind: core.Reg, Mode: perm, Uid: uid, Gid: gid})
+	n, nf, err := g.dfs.anonFile(core.CreateSpec{Kind: core.Reg, Mode: perm, Uid: uid, Gid: gid})
 	if err != nil {
 		return nil, osErrno(err)
 	}
-	f, ok := hostDupOf(nf, gp)
-	if !ok {
-		nf.Close()
-		return nil, lxEBADF
-	}
-	d := &dfile{f: f, hf: nf, gp: gp, stub: -1}
+	d := &dfile{vf: nf, vn: n, hf: nf, gp: gp, stub: -1, fs: g.dfs}
 	d.fx.unnamed = true
 	return d, 0
 }

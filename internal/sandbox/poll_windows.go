@@ -229,7 +229,7 @@ func (g *dguest) pollFds(fdsAddr, nfds uint64, timeout time.Duration) (int64, lx
 			ev := uint16(b[8*i+4]) | uint16(b[8*i+5])<<8
 			var rev uint16
 			if fd >= 0 {
-				if d, ok := g.ft.get(int(fd)); !ok {
+				if d, ok := g.ft.get(int(fd)); !ok || d.fx.opath {
 					rev = lxPollNval
 				} else {
 					st := g.pollOf(d)
@@ -502,6 +502,9 @@ func (g *dguest) epollCtl(epfd, op, fd int64, evAddr uint64) int64 {
 	}
 	if ed.ep == nil || epfd == fd {
 		return sErr(lxEINVAL)
+	}
+	if d.fx.opath {
+		return sErr(lxEBADF)
 	}
 	if d.ops != nil {
 		if _, k := d.ops.poll(g, d, nil); k == pollFixed {

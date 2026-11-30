@@ -64,8 +64,8 @@ type dfs struct {
 	cond *sync.Cond // signalled when a child exits (for wait4)
 	ov   ovState    // ownership/mode side table, inotify watches
 
-	fifoMu sync.Mutex         // guards fifos
-	fifos  map[string]*fifoRv // FIFO open rendezvous, by resolved guest path
+	fifoMu sync.Mutex              // guards fifos
+	fifos  map[core.NodeID]*fifoRv // FIFO open rendezvous, by the FIFO object
 
 	dynMu     sync.Mutex    // guards dynMounts
 	dynMounts []dynMount    // mount(2) mounts, replayed into each guest namespace
@@ -241,10 +241,9 @@ func (fs *dfs) mountHostImage(root, upper string) error {
 	lower := hostfs.NewHostDirFS(fs.rootAbs, fs.hostFS)
 	lower.SetMeta(fs.ov.store)
 	lower.LoadSidecar()
-	up := hostfs.NewHostDirFS(upperDir, fs.hostFS)
-	up.SetConfine(true) // the writable, guest-mutable layer
-	up.SetMeta(fs.ov.store)
-	up.LoadSidecar()
+	up, ud := fs.upperLayer(upperDir)
+	ud.SetMeta(fs.ov.store)
+	ud.LoadSidecar()
 	fs.upper = up
 	fs.overlay = overlayfs.OverlayFS(lower, up)
 	fs.buildNS()
@@ -698,29 +697,24 @@ type dfile struct {
 
 	rkind atomic.Uint32 // the host file's readKind, once asked
 
-	nonblock atomic.Bool // O_NONBLOCK: a status flag of the description, as on Linux
-	ev       *eventfd    // set for an eventfd (f is its readiness pipe's read end)
-	ep       *epoll      // set for an epoll instance (f is its kqueue)
-	epw      epWatch     // the epolls this description is registered in
-	fx       fileX       // status flags, O_PATH, memfd seals, inotify, locks
-	pathFD   *os.File    // O_PATH: a confined host O_PATH handle pinning the object (f stays nil), so it survives its name being removed and can be re-opened for exec/stat
-	dirNode  core.Node   // a directory's node as its open found it, which fchdir enters
-	pinned   *dfile      // O_PATH where the host has no such handle: the regular file held open for reading, for the same
-	tfd      *timerfd    // set for a timerfd (f is its readiness pipe's read end)
-	pty      *ptmx       // set for any end of a supervisor terminal (tty.go)
-	mem      *memFile    // set for a synthetic /proc or /sys file (no host file)
-	pipe     *pipeObj    // set for a pipe end: both ends, for reopening via /proc/<pid>/fd
-	fifo     *fifoRv     // set for a named-pipe end: its open rendezvous, to drop its count on close
-	sk       *dsock      // set for a socket (f is the host socket)
-	pid      int         // set for a pidfd: the process it refers to
-	px       *pidExit    // a pidfd's process exit
-	sf       *sigFile    // set for a signalfd (f is its readiness pipe)
-	null     bool        // the run's null device for discarded stdio (windows: the stub serves it)
-
-	roMount  bool                    // opened through a read-only mount: changing the file through this fd fails with EROFS
-	pinLower bool                    // the O_PATH pin is a regular file in a layer below a union's writable top, never written in place
-	pinUp    atomic.Pointer[os.File] // pinLower: the private copy the first write reopen made, which every later reopen opens
-	pinCopy  atomic.Pointer[dfile]   // pinLower without pathFD: the same private copy, of pinned
+	nonblock atomic.Bool   // O_NONBLOCK: a status flag of the description, as on Linux
+	ev       *eventfd      // set for an eventfd (f is its readiness pipe's read end)
+	ep       *epoll        // set for an epoll instance (f is its kqueue)
+	epw      epWatch       // the epolls this description is registered in
+	fx       fileX         // status flags, O_PATH, memfd seals, inotify, locks
+	path     namespace.Loc // O_PATH: the object it names, held until the last reference goes
+	pathRel  func()        // releases path's hold
+	dirNode  core.Node     // a directory's node as its open found it, which fchdir enters
+	tfd      *timerfd      // set for a timerfd (f is its readiness pipe's read end)
+	pty      *ptmx         // set for any end of a supervisor terminal (tty.go)
+	mem      *memFile      // set for a synthetic /proc or /sys file (no host file)
+	pipe     *pipeObj      // set for a pipe end: both ends, for reopening via /proc/<pid>/fd
+	fifo     *fifoRv       // set for a named-pipe end: its open rendezvous, to drop its count on close
+	sk       *dsock        // set for a socket (f is the host socket)
+	pid      int           // set for a pidfd: the process it refers to
+	px       *pidExit      // a pidfd's process exit
+	sf       *sigFile      // set for a signalfd (f is its readiness pipe)
+	null     bool          // the run's null device for discarded stdio (windows: the stub serves it)
 
 	devUp atomic.Pointer[core.File] // a device opened in a lower layer: a handle on its copy-up, which replaces hf for its metadata
 }
@@ -1164,6 +1158,9 @@ func (g *dguest) walkAt(dirfd int64, p string, followLast bool) (string, lxErrno
 // walkLocAt is walkAt with the location the walk found, which has no node
 // when the final name does not exist.
 func (g *dguest) walkLocAt(dirfd int64, p string, followLast bool) (namespace.Loc, lxErrno) {
+	if loc, ok := g.deadCwd(dirfd, p); ok {
+		return loc, 0
+	}
 	w := namespace.Walk{Root: g.rootDir(), FollowLast: followLast}
 	if !path.IsAbs(p) {
 		var e lxErrno
@@ -1194,13 +1191,13 @@ func (g *dguest) startDir(dirfd int64) (string, lxErrno) {
 // left to walk from there. Below a removed working directory no name
 // resolves, while ".." leaves it for its parent, as on Linux.
 func (g *dguest) relStart(dirfd int64, p string) (string, string, lxErrno) {
-	start, e := g.startDir(dirfd)
-	if e != 0 || int64(int32(dirfd)) != lxAtFdcwd {
+	if int64(int32(dirfd)) != lxAtFdcwd {
+		start, e := g.startDir(dirfd)
 		return start, p, e
 	}
-	c := g.cwdRef()
-	if !c.gone {
-		return start, p, 0
+	c, live := g.cwdNow()
+	if live {
+		return c.path(), p, 0
 	}
 	first, rest, _ := strings.Cut(p, "/")
 	if first != ".." {
@@ -1209,7 +1206,21 @@ func (g *dguest) relStart(dirfd int64, p string) (string, string, lxErrno) {
 	if rest = strings.TrimLeft(rest, "/"); rest == "" {
 		rest = "."
 	}
-	return path.Dir(c.path), rest, 0
+	return path.Dir(c.path()), rest, 0
+}
+
+// deadCwd is the working directory itself when p names nothing but it ("."
+// and "/" alone) and no path reaches it any more: a removed directory, which
+// the walk cannot reach by its path.
+func (g *dguest) deadCwd(dirfd int64, p string) (namespace.Loc, bool) {
+	if int64(int32(dirfd)) != lxAtFdcwd || strings.Trim(p, "./") != "" || strings.Contains(p, "..") || path.IsAbs(p) {
+		return namespace.Loc{}, false
+	}
+	c, live := g.cwdNow()
+	if live || c.pin == nil {
+		return namespace.Loc{}, false
+	}
+	return c.loc, true
 }
 
 // linkTarget reads gp as a symlink through the overlay (upper wins, whiteouts
@@ -1277,133 +1288,32 @@ const (
 	lxOAccmod = 3
 )
 
-// openFile opens a resolved guest path for reading through the overlay. gp is
-// already symlink-free, so the final component is not followed (a symlink there
-// is refused, as the confined host open would).
-func (g *dguest) openFile(gp string) (*os.File, lxErrno) {
-	f, _, e := g.openRead(gp)
-	return f, e
-}
-
-// openRead is openFile, also reporting whether the file is stable: a host
-// file no guest writes in place, in the root union's lower layer or in a
-// read-only filesystem, which a later run sees with the same identity. A file
-// in the upper, in a writable mount or copied to the host here is not.
-func (g *dguest) openRead(gp string) (*os.File, bool, lxErrno) {
-	loc, err := g.vns().Resolve(gp, false)
-	if err != nil {
-		return nil, false, osErrno(err)
-	}
-	f, err := loc.Node.Open(os.O_RDONLY)
-	if (err == errPseudoOpen || errors.Is(err, core.ErrNoHostFile)) && loc.Node.Kind() == core.Dir {
-		// A directory with no host file to open: a pseudo filesystem
-		// (proc/sysfs/cgroup2) relocated under a container rootfs, or an in-memory
-		// backend (tmpfs, WithMount). Back the descriptor with an empty directory;
-		// getdents reads the real listing through the namespace by path, as it does
-		// for the canonical /proc, /sys, /dev. A container runtime opens
-		// <rootfs>/sys to create mount points under it.
-		of, e := g.dfs.openEmpty()
-		if e != nil {
-			return nil, false, osErrno(e)
-		}
-		return of, false, 0
-	}
-	if err != nil {
-		return nil, false, osErrno(err)
-	}
-	var of *os.File
-	var ok bool
-	if loc.Node.Kind() == core.Reg { // the loader maps a descriptor of its own
-		withMapObject(f, false, func(fd int) error {
-			var e lxErrno
-			of, e = dupFd(fd, gp)
-			ok = e == 0
-			return nil
-		})
-	} else {
-		of, ok = hostDupOf(f, gp)
-	}
-	if !ok {
-		// A non-host regular file (an in-memory backend: tmpfs, WithMount) a caller
-		// here must read as a host file — loading an executable to map and rewrite.
-		// Copy it into a temporary host file. (A plain read-only open does not reach
-		// here; it is served through the core.File directly.)
-		of, e := g.spillToHost(f)
-		return of, false, e
-	}
-	f.Close()
-	stable := core.IsReadOnly(loc.FS)
-	if l, ok := loc.FS.(core.Layered); ok && g.dfs.upper != nil && loc.FS == g.dfs.overlay {
-		lf, _ := l.Layer(loc.Node)
-		stable = lf != g.dfs.upper
-	}
-	return of, stable, 0
-}
-
-// spillToHost copies a non-host file's content into a temporary host file and
-// returns it, for a caller that must have a real host file (the loader maps and
-// rewrites an executable). The temp file is unlinked, so it is reclaimed when the
-// returned handle is closed.
-func (g *dguest) spillToHost(vf core.File) (*os.File, lxErrno) {
-	tmp, err := hostfs.AnonFile(g.dfs.tmpDir, "lc-spill-")
-	if err != nil {
-		vf.Close()
-		return nil, osErrno(err)
-	}
-	buf := make([]byte, 1<<20)
-	for off := int64(0); ; {
-		n, rerr := vf.ReadAt(buf, off)
-		if n > 0 {
-			if _, werr := tmp.WriteAt(buf[:n], off); werr != nil {
-				tmp.Close()
-				vf.Close()
-				return nil, osErrno(werr)
-			}
-			off += int64(n)
-		}
-		if rerr != nil {
-			vf.Close()
-			if rerr != io.EOF {
-				tmp.Close()
-				return nil, lxEIO
-			}
-			return tmp, 0
-		}
-		if n == 0 {
-			vf.Close()
-			return tmp, 0
-		}
-	}
-}
-
-// openDir opens a directory for getdents and fchdir. A host backend gives a host
-// file. A non-host directory — a pseudo filesystem (/proc, /sys) or an in-memory
-// backend (tmpfs, WithMount) — has no host file, so it is backed by an empty host
-// directory and getdents reads the real listing through the namespace by path.
-// For an in-memory backend the node is returned too, so fstat answers from it
-// rather than the placeholder; a pseudo node keeps the placeholder's attributes.
+// openDir opens a directory for getdents and fchdir. Its listing is read
+// through the Namespace (readDirNS) and its metadata through its handle or
+// node, so the descriptor behind it is the run's empty directory whatever
+// backs it. The backend's open still decides whether the directory may be
+// opened. A directory a backend serves from memory (tmpfs, WithMount) returns
+// its node too, for fstat; a host one is reached through its handle
+// (dirHandle), a pseudo one through its node by name.
 func (g *dguest) openDir(loc namespace.Loc, gp string) (*os.File, *memFile, lxErrno) {
+	var mem *memFile
 	f, err := loc.Node.Open(os.O_RDONLY)
-	if err == nil {
-		if of, ok := hostDupOf(f, gp); ok {
-			f.Close()
-			return of, nil, 0
+	switch {
+	case err == nil:
+		if !hostBacked(f) {
+			mem = &memFile{vn: loc.Node, name: path.Base(gp)}
 		}
-		f.Close() // a backend returning a non-host File for a directory: treat as in-memory
-	} else if err == errPseudoOpen {
-		ed, e := g.dfs.openEmpty()
-		if e != nil {
-			return nil, nil, osErrno(e)
-		}
-		return ed, nil, 0
-	} else if !errors.Is(err, core.ErrNoHostFile) {
+		f.Close()
+	case errors.Is(err, core.ErrNoHostFile):
+		mem = &memFile{vn: loc.Node, name: path.Base(gp)}
+	case err != errPseudoOpen:
 		return nil, nil, osErrno(err)
 	}
 	ed, e := g.dfs.openEmpty()
 	if e != nil {
 		return nil, nil, osErrno(e)
 	}
-	return ed, &memFile{vn: loc.Node, name: path.Base(gp)}, 0
+	return ed, mem, 0
 }
 
 // file returns fd's host file, EBADF for unknown fds.
@@ -2202,7 +2112,11 @@ func (g *dguest) statPath(dirfd int64, pathAddr uint64, flags int64) (lxStat, lx
 			return lxStat{}, lxENOENT
 		}
 		if dirfd == lxAtFdcwd {
-			return g.statGuest(g.getCwd())
+			c, live := g.cwdNow()
+			if !live && c.pin != nil {
+				return g.statLoc(c.loc)
+			}
+			return g.statGuest(c.path())
 		}
 		return g.fdStat(dirfd)
 	}
@@ -2244,7 +2158,7 @@ func (g *dguest) applyInitDir(cfg Config) error {
 	if gp == "" {
 		gp = "/"
 	}
-	g.setCwd(gp, loc.Node)
+	g.setCwd(dirLoc(gp, loc.Node, loc.FS))
 	return nil
 }
 
@@ -2343,12 +2257,16 @@ func HostDevIno(fi os.FileInfo) (dev, ino uint64) {
 }
 
 func (g *dguest) getcwd(bufAddr uint64, n int64) int64 {
-	c := g.cwdRef()
-	cwd := c.path
-	if _, e := g.lstatGuest(cwd); e != 0 || c.gone {
+	c, live := g.cwdNow()
+	if !live {
 		return sErr(lxENOENT) // the cwd was removed
 	}
-	cwd = g.visibleCwd(cwd)
+	if c.pin == nil {
+		if _, e := g.lstatGuest(c.path()); e != 0 {
+			return sErr(lxENOENT)
+		}
+	}
+	cwd := g.visibleCwd(c.path())
 	b := append([]byte(cwd), 0)
 	if int64(len(b)) > n {
 		return sErr(lxERANGE)
@@ -2384,6 +2302,9 @@ func (g *dguest) dirents(d *dfile, bufAddr uint64, count int64) int64 {
 	d.dmu.Lock()
 	defer d.dmu.Unlock()
 	if d.dents == nil {
+		if a, err := statOf(d.dirNode); err == nil && a.Kind == core.Dir && a.Nlink == 0 {
+			return sErr(lxENOENT) // a removed directory lists nothing, as on Linux
+		}
 		d.dents = g.readDirNS(d.name(), d)
 		d.dpos = 0
 	}
@@ -2487,23 +2408,39 @@ func (g *dguest) readlinkat(dirfd int64, pathAddr, bufAddr uint64, bufsiz int64)
 	if bufsiz <= 0 {
 		return sErr(lxEINVAL)
 	}
-	var gp string
+	var target string
 	if g.rawPath(pathAddr) == "" {
 		// "" names the dirfd itself, which must be an O_PATH|O_NOFOLLOW symlink.
 		d, ok := g.ft.get(int(dirfd))
 		if !ok || !d.fx.opath {
 			return sErr(lxENOENT)
 		}
-		gp = d.name()
+		if n := d.path.Node; n != nil {
+			if n.Kind() != core.Symlink {
+				return sErr(lxENOENT)
+			}
+			t, err := n.Readlink()
+			if err != nil {
+				return sErr(osErrno(err))
+			}
+			target = t
+		} else {
+			t, e := g.readlinkGuest(d.name())
+			if e != 0 {
+				return sErr(e)
+			}
+			target = t
+		}
 	} else {
-		var errno lxErrno
-		if gp, errno = g.lookup(dirfd, pathAddr, false); errno != 0 {
+		gp, errno := g.lookup(dirfd, pathAddr, false)
+		if errno != 0 {
 			return sErr(errno)
 		}
-	}
-	target, lerr := g.readlinkGuest(gp)
-	if lerr != 0 {
-		return sErr(lerr)
+		t, e := g.readlinkGuest(gp)
+		if e != 0 {
+			return sErr(e)
+		}
+		target = t
 	}
 	b := []byte(target)
 	if int64(len(b)) > bufsiz {
@@ -2557,7 +2494,7 @@ func (g *dguest) chdir(pathAddr uint64) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
-	g.setCwd(loc.Path, loc.Node)
+	g.setCwd(loc)
 	return 0
 }
 
@@ -2584,11 +2521,14 @@ func (g *dguest) fchdir(fd int64) int64 {
 	if !d.isDir {
 		return sErr(lxENOTDIR)
 	}
-	n := d.dirNode
-	if n == nil {
-		n = g.pinPath(d.name())
+	loc, err := g.vns().Resolve(d.name(), true)
+	switch {
+	case d.dirNode != nil && (err != nil || loc.Node.ID() != d.dirNode.ID()):
+		loc = namespace.Loc{Node: d.dirNode}
+	case err != nil:
+		loc = namespace.Loc{}
 	}
-	g.setCwd(d.name(), n)
+	g.setCwd(dirLoc(d.name(), loc.Node, loc.FS))
 	return 0
 }
 
@@ -2634,4 +2574,12 @@ func put32(b []byte, v uint32) {
 func put64(b []byte, v uint64) {
 	put32(b, uint32(v))
 	put32(b[4:], uint32(v>>32))
+}
+
+// statOf is n's attributes; a nil node has none.
+func statOf(n core.Node) (core.Attr, error) {
+	if n == nil {
+		return core.Attr{}, os.ErrNotExist
+	}
+	return n.Stat()
 }

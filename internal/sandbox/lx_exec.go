@@ -6,9 +6,10 @@ import (
 	"bytes"
 	"debug/elf"
 	"fmt"
-	"os"
 	"path"
 	"strings"
+
+	"github.com/samyfodil/laboon/internal/namespace"
 )
 
 // execve's host-neutral half: resolving the program (and its #! chain), the
@@ -27,34 +28,37 @@ type execTarget struct {
 
 // drop releases the descriptor t holds, if exePin has not taken it.
 func (t *execTarget) drop() {
+	t.src.release()
 	if t.from != nil {
 		t.from.unref()
 		t.from = nil
 	}
 }
 
-// exePin is what /proc/<pid>/exe holds of the program an exec ran: the
-// descriptor's file when it ran one (its name may be gone), else the file at
-// the ELF's path, opened for reading. nil leaves the link path-based.
-func (g *dguest) exePin(t *execTarget) *dfile {
+// exePin is what /proc/<pid>/exe holds of the program an exec ran: an O_PATH
+// description of the descriptor's file when it ran one (its name may be gone),
+// else of loc, the file the loader opened, else of the file at the ELF's path.
+// nil leaves the link path-based.
+func (g *dguest) exePin(t *execTarget, loc namespace.Loc) *dfile {
+	var p *dfile
 	if d := t.from; d != nil {
 		t.from = nil
-		if p := d.pin(); p != nil {
-			p.refs.Add(1)
-			d.unref()
-			d = p
+		switch {
+		case d.path.Node != nil:
+			p = pathDesc(d.path, d.gp)
+		case d.vn != nil:
+			p = pathDesc(namespace.Loc{Node: d.vn, Path: d.gp}, d.gp)
 		}
-		if d.vf == nil {
-			d.unref()
-			return nil
-		}
-		return d
+		d.unref()
+	} else if loc.Node != nil {
+		p = pathDesc(loc, t.elf)
+	} else if loc, err := g.vns().Resolve(t.elf, true); err == nil {
+		p = pathDesc(loc, t.elf)
 	}
-	loc, err := g.vns().Resolve(t.elf, true)
-	if err != nil {
-		return nil
+	if p != nil {
+		p.refs.Store(1)
 	}
-	return g.pinOpen(t.elf, loc.Node)
+	return p
 }
 
 const maxArgStrlen = 32 * 4096 // Linux's MAX_ARG_STRLEN
@@ -254,47 +258,20 @@ func (g *dguest) execDirSuffix(dirfd int64, prog string) lxErrno {
 	}
 }
 
-// descExec yields the readable ELF source for execing the open file d names —
-// an execveat(AT_EMPTY_PATH) or a /proc/<pid>/fd/<n>. It checks the file is
+// descExec is the program file for execing the open file d names: an
+// execveat(AT_EMPTY_PATH) or a /proc/<pid>/fd/<n>. It checks the file is
 // regular and executable by the descriptor's own inode rather than by a path
 // that may already be gone (crun bind-mounts its binary, O_PATHs it, then
-// unmounts and unlinks the name before execing the fd). own reports whether the
-// loader must close the returned file after dup'ing it.
-func (g *dguest) descExec(d *dfile) (rf *os.File, own bool, e lxErrno) {
-	if p := d.pin(); p != nil {
-		return g.descExec(p)
-	}
+// unmounts and unlinks the name before execing the fd).
+func (g *dguest) descExec(d *dfile) (progOpen, lxErrno) {
 	if d.isDir || d.ev != nil || d.ep != nil || d.sk != nil || d.sf != nil || d.tfd != nil || d.pid != 0 {
-		return nil, false, lxEACCES
+		return progOpen{}, lxEACCES
 	}
-	switch {
-	case d.pathFD != nil: // O_PATH: re-open the pinned inode for reading
-		pin := d.pathFD
-		if up := d.pinUp.Load(); up != nil {
-			pin = up
-		}
-		f, er := reopenReadable(pin)
-		if er != 0 {
-			return nil, false, er
-		}
-		rf, own = f, true
-	case d.f != nil:
-		rf = d.f
-	case d.vf != nil: // a regular file the host maps: the loader maps a descriptor of its own
-		var f *os.File
-		de := lxEACCES
-		withMapObject(d.vf, false, func(fd int) error {
-			f, de = dupFd(fd, d.gp)
-			return nil
-		})
-		if de != 0 {
-			return nil, false, lxEACCES
-		}
-		rf, own = f, true
-	default:
-		return nil, false, lxEACCES
+	po, e := g.descProg(d)
+	if e != 0 {
+		return progOpen{}, e
 	}
-	fi, serr := rf.Stat()
+	fi, serr := po.f.Stat()
 	switch {
 	case serr != nil:
 		e = osErrno(serr)
@@ -306,12 +283,10 @@ func (g *dguest) descExec(d *dfile) (rf *os.File, own bool, e lxErrno) {
 		}
 	}
 	if e != 0 {
-		if own {
-			rf.Close()
-		}
-		return nil, false, e
+		po.release()
+		return progOpen{}, e
 	}
-	return rf, own, 0
+	return po, 0
 }
 
 // execTarget resolves an execve's program within the root, following #!
@@ -328,8 +303,9 @@ func (g *dguest) execTarget(dirfd int64, pathAddr, argvAddr uint64, flags int64)
 		return fail(lxEFAULT)
 	}
 	var gp, filename string
-	var fexec *os.File // AT_EMPTY_PATH / proc-fd: run this open file, not whatever its path names now
-	var fexecOwn, fexecChecked bool
+	var fexec progOpen // AT_EMPTY_PATH / proc-fd: run this open file, not whatever its path names now
+	defer func() { fexec.release() }()
+	var fexecChecked bool
 	var from *dfile
 	switch {
 	case prog == "" && flags&lxAtEmptyPath == 0:
@@ -342,11 +318,11 @@ func (g *dguest) execTarget(dirfd int64, pathAddr, argvAddr uint64, flags int64)
 		if !ok {
 			return fail(lxEBADF)
 		}
-		rf, own, e := g.descExec(d)
+		po, e := g.descExec(d)
 		if e != 0 {
 			return fail(e)
 		}
-		gp, filename, fexec, fexecOwn, fexecChecked, from = d.gp, fmt.Sprintf("/dev/fd/%d", dirfd), rf, own, true, d
+		gp, filename, fexec, fexecChecked, from = d.gp, fmt.Sprintf("/dev/fd/%d", dirfd), po, true, d
 		t.comm = path.Base(d.gp) // as Linux, the file's own name, not the fd's
 	default:
 		t.comm = path.Base(prog)
@@ -367,11 +343,11 @@ func (g *dguest) execTarget(dirfd int64, pathAddr, argvAddr uint64, flags int64)
 		// lets a guest run laboon under laboon.
 		if loc, rerr := g.vns().Resolve(lp, false); rerr == nil {
 			if d := fdOfPseudo(loc.Node); d != nil {
-				rf, own, e := g.descExec(d)
+				po, e := g.descExec(d)
 				if e != 0 {
 					return fail(e)
 				}
-				gp, filename, fexec, fexecOwn, fexecChecked, from = d.gp, prog, rf, own, true, d
+				gp, filename, fexec, fexecChecked, from = d.gp, prog, po, true, d
 				break
 			}
 		}
@@ -394,12 +370,16 @@ func (g *dguest) execTarget(dirfd int64, pathAddr, argvAddr uint64, flags int64)
 	argc0 := g.hasArgv0(argvAddr)
 	cur := gp
 	for depth := 0; ; depth++ {
-		var f *os.File
+		var po progOpen
 		if depth == 0 {
-			f = fexec
+			po, fexec = fexec, progOpen{}
 		}
-		s, e := g.execSource(cur, f)
+		s, e := g.execSource(cur, po)
 		if e != 0 {
+			return fail(e)
+		}
+		failS := func(e lxErrno) (execTarget, lxErrno) {
+			s.release()
 			return fail(e)
 		}
 		if !(depth == 0 && fexecChecked) {
@@ -407,20 +387,19 @@ func (g *dguest) execTarget(dirfd int64, pathAddr, argvAddr uint64, flags int64)
 			// executable by its own inode; its path may be gone, so do not
 			// re-check it here.
 			if e := g.dacCheck(cur, mayExec); e != 0 {
-				return fail(e)
+				return failS(e)
 			}
 		}
 		head, e := g.execSrcHead(s)
 		if e != 0 {
-			return fail(e)
+			return failS(e)
 		}
 		if !bytes.HasPrefix(head, []byte("#!")) {
 			if e := checkELF(head, elfMach(g)); e != 0 {
-				return fail(e)
+				return failS(e)
 			}
 			t.src, t.elf = s, cur
 			if depth == 0 {
-				markSrcOwn(&t.src, fexecOwn) // the loader closes a reopened handle after dup
 				if from != nil {
 					from.refs.Add(1)
 					t.from = from
@@ -428,10 +407,7 @@ func (g *dguest) execTarget(dirfd int64, pathAddr, argvAddr uint64, flags int64)
 			}
 			break
 		}
-		if depth == 0 && fexecOwn {
-			fexec.Close() // a #! interpreter is resolved by path; the reopened handle is done
-			fexecOwn = false
-		}
+		s.release() // a #! interpreter is resolved by path
 		if depth >= maxInterpDepth {
 			return fail(lxELOOP)
 		}

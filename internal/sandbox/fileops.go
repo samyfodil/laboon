@@ -150,7 +150,7 @@ func (q *waitQueue) wakeAll(key uint16) {
 func opsFor(d *dfile) fileOps {
 	switch {
 	case d.fx.opath:
-		return nil
+		return opathOps{}
 	case d.vf != nil:
 		return regOps{}
 	case d.isDir && d.dirIDok:

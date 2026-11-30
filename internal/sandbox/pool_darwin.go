@@ -76,7 +76,7 @@ func (fs *dfs) startPooled() *pooledStub {
 	pg.state, pg.kind, pg.stubSleep, pg.supSleep, pg.rip = 0, 0, 0, 0, 0
 	stop := make(chan struct{})
 	ch.stop = stop
-	cmd, mp, err := fs.run.spawn(fs.run.stub, []string{fmt.Sprintf("lc-stub@pool@%x", idx*slotSize), fs.run.chanPath, "", "", "", ""}, &fs.mu)
+	cmd, mp, err := fs.run.spawn(fs.run.stub, []string{fmt.Sprintf("lc-stub@pool@%x", idx*slotSize), fs.run.chanPath, "", "", "", ""}, nil, &fs.mu)
 	if err != nil {
 		fs.freeSlot(idx)
 		return nil

@@ -332,7 +332,7 @@ func (r *procRun) boot(dg *dguest, src imageSrc, argv, env []string, ready func(
 		if e != 0 {
 			return w, fmt.Errorf("interpreter %s: %w", img.interp, lxErr(e))
 		}
-		isrc, e := dg.readImage(execSrc{gp: ip})
+		isrc, e := dg.readImage(&execSrc{gp: ip})
 		if e != 0 {
 			return w, fmt.Errorf("interpreter %s: %w", img.interp, lxErr(e))
 		}
@@ -490,7 +490,7 @@ func fileIdentity(f *os.File) (rewrite.FileID, bool) {
 // initProgram reads the first program, following #! scripts to their
 // interpreter as execve does, and returns its bytes and argv.
 func initProgram(dg *dguest, exe string, argv []string) (imageSrc, []string, lxErrno) {
-	src, e := dg.readImage(execSrc{gp: exe})
+	src, e := dg.readImage(&execSrc{gp: exe})
 	for depth := 0; e == 0 && bytes.HasPrefix(src.data, []byte("#!")); depth++ {
 		if depth >= maxInterpDepth {
 			return imageSrc{}, nil, lxELOOP
@@ -509,7 +509,7 @@ func initProgram(dg *dguest, exe string, argv []string) (imageSrc, []string, lxE
 		}
 		argv = append(append(np, exe), argv[1:]...)
 		exe = interp
-		src, e = dg.readImage(execSrc{gp: exe})
+		src, e = dg.readImage(&execSrc{gp: exe})
 	}
 	if e != 0 {
 		return imageSrc{}, nil, e

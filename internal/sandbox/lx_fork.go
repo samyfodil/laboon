@@ -235,8 +235,15 @@ func (fs *dfs) endProcess(g *dguest, code int, err error) {
 		fs.awaitStubGone(ospid)
 	}
 	g.release()
+	if exitNotifyHook != nil {
+		exitNotifyHook(g)
+	}
 	fs.processExit(g.ps, code, err == nil)
 }
+
+// exitNotifyHook, when set, sees each process as its exit is about to be
+// reported to its parent, after its exit-time cleanup.
+var exitNotifyHook func(g *dguest)
 
 // superseded reports whether g, a process leader, was replaced by a thread
 // that exec'd: the registry's entry for its pid now serves another channel.

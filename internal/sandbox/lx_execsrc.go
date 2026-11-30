@@ -4,20 +4,36 @@ package sandbox
 
 import (
 	"io"
-	"os"
 )
 
-// execSrc is the program an execve runs: a guest path read through the
-// overlay, or the open file execveat(AT_EMPTY_PATH) names.
+// execSrc is the program an execve runs: a guest path opened through the
+// Namespace when it loads, or the open file execveat(AT_EMPTY_PATH) names.
 type execSrc struct {
-	gp  string
-	f   *os.File
-	own bool // f is a reopened handle the loader must close once it has dup'd it
+	gp string
+	po progOpen
 }
 
-func (g *dguest) execSource(gp string, f *os.File) (execSrc, lxErrno) {
-	if f != nil {
-		return execSrc{f: f}, 0
+// release lets go of the open file s holds, if any.
+func (s *execSrc) release() { s.po.release() }
+
+// open is s's program file: the one s holds, which the caller takes over, or
+// the file at its path.
+func (g *dguest) open(s *execSrc) (progOpen, lxErrno) {
+	if s.po.f != nil {
+		po := s.po
+		s.po = progOpen{}
+		return po, 0
+	}
+	rp, e := g.resolve(s.gp, true)
+	if e != 0 {
+		return progOpen{}, e
+	}
+	return g.openProg(rp)
+}
+
+func (g *dguest) execSource(gp string, po progOpen) (execSrc, lxErrno) {
+	if po.f != nil {
+		return execSrc{po: po}, 0
 	}
 	fi, e := g.lstatGuest(gp)
 	if e != 0 {
@@ -30,33 +46,18 @@ func (g *dguest) execSource(gp string, f *os.File) (execSrc, lxErrno) {
 }
 
 func (g *dguest) execSrcHead(s execSrc) ([]byte, lxErrno) {
-	b, e := g.execSrcRead(s, binprmBuf)
-	return b, e
-}
-
-// execSrcRead reads up to n bytes of the program (all of it if n < 0).
-func (g *dguest) execSrcRead(s execSrc, n int) ([]byte, lxErrno) {
-	f := s.f
+	f := s.po.f
 	if f == nil {
-		rp, e := g.resolve(s.gp, true)
+		po, e := g.open(&s)
 		if e != 0 {
 			return nil, e
 		}
-		if f, e = g.openFile(rp); e != 0 {
-			return nil, e
-		}
-		defer f.Close()
+		defer po.release()
+		f = po.f
 	}
-	var r io.Reader = io.NewSectionReader(f, 0, 1<<62)
-	if n >= 0 {
-		r = io.LimitReader(r, int64(n))
-	}
-	b, err := io.ReadAll(r)
+	b, err := io.ReadAll(io.NewSectionReader(f, 0, binprmBuf))
 	if err != nil {
 		return nil, osErrno(err)
 	}
 	return b, 0
 }
-
-// markSrcOwn records that s.f is a reopened handle the loader must close.
-func markSrcOwn(s *execSrc, own bool) { s.own = own }

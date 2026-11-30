@@ -1,10 +1,12 @@
 // hostmap: a host-backed file is mapped from the host's own object (shared
 // coherence, private copy-on-write), reports its holes, punches and reserves
 // storage, syncs, and toggles O_APPEND on its open file description; a
-// read-only mount refuses a shared writable mapping.
+// read-only mount refuses a shared writable mapping. A file with no host object
+// (/m) keeps the same fallocate and SEEK_DATA/SEEK_HOLE contract.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -34,6 +36,27 @@ static void shared_map(void) {
 	close(fd);
 }
 
+// host_writer: a write the host makes to the file reaches the guest's shared
+// mapping, and the mapping's stores reach the host file, while it is mapped.
+// The host writes when it reads MAPPED and answers on stdin.
+static void host_writer(void) {
+	int fd = open("/w/h", O_RDWR);
+	CHECK(fd >= 0, "open /w/h errno=%d", errno);
+	char *m = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	CHECK(m != MAP_FAILED, "mmap shared errno=%d", errno);
+	if (m == MAP_FAILED)
+		return;
+	CHECK(m[100] == 'h', "host file content %c", m[100]);
+	m[200] = 'G';
+	printf("MAPPED\n");
+	fflush(stdout);
+	char c = 0;
+	CHECK(read(0, &c, 1) == 1 && c == 'w', "host answer %c errno=%d", c, errno);
+	CHECK(m[100] == 'H', "host write not seen by the mapping: %c", m[100]);
+	munmap(m, 4096);
+	close(fd);
+}
+
 static void private_map(void) {
 	int fd = open("/w/f", O_RDONLY);
 	char *m = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
@@ -47,10 +70,10 @@ static void private_map(void) {
 	close(fd);
 }
 
-static void holes(void) {
-	int fd = open("/w/sparse", O_RDWR | O_CREAT | O_TRUNC, 0644);
+static void holes(const char *path) {
+	int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
 	CHECK(ftruncate(fd, 1 << 20) == 0, "ftruncate errno=%d", errno);
-	char buf[4096];
+	char buf[8192];
 	memset(buf, 'D', sizeof buf);
 	CHECK(pwrite(fd, buf, sizeof buf, 512 << 10) == sizeof buf, "pwrite errno=%d", errno);
 	off_t d = lseek(fd, 0, SEEK_DATA);
@@ -61,10 +84,24 @@ static void holes(void) {
 	CHECK(lseek(fd, 1 << 20, SEEK_DATA) == -1 && errno == ENXIO, "SEEK_DATA at end errno=%d", errno);
 	errno = 0;
 	CHECK(lseek(fd, 1 << 20, SEEK_HOLE) == -1 && errno == ENXIO, "SEEK_HOLE at end errno=%d", errno);
+	errno = 0;
+	CHECK(lseek(fd, -1, SEEK_DATA) == -1 && errno == ENXIO, "SEEK_DATA -1 errno=%d", errno);
+	errno = 0;
+	CHECK(lseek(fd, -1, SEEK_HOLE) == -1 && errno == ENXIO, "SEEK_HOLE -1 errno=%d", errno);
+	errno = 0;
+	CHECK(fallocate(fd, 0, 1, INT64_MAX) == -1 && errno == EFBIG, "allocate past the largest offset errno=%d", errno);
+	errno = 0;
+	CHECK(fallocate(fd, FALLOC_FL_KEEP_SIZE, 1, INT64_MAX) == -1 && errno == EFBIG, "keep-size allocate past the largest offset errno=%d", errno);
+	errno = 0;
+	CHECK(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 1, INT64_MAX) == -1 && errno == EFBIG, "punch past the largest offset errno=%d", errno);
+	errno = 0;
+	CHECK(fallocate(fd, FALLOC_FL_PUNCH_HOLE, 1, INT64_MAX) == -1 && errno == EOPNOTSUPP, "punch without KEEP_SIZE past the largest offset errno=%d", errno);
 
 	CHECK(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 512 << 10, 4096) == 0, "punch errno=%d", errno);
 	char c = 1;
 	CHECK(pread(fd, &c, 1, (512 << 10) + 7) == 1 && c == 0, "punched byte %d", c);
+	CHECK(pread(fd, &c, 1, (512 << 10) + 4096) == 1 && c == 'D', "byte past the punch %d", c);
+
 	struct stat st;
 	fstat(fd, &st);
 	CHECK(st.st_size == 1 << 20, "punch changed size %lld", (long long)st.st_size);
@@ -123,8 +160,10 @@ static void readonly(void) {
 
 int main(void) {
 	shared_map();
+	host_writer();
 	private_map();
-	holes();
+	holes("/w/sparse");
+	holes("/m/sparse");
 	append();
 	readonly();
 	if (fails)

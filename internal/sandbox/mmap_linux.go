@@ -585,14 +585,14 @@ func (g *dguest) mmapFile(a [6]uint64) int64 {
 		return sErr(lxENODEV)
 	}
 	if d.f != nil {
-		return g.mmapHostFd(hostFd(d.f), d.f, a) // a supervisor-owned file or device
+		return g.mmapObject(hostFd(d.f), d.f, a) // a supervisor-owned file or device
 	}
 	// A file the host maps itself (core.Mapper): the backend's own object, for
 	// this mapping only.
 	var r int64
 	write := a[3]&unix.MAP_SHARED != 0 && a[2]&unix.PROT_WRITE != 0
 	ok, err := withMapObject(d.vf, write, func(fd int) error {
-		r = g.mmapHostFd(fd, d.vf, a)
+		r = g.mmapObject(fd, d.vf, a)
 		return nil
 	})
 	switch {
@@ -822,11 +822,11 @@ func (g *dguest) fillMemfd(mfd int, r io.ReaderAt, off, length int64) lxErrno {
 	return 0
 }
 
-// mmapHostFd maps a host file into the guest: a shared mapping is the host's own
+// mmapObject maps a host file into the guest: a shared mapping is the host's own
 // (its descriptor passed to the stub), a fixed executable re-map reuses the code
 // already there, and a private mapping is the file mapped directly (mmapPrivate)
 // or read into an anonymous region and rewritten if executable.
-func (g *dguest) mmapHostFd(fd int, f io.ReaderAt, a [6]uint64) (r int64) {
+func (g *dguest) mmapObject(fd int, f io.ReaderAt, a [6]uint64) (r int64) {
 	addr, length, prot, flags, off := a[0], a[1], a[2], a[3], int64(a[5])
 	if flags&unix.MAP_SHARED != 0 {
 		return g.mmapShared(fd, a)

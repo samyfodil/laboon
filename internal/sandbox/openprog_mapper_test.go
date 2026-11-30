@@ -42,7 +42,7 @@ func (f mapOnlyFile) WithMapping(write bool, fn func(core.MapObject) error) erro
 
 // A program on a backend that maps its files itself (core.Mapper) is loaded
 // from the backend's own object, not from a copy.
-func TestOpenReadMapper(t *testing.T) {
+func TestOpenProgMapper(t *testing.T) {
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -56,20 +56,27 @@ func TestOpenReadMapper(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := newDguest(fs, nil, nil, 0, Config{Mounts: []Mount{{"/m", mapOnlyFS{hostfs.Dir(dir)}}}})
-	f, _, e := g.openRead("/m/p")
+	po, e := g.openProg("/m/p")
 	if e != 0 {
 		t.Fatalf("errno %d", e)
 	}
-	defer f.Close()
-	got, err := f.Stat()
-	if err != nil {
-		t.Fatal(err)
-	}
+	defer po.release()
 	want, err := os.Stat(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !os.SameFile(got, want) {
-		t.Errorf("the loader got a copy of /m/p, not the file itself")
+	var got os.FileInfo
+	ok, err := withMapObject(po.f, false, func(fd int) error {
+		f, e := dupFd(fd, "p")
+		if e != 0 {
+			return lxErr(e)
+		}
+		defer f.Close()
+		var err error
+		got, err = f.Stat()
+		return err
+	})
+	if !ok || err != nil || !os.SameFile(got, want) {
+		t.Errorf("the loader maps a copy of /m/p, not the file itself: lent=%v err=%v", ok, err)
 	}
 }

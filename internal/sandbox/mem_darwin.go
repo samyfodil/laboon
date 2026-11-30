@@ -577,6 +577,14 @@ func (r *fileRegistry) id(d *dfile, m *memProc) uint64 {
 	return id
 }
 
+// fresh is an id no description has, for a file lent to a stub once.
+func (r *fileRegistry) fresh() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.next++
+	return r.next
+}
+
 func (r *fileRegistry) adopt(m *memProc, ids map[uint64]int32) {
 	r.mu.Lock()
 	for id := range ids {

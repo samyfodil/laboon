@@ -2,6 +2,7 @@ package bind
 
 import (
 	"errors"
+	"runtime"
 	"syscall"
 
 	. "github.com/samyfodil/laboon/core"
@@ -20,9 +21,12 @@ type bindFS struct {
 
 // Bind makes a FileSystem presenting fs's subtree at root. A bind of a
 // read-only filesystem is read-only, as a bind mount keeps its source's
-// MNT_READONLY.
+// MNT_READONLY. The bind holds root for as long as it lives, as a mount pins
+// its root dentry: it stays the directory it was bound from, whatever is
+// renamed onto or away from that directory's name.
 func Bind(fs FileSystem, root Node) FileSystem {
 	b := &bindFS{fs: fs, root: root}
+	runtime.AddCleanup(b, func(release func()) { release() }, Hold(root))
 	if IsReadOnly(fs) {
 		return readOnlyBind{b}
 	}

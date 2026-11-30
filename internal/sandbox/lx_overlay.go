@@ -92,9 +92,6 @@ func nodeStat(a core.Attr, id core.NodeID) lxStat {
 	if a.Blksize > 0 {
 		s.blksize = uint32(a.Blksize)
 	}
-	if s.nlink == 0 {
-		s.nlink = 1
-	}
 	return s
 }
 

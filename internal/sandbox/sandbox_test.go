@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -208,6 +209,36 @@ func TestSysVIPC(t *testing.T) {
 	code, err := Run(context.Background(), out, Config{RootFS: HostRoot(root), Args: []string{"ipctest"}, Stdout: &o, Stderr: &o})
 	if err != nil || code != 0 || !strings.HasSuffix(o.String(), "ALL OK\n") {
 		t.Fatalf("code = %d, err = %v, out = %q", code, err, o.String())
+	}
+}
+
+// TestSysVUndoBeforeExitNotify: a process's SEM_UNDO adjustments are applied
+// before its parent can see it exit (Linux's exit_sem before exit_notify), so
+// a parent's wait never returns to semaphores the child still holds.
+func TestSysVUndoBeforeExitNotify(t *testing.T) {
+	var mu sync.Mutex
+	var held []int
+	exitNotifyHook = func(g *dguest) {
+		g.mp.mu.Lock()
+		n := len(g.mp.semadj)
+		g.mp.mu.Unlock()
+		if n != 0 {
+			mu.Lock()
+			held = append(held, g.tgid)
+			mu.Unlock()
+		}
+	}
+	t.Cleanup(func() { exitNotifyHook = nil })
+	root, out := guestRoot(t, "ipctest")
+	var o bytes.Buffer
+	code, err := Run(context.Background(), out, Config{RootFS: HostRoot(root), Args: []string{"ipctest"}, Stdout: &o, Stderr: &o})
+	if err != nil || code != 0 || !strings.HasSuffix(o.String(), "ALL OK\n") {
+		t.Fatalf("code = %d, err = %v, out = %q", code, err, o.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(held) != 0 {
+		t.Errorf("processes %v reported their exit still holding SEM_UNDO adjustments", held)
 	}
 }
 

@@ -3,41 +3,64 @@
 package sandbox
 
 import (
+	"errors"
 	"os"
 	"sync"
 
+	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
+	"github.com/samyfodil/laboon/internal/namespace"
 )
 
-// fifo returns the rendezvous for a FIFO at resolved guest path gp, creating it
-// once. It persists for the run and is reused (counts fall back to zero as ends
-// close), so there is no entry teardown to race against.
-func (fs *dfs) fifo(gp string) *fifoRv {
+// fifo returns the rendezvous of the FIFO object id, creating it once. It
+// persists for the run and is reused (counts fall back to zero as ends
+// close), so there is no entry teardown to race against. It is the object's,
+// as Linux's pipe is the inode's: every name of one FIFO meets in it, and a
+// FIFO that later takes a name meets in its own.
+func (fs *dfs) fifo(id core.NodeID) *fifoRv {
 	fs.fifoMu.Lock()
 	defer fs.fifoMu.Unlock()
 	if fs.fifos == nil {
-		fs.fifos = map[string]*fifoRv{}
+		fs.fifos = map[core.NodeID]*fifoRv{}
 	}
-	rv := fs.fifos[gp]
+	rv := fs.fifos[id]
 	if rv == nil {
 		rv = &fifoRv{}
 		rv.cond = sync.NewCond(&rv.mu)
-		fs.fifos[gp] = rv
+		fs.fifos[id] = rv
 	}
 	return rv
 }
 
-// openFifo opens a FIFO through the rendezvous. rv.mu is held throughout: the
-// backend opens below are non-blocking (the counts gate them so the peer is
-// present), so nothing blocks here except the explicit interruptible waits,
-// which release the lock. rv.mu is a leaf — taken only here and in drop — so
-// holding it across the backend open and the install cannot invert with another
-// lock. errRestart (a signal or teardown ended a wait) restarts the open or
+// openFifo opens the FIFO gp names through its rendezvous. The FIFO is
+// resolved once, so the wait and the open are of that one object, whatever
+// takes its name meanwhile. rv.mu is held throughout: the backend open below
+// is non-blocking (the counts gate it so the peer is present), so nothing
+// blocks here except the explicit interruptible waits, which release the
+// lock. rv.mu is a leaf — taken only here and in drop — so holding it across
+// the backend open and the install cannot invert with another lock.
+// errRestart (a signal or teardown ended a wait) restarts the open or
 // surfaces as EINTR, as a real FIFO open interrupted by a signal does.
 func (g *dguest) openFifo(gp string, flags int64) int64 {
+	loc, err := g.vns().Resolve(gp, false)
+	if err != nil {
+		return sErr(osErrno(err))
+	}
+	d, e := g.fifoDesc(loc, gp, flags)
+	if e != 0 {
+		return sErr(e)
+	}
+	return g.installD(d, flags)
+}
+
+// fifoDesc opens the FIFO at loc, reached at gp: a new description of it once
+// its peer end is open.
+func (g *dguest) fifoDesc(loc namespace.Loc, gp string, flags int64) (*dfile, lxErrno) {
+	release := core.Hold(loc.Node)
+	defer release()
 	acc := flags & lxOAccmod
 	nonblock := flags&lxONonblock != 0
-	rv := g.dfs.fifo(gp)
+	rv := g.dfs.fifo(loc.Node.ID())
 	rv.mu.Lock()
 
 	if acc == lxOWronly {
@@ -45,19 +68,19 @@ func (g *dguest) openFifo(gp string, flags int64) int64 {
 		for rv.realReads == 0 {
 			if nonblock {
 				rv.mu.Unlock()
-				return sErr(lxENXIO)
+				return nil, lxENXIO
 			}
 			if !g.condWaitIntr(rv.cond) {
 				rv.mu.Unlock()
-				return sErr(errRestart)
+				return nil, errRestart
 			}
 		}
 	}
 
-	of, e := g.openFifoHost(gp, flags)
+	of, e := openFifoHost(loc.Node, gp, flags)
 	if e != 0 {
 		rv.mu.Unlock()
-		return sErr(e)
+		return nil, e
 	}
 	if acc != lxOWronly {
 		rv.realReads++
@@ -80,33 +103,36 @@ func (g *dguest) openFifo(gp string, flags int64) int64 {
 				rv.cond.Broadcast()
 				rv.mu.Unlock()
 				of.Close()
-				return sErr(errRestart)
+				return nil, errRestart
 			}
 		}
 	}
 	rv.mu.Unlock()
-	return g.installD(&dfile{f: of, gp: gp, stub: -1, fifo: rv}, flags)
+	return &dfile{f: of, gp: gp, stub: -1, fifo: rv}, 0
 }
 
-// openFifoHost opens the FIFO's backing node non-blocking, so the open never
-// blocks while rv.mu is held (the counts ensure the peer is present, so the
-// open returns at once). The host fd stays non-blocking; the guest keeps its
-// own flag, and its blocking reads and writes block in the interruptible IO
-// path (hostInterruptibleRead/Write poll the fd), not on the host open.
-func (g *dguest) openFifoHost(gp string, flags int64) (*os.File, lxErrno) {
+// openFifoHost opens the FIFO node n non-blocking, so the open never blocks
+// while rv.mu is held (the counts ensure the peer is present, so the open
+// returns at once). The host fd stays non-blocking; the guest keeps its own
+// flag, and its blocking reads and writes block in the interruptible IO path
+// (hostInterruptibleRead/Write poll the fd), not on the host open.
+func openFifoHost(n core.Node, gp string, flags int64) (*os.File, lxErrno) {
 	hf := goOpenFlags(flags)&^(os.O_CREATE|os.O_EXCL|os.O_TRUNC) | hostfs.HostONonblock
-	loc, err := g.vns().Resolve(gp, false)
+	nf, err := n.Open(hf)
 	if err != nil {
 		return nil, osErrno(err)
 	}
-	nf, err := loc.Node.Open(hf)
-	if err != nil {
-		return nil, osErrno(err)
-	}
-	of, ok := hostDupOf(nf, gp)
-	nf.Close()
+	defer nf.Close()
+	s, ok := nf.(core.FifoStreamer)
 	if !ok {
 		return nil, lxEINVAL
+	}
+	of, err := s.Stream()
+	if errors.Is(err, errors.ErrUnsupported) {
+		return nil, lxEINVAL
+	}
+	if err != nil {
+		return nil, osErrno(err)
 	}
 	return of, 0
 }

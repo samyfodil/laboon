@@ -251,6 +251,15 @@ func procFdPath(fd int) string { return "/proc/self/fd/" + strconv.Itoa(fd) }
 // but an offset and status flags of its own, as an open of its
 // /proc/<pid>/fd link is. A file that will not open again is shared instead.
 func reopenOf(f *os.File) (*os.File, error) {
+	nf, err := reopenOwn(f)
+	if err != nil {
+		return dupOf(f)
+	}
+	return nf, nil
+}
+
+// reopenOwn is a new open file description of f's file, with f's access mode.
+func reopenOwn(f *os.File) (*os.File, error) {
 	fd := int(fdOf(f))
 	fl, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
 	if err != nil {
@@ -258,7 +267,7 @@ func reopenOf(f *os.File) (*os.File, error) {
 	}
 	nfd, err := unix.Open(procFdPath(fd), fl&unix.O_ACCMODE|unix.O_CLOEXEC|unix.O_NOCTTY, 0)
 	if err != nil {
-		return dupOf(f)
+		return nil, err
 	}
 	return os.NewFile(uintptr(nfd), f.Name()), nil
 }

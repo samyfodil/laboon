@@ -516,6 +516,15 @@ func lxMakedev(major, minor uint64) uint64 {
 // should it name a FIFO by then). A file that will not open again is shared
 // instead.
 func reopenOf(f *os.File) (*os.File, error) {
+	nf, err := reopenOwn(f)
+	if err != nil {
+		return dupOf(f)
+	}
+	return nf, nil
+}
+
+// reopenOwn is a new open file description of f's file, with f's access mode.
+func reopenOwn(f *os.File) (*os.File, error) {
 	fd := int(fdOf(f))
 	fl, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
 	if err != nil {
@@ -523,17 +532,17 @@ func reopenOf(f *os.File) (*os.File, error) {
 	}
 	buf := make([]byte, unix.PathMax)
 	if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETPATH, int(uintptr(unsafe.Pointer(&buf[0])))); err != nil {
-		return dupOf(f)
+		return nil, unix.EBADF
 	}
 	p := unix.ByteSliceToString(buf)
 	nfd, err := unix.Open(p, fl&unix.O_ACCMODE|unix.O_CLOEXEC|unix.O_NOCTTY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return dupOf(f)
+		return nil, unix.EBADF
 	}
 	var a, b unix.Stat_t
 	if unix.Fstat(fd, &a) != nil || unix.Fstat(nfd, &b) != nil || a.Dev != b.Dev || a.Ino != b.Ino {
 		unix.Close(nfd)
-		return dupOf(f)
+		return nil, unix.EBADF
 	}
 	if _, err := unix.FcntlInt(uintptr(nfd), unix.F_SETFL, 0); err != nil {
 		unix.Close(nfd)

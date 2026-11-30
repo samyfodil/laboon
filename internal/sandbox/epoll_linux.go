@@ -79,6 +79,9 @@ func (g *dguest) epollCtl(epfd int64, op int64, fd int64, evAddr uint64) int64 {
 	if !ok {
 		return sErr(lxEBADF)
 	}
+	if d.fx.opath {
+		return sErr(lxEBADF)
+	}
 	if (d.f == nil && d.ops == nil) || d == epd {
 		return sErr(lxEPERM)
 	}

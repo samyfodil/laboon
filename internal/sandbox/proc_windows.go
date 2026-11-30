@@ -10,6 +10,7 @@ import (
 	"io"
 	"sync/atomic"
 
+	"github.com/samyfodil/laboon/internal/namespace"
 	"golang.org/x/sys/windows"
 )
 
@@ -641,42 +642,40 @@ func endWinProcess(child *dguest, code int, err error) {
 	if errors.Is(err, errExited) && fs.sigs().killedBy(child.tgid) == 0 {
 		child.faultDied()
 	}
-	fs.childDone(child, code, err)
-	if !shared && child.mp.w != nil && child.mp.w.sp != nil {
+	own := !shared && child.mp.w != nil && child.mp.w.sp != nil
+	if own {
 		// The address space is gone: settle its SysV attachments and SEM_UNDO
-		// adjustments, and release its shared backings.
+		// adjustments, and release its shared backings, before the parent's
+		// wait can see the exit (Linux's exit_sem before exit_notify).
 		child.mp.detachAll(child)
 		child.mp.undoSems(child)
 		child.mp.dropBackings(fs)
+	}
+	fs.childDone(child, code, err)
+	if own {
 		child.mp.w.sp.close()
 	}
 }
 
 // readImage reads all of the program, with its file identity.
-func (g *dguest) readImage(s execSrc) (imageSrc, lxErrno) {
-	f, stable := s.f, false
-	if f == nil {
-		rp, e := g.resolve(s.gp, true)
-		if e != 0 {
-			return imageSrc{}, e
-		}
-		if f, stable, e = g.openRead(rp); e != 0 {
-			return imageSrc{}, e
-		}
-		defer f.Close()
+func (g *dguest) readImage(s *execSrc) (imageSrc, lxErrno) {
+	po, e := g.open(s)
+	if e != 0 {
+		return imageSrc{}, e
 	}
-	fi, err := f.Stat()
+	defer po.release()
+	fi, err := po.f.Stat()
 	if err != nil {
 		return imageSrc{}, osErrno(err)
 	}
 	b := make([]byte, fi.Size())
-	n, err := f.ReadAt(b, 0)
+	n, err := po.f.ReadAt(b, 0)
 	if err != nil && err != io.EOF {
 		return imageSrc{}, osErrno(err)
 	}
 	b = b[:n]
-	id, ok := fileIdentity(f)
-	return imageSrc{data: b, id: id, hasID: ok, stable: stable}, 0
+	id, ok := infoIdentity(fi)
+	return imageSrc{data: b, id: id, hasID: ok, stable: po.stable}, 0
 }
 
 // winArgMax bounds what an execve's argv and envp may hold together: the
@@ -721,7 +720,7 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	if total > winArgMax {
 		return fail(lxE2BIG)
 	}
-	src, e := dg.readImage(t.src)
+	src, e := dg.readImage(&t.src)
 	if e != 0 {
 		return fail(e)
 	}
@@ -767,7 +766,7 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	dg.ps.shared, dg.ps.forked = false, false
 	fs.mu.Unlock()
 	dg.execDone(t.comm)
-	dg.noteExec(t.gp, t.comm, argv, dg.exePin(&t))
+	dg.noteExec(t.gp, t.comm, argv, dg.exePin(&t, namespace.Loc{}))
 	// A tracer sees the exec stop and the call's exit with the new image in
 	// place, before its first instruction.
 	w, err := old.run.boot(dg, src, argv, envv, func(entry, sp uint64) { dg.ptraceExec(oldTid, entry, sp) })
