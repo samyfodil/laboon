@@ -21,6 +21,10 @@
 //            (futex, clock_gettime, sigaltstack, rt_sigprocmask) act on it
 //   fixed:   mappings placed over parts of a shared one (MAP_FIXED) take
 //            their pages, and the file and the pages beside them keep theirs
+//   fixedfill: private MAP_FIXED mappings whose offset is not 16 KiB in step
+//            with the address, or whose 16 KiB pages they share, see a write
+//            made before their first touch, in this process, a fork child
+//            and a read() into them; one past the end reads the file's part
 // build: -static-pie -pthread
 #include <fcntl.h>
 #include <pthread.h>
@@ -562,6 +566,66 @@ static int fixed(void) {
 	return 0;
 }
 
+static int fixedfill(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0)
+		return bad("open");
+	char *r = mmap(0, 64 * PG, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (r == MAP_FAILED)
+		return bad("reserve");
+	char *b = (char *)(((unsigned long)r + 4 * PG - 1) & ~(4UL * PG - 1));
+	char *f = mmap(b, 12 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, PG);
+	if (f != b)
+		return bad("mmap out of step");
+	if (pwrite(fd, "LATE", 4, 6 * PG) != 4)
+		return bad("pwrite");
+	if (memcmp(f + 5 * PG, "LATE", 4) != 0 || f[5 * PG + 4] != 'A' + 6)
+		return bad("write before the first touch not seen");
+	if (!pageOK(f, 1) || !pageOK(f + 3 * PG, 4) || !pageOK(f + 7 * PG, 8))
+		return bad("content out of step");
+	f[0] = 'x';
+	char c;
+	if (pread(fd, &c, 1, PG) != 1 || c != 'A' + 1)
+		return bad("private store reached the file");
+	pid_t pid = fork();
+	if (pid == 0)
+		_exit(pageOK(f + 9 * PG, 10) && pageOK(f + 11 * PG, 12) ? 0 : 1);
+	int st;
+	if (pid < 0 || waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+		return bad("fork child");
+	int pp[2];
+	if (pipe(pp) != 0 || write(pp[1], "PIPE", 4) != 4 || read(pp[0], f + 10 * PG, 4) != 4)
+		return bad("read into a page not touched yet");
+	if (memcmp(f + 10 * PG, "PIPE", 4) != 0 || f[10 * PG + 4] != 'A' + 11 || !pageOK(f + 9 * PG, 10))
+		return bad("read() content");
+
+	char *n = b + 16 * PG;
+	if (mmap(n, PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != n ||
+	    mmap(n + 11 * PG, PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != n + 11 * PG)
+		return bad("neighbours");
+	n[0] = 'n';
+	n[11 * PG] = 'm';
+	char *g = mmap(n + PG, 10 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 21 * PG);
+	if (g != n + PG)
+		return bad("mmap between neighbours");
+	if (pwrite(fd, "SOON", 4, 26 * PG) != 4 || memcmp(g + 5 * PG, "SOON", 4) != 0)
+		return bad("write before the first touch not seen between neighbours");
+	if (pwrite(fd, "AGAIN", 5, 26 * PG) != 5 || memcmp(g + 5 * PG, "AGAIN", 5) != 0)
+		return bad("write after a touch not seen by a page not stored to");
+	if (!pageOK(g, 21) || !pageOK(g + 2 * PG, 23) || !pageOK(g + 9 * PG, 30))
+		return bad("content between neighbours");
+	if (n[0] != 'n' || n[11 * PG] != 'm')
+		return bad("neighbours changed");
+
+	char *e = mmap(b + 32 * PG, 8 * PG, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 62 * PG);
+	if (e != b + 32 * PG)
+		return bad("mmap past the end");
+	if (!pageOK(e, 62) || !pageOK(e + PG, 63))
+		return bad("the file's part of a page past the end");
+	printf("LAZY-OK\n");
+	return 0;
+}
+
 int main(int argc, char **argv) {
 	setvbuf(stdout, 0, _IONBF, 0);
 	const char *m = argc > 1 ? argv[1] : "sparse";
@@ -593,5 +657,7 @@ int main(int argc, char **argv) {
 		return stubmem();
 	if (!strcmp(m, "fixed"))
 		return fixed();
+	if (!strcmp(m, "fixedfill"))
+		return fixedfill();
 	return bad("mode");
 }

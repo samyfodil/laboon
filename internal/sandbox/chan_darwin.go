@@ -150,12 +150,13 @@ func (c *channel) copyOp(kind uint64, addr, n uint64) error {
 	return nil
 }
 
-// askArgs makes request kind of the stub with args a0, a1, a2 and returns its
-// answer and the args it left; the args the slot's syscall holds are kept.
-func (c *channel) askArgs(kind, a0, a1, a2 uint64) (uint64, [6]uint64, error) {
+// askArgs makes request kind of the stub with args and returns its answer
+// and the args it left; the args the slot's syscall holds are kept.
+func (c *channel) askArgs(kind uint64, args ...uint64) (uint64, [6]uint64, error) {
 	held := c.page.args
 	defer func() { c.page.args = held }()
-	c.page.args = [6]uint64{a0, a1, a2}
+	c.page.args = [6]uint64{}
+	copy(c.page.args[:], args)
 	c.reply(kind)
 	if err := c.wait(); err != nil {
 		return 0, c.page.args, err
@@ -166,8 +167,8 @@ func (c *channel) askArgs(kind, a0, a1, a2 uint64) (uint64, [6]uint64, error) {
 	return c.page.ret, c.page.args, nil
 }
 
-func (c *channel) ask(kind, a0, a1, a2 uint64) (uint64, error) {
-	r, _, err := c.askArgs(kind, a0, a1, a2)
+func (c *channel) ask(kind uint64, args ...uint64) (uint64, error) {
+	r, _, err := c.askArgs(kind, args...)
 	return r, err
 }
 

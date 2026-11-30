@@ -24,12 +24,15 @@ func (g *dguest) copyOp(kind, addr, n uint64) error {
 	}
 }
 
-// lazyOpen fills the lazy page lz stopped at and has the stub open it.
+// lazyOpen fills the lazy page lz stopped at and has the stub open it. The
+// stub hears of a fill past the end too: a page it copies from two pages of
+// the backing reads zero past the end in its second (stub/macos/vmm.zig
+// fillApply).
 func (g *dguest) lazyOpen(lz *errLazy) bool {
 	g.pinLazy(lz)
 	var res int64
 	if lz.op != pgOpNone {
-		if res = g.pagerServe(lz.id, lz.off, lz.op, lz.n); res < 0 || res&pagerBus != 0 {
+		if res = g.pagerServe(lz.id, lz.off, lz.op, lz.n); res < 0 {
 			return false
 		}
 	}
@@ -37,7 +40,7 @@ func (g *dguest) lazyOpen(lz *errLazy) bool {
 	if lz.op != pgOpRead {
 		w = 1
 	}
-	r, err := g.ch.ask(repLazyOpen, lz.page, uint64(res), w)
+	r, err := g.ch.ask(repLazyOpen, lz.page, uint64(res), w, lz.off)
 	return err == nil && r == 0
 }
 

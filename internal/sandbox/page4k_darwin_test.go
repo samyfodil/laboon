@@ -44,6 +44,35 @@ func TestPage4KDynamic(t *testing.T) {
 	}
 }
 
+// TestPage4KDynamicLazy is TestPage4KDynamic with its library a non-host
+// file: ld-musl maps the library's 4 KiB segments, out of step with the arm64
+// host's 16 KiB pages, and they are filled on demand, its code too.
+func TestPage4KDynamicLazy(t *testing.T) {
+	root := alpineRoot(t)
+	copyGuest(t, filepath.Join(root, "bin/page4kdyn"), "page4kdyn")
+	lib, err := os.ReadFile(guestPath(t, "libm5k.so"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newWBFS(len(lib))
+	copy(c.file.data, lib)
+	dir := filepath.Join(root, "lazylib")
+	os.RemoveAll(dir)
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/data/f", filepath.Join(dir, "libm5k.so")); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errs := runCfg(t, root, func(cfg *Config) {
+		cfg.Mounts = []Mount{{Guest: "/data", FS: c}}
+		cfg.Env = append(cfg.Env, "LD_LIBRARY_PATH=/lazylib")
+	}, "/bin/page4kdyn", "page4kdyn")
+	if code != 0 || !strings.Contains(out, "pagesize=4096\n") || !strings.Contains(out, "page4k fails=0\n") {
+		t.Fatalf("code=%d out=%q err=%q", code, out, errs)
+	}
+}
+
 // TestX64Dynamic runs Alpine's dynamically linked x86-64 busybox and apk,
 // whichever the host's architecture: an x86-64 guest sees 4 KiB pages, and
 // ld-musl maps its libraries at 4 KiB.

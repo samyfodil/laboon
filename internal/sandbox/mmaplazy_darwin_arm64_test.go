@@ -21,6 +21,7 @@ func TestMmapLazyHvf(t *testing.T) {
 		{"exec", 4, "LAZY-OK"},
 		{"budget", 4096, "LAZY-OK"},
 		{"fixed", 16, "LAZY-OK"},
+		{"fixedfill", 64, "LAZY-OK"},
 		{"fork", 4, "LAZY-OK"},
 		{"msyncfork", 4, "LAZY-OK"},
 	} {
