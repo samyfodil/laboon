@@ -280,9 +280,14 @@ func (g *dguest) descExec(d *dfile) (rf *os.File, own bool, e lxErrno) {
 		rf, own = f, true
 	case d.f != nil:
 		rf = d.f
-	case d.vf != nil: // a host regular file: the loader gets a descriptor of its own
-		f, ok := hostDupOf(d.vf, d.gp)
-		if !ok {
+	case d.vf != nil: // a regular file the host maps: the loader maps a descriptor of its own
+		var f *os.File
+		de := lxEACCES
+		withMapObject(d.vf, false, func(fd int) error {
+			f, de = dupFd(fd, d.gp)
+			return nil
+		})
+		if de != 0 {
 			return nil, false, lxEACCES
 		}
 		rf, own = f, true

@@ -1310,7 +1310,18 @@ func (g *dguest) openRead(gp string) (*os.File, bool, lxErrno) {
 	if err != nil {
 		return nil, false, osErrno(err)
 	}
-	of, ok := hostDupOf(f, gp)
+	var of *os.File
+	var ok bool
+	if loc.Node.Kind() == core.Reg { // the loader maps a descriptor of its own
+		withMapObject(f, false, func(fd int) error {
+			var e lxErrno
+			of, e = dupFd(fd, gp)
+			ok = e == 0
+			return nil
+		})
+	} else {
+		of, ok = hostDupOf(f, gp)
+	}
 	if !ok {
 		// A non-host regular file (an in-memory backend: tmpfs, WithMount) a caller
 		// here must read as a host file — loading an executable to map and rewrite.
@@ -2006,8 +2017,12 @@ func (g *dguest) fcntl(fd, cmd int64, arg uint64) int64 {
 		}
 		if d.ops != nil {
 			d.ops.setFlags(g, d, int64(arg))
-		} else if fd, ok := d.hostFd(); ok && (d.fx.oflags^int64(arg))&lxOAppend != 0 && d.fx.hasFlags {
-			setHostAppend(fd, arg&lxOAppend != 0)
+		} else if (d.fx.oflags^int64(arg))&lxOAppend != 0 && d.fx.hasFlags {
+			if a, ok := d.fsFile().(core.AppendSetter); ok {
+				a.SetAppend(arg&lxOAppend != 0)
+			} else if d.f != nil {
+				setHostAppend(hostFd(d.f), arg&lxOAppend != 0)
+			}
 		}
 		if d.fx.hasFlags {
 			d.fx.oflags = d.fx.oflags&^(lxOSetflMask&^lxONonblock) | int64(arg)&(lxOSetflMask&^lxONonblock)
@@ -2052,8 +2067,8 @@ func (g *dguest) fcntl(fd, cmd int64, arg uint64) int64 {
 			if e := d.pipe.io.resize(int32(n)); e != 0 {
 				return sErr(e)
 			}
-		} else if hfd, ok := d.hostFd(); ok {
-			if e := setHostPipeSize(hfd, int(n)); e != 0 {
+		} else if d.f != nil {
+			if e := setHostPipeSize(hostFd(d.f), int(n)); e != 0 {
 				return sErr(e)
 			}
 		}

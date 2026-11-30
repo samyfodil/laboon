@@ -39,7 +39,7 @@ type fileOps interface {
 	statfs(g *dguest, d *dfile) (core.StatFS, error)
 	truncate(g *dguest, d *dfile, size int64) int64
 	fallocate(g *dguest, d *dfile, mode, off, n int64) int64
-	fsync(g *dguest, d *dfile) int64
+	fsync(g *dguest, d *dfile, data bool) int64
 	// setFlags applies a change of the F_SETFL status flags, after the
 	// description's own copy (fx.oflags) is checked and before it is updated.
 	setFlags(g *dguest, d *dfile, flags int64)
@@ -196,7 +196,7 @@ func (regOps) truncate(g *dguest, d *dfile, length int64) int64 {
 	if e := d.checkSeals(st.size, length, false); e != 0 {
 		return sErr(e)
 	}
-	host := d.hostFd
+	host := hostObj(d.mapObj)
 	if d.vn != nil {
 		host = g.dfs.sharedOf(d.vn, d.vf)
 	}
@@ -211,19 +211,24 @@ func (regOps) fallocate(g *dguest, d *dfile, mode, off, n int64) int64 {
 	if d.nonHost() {
 		return g.vfFallocate(d, mode, off, n)
 	}
-	return g.fallocateHostFd(d, mode, off, n)
+	return g.fallocateFile(d, mode, off, n)
 }
 
-func (regOps) fsync(g *dguest, d *dfile) int64 {
-	if err := d.vfSync(); err != nil {
+func (regOps) fsync(g *dguest, d *dfile, data bool) int64 {
+	if err := d.vfSync(data); err != nil {
 		return sErr(osErrno(err))
 	}
 	return 0
 }
 
 func (regOps) setFlags(g *dguest, d *dfile, flags int64) {
-	if fd, ok := d.hostFd(); ok && (d.fx.oflags^flags)&lxOAppend != 0 && d.fx.hasFlags {
-		setHostAppend(fd, flags&lxOAppend != 0)
+	if (d.fx.oflags^flags)&lxOAppend == 0 || !d.fx.hasFlags {
+		return
+	}
+	if a, ok := d.fsFile().(core.AppendSetter); ok {
+		a.SetAppend(flags&lxOAppend != 0)
+	} else if d.f != nil {
+		setHostAppend(hostFd(d.f), flags&lxOAppend != 0)
 	}
 }
 
@@ -270,7 +275,7 @@ func (dirOps) seek(g *dguest, d *dfile, off, whence int64) int64 {
 // fsync flushes the directory where its host can; a host that cannot flush a
 // directory it holds read-only (Windows refuses one without write access) has
 // nothing the guest could act on, so it succeeds as on Linux.
-func (dirOps) fsync(g *dguest, d *dfile) int64 {
+func (dirOps) fsync(g *dguest, d *dfile, _ bool) int64 {
 	if s, ok := d.dh.(interface{ Sync() error }); ok {
 		s.Sync()
 	}
@@ -343,7 +348,7 @@ func dirHandle(n core.Node) core.File {
 	if err != nil {
 		return nil
 	}
-	if _, host := hostFdOf(h); !host {
+	if !hostBacked(h) {
 		h.Close()
 		return nil
 	}

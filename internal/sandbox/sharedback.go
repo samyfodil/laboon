@@ -371,18 +371,19 @@ func (fs *dfs) putBacking(id core.NodeID, sb *shBacking) {
 	fs.sharedN.Add(1)
 }
 
-// sharedOf names the host object that holds node's content for a truncate: f's
-// own descriptor for a host file, the live shared backing's object for a
+// sharedOf lends the host object that holds node's content for a truncate:
+// f's own (core.Mapper) for a host file, the live shared backing's object for a
 // non-host file that is mapped shared (whose views Windows must let go of).
-func (fs *dfs) sharedOf(n core.Node, f core.File) func() (int, bool) {
-	return func() (int, bool) {
-		if fd, ok := hostFdOf(f); ok {
-			return fd, true
+func (fs *dfs) sharedOf(n core.Node, f core.File) hostObj {
+	return func(fn func(fd int)) bool {
+		if ok, err := withMapObject(f, false, func(fd int) error { fn(fd); return nil }); ok {
+			return err == nil
 		}
 		if sb := fs.backing(n.ID()); sb != nil {
-			return sb.fd(), true
+			fn(sb.fd())
+			return true
 		}
-		return -1, false
+		return false
 	}
 }
 
@@ -398,7 +399,7 @@ func (fs *dfs) truncateLive(n core.Node, f core.File, size int64) error {
 // truncateShared truncates node, opened as f, through its live shared backing,
 // reporting whether it had one.
 func (fs *dfs) truncateShared(n core.Node, f core.File, size int64) (bool, error) {
-	if _, ok := hostFdOf(f); ok {
+	if _, ok := f.(core.Mapper); ok {
 		return false, nil
 	}
 	for sb := fs.backing(n.ID()); sb != nil; sb = fs.backing(n.ID()) {

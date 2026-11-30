@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"errors"
 	"io"
 	"math"
 	"syscall"
@@ -14,9 +15,9 @@ import (
 // the fd and the file offset; the filesystem (vfs.FileSystem, public) links the
 // file to its backing and answers ReadAt/WriteAt/Truncate/Stat. The backing never
 // sees the guest — the guest-facing work (mmap into guest memory, the Linux stat
-// layout) is done here, around the backing's clean interface. A host-backed file
-// returns an *os.File from Open, and that is the only "can this be mapped or
-// zero-copied directly" capability; anything else takes the generic path.
+// layout) is done here, around the backing's clean interface. A file the host
+// can map itself offers core.Mapper, the only "can this be mapped directly"
+// capability; anything else takes the generic path.
 //
 // These are plain methods, not an interface a filesystem implements, so a
 // filesystem carries no sandbox types and no global state is needed.
@@ -36,7 +37,7 @@ func (d *dfile) nonHost() bool {
 	if d.vf == nil {
 		return false
 	}
-	_, ok := hostFdOf(d.vf)
+	_, ok := d.vf.(core.Mapper)
 	return !ok
 }
 
@@ -245,11 +246,26 @@ func (d *dfile) vfSeek(off int64, whence int) (int64, error) {
 	return d.fpos, nil
 }
 
-// seekDataHole finds the next data or hole at or after off: the host's sparse
-// map for a host file, else the whole file is data and its end the only hole.
+// seekDataHole finds the next data or hole at or after off: the file's own
+// map of its holes (core.HoleSeeker), else the whole file is data and its end
+// the only hole.
 func (d *dfile) seekDataHole(off int64, hole bool) (int64, error) {
-	if fd, ok := d.hostFd(); ok && hostHoles && d.shared() == nil {
-		p, e := seekDataHole(fd, off, hole)
+	if h, ok := d.fsFile().(core.HoleSeeker); ok && d.shared() == nil {
+		seek := h.SeekData
+		if hole {
+			seek = h.SeekHole
+		}
+		p, err := seek(off)
+		if err != nil {
+			if errors.Is(err, syscall.ENXIO) {
+				return 0, lxErr(lxENXIO)
+			}
+			return 0, lxErr(lxEINVAL)
+		}
+		return p, nil
+	}
+	if d.f != nil && hostHoles && d.fsFile() == nil {
+		p, e := seekDataHole(hostFd(d.f), off, hole)
 		if e != 0 {
 			return 0, lxErr(e)
 		}
@@ -280,7 +296,7 @@ func (d *dfile) vfTruncate(size int64) error {
 // vfSync flushes the file: the content of a live shared backing is written back
 // to it first, as fsync writes a file's dirty mapped pages. An in-memory backing
 // is then already durable.
-func (d *dfile) vfSync() error {
+func (d *dfile) vfSync(data bool) error {
 	for sb := d.shared(); sb != nil; sb = d.shared() {
 		err := sb.syncRange(0, math.MaxInt64)
 		if err == nil {
@@ -289,6 +305,12 @@ func (d *dfile) vfSync() error {
 		if err != errEvicted {
 			return err
 		}
+	}
+	if s, ok := d.vf.(core.Syncer); ok {
+		if data {
+			return s.DataSync()
+		}
+		return s.Sync()
 	}
 	if s, ok := d.vf.(interface{ Sync() error }); ok {
 		return s.Sync()

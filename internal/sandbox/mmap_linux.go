@@ -548,10 +548,21 @@ func (g *dguest) mmapFile(a [6]uint64) int64 {
 	if d.f != nil {
 		return g.mmapHostFd(hostFd(d.f), d.f, a) // a supervisor-owned file or device
 	}
-	if fd, ok := d.hostFd(); ok {
-		return g.mmapHostFd(fd, d.vf, a) // a host-backed regular file: the file itself
+	// A file the host maps itself (core.Mapper): the backend's own object, for
+	// this mapping only.
+	var r int64
+	write := a[3]&unix.MAP_SHARED != 0 && a[2]&unix.PROT_WRITE != 0
+	ok, err := withMapObject(d.vf, write, func(fd int) error {
+		r = g.mmapHostFd(fd, d.vf, a)
+		return nil
+	})
+	switch {
+	case !ok:
+		return sErr(lxENODEV)
+	case err != nil:
+		return sErr(osErrno(err))
 	}
-	return sErr(lxENODEV)
+	return r
 }
 
 // mmapVF maps a non-host regular file (in-memory, user-defined, network-backed)
@@ -893,11 +904,9 @@ func (g *dguest) passFd(fd int) (int, lxErrno) {
 
 // stubFd gives the stub a descriptor of d's file; the caller has it closed.
 func (m *memProc) stubFd(g *dguest, d *dfile) (int, lxErrno) {
-	fd, ok := d.hostFd()
-	if !ok {
-		return 0, lxENODEV
-	}
-	return g.passFd(fd)
+	sfd, e := 0, lxENODEV
+	d.mapObj(func(fd int) { sfd, e = g.passFd(fd) })
+	return sfd, e
 }
 
 func (g *dguest) mmapShared(fd int, a [6]uint64) int64 {

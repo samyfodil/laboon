@@ -9,31 +9,38 @@ import (
 	"github.com/samyfodil/laboon/filesystems/hostfs"
 )
 
-// hostFdOf is the host descriptor behind a File opened from a host-backed node,
-// borrowed (the File keeps owning it), or ok false for a File with none (an
-// in-memory or synthetic backend). It comes through the File's HostFd hook —
-// the one escape hatch a host-backed File exposes, for what only the host
-// object can do (map, poll, lend to the stub) — never by asserting the concrete
-// type past the File interface.
-func hostFdOf(f core.File) (int, bool) {
-	if h, ok := f.(interface{ HostFd() uintptr }); ok {
-		return int(h.HostFd()), true
-	}
-	return -1, false
-}
-
 // hostDupOf is an owned duplicate of the descriptor behind f, named name: the
-// stream plane of a filesystem object whose bytes the supervisor moves itself,
-// as it does a pipe's (a directory, FIFO, device or O_PATH pin), or a real host
-// file for a caller that must hand one on (the loader). The caller closes it;
-// f stays open until its own Close.
+// stream plane of a host special whose bytes the supervisor moves itself, as
+// it does a pipe's (a directory, FIFO, device or O_PATH pin). The caller
+// closes it; f stays open until its own Close.
 func hostDupOf(f core.File, name string) (*os.File, bool) {
-	fd, ok := hostFdOf(f)
+	h, ok := f.(hostStreamer)
 	if !ok {
 		return nil, false
 	}
-	nf, e := dupFd(fd, name)
+	nf, e := dupFd(int(h.HostFd()), name)
 	return nf, e == 0
+}
+
+// hostStreamer is a host-backed File whose descriptor a host special's
+// stream plane is duplicated from (hostDupOf).
+type hostStreamer interface{ HostFd() uintptr }
+
+// hostBacked reports whether f is a host object's (hostStreamer).
+func hostBacked(f core.File) bool {
+	_, ok := f.(hostStreamer)
+	return ok
+}
+
+// withMapObject runs fn with the host object f maps from (core.Mapper),
+// lent for fn's length only. ok is false for a File the host cannot map
+// itself, which is mapped from its ReadAt instead.
+func withMapObject(f core.File, write bool, fn func(fd int) error) (ok bool, err error) {
+	m, ok := f.(core.Mapper)
+	if !ok {
+		return false, nil
+	}
+	return true, m.WithMapping(write, func(o core.MapObject) error { return fn(int(o)) })
 }
 
 // inheritedFile is the guest's open file for f, a caller's stdio file, if it is
@@ -60,16 +67,27 @@ func inheritedFile(f *os.File) *dfile {
 	return d
 }
 
-// hostFd is d's host descriptor: its own for a supervisor-owned object, its
-// backing's (borrowed) for a host-backed regular file.
-func (d *dfile) hostFd() (int, bool) {
+// withMapObject runs fn with the host object d's file maps from: a
+// supervisor-owned object's own descriptor, else its File's (core.Mapper).
+// ok is false for a file with neither.
+func (d *dfile) withMapObject(write bool, fn func(fd int) error) (ok bool, err error) {
 	if d.f != nil {
-		return hostFd(d.f), true
+		return true, fn(hostFd(d.f))
 	}
-	if d.vf != nil {
-		return hostFdOf(d.vf)
+	if d.vf == nil {
+		return false, nil
 	}
-	return -1, false
+	return withMapObject(d.vf, write, fn)
+}
+
+// hostObj lends the host object a file's content is mapped from to fn, for
+// fn's length; false when there is none.
+type hostObj func(fn func(fd int)) bool
+
+// mapObj is d's hostObj: its withMapObject for a read mapping.
+func (d *dfile) mapObj(fn func(fd int)) bool {
+	ok, err := d.withMapObject(false, func(fd int) error { fn(fd); return nil })
+	return ok && err == nil
 }
 
 // held reports whether the supervisor holds d's object (a descriptor or a

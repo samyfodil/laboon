@@ -166,45 +166,73 @@ func (g *wguest) mapSection(dg *dguest, fd, off, n, prot uint64) int64 {
 			// one spanning the whole of a large sparse file is beyond the kernel
 			// (.NET maps slices of a 2 TiB memfd), and one longer than the file
 			// would grow it.
-			hfd, _ := d.hostFd()
-			h := windows.Handle(hfd)
-			var fi windows.ByHandleFileInformation
-			if err = windows.GetFileInformationByHandle(h, &fi); err != nil {
-				return sErr(osErrno(err))
+			var r int64
+			ok, merr := d.withMapObject(d.writable(), func(fd int) error {
+				r = g.mapHostSection(dg, windows.Handle(fd), off, n, prot, page)
+				return nil
+			})
+			switch {
+			case !ok:
+				return sErr(lxENODEV)
+			case merr != nil:
+				return sErr(osErrno(merr))
 			}
-			end := min(off+n, uint64(fi.FileSizeHigh)<<32|uint64(fi.FileSizeLow))
-			// The stub holds the file too: the part of the mapping past the
-			// file's end maps once the file reaches it, and the views go
-			// for a truncate (detachFile).
-			if e := g.fileToStub(dg, h, true); e != 0 {
-				return sErr(e)
-			}
-			sec, err = windows.CreateFileMapping(h, nil, page, uint32(end>>32), uint32(end), nil)
-			if err == windows.ERROR_FILE_INVALID { // an empty file
-				dg.ch.page.args[0], dg.ch.page.args[1] = futexFileKey(h), 0
-				return 0
-			}
-			if err == nil {
-				if size, err = sectionSize(sec); err == nil && size <= off {
-					windows.CloseHandle(sec)
-					dg.ch.page.args[0], dg.ch.page.args[1] = futexFileKey(h), size
-					return 0
-				}
-				if err != nil {
-					windows.CloseHandle(sec)
-				}
-			}
-			key = futexFileKey(h)
-			if prot&lxProtExec != 0 {
-				dg.codeKey(key) // its writes reach the stubs' shadows of its pages
-			}
+			return r
 		}
 	}
 	if err != nil {
 		return sErr(osErrno(err))
 	}
+	return g.sectionToStub(dg, sec, key, size)
+}
+
+// mapHostSection makes the section for a mapping of [off, off+n) of host file
+// h, which the file lends for this call alone, and hands it to the stub.
+func (g *wguest) mapHostSection(dg *dguest, h windows.Handle, off, n, prot uint64, page uint32) int64 {
+	var sec windows.Handle
+	var key, size uint64
+	var err error
+	var fi windows.ByHandleFileInformation
+	if err = windows.GetFileInformationByHandle(h, &fi); err != nil {
+		return sErr(osErrno(err))
+	}
+	end := min(off+n, uint64(fi.FileSizeHigh)<<32|uint64(fi.FileSizeLow))
+	// The stub holds the file too: the part of the mapping past the
+	// file's end maps once the file reaches it, and the views go
+	// for a truncate (detachFile).
+	if e := g.fileToStub(dg, h, true); e != 0 {
+		return sErr(e)
+	}
+	sec, err = windows.CreateFileMapping(h, nil, page, uint32(end>>32), uint32(end), nil)
+	if err == windows.ERROR_FILE_INVALID { // an empty file
+		dg.ch.page.args[0], dg.ch.page.args[1] = futexFileKey(h), 0
+		return 0
+	}
+	if err == nil {
+		if size, err = sectionSize(sec); err == nil && size <= off {
+			windows.CloseHandle(sec)
+			dg.ch.page.args[0], dg.ch.page.args[1] = futexFileKey(h), size
+			return 0
+		}
+		if err != nil {
+			windows.CloseHandle(sec)
+		}
+	}
+	key = futexFileKey(h)
+	if prot&lxProtExec != 0 {
+		dg.codeKey(key) // its writes reach the stubs' shadows of its pages
+	}
+	if err != nil {
+		return sErr(osErrno(err))
+	}
+	return g.sectionToStub(dg, sec, key, size)
+}
+
+// sectionToStub hands section sec, of key and size, to g's stub.
+func (g *wguest) sectionToStub(dg *dguest, sec windows.Handle, key, size uint64) int64 {
 	dg.ch.page.args[0], dg.ch.page.args[1] = key, size
 	var h windows.Handle
+	var err error
 	// Inheritable, so a fork child can map what survives a partial munmap.
 	err = windows.DuplicateHandle(windows.CurrentProcess(), sec, g.sp.proc, &h, 0, true,
 		windows.DUPLICATE_SAME_ACCESS|windows.DUPLICATE_CLOSE_SOURCE)
