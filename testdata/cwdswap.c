@@ -1,6 +1,7 @@
 // cwdswap: a name made relative to the working directory, or to a directory
 // descriptor, is made in that directory, while another thread keeps
-// exchanging it with a sibling (renameat2 RENAME_EXCHANGE); an existing name
+// exchanging it with a sibling (renameat2 RENAME_EXCHANGE); so are mkdirat,
+// symlinkat, mknodat, linkat, unlinkat and renameat. An existing name
 // opened, O_PATH-opened or stat'ed relative to it is the one in that
 // directory, never the sibling's same name. Runs below the
 // directory given as argv[1] (default /tmp). Prints the first failed checks
@@ -101,6 +102,23 @@ int main(int argc, char **argv) {
 		CHECK(fd >= 0 && fstat(fd, &st) == 0 && st.st_ino == sub.st_ino, "open of sub reached another directory");
 		if (fd >= 0)
 			close(fd);
+		snprintf(n, sizeof n, "e%d", i);
+		CHECK(mkdir(n, 0755) == 0, "mkdir %s", n);
+		snprintf(n, sizeof n, "f%d", i);
+		CHECK(mkdirat(dfd, n, 0755) == 0, "mkdirat %s", n);
+		CHECK(unlinkat(AT_FDCWD, n, AT_REMOVEDIR) == 0, "rmdir %s", n);
+		snprintf(n, sizeof n, "s%d", i);
+		CHECK(symlinkat("t", dfd, n) == 0, "symlinkat %s", n);
+		snprintf(n, sizeof n, "p%d", i);
+		CHECK(mknodat(dfd, n, S_IFIFO | 0644, 0) == 0, "mknodat %s", n);
+		snprintf(n, sizeof n, "c%d", i);
+		char m[32];
+		snprintf(m, sizeof m, "l%d", i);
+		CHECK(linkat(AT_FDCWD, n, dfd, m, 0) == 0, "linkat %s", m);
+		CHECK(unlink(m) == 0, "unlink %s", m);
+		snprintf(m, sizeof m, "r%d", i);
+		CHECK(renameat(dfd, n, AT_FDCWD, m) == 0, "renameat %s", m);
+		CHECK(rename(m, n) == 0, "rename back %s", n);
 	}
 	atomic_store(&stop, 1);
 	pthread_join(th, 0);
@@ -118,6 +136,13 @@ int main(int argc, char **argv) {
 		CHECK(fstatat(dfd, n, &st, 0) == 0, "%s not in the descriptor's directory", n);
 		snprintf(o, sizeof o, "%s/%s", other, n);
 		CHECK(stat(o, &st) != 0, "%s in the other directory", n);
+		const char *more[] = {"e%d", "s%d", "p%d"};
+		for (int k = 0; k < 3; k++) {
+			snprintf(n, sizeof n, more[k], i);
+			CHECK(fstatat(dfd, n, &st, AT_SYMLINK_NOFOLLOW) == 0, "%s not in the descriptor's directory", n);
+			snprintf(o, sizeof o, "%s/%s", other, n);
+			CHECK(lstat(o, &st) != 0, "%s in the other directory", n);
+		}
 	}
 	printf("swaps>0 %d\ndone fails=%d\n", atomic_load(&swaps) > 0, fails);
 	return fails != 0;

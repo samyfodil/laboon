@@ -1160,10 +1160,16 @@ func (g *dguest) walkAt(dirfd int64, p string, followLast bool) (string, lxErrno
 // walkLocAt is walkAt with the location the walk found, which has no node
 // when the final name does not exist.
 func (g *dguest) walkLocAt(dirfd int64, p string, followLast bool) (namespace.Loc, lxErrno) {
+	return g.walkLoc(dirfd, p, followLast, false)
+}
+
+// walkLoc is walkLocAt; with parent, the final name is looked up in its
+// directory, which the location reports (Loc.Dir) for the caller to act in.
+func (g *dguest) walkLoc(dirfd int64, p string, followLast, parent bool) (namespace.Loc, lxErrno) {
 	if loc, ok := g.deadCwd(dirfd, p); ok {
 		return loc, 0
 	}
-	w := namespace.Walk{Root: g.rootDir(), FollowLast: followLast}
+	w := namespace.Walk{Root: g.rootDir(), FollowLast: followLast, Parent: parent}
 	if !path.IsAbs(p) {
 		var e lxErrno
 		if w.Start, w.From, p, e = g.relStart(dirfd, p); e != 0 {
@@ -1271,6 +1277,17 @@ func (g *dguest) lookup(dirfd int64, pathAddr uint64, followLast bool) (string, 
 
 // lookupLoc is lookup with the location the walk found (walkLocAt).
 func (g *dguest) lookupLoc(dirfd int64, pathAddr uint64, followLast bool) (namespace.Loc, lxErrno) {
+	return g.lookupAt(dirfd, pathAddr, followLast, false)
+}
+
+// lookupParent is lookupLoc for an operation on a name in its directory
+// (unlink, rename, link, the creates): the location's Dir is the directory
+// the walk found the name in.
+func (g *dguest) lookupParent(dirfd int64, pathAddr uint64) (namespace.Loc, lxErrno) {
+	return g.lookupAt(dirfd, pathAddr, false, true)
+}
+
+func (g *dguest) lookupAt(dirfd int64, pathAddr uint64, followLast, parent bool) (namespace.Loc, lxErrno) {
 	p, err := g.readCStr(pathAddr)
 	if err != nil {
 		return namespace.Loc{}, lxEFAULT
@@ -1283,11 +1300,11 @@ func (g *dguest) lookupLoc(dirfd int64, pathAddr uint64, followLast bool) (names
 	}
 	// A trailing slash follows a final symlink and requires a directory.
 	slash := len(p) > 1 && p[len(p)-1] == '/'
-	loc, e := g.walkLocAt(dirfd, p, followLast || slash)
+	loc, e := g.walkLoc(dirfd, p, followLast || slash, parent)
 	if e != 0 || !slash {
 		return loc, e
 	}
-	if fi, e := g.lstatGuest(loc.Path); e == 0 && !fi.IsDir() {
+	if fi, e := g.lstatFound(loc); e == 0 && !fi.IsDir() {
 		return namespace.Loc{}, lxENOTDIR
 	}
 	return loc, 0

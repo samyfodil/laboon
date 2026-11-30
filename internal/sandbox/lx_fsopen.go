@@ -404,6 +404,37 @@ func (g *dguest) lstatLoc(wloc namespace.Loc) (os.FileInfo, lxErrno) {
 	return core.FileInfo(path.Base(gp), a, wloc.Node.ID()), 0
 }
 
+// lstatFound is lstatLoc, where a missing name its walk looked up in a
+// directory is missing without a second walk.
+func (g *dguest) lstatFound(loc namespace.Loc) (os.FileInfo, lxErrno) {
+	if loc.Node == nil && loc.Dir != nil {
+		return nil, lxENOENT
+	}
+	return g.lstatLoc(loc)
+}
+
+// dirOf is the directory loc's final name is in: the one its walk looked the
+// name up in, else the one its path's directory resolves to.
+func (g *dguest) dirOf(loc namespace.Loc) (namespace.Loc, lxErrno) {
+	if loc.Dir != nil {
+		return namespace.Loc{FS: loc.FS, Node: loc.Dir, Path: path.Dir(loc.Path)}, 0
+	}
+	ploc, err := g.vns().Resolve(path.Dir(loc.Path), true)
+	if err != nil {
+		return namespace.Loc{}, osErrno(err)
+	}
+	return ploc, 0
+}
+
+// emptyDir reports whether the directory loc found has no entries.
+func (g *dguest) emptyDir(loc namespace.Loc) bool {
+	if loc.Node == nil {
+		return g.isEmptyDir(loc.Path)
+	}
+	des, err := loc.FS.ReadDir(loc.Node)
+	return err == nil && len(des) == 0
+}
+
 // openDirLoc opens the directory at loc, reached at gp, for reading.
 func (g *dguest) openDirLoc(loc namespace.Loc, gp string, flags int64) int64 {
 	d, e := g.dirDesc(loc, gp)

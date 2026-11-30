@@ -422,6 +422,33 @@ func (g *dguest) pathArg(dirfd int64, addr uint64, follow bool, flags int64) (gp
 	return gp, nil, e
 }
 
+// pathArgLoc is pathArg with the location the walk found. An empty path
+// names dirfd's own file: an O_PATH description's held object, or the one
+// its name resolves to.
+func (g *dguest) pathArgLoc(dirfd int64, addr uint64, follow bool, flags int64) (namespace.Loc, *dfile, lxErrno) {
+	if addr != 0 {
+		p, err := g.readCStr(addr)
+		if err != nil {
+			return namespace.Loc{}, nil, lxEFAULT
+		}
+		if p != "" {
+			loc, e := g.lookupLoc(dirfd, addr, follow)
+			return loc, nil, e
+		}
+	}
+	gp, d, e := g.pathArg(dirfd, addr, follow, flags)
+	if e != 0 {
+		return namespace.Loc{}, nil, e
+	}
+	if d != nil && d.path.Node != nil {
+		return d.path, d, 0
+	}
+	if d != nil && d.dirNode != nil && d.dirFS != nil {
+		return namespace.Loc{FS: d.dirFS, Node: d.dirNode, Path: gp}, d, 0
+	}
+	return namespace.Loc{Path: gp}, d, 0
+}
+
 // lastName returns the final component of a raw path argument ("" for "/").
 func lastName(p string) string {
 	p = strings.TrimRight(p, "/")
@@ -444,10 +471,11 @@ func (g *dguest) unlinkat(dirfd int64, pathAddr uint64, flags int64) int64 {
 		return sErr(lxEINVAL)
 	}
 	rmdir := flags&lxAtRemovedir != 0
-	gp, errno := g.lookup(dirfd, pathAddr, false)
+	loc, errno := g.lookupParent(dirfd, pathAddr)
 	if errno != 0 {
 		return sErr(errno)
 	}
+	gp := loc.Path
 	if g.dfs.isNsBind(gp) || g.vns().IsMount(gp) {
 		// A mount point, a namespace file's bind among them; like the kernel,
 		// refuse to remove it until it is unmounted.
@@ -456,7 +484,11 @@ func (g *dguest) unlinkat(dirfd int64, pathAddr uint64, flags int64) int64 {
 	if r, ok := g.pseudoChange(gp, false); ok {
 		return r
 	}
-	if e := g.dacUnlink(gp); e != 0 {
+	ploc, e := g.dirOf(loc)
+	if e != 0 {
+		return sErr(e)
+	}
+	if e := g.dacUnlinkIn(ploc, loc); e != 0 {
 		return sErr(e)
 	}
 	if rmdir {
@@ -470,7 +502,7 @@ func (g *dguest) unlinkat(dirfd int64, pathAddr uint64, flags int64) int64 {
 	if gp == "/" {
 		return sErr(lxEBUSY)
 	}
-	fi, e := g.lstatGuest(gp)
+	fi, e := g.lstatFound(loc)
 	if e != 0 {
 		return sErr(e)
 	}
@@ -478,19 +510,11 @@ func (g *dguest) unlinkat(dirfd int64, pathAddr uint64, flags int64) int64 {
 		if !fi.IsDir() {
 			return sErr(lxENOTDIR)
 		}
-		if !g.isEmptyDir(gp) {
+		if !g.emptyDir(loc) {
 			return sErr(lxENOTEMPTY)
 		}
 	} else if fi.IsDir() {
 		return sErr(lxEISDIR)
-	}
-	// Remove through the overlay Namespace: resolve the parent and Remove the
-	// child. The backend drops the upper copy (recursively for a dir whose top
-	// copy holds only markers) and writes the lower-hiding whiteout — the
-	// upper/DropDir/hideLower dance, now in one place.
-	ploc, err := g.vns().Resolve(path.Dir(gp), true)
-	if err != nil {
-		return sErr(osErrno(err))
 	}
 	if err := ploc.FS.Remove(ploc.Node, path.Base(gp), fi.IsDir()); err != nil {
 		return sErr(osErrno(err))
@@ -503,24 +527,17 @@ func (g *dguest) unlinkat(dirfd int64, pathAddr uint64, flags int64) int64 {
 }
 
 func (g *dguest) mkdirat(dirfd int64, pathAddr uint64, mode int64) int64 {
-	gp, errno := g.lookup(dirfd, pathAddr, false)
+	loc, errno := g.lookupParent(dirfd, pathAddr)
 	if errno != 0 {
 		return sErr(errno)
 	}
+	gp := loc.Path
 	if r, ok := g.pseudoChange(gp, true); ok {
 		return r
 	}
-	if _, e := g.lstatGuest(gp); e == 0 {
-		return sErr(lxEEXIST)
-	} else if e != lxENOENT {
+	ploc, e := g.createIn(loc)
+	if e != 0 {
 		return sErr(e)
-	}
-	if e := g.dacCreate(gp); e != 0 {
-		return sErr(e)
-	}
-	ploc, err := g.vns().Resolve(path.Dir(gp), true)
-	if err != nil {
-		return sErr(osErrno(err))
 	}
 	if _, err := g.create(ploc, gp, core.CreateSpec{Kind: core.Dir, Mode: g.createPerm(mode)}); err != nil {
 		return sErr(osErrno(err))
@@ -536,14 +553,15 @@ func (g *dguest) renameat2(odfd int64, oaddr uint64, ndfd int64, naddr uint64, f
 		return sErr(lxEINVAL)
 	}
 	exchange := flags&lxRenameExchange != 0
-	op, e := g.lookup(odfd, oaddr, false)
+	oloc, e := g.lookupParent(odfd, oaddr)
 	if e != 0 {
 		return sErr(e)
 	}
-	np, e := g.lookup(ndfd, naddr, false)
+	nloc, e := g.lookupParent(ndfd, naddr)
 	if e != 0 {
 		return sErr(e)
 	}
+	op, np := oloc.Path, nloc.Path
 	for _, n := range []string{lastName(g.rawPath(oaddr)), lastName(g.rawPath(naddr))} {
 		if n == "." || n == ".." {
 			return sErr(lxEBUSY)
@@ -552,28 +570,31 @@ func (g *dguest) renameat2(odfd int64, oaddr uint64, ndfd int64, naddr uint64, f
 	if op == "/" || np == "/" || g.vns().IsMount(op) || g.vns().IsMount(np) {
 		return sErr(lxEBUSY)
 	}
-	sfi, e := g.lstatGuest(op)
+	sfi, e := g.lstatFound(oloc)
 	if e != 0 {
 		return sErr(e)
 	}
-	dfi, de := g.lstatGuest(np)
+	dfi, de := g.lstatFound(nloc)
 	dexists := de == 0
-	if !dexists {
-		if de != lxENOENT {
-			return sErr(de)
-		}
-		if _, pe := g.lstatGuest(path.Dir(np)); pe != 0 {
-			return sErr(pe)
-		}
+	if !dexists && de != lxENOENT {
+		return sErr(de)
 	}
-	if e := g.dacUnlink(op); e != 0 {
+	ploc, e := g.dirOf(oloc)
+	if e != 0 {
+		return sErr(e)
+	}
+	dloc, e := g.dirOf(nloc)
+	if e != 0 {
+		return sErr(e)
+	}
+	if e := g.dacUnlinkIn(ploc, oloc); e != 0 {
 		return sErr(e)
 	}
 	if dexists {
-		if e := g.dacUnlink(np); e != 0 {
+		if e := g.dacUnlinkIn(dloc, nloc); e != 0 {
 			return sErr(e)
 		}
-	} else if e := g.dacCreate(np); e != 0 {
+	} else if e := g.dacCreateIn(dloc); e != 0 {
 		return sErr(e)
 	}
 	switch {
@@ -597,7 +618,7 @@ func (g *dguest) renameat2(odfd int64, oaddr uint64, ndfd int64, naddr uint64, f
 			return sErr(lxENOTDIR)
 		case !sfi.IsDir() && dfi.IsDir():
 			return sErr(lxEISDIR)
-		case dfi.IsDir() && !g.isEmptyDir(np):
+		case dfi.IsDir() && !g.emptyDir(nloc):
 			return sErr(lxENOTEMPTY)
 		}
 		if strings.HasPrefix(op, np+"/") {
@@ -609,14 +630,6 @@ func (g *dguest) renameat2(odfd int64, oaddr uint64, ndfd int64, naddr uint64, f
 		// (so a merged directory's lower entries move too), renames in the top, and
 		// whiteouts the old path. The sandbox keeps the metadata retarget, cwd move,
 		// and inotify. Exchange keeps the engine below (no FileSystem.Rename flag).
-		ploc, err := g.vns().Resolve(path.Dir(op), true)
-		if err != nil {
-			return sErr(osErrno(err))
-		}
-		dloc, err := g.vns().Resolve(path.Dir(np), true)
-		if err != nil {
-			return sErr(osErrno(err))
-		}
 		// A rename cannot cross filesystems: Linux returns EXDEV, and mv copies.
 		if ploc.FS != dloc.FS {
 			return sErr(lxEXDEV)
@@ -636,22 +649,14 @@ func (g *dguest) renameat2(odfd int64, oaddr uint64, ndfd int64, naddr uint64, f
 	// RENAME_EXCHANGE through the overlay backend: it deep-copies both subtrees up
 	// and swaps them atomically in the top. The sandbox keeps the metadata retarget,
 	// cwd move, and inotify.
-	floc, err := g.vns().Resolve(path.Dir(op), true)
-	if err != nil {
-		return sErr(osErrno(err))
-	}
-	tloc, err := g.vns().Resolve(path.Dir(np), true)
-	if err != nil {
-		return sErr(osErrno(err))
-	}
-	if floc.FS != tloc.FS {
+	if ploc.FS != dloc.FS {
 		return sErr(lxEXDEV)
 	}
-	xr, ok := floc.FS.(core.ExchangeRenamer)
+	xr, ok := ploc.FS.(core.ExchangeRenamer)
 	if !ok {
 		return sErr(lxEINVAL)
 	}
-	if err := xr.RenameExchange(floc.Node, path.Base(op), tloc.Node, path.Base(np)); err != nil {
+	if err := xr.RenameExchange(ploc.Node, path.Base(op), dloc.Node, path.Base(np)); err != nil {
 		return sErr(osErrno(err))
 	}
 	g.ov.retarget(op, np, true)
@@ -674,15 +679,11 @@ func fdOfPseudo(n core.Node) *dfile {
 // linkUnnamed gives an O_TMPFILE file a name at np. It has no host name to link,
 // so the name is created in the backend (which copies up its parents) and the
 // file's data copied into it.
-func (g *dguest) linkUnnamed(od *dfile, np string) int64 {
+func (g *dguest) linkUnnamed(od *dfile, dloc namespace.Loc, np string) int64 {
 	if od.f == nil {
 		return sErr(lxEBADF)
 	}
 	mode, size, err := od.hostStat()
-	if err != nil {
-		return sErr(osErrno(err))
-	}
-	dloc, err := g.vns().Resolve(path.Dir(np), true)
 	if err != nil {
 		return sErr(osErrno(err))
 	}
@@ -708,56 +709,47 @@ func (g *dguest) linkat(odfd int64, oaddr uint64, ndfd int64, naddr uint64, flag
 	if flags&^(lxAtSymlinkFoll|lxAtEmptyPath) != 0 {
 		return sErr(lxEINVAL)
 	}
-	op, od, e := g.pathArg(odfd, oaddr, flags&lxAtSymlinkFoll != 0, flags)
+	sloc, od, e := g.pathArgLoc(odfd, oaddr, flags&lxAtSymlinkFoll != 0, flags)
 	if e != 0 {
 		return sErr(e)
 	}
-	np, e := g.lookup(ndfd, naddr, false)
+	op := sloc.Path
+	nloc, e := g.lookupParent(ndfd, naddr)
 	if e != 0 {
 		return sErr(e)
 	}
-	if _, de := g.lstatGuest(np); de == 0 {
-		return sErr(lxEEXIST)
-	} else if de != lxENOENT {
-		return sErr(de)
-	}
-	if e := g.dacCreate(np); e != 0 {
+	np := nloc.Path
+	dloc, e := g.createIn(nloc)
+	if e != 0 {
 		return sErr(e)
 	}
 	if od != nil && od.fx.unnamed {
-		return g.linkUnnamed(od, np)
+		return g.linkUnnamed(od, dloc, np)
 	}
-	sfi, e := g.lstatGuest(op)
+	if sloc, e = g.found(sloc); e != 0 {
+		return sErr(e)
+	}
+	sfi, e := g.lstatLoc(sloc)
 	if e != 0 {
 		return sErr(e)
 	}
 	if sfi.IsDir() {
 		return sErr(lxEPERM)
 	}
-	// Hard-link through the overlay backend: it copies the source up (so the
-	// link and its target share one upper inode, and thus one metadata record)
-	// and links it under the new name.
-	sloc, err := g.vns().Resolve(op, false)
-	if err != nil {
-		return sErr(osErrno(err))
-	}
+	var err error
 	// A /proc/<pid>/fd/<n> source names an already-open file: the O_TMPFILE
 	// materialization apk and dpkg use (write an unnamed file, then link
 	// /proc/self/fd/N to its final name). Link the file behind the fd — its data
 	// for an unnamed one, its real path for a named one.
 	if d := fdOfPseudo(sloc.Node); d != nil {
 		if d.fx.unnamed {
-			return g.linkUnnamed(d, np)
+			return g.linkUnnamed(d, dloc, np)
 		}
 		if nm := d.name(); strings.HasPrefix(nm, "/") {
 			if sloc, err = g.vns().Resolve(nm, false); err != nil {
 				return sErr(osErrno(err))
 			}
 		}
-	}
-	dloc, err := g.vns().Resolve(path.Dir(np), true)
-	if err != nil {
-		return sErr(osErrno(err))
 	}
 	// A hard link cannot cross filesystems (a pseudo mount like /proc, or any
 	// other mount): Linux returns EXDEV, as does this.
@@ -772,6 +764,24 @@ func (g *dguest) linkat(odfd int64, oaddr uint64, ndfd int64, naddr uint64, flag
 	return 0
 }
 
+// createIn is the directory a create of the name loc's walk ended at goes
+// in, once the name is checked missing and the caller allowed to create there.
+func (g *dguest) createIn(loc namespace.Loc) (namespace.Loc, lxErrno) {
+	if _, e := g.lstatFound(loc); e == 0 {
+		return namespace.Loc{}, lxEEXIST
+	} else if e != lxENOENT {
+		return namespace.Loc{}, e
+	}
+	ploc, e := g.dirOf(loc)
+	if e != 0 {
+		return namespace.Loc{}, e
+	}
+	if e := g.dacCreateIn(ploc); e != 0 {
+		return namespace.Loc{}, e
+	}
+	return ploc, 0
+}
+
 func (g *dguest) symlinkat(targetAddr uint64, ndfd int64, naddr uint64) int64 {
 	target, err := g.readCStr(targetAddr)
 	if err != nil {
@@ -780,21 +790,14 @@ func (g *dguest) symlinkat(targetAddr uint64, ndfd int64, naddr uint64) int64 {
 	if target == "" {
 		return sErr(lxENOENT)
 	}
-	np, e := g.lookup(ndfd, naddr, false)
+	nloc, e := g.lookupParent(ndfd, naddr)
 	if e != 0 {
 		return sErr(e)
 	}
-	if _, de := g.lstatGuest(np); de == 0 {
-		return sErr(lxEEXIST)
-	} else if de != lxENOENT {
-		return sErr(de)
-	}
-	if e := g.dacCreate(np); e != 0 {
+	np := nloc.Path
+	ploc, e := g.createIn(nloc)
+	if e != 0 {
 		return sErr(e)
-	}
-	ploc, err := g.vns().Resolve(path.Dir(np), true)
-	if err != nil {
-		return sErr(osErrno(err))
 	}
 	if _, err := g.create(ploc, np, core.CreateSpec{Kind: core.Symlink, Target: target}); err != nil {
 		return sErr(osErrno(err))
@@ -804,10 +807,11 @@ func (g *dguest) symlinkat(targetAddr uint64, ndfd int64, naddr uint64) int64 {
 }
 
 func (g *dguest) mknodat(dirfd int64, pathAddr uint64, mode uint32, dev uint64) int64 {
-	np, e := g.lookup(dirfd, pathAddr, false)
+	nloc, e := g.lookupParent(dirfd, pathAddr)
 	if e != 0 {
 		return sErr(e)
 	}
+	np := nloc.Path
 	kind := core.Reg
 	switch mode & lxSIFMT {
 	case 0, lxSIFREG:
@@ -832,19 +836,11 @@ func (g *dguest) mknodat(dirfd int64, pathAddr uint64, mode uint32, dev uint64) 
 	default:
 		return sErr(lxEINVAL)
 	}
-	if _, de := g.lstatGuest(np); de == 0 {
-		return sErr(lxEEXIST)
-	} else if de != lxENOENT {
-		return sErr(de)
-	}
-	if e := g.dacCreate(np); e != 0 {
+	ploc, e := g.createIn(nloc)
+	if e != 0 {
 		return sErr(e)
 	}
 	perm := g.createPerm(int64(mode))
-	ploc, err := g.vns().Resolve(path.Dir(np), true)
-	if err != nil {
-		return sErr(osErrno(err))
-	}
 	spec := core.CreateSpec{Kind: kind, Mode: perm}
 	if kind == core.Chardev || kind == core.Blockdev {
 		spec.Rdev = dev

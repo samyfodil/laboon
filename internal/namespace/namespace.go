@@ -275,8 +275,9 @@ type Loc struct {
 	FS   FileSystem
 	Node Node
 	Path string // clean absolute, no trailing slash ("" means "/")
-	// Dir is, when a walk ends at a missing final name, the directory it
-	// looked the name up in, if the walk reached it a name at a time.
+	// Dir is the directory, in FS, that the final name was looked up in:
+	// for a missing name the walk reached a name at a time, and for any
+	// plain final name of a Parent walk that is not a mount point.
 	Dir Node
 }
 
@@ -487,6 +488,7 @@ type Walk struct {
 	NoSymlinks bool   // fail with ErrLoop on any symlink (RESOLVE_NO_SYMLINKS)
 	NoMagic    bool   // fail with ErrLoop on a magic link (RESOLVE_NO_MAGICLINKS)
 	FollowLast bool   // follow a symlink in the final component
+	Parent     bool   // look the final name up in its directory and report that directory (Loc.Dir)
 
 	// From is the directory a relative path starts from when its node is
 	// held: the walk begins at the node itself, wherever it is now, and
@@ -536,6 +538,11 @@ func (w Walk) Loc(ns *Namespace, p string) (Loc, error) {
 		p = t
 	} else {
 		p = "/"
+	}
+	if w.Parent {
+		if loc, err, ok := w.parentLoc(ns, p); ok {
+			return loc, err
+		}
 	}
 	plain := !o.scoped && o.root == "" && !o.noSymlinks && !o.noMagic
 	if w.From.Node != nil && !path.IsAbs(p) {
@@ -588,6 +595,54 @@ func (w Walk) Loc(ns *Namespace, p string) (Loc, error) {
 		return Loc{}, err
 	}
 	return loc, nil
+}
+
+// parentLoc is Loc for a Parent walk: it walks to the directory of p's final
+// name and looks the name up there, so the caller acts in the directory the
+// name was found in. ok is false when the final name is not a plain name, or
+// is a symlink to follow; the ordinary walk answers then.
+func (w Walk) parentLoc(ns *Namespace, p string) (Loc, error, bool) {
+	dir, name := ".", p
+	if i := strings.LastIndexByte(p, '/'); i >= 0 {
+		dir, name = p[:i], p[i+1:]
+		if dir == "" {
+			dir = "/"
+		}
+	}
+	if name == "" || name == "." || name == ".." {
+		return Loc{}, nil, false
+	}
+	dw := w
+	dw.Parent, dw.FollowLast = false, true
+	dl, err := dw.Loc(ns, dir)
+	if err != nil {
+		return Loc{}, err, true
+	}
+	if dl.Node == nil {
+		return Loc{}, &fs.PathError{Op: "resolve", Path: p, Err: fs.ErrNotExist}, true
+	}
+	childPath := strings.TrimSuffix(dl.Path, "/") + "/" + name
+	if mfs, ok := ns.mounts[childPath]; ok {
+		return Loc{FS: mfs, Node: mfs.Root(), Path: childPath}, nil, true
+	}
+	if dl.Node.Kind() != Dir {
+		return Loc{}, &fs.PathError{Op: "resolve", Path: p, Err: ErrNotDir}, true
+	}
+	if w.From.Node != nil && !path.IsAbs(p) {
+		if a, err := dl.Node.Stat(); err == nil && a.Nlink == 0 {
+			return Loc{}, &fs.PathError{Op: "resolve", Path: p, Err: fs.ErrNotExist}, true
+		}
+	}
+	child, err := dl.FS.Lookup(dl.Node, name)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return Loc{FS: dl.FS, Path: childPath, Dir: dl.Node}, nil, true
+	case err != nil:
+		return Loc{}, err, true
+	case w.FollowLast && child.Kind() == Symlink:
+		return Loc{}, nil, false
+	}
+	return Loc{FS: dl.FS, Node: child, Path: childPath, Dir: dl.Node}, nil, true
 }
 
 func absPath(p string) string {
