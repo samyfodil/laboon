@@ -148,20 +148,23 @@ static void unshared_fds(void) {
 
 // moved_outside checks that the working directory follows a rename made by
 // someone else: it prints "ready" and waits for a line on stdin, while which
-// the caller renames base/o to base/q. With fds, directory descriptions of
-// o and o/p opened before follow it too.
-static void moved_outside(int fds) {
+// the caller renames base/o to base/q. With dirs, directory descriptions of
+// o and o/p opened before follow it too; with files, an O_PATH and a read
+// description of o/p/g do.
+static void moved_outside(int dirs, int files) {
 	char buf[PATH_MAX], c;
 	struct stat st;
 	CHECK(mkdir(at("o"), 0755) == 0, "mkdir o");
 	CHECK(mkdir(at("o/p"), 0755) == 0, "mkdir o/p");
 	CHECK(chdir(at("o/p")) == 0, "chdir o/p");
 	int dfd = -1, pfd = -1, gfd = -1, rfd = -1;
-	if (fds) {
+	if (dirs) {
 		dfd = open(at("o"), O_RDONLY | O_DIRECTORY);
 		CHECK(dfd >= 0, "open o");
 		pfd = open(at("o/p"), O_RDONLY | O_DIRECTORY);
 		CHECK(pfd >= 0, "open o/p");
+	}
+	if (files) {
 		int g = open(at("o/p/g"), O_CREAT | O_WRONLY, 0644);
 		CHECK(g >= 0, "create o/p/g");
 		close(g);
@@ -190,8 +193,8 @@ static void moved_outside(int fds) {
 	struct stat q;
 	CHECK(stat("..", &st) == 0 && stat(at("q"), &q) == 0 && st.st_ino == q.st_ino, "stat .. of a cwd moved outside");
 	CHECK(chdir("..") == 0 && getcwd(buf, sizeof buf) && strcmp(buf, at("q")) == 0, "chdir .. of a cwd moved outside: %s", buf);
-	if (fds) {
-		char link[64];
+	char link[64];
+	if (dirs) {
 		snprintf(link, sizeof link, "/proc/self/fd/%d", dfd);
 		ssize_t n = readlink(link, buf, sizeof buf - 1);
 		buf[n > 0 ? n : 0] = 0;
@@ -200,8 +203,12 @@ static void moved_outside(int fds) {
 		CHECK(fstatat(dfd, "../q/p/f", &st, 0) == 0, "../ from a directory fd moved outside");
 		struct stat pq;
 		CHECK(fstatat(pfd, "..", &st, 0) == 0 && stat(at("q"), &pq) == 0 && st.st_ino == pq.st_ino, "stat .. of a directory fd moved outside");
+		close(pfd);
+		close(dfd);
+	}
+	if (files) {
 		snprintf(link, sizeof link, "/proc/self/fd/%d", gfd);
-		n = readlink(link, buf, sizeof buf - 1);
+		ssize_t n = readlink(link, buf, sizeof buf - 1);
 		buf[n > 0 ? n : 0] = 0;
 		CHECK(strcmp(buf, at("q/p/g")) == 0, "O_PATH fd link of a file moved outside: %s", buf);
 		snprintf(link, sizeof link, "/proc/self/fd/%d", rfd);
@@ -213,8 +220,6 @@ static void moved_outside(int fds) {
 		CHECK(stat(at("q/g2"), &g2) == 0 && fstat(rfd, &g1) == 0 && g1.st_ino == g2.st_ino, "the link reaches the open file");
 		close(rfd);
 		close(gfd);
-		close(pfd);
-		close(dfd);
 	}
 	CHECK(chdir(base) == 0, "chdir base");
 }
@@ -226,7 +231,7 @@ int main(int argc, char **argv) {
 		return 1;
 	}
 	if (argc > 2 && strncmp(argv[2], "outside", 7) == 0) {
-		moved_outside(strcmp(argv[2], "outside-fd") == 0);
+		moved_outside(strcmp(argv[2], "outside-fd") == 0, strcmp(argv[2], "outside-file") == 0);
 		printf("done fails=%d\n", fails);
 		return fails != 0;
 	}

@@ -17,13 +17,16 @@ const holdDirOpen = false
 
 // unlinkedPin reports whether f's file has had its last name removed: a
 // POSIX delete leaves the open file delete-pending.
-func unlinkedPin(f *os.File) bool {
+func unlinkedPin(f *os.File) bool { return deletePending(windows.Handle(f.Fd())) }
+
+// deletePending is whether the object h is open on has lost its last name.
+func deletePending(h windows.Handle) bool {
 	var si struct {
 		alloc, eof     int64
 		links          uint32
 		pending, isDir bool
 	}
-	if windows.GetFileInformationByHandleEx(windows.Handle(f.Fd()), windows.FileStandardInfo, (*byte)(unsafe.Pointer(&si)), uint32(unsafe.Sizeof(si))) != nil {
+	if windows.GetFileInformationByHandleEx(h, windows.FileStandardInfo, (*byte)(unsafe.Pointer(&si)), uint32(unsafe.Sizeof(si))) != nil {
 		return false
 	}
 	return si.pending

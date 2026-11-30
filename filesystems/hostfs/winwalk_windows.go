@@ -8,11 +8,13 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/samyfodil/laboon/core"
 	"golang.org/x/sys/windows"
 )
 
@@ -203,6 +205,9 @@ type winPlace struct {
 // kernel refuses a reparse point on the way (OBJ_DONT_REPARSE). The handles
 // the walk opens are closed when op returns.
 func (fs *WinFS) at(p string, parent bool, op func(pl winPlace) error) error {
+	if i := strings.Index(p, `\`+idMark); i >= 0 {
+		return fs.atID(p[:i], p[i+2:], parent, op)
+	}
 	var start windows.Handle
 	var rel string
 	var exact bool
@@ -233,6 +238,11 @@ func (fs *WinFS) at(p string, parent bool, op func(pl winPlace) error) error {
 		defer windows.CloseHandle(h)
 		start, rel, exact = h, p[len(vol)+1:], fs.upperExact
 	}
+	return below(start, rel, exact, parent, op)
+}
+
+// below runs op at rel below the directory start, as at does.
+func below(start windows.Handle, rel string, exact, parent bool, op func(pl winPlace) error) error {
 	if strings.HasSuffix(rel, `\`) || strings.Contains(rel, `\\`) {
 		return windows.ERROR_INVALID_NAME
 	}
@@ -255,6 +265,71 @@ func (fs *WinFS) at(p string, parent bool, op func(pl winPlace) error) error {
 		return err
 	}
 	return op(winPlace{dir: dir, base: rel[i+1:], exact: exact, owned: true})
+}
+
+// idMark begins the component of an idPath that names a directory by its
+// file id: a character no host name holds (guest names escape it).
+const idMark = "|"
+
+// idPath is rel below the directory id of the layer rooted at root, as a path
+// at takes: root, then idMark and the id, then rel's escaped names.
+func (fs *WinFS) idPath(root string, id core.NodeID, rel string) string {
+	return HostPath(strings.TrimSuffix(root, `\`)+`\`+idMark+strconv.FormatUint(id.Ino, 16), rel)
+}
+
+// atID runs op at rest below the directory an idPath names: tok is its id,
+// then rest's names, and base the layer root it was made with, whose volume
+// the id is looked up on. A directory laboon removed is reached no more.
+func (fs *WinFS) atID(base, tok string, parent bool, op func(pl winPlace) error) error {
+	hex, rest, _ := strings.Cut(tok, `\`)
+	id, err := strconv.ParseUint(hex, 16, 64)
+	if err != nil {
+		return windows.ERROR_INVALID_NAME
+	}
+	exact := fs.upperExact
+	var vol windows.Handle
+	for _, a := range fs.anchors {
+		if base != a.path && !strings.HasPrefix(base, a.path+`\`) {
+			continue
+		}
+		f, err := a.handle()
+		if err != nil {
+			return err
+		}
+		defer runtime.KeepAlive(f)
+		vol, exact = windows.Handle(f.Fd()), a.exact
+		break
+	}
+	if vol == 0 {
+		v := filepath.VolumeName(base)
+		if v == "" {
+			return windows.ERROR_PATH_NOT_FOUND
+		}
+		h, err := windows.CreateFile(extPath(v+`\`), windows.FILE_READ_ATTRIBUTES, shareAll, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+		if err != nil {
+			return err
+		}
+		defer windows.CloseHandle(h)
+		vol = h
+	}
+	d, err := openByID(vol, id, dirAccess)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(d)
+	if attrs, _, err := attrTag(d); err != nil || attrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 || attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		if err == nil {
+			err = windows.ERROR_DIRECTORY
+		}
+		return err
+	}
+	if deletePending(d) {
+		return windows.ERROR_FILE_NOT_FOUND
+	}
+	if rest == "" {
+		return op(winPlace{dir: d})
+	}
+	return below(d, rest, exact, parent, op)
 }
 
 // openObj opens the object at p with access and create options opts, checks

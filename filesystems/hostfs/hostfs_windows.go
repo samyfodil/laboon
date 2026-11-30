@@ -629,9 +629,18 @@ const sunPathMax = 108
 // point on the way, and only a swap in the moment between it and the connect
 // could redirect it, to another socket the host user owns.
 func (fs *WinFS) hReachSock(p string, op func(addr string) error) error {
+	byID := strings.Contains(p, `\`+idMark)
 	err := fs.openObj(p, 0, shareAll, 0, func(h windows.Handle, _ *windows.ByHandleFileInformation, _ winPlace) error {
 		if !isSockHandle(h) {
 			return lxECONNREFUSED
+		}
+		if byID {
+			// Winsock takes a path: the socket's own, as the host names it now.
+			at, ok := dosPath(h)
+			if !ok {
+				return lxECONNREFUSED
+			}
+			p = at
 		}
 		return nil
 	})

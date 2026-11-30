@@ -42,13 +42,17 @@ func (f *HostDirFS) BindSocket(dir core.Node, name string, bind func(addr string
 	if !ok {
 		return nil, core.NotExist("bind", path.Join(dn.p, name))
 	}
-	if err := s.hBindSock(f.hp(path.Join(at, name)), bind); err != nil {
+	hp, r := f.hp(path.Join(at, name)), (*idRel)(nil)
+	if dn.ref == nil {
+		hp, r = f.cpath(dn, name)
+	}
+	if err := s.hBindSock(hp, bind); err != nil {
 		return nil, err
 	}
 	if dn.ref != nil {
 		return f.childNode(dn, name)
 	}
-	return f.node(path.Join(at, name))
+	return f.nodeVia(path.Join(at, name), r)
 }
 
 func (f *HostDirFS) ReachSocket(n core.Node, op func(addr string) error) error {
@@ -64,9 +68,13 @@ func (f *HostDirFS) ReachSocket(n core.Node, op func(addr string) error) error {
 		defer h.unref()
 		return sh.reachSockH(h, op)
 	}
-	at, ok := n.(*HostNode).at()
+	hn := n.(*HostNode)
+	at, ok := hn.at()
 	if !ok {
-		return core.NotExist("connect", n.(*HostNode).p)
+		return core.NotExist("connect", hn.p)
+	}
+	if hn.ref == nil {
+		return s.hReachSock(f.npath(hn), op)
 	}
 	return s.hReachSock(f.hp(at), op)
 }

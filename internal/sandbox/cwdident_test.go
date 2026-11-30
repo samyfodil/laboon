@@ -64,7 +64,8 @@ func TestCwdFollowsOutsideRename(t *testing.T) { outsideRename(t, "outside") }
 
 // TestDirFdFollowsOutsideRename is TestCwdFollowsOutsideRename with
 // directory descriptions of o and o/p open across the rename: their links,
-// the names below them and ".." follow the directories.
+// the names below them and ".." follow the directories, and holding them
+// does not stop the host's rename.
 func TestDirFdFollowsOutsideRename(t *testing.T) { outsideRename(t, "outside-fd") }
 
 func outsideRename(t *testing.T, mode string) {

@@ -136,10 +136,11 @@ func (p *heldPins) stat(id core.NodeID) (a core.Attr, ok bool) {
 // open opens n's object with flags through its name or, where the name no
 // longer reaches a held object, through its pin.
 func (p *heldPins) open(n *HostNode, flags int) (*os.File, error) {
+	hp := n.fs.npath(n)
 	if !p.holds(n.id) {
-		return n.fs.h.hOpen(n.fs.hp(n.p), flags, 0)
+		return n.fs.h.hOpen(hp, flags, 0)
 	}
-	f, err := n.fs.h.hOpen(n.fs.hp(n.p), flags&^os.O_TRUNC, 0)
+	f, err := n.fs.h.hOpen(hp, flags&^os.O_TRUNC, 0)
 	if err == nil {
 		if st, serr := FstatOf(f); serr == nil && (core.NodeID{Dev: st.dev, Ino: st.ino}) == n.id {
 			if flags&os.O_TRUNC != 0 && flags&(os.O_WRONLY|os.O_RDWR) != 0 {
@@ -170,10 +171,9 @@ func (p *heldPins) open(n *HostNode, flags int) (*os.File, error) {
 	return g, nil
 }
 
-// removeDir removes the directory at p, which, held by identity, keeps a
-// descriptor once it is gone.
-func (p *heldPins) removeDir(f *HostDirFS, rel string) error {
-	hp := f.hp(rel)
+// removeDir removes the directory rel, reached at hp (through r where set),
+// which, held by identity, keeps a descriptor once it is gone.
+func (p *heldPins) removeDir(f *HostDirFS, rel, hp string, r *idRel) error {
 	if holdDirOpen || p.n.Load() == 0 {
 		return f.h.hUnlink(hp, true)
 	}
@@ -185,7 +185,7 @@ func (p *heldPins) removeDir(f *HostDirFS, rel string) error {
 	if !p.holds(id) {
 		return f.h.hUnlink(hp, true)
 	}
-	n := &HostNode{fs: f, p: rel, kind: core.Dir, id: id}
+	n := &HostNode{fs: f, p: rel, kind: core.Dir, id: id, via: r}
 	d, _ := n.openPin()
 	p.mu.Lock()
 	pin := p.m[id]
@@ -217,7 +217,7 @@ func (n *HostNode) openPin() (*os.File, bool) {
 		accs = accs[1:]
 	}
 	for _, acc := range accs {
-		f, err := n.fs.h.hOpen(n.fs.hp(n.p), acc, 0)
+		f, err := n.fs.h.hOpen(n.fs.npath(n), acc, 0)
 		if err != nil {
 			continue
 		}
