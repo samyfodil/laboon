@@ -1,4 +1,4 @@
-# wf/vfs4-exec handover (round 4)
+# wf/vfs4-exec handover (round 5)
 
 Track: exec loading through the vfs on all three OSes, HostFd() gone,
 Allocator/HoleSeeker everywhere, Windows SEM_UNDO ordering.
@@ -60,6 +60,46 @@ Round 4 (eaf5b2b): HostFd is down to the Linux O_PATH pin.
   (all OSes; testdata/memfdseal.c, native-checked), readonly
   TestReadOnlyFifoStream (unix).
 
+Round 5 (c9b21ba, 84e2869): HostFd is gone.
+- c9b21ba merges wf/vfs4-handles at e3f2600, not its head 10b606f (its
+  O_PATH description holds its node, opathops.go; the host O_PATH pin, copyUpPin, pinOpen, d.pin are
+  gone). Resolutions: descProg opens an O_PATH description's node for
+  reading (Reg only, else EACCES); exePin(t, loc) is an O_PATH description
+  (pathDesc) of t.from's node, else of loc (progOpen.loc, the location
+  openProg resolved; progOpen.node replaced), else of t.elf resolved;
+  install -> describe keeps regular files only (ENXIO otherwise); Windows
+  fifoDesc keeps the node handle (hf, sn) and hostless("fifo:").
+- 84e2869 deletes hostFile.HostFd (hostfs/hostfile_caps_linux.go) and
+  readonly/pin_linux.go. `git grep -n HostFd -- '*.go'` is empty.
+- Not 10b606f: wf/vfs4-handles 10b606f ("a relative walk begins at the
+  held directory") breaks Windows: built from the handles branch alone,
+  TestCwdIdentity, TestCwdFollowsOutsideRename and the new TestCwdSwapRace
+  fail on windows/arm64 (create relative to a moved cwd: ENOENT); at
+  e3f2600 the first two pass. Handles track owns it.
+- Integration: wf/vfs4-handles commits after e3f2600 merge on top normally;
+  a conflict in lx_exec.go/lx_progfile.go/lx_fsopen.go/fifo_windows.go
+  keeps the resolutions above. wf/vfs4-kinds: lx_fsopen.go anonDesc, take
+  kinds' version (same intent).
+
+## Gates (round 5, at 84e2869)
+
+- linux/amd64: `go test ./internal/sandbox/ ./internal/namespace/
+  ./filesystems/...` all ok (sandbox 80 s), log /dev/shm/wfv4-exec/full-r5.log.
+- Set = TestExecSources (32 subtests), TestHostMap*, TestProcExe,
+  TestSpecialOpen, TestMemfd*, TestReadOnlyMount*, TestOPath*, TestFifo*,
+  TestSysV*, TestCwd*, TestMountMove, TestChrootConfined (+
+  TestExecImageSource on darwin), plus hostfs allocate/seek and readonly:
+  darwin/arm64 23/23 and darwin/amd64 23/23 (TestExecSources 32/32 subtests
+  each), windows/arm64 21/21 + TestSysVIPC 20/20, linux/arm64 22/22,
+  windows/amd64 20/21 + TestSysVIPC 20/20: the failure is TestFifoReuse
+  (stub status 0x82 at its 120 s context, homelab .11 at load 15-17), as in
+  rounds 2-3 here and on the handles branch alone; it passes everywhere else.
+  hostfs allocate/seek and readonly tests pass on all five.
+- go vet six targets clean except the pre-existing mem_windows.go:525.
+- Probes rebuilt from this tree: scratchpad/wfv4/guests5.sh (gcc x64, zig
+  0.13 arm64 musl; opathexec/procexe keep their earlier arm64 builds, zig
+  0.13 musl lacks execveat).
+
 ## Gates (round 4, at eaf5b2b)
 
 - linux/amd64 full `go test ./internal/sandbox/`: ok (77 s).
@@ -104,37 +144,34 @@ Round 4 (eaf5b2b): HostFd is down to the Linux O_PATH pin.
 
 ## Not done: next steps
 
-1. Done criterion "no HostFd in non-test code" is NOT met: the only users
-   are the Linux O_PATH pin (opath_linux.go pinPathFD) and its two shims
-   (hostfs/hostfile_caps_linux.go HostFd, readonly/pin_linux.go). wf/vfs4-
-   handles 32ad946 deletes opath_linux.go and the pin. At integration, after
-   merging handles: take handles' side of opath_linux.go (delete), then
-   delete hostfile_caps_linux.go's HostFd func and readonly/pin_linux.go;
-   `git grep -n HostFd -- '*.go'` must be empty. For lx_fsopen.go anonDesc
-   take kinds' version (same content).
-2. Open (not this track): mmap of a memfd ignores seals on every OS
-   (MAP_SHARED+PROT_WRITE with F_SEAL_WRITE succeeds; Linux EPERM; also
-   mprotect EACCES and F_ADD_SEALS EBUSY with a writable shared mapping).
-   A FIFO on a non-host filesystem (memfs/tmpfs) on unix fails EINVAL in
-   openFifoHost (no FifoStreamer); Linux needs a supervisor pipe keyed by
-   node identity there, as fifo_windows.go does.
+All track done criteria hold (see round 5 gates). Open, not this track:
+1. mmap of a memfd ignores seals on every OS (MAP_SHARED+PROT_WRITE with
+   F_SEAL_WRITE succeeds; Linux EPERM; also mprotect EACCES and F_ADD_SEALS
+   EBUSY with a writable shared mapping).
+2. A FIFO on a non-host filesystem (memfs/tmpfs) on unix fails EINVAL in
+   openFifoHost (no FifoStreamer); it needs a supervisor pipe keyed by node
+   identity, as fifo_windows.go does.
 3. Optional: Linux non-host program segments are copied eagerly (writeMem);
    the lazy pager could serve them. Measure first.
-4. TestFifoReuse on windows/amd64 timed out at 120 s in round 3 under load;
-   not rerun this round (passes on linux, darwin, linux/arm64).
+4. sandbox/opath_linux.go (handles' version) keeps oPathHost and
+   reopenReadable with no user; the handles track owns that file.
+5. TestFifoReuse fails on windows/amd64 only (stub status 0x82 after its
+   120 s context, on a host at load 15-17), on this branch and on the
+   handles branch alone; never investigated on a quiet host.
+6. wf/vfs4-handles 10b606f breaks TestCwd* on Windows (see round 5).
 
 ## Logs / files
 
-- Local: /dev/shm/wfv4-exec/{macfull3.log, out/} (RAM), gocache
-  /dev/shm/wfv4-exec/gocache (delete when done), TMPDIR /tmp/wfv4-exec-tmp
-  (short path: a long one breaks sun_path tests).
-- Scripts: scratchpad/wfv4/{build.sh (worktree -13; also builds readonly.test), mac.sh RUNREGEX,
-  macfull.sh, w.sh x64|a64, r2.ps1 -G gx64|ga64 -Run REGEX (+ TestSysVIPC
-  x20)}; scratchpad/wfv4r3/a64.sh RUNREGEX (linux/arm64 VM: syncs source to
-  ~/wfv4-exec/src, runs the cross-built test there).
-- Remote (remove when the track is done): mac:~/wfv4-exec (~420 MB),
-  C:\Users\samy\wfv4-exec on both Windows VMs, ~/wfv4-exec on the linux/arm64
-  VM.
+- Local (RAM): /dev/shm/wfv4-exec/{full-r5b.log (linux/amd64 at 84e2869),
+  mac-r5b.log, wa64-r5b.log, wx64-r5b.log, la64-r5b.log}.
+- Scripts: scratchpad/wfv4/{build.sh os/arch (worktree -17), mac.sh
+  RUNREGEX, win5.sh x64|a64 RUNREGEX (copies tests + probes, runs r2.ps1:
+  set + TestSysVIPC x20), guests5.sh NAMES (rebuild probes; arm64 needs
+  PATH=/tmp/zig-linux-x86_64-0.13.0:$PATH)}; scratchpad/wfv4r3/a64.sh
+  RUNREGEX (linux/arm64 VM).
+- Remote dirs mac:~/wfv4-exec, C:\Users\samy\wfv4-exec on both Windows
+  VMs and ~/wfv4-exec on the linux/arm64 VM were removed at the end of
+  round 5.
 
 ## Decisions
 
