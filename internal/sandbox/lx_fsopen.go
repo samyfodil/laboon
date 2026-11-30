@@ -622,12 +622,10 @@ func (g *dguest) install(fsys core.FileSystem, node core.Node, nf core.File, gp 
 			d.hf = nf
 		}
 	default:
-		f, ok := hostDupOf(nf, gp)
-		if !ok {
+		if !d.openSpecial(nf, node) {
 			nf.Close()
 			return sErr(lxEBADF)
 		}
-		d.f, d.hf, d.sn, d.ops = f, nf, node, specialOps{}
 	}
 	return g.installD(d, flags)
 }

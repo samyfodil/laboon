@@ -18,15 +18,13 @@ func (d *dfile) unref() {
 }
 
 // releaseAll drops everything the description holds, once its last reference
-// is gone.
+// is gone, but the host file of a kind served by one, which that kind's release
+// closes after it (closeHost).
 func (d *dfile) releaseAll() {
 	d.epollRelease()
 	stubFiles.closed(d)
 	d.releaseFx()
 	d.unwatchHost()
-	if d.f != nil {
-		d.f.Close()
-	}
 	if h := d.fsFile(); h != nil {
 		h.Close() // the File the Namespace opened it through
 	}

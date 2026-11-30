@@ -353,15 +353,18 @@ type dirOps struct {
 	noMap
 }
 
-func (dirOps) read(*dguest, *dfile, [][2]uint64, int64) int64          { return sErr(lxEISDIR) }
-func (dirOps) write(*dguest, *dfile, [][2]uint64) int64                { return sErr(lxEBADF) }
-func (dirOps) pread(*dguest, *dfile, [][2]uint64, int64) int64         { return sErr(lxEISDIR) }
-func (dirOps) pwrite(*dguest, *dfile, [][2]uint64, int64) int64        { return sErr(lxEBADF) }
-func (dirOps) ioctl(*dguest, *dfile, uint64, uint64) int64             { return sErr(lxENOTTY) }
-func (dirOps) truncate(*dguest, *dfile, int64) int64                   { return sErr(lxEINVAL) }
-func (dirOps) fallocate(*dguest, *dfile, int64, int64, int64) int64    { return sErr(lxEISDIR) }
-func (dirOps) setFlags(*dguest, *dfile, int64)                         {}
-func (dirOps) release(d *dfile)                                        { d.releaseAll() }
+func (dirOps) read(*dguest, *dfile, [][2]uint64, int64) int64       { return sErr(lxEISDIR) }
+func (dirOps) write(*dguest, *dfile, [][2]uint64) int64             { return sErr(lxEBADF) }
+func (dirOps) pread(*dguest, *dfile, [][2]uint64, int64) int64      { return sErr(lxEISDIR) }
+func (dirOps) pwrite(*dguest, *dfile, [][2]uint64, int64) int64     { return sErr(lxEBADF) }
+func (dirOps) ioctl(*dguest, *dfile, uint64, uint64) int64          { return sErr(lxENOTTY) }
+func (dirOps) truncate(*dguest, *dfile, int64) int64                { return sErr(lxEINVAL) }
+func (dirOps) fallocate(*dguest, *dfile, int64, int64, int64) int64 { return sErr(lxEISDIR) }
+func (dirOps) setFlags(*dguest, *dfile, int64)                      {}
+func (dirOps) release(d *dfile) {
+	d.releaseAll()
+	d.closeHost()
+}
 func (dirOps) poll(*dguest, *dfile, *waiter) (uint16, pollKind)        { return pollDefaultMask, pollFixed }
 func (dirOps) statfs(g *dguest, d *dfile) (core.StatFS, error)         { return g.statfsOf(d) }
 func (dirOps) stat(g *dguest, d *dfile) (lxStat, lxErrno)              { return g.dirStat(d) }

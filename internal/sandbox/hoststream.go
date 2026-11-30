@@ -57,7 +57,29 @@ func (hostStreamOps) write(g *dguest, d *dfile, v [][2]uint64) int64 {
 	return g.writeHost(d, v, int64(iovTotal(v)))
 }
 
-func (hostStreamOps) release(d *dfile) { d.releaseAll() }
+func (hostStreamOps) release(d *dfile) {
+	d.releaseAll()
+	d.closeHost()
+}
+
+// closeHost closes the host file a kind's description is served by.
+func (d *dfile) closeHost() {
+	if d.f != nil {
+		d.f.Close()
+	}
+}
+
+// openSpecial makes d the description of the host special node nf opened
+// through the Namespace: nf stays its vfs handle (fstat) and it streams through
+// an owned duplicate of nf's descriptor.
+func (d *dfile) openSpecial(nf core.File, node core.Node) bool {
+	f, ok := hostDupOf(nf, d.gp)
+	if !ok {
+		return false
+	}
+	d.f, d.hf, d.sn, d.ops = f, nf, node, specialOps{}
+	return true
+}
 
 // specialOps is a special file of the guest's filesystem served by a host
 // descriptor of its own: a device node of a backend opened in place, or a

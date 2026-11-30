@@ -4,6 +4,7 @@ package sandbox
 
 import (
 	"encoding/binary"
+	"io"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -319,12 +320,20 @@ func (ns *ipcNS) shmget(g *dguest, key int32, size uint64, flg int64) int64 {
 		f.Close()
 		return sErr(lxENOSPC)
 	}
-	d := &dfile{f: f, gp: "SYSV", stub: -1}
+	d := &dfile{f: f, gp: "SYSV", stub: -1, ops: shmOps{}}
 	d.refs.Add(1)
 	id = ns.newID(kShm, key)
 	ns.shmTot += charge
 	ns.shm[id] = &shmSeg{perm: ipcPerm{key: key, mode: uint32(flg & 0o777)}, size: size, charge: charge, d: d, ctime: now(), cpid: g.tgid}
 	return int64(id)
+}
+
+// shmOps is a segment's file (Linux's shm_file): in no fd table, it lends its
+// backing to shmat.
+type shmOps struct{ hostStreamOps }
+
+func (shmOps) mapObject(d *dfile, _ bool, fn func(int, io.ReaderAt) error) (bool, error) {
+	return true, fn(hostFd(d.f), nil)
 }
 
 func pageUp(n uint64) uint64 { return (n + darwinPage - 1) &^ (darwinPage - 1) }

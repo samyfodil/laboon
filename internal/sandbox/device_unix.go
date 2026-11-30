@@ -58,6 +58,10 @@ func (g *dguest) makeDeviceNode(gp string, rdev uint64) int64 {
 	return 0
 }
 
+// deviceOps is an attached Device's node: the guest end of its channel, a
+// host stream of the supervisor's own.
+type deviceOps struct{ specialOps }
+
 // openDeviceBacking installs d as the open-file description for an attached
 // Device whose node carries rdev, or reports false if rdev is not one. Each open
 // dups the guest end so closing one fd does not close the backing.
@@ -73,6 +77,6 @@ func (g *dguest) openDeviceBacking(d *dfile, rdev uint64, flags int64) (int64, b
 		d.releaseNode()
 		return sErr(osErrno(err)), true
 	}
-	d.f, d.ops = os.NewFile(uintptr(nfd), d.gp), specialOps{}
+	d.f, d.ops = os.NewFile(uintptr(nfd), d.gp), deviceOps{}
 	return g.installD(d, flags), true
 }

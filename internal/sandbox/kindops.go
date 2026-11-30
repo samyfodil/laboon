@@ -96,6 +96,7 @@ func (pipeOps) release(d *dfile) {
 		d.fifo.drop(d.fx.oflags & lxOAccmod)
 	}
 	d.releaseAll()
+	d.closeHost()
 }
 
 // sockOps is a socket of any family: read and write are recv and send with no
@@ -116,7 +117,10 @@ func (sockOps) write(g *dguest, d *dfile, v [][2]uint64) int64 {
 	return g.sockWrite(d, v)
 }
 
-func (sockOps) release(d *dfile) { d.releaseAll() }
+func (sockOps) release(d *dfile) {
+	d.releaseAll()
+	d.closeHost()
+}
 
 // hostKindStat is fstat of an object with no filesystem node of its own
 // behind the description: its host object's identity, with the mode fchmod
