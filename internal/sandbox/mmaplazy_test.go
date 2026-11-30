@@ -144,3 +144,10 @@ func TestMmapLazyMsyncFork(t *testing.T) {
 func TestMmapLazyExec(t *testing.T) {
 	runMmapGuest(t, guestPath(t, "mmaplazy"), patternFS(4), "LAZY-OK", "exec")
 }
+
+// A call whose memory argument lies in a page of a lazy mapping not touched
+// yet (futex, clock_gettime, sigaltstack, rt_sigprocmask, which a stub may
+// serve itself) acts on the file's page as on Linux.
+func TestMmapLazyStubMem(t *testing.T) {
+	runMmapGuest(t, guestPath(t, "mmaplazy"), patternFS(16), "LAZY-OK", "stubmem")
+}

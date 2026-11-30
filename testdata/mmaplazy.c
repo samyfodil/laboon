@@ -13,6 +13,8 @@
 //            and private mappings and by a fork child, reads right
 //   msyncfork: a page a fork child stores to is written back once by the
 //            parent's msync, not again by a second one
+//   stubmem: calls whose memory argument lies in a page not touched yet
+//            (futex, clock_gettime, sigaltstack, rt_sigprocmask) act on it
 // build: -static-pie -pthread
 #include <fcntl.h>
 #include <pthread.h>
@@ -22,6 +24,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
+#include <errno.h>
+#include <time.h>
 #include <unistd.h>
 
 #define PG 4096
@@ -346,6 +352,53 @@ static int msyncfork(void) {
 	return 0;
 }
 
+static int restOK(const char *p, int from, int k) {
+	for (int i = from; i < PG; i++)
+		if (p[i] != 'A' + k % 26)
+			return 0;
+	return 1;
+}
+
+static int badErr(const char *m) {
+	printf("FAIL %s: errno %d\n", m, errno);
+	return 1;
+}
+
+static int stubmem(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0)
+		return bad("open");
+	char *s = mmap(0, 16 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	char *p = mmap(0, 16 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+	if (s == MAP_FAILED || p == MAP_FAILED)
+		return bad("mmap");
+	int f = 0;
+	struct timespec to = {0, 1000000};
+	if (syscall(SYS_futex, s + 3 * PG, FUTEX_WAIT, 7, &to, 0, 0) != -1 || errno != EAGAIN)
+		f |= badErr("futex wait on a shared page not touched yet");
+	if (syscall(SYS_futex, s + 4 * PG, FUTEX_WAKE, 1, 0, 0, 0) != 0)
+		f |= badErr("futex wake on a shared page not touched yet");
+	if (syscall(SYS_futex, p + 5 * PG, FUTEX_WAIT_PRIVATE, 7, &to, 0, 0) != -1 || errno != EAGAIN)
+		f |= badErr("futex wait on a private page not touched yet");
+	if (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, p + 6 * PG) != 0 || !restOK(p + 6 * PG, sizeof(struct timespec), 6))
+		f |= badErr("clock_gettime into a private page not touched yet");
+	if (syscall(SYS_clock_gettime, CLOCK_REALTIME, s + 7 * PG) != 0 || !restOK(s + 7 * PG, sizeof(struct timespec), 7))
+		f |= badErr("clock_gettime into a shared page not touched yet");
+	if (syscall(SYS_rt_sigprocmask, SIG_BLOCK, 0, p + 8 * PG, 8) != 0 || !restOK(p + 8 * PG, 8, 8))
+		f |= badErr("rt_sigprocmask into a private page not touched yet");
+	if (syscall(SYS_sigaltstack, 0, p + 9 * PG) != 0 || !restOK(p + 9 * PG, sizeof(stack_t), 9))
+		f |= badErr("sigaltstack into a private page not touched yet");
+	char b[sizeof(struct timespec)];
+	if (pread(fd, b, sizeof b, 7 * PG) != (ssize_t)sizeof b || memcmp(b, s + 7 * PG, sizeof b) != 0)
+		return bad("shared store not in the file");
+	if (pread(fd, b, sizeof b, 6 * PG) != (ssize_t)sizeof b || b[0] != 'A' + 6)
+		return bad("private store reached the file");
+	if (f)
+		return 1;
+	printf("LAZY-OK\n");
+	return 0;
+}
+
 int main(int argc, char **argv) {
 	setvbuf(stdout, 0, _IONBF, 0);
 	const char *m = argc > 1 ? argv[1] : "sparse";
@@ -369,5 +422,7 @@ int main(int argc, char **argv) {
 		return budget();
 	if (!strcmp(m, "msyncfork"))
 		return msyncfork();
+	if (!strcmp(m, "stubmem"))
+		return stubmem();
 	return bad("mode");
 }
