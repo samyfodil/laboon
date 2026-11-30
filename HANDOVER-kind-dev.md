@@ -32,6 +32,10 @@ Base wf/vfs-complete 33fa770.
 - Audit: HANDOVER-audit.md (table). AGENTS.md Rule 3 gained the exception
   list.
 - Test: testdata/memdev.c + TestMemDev (mknoddev_test.go).
+- Review fix: lseek answers EINVAL for a whence past SEEK_MAX before any
+  llseek; write(2) of zero bytes reaches the driver (/dev/full ENOSPC) while
+  writev/pwritev of nothing return 0 (TestMemDev covers both; green on
+  linux/amd64, darwin/arm64, windows/amd64).
 
 ## Gates
 
@@ -55,9 +59,11 @@ Base wf/vfs-complete 33fa770.
    opsFor (`d.mem != nil && d.mem.vn == nil`) and delete the mem branches in
    read/pread/lseek/write. Synthetic directories (openEmpty) likewise.
 2. tty/pty (`d.pty`, termRead/termWrite, ttyIoctl/ptyIoctl) are still legacy.
-3. /dev/random and /dev/urandom report pollFixed, so epoll_ctl refuses them
-   (EPERM); Linux has random_poll (always ready). Switch them to a pollQueue
-   that is always ready once kind-event lands queue support in poll/epoll.
+3. /dev/random reports pollFixed, so epoll_ctl refuses it (EPERM); Linux's
+   random_fops has random_poll (always ready once the pool is), while
+   urandom_fops has no poll, so EPERM is right for /dev/urandom (checked on
+   host 6.8). Give /dev/random an always-ready pollQueue once kind-event lands
+   queue support in poll/epoll (epoll_ctl still refuses any d.f == nil).
 4. legacyOps boundary (`ops == nil`) kept: kind-io and kind-event had no
    commits when this ran, so most kinds are not migrated.
 5. Audit opens: bpf prog placeholder (host /dev/null), memfd/O_TMPFILE.
