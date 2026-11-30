@@ -15,7 +15,10 @@ import (
 // whose answers are cached, before and after the directory trades places
 // with a sibling and is renamed: the walk answers from the held directory each time.
 func TestWalkHeldCached(t *testing.T) {
-	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, d := range []string{"a", "b"} {
 		if err := os.MkdirAll(filepath.Join(dir, "top", d), 0o755); err != nil {
 			t.Fatal(err)
