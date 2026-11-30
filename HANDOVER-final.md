@@ -41,6 +41,8 @@
    (HANDOVER-pager.md steps 1-2: the eager sharedBacking copies a private
    mapping at mmap time, gives no SIGBUS past EOF, and a fork child's shared
    store is not seen). Not merge breakage; needs the pager port.
+   RESOLVED on wf/vfs4-pager (607ca7d): all TestMmapLazy* pass on darwin
+   (both arches), windows (both arches), linux/arm64 and linux/amd64.
 2. windows/amd64 TestSysVIPC SEM_UNDO-at-exit (flake, full run only): a race present on main
    8d8c784 too. proc_windows.go reaps a child with fs.childDone (the
    parent's wait returns) before child.mp.undoSems applies its SEM_UNDO
