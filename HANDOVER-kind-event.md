@@ -40,14 +40,15 @@ wait-queue readiness (decision 2a). Base wf/vfs-complete 33fa770.
 
 ## Gates
 
-- linux/amd64: full `go test ./internal/sandbox/` green (77 s) at 6c7d355;
-  rerun after the pidfd change: scratchpad/ke/full3.log.
+- linux/amd64: full `go test ./internal/sandbox/` green (77 s at 6c7d355,
+  75 s at the pidfd change; scratchpad/ke/full3.log).
 - darwin/arm64: TestEventKinds TestEpoll* TestFileOps TestSignal* TestTimer*
-  TestAlpine green; full package: only unstaged-guest failures (hostmap,
-  mmaplazy from phase A, missing in g2a64) and TestNode (needs repo testdata).
-  Log mac:~/wfv-kind-event/full.log.
-- windows/amd64: same targeted set green; full log
-  C:\Users\samy\wfv-kind-event\full.log.
+  TestAlpine green; full package: only 9 failures, all harness: unstaged
+  guests (hostmap, mmaplazy from phase A, missing in g2a64) and TestNode
+  (needs repo testdata). mac dir removed.
+- windows/amd64: full package, the same 9 harness failures only, all else
+  green; log C:\Users\samy\wfv-kind-event\full.log (dir left for the
+  reviewer: test binary + g2x64 guests + eventkinds; remove when done).
 - go vet six GOOS/GOARCH clean (only mem_windows.go:509).
 - Guests: eventkinds built in scratchpad/ke/{a64,x64}; restage into g3a64/g3x64.
 
