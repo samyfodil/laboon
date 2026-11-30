@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 
 	. "github.com/samyfodil/laboon/core"
 )
@@ -257,7 +256,7 @@ func (f *overlay) copyUp(n *overlayNode) (Node, error) {
 		// The name no longer reaches the object (its lower name was removed or
 		// replaced), and the copy is made at the name: Linux fails it with
 		// EEXIST on the whiteout or object in its place.
-		return nil, &fs.PathError{Op: "copyup", Path: p, Err: syscall.EEXIST}
+		return nil, &fs.PathError{Op: "copyup", Path: p, Err: Errno(17)}
 	}
 	defer f.changed(path.Dir(p))
 	src := n.nodes[n.owner]
