@@ -103,7 +103,8 @@ Logs: `/tmp/claude-1000/-home-samy-Documents-laboon/e75e51a8-f5dd-4382-82c3-345c
     TestMountNamespaceIsolation, TestMountBind, TestMountDispatch,
     TestMountFollows*, TestBindFollowsRename, TestMountMove,
     TestMountTmpfs, TestOPath*, TestProcExe.
-  - TestHandleCountStable: see hc-x64.out (final report).
+  - TestHandleCountStable PASS (2184 s on the shared VM; [233 246],
+    [240 245]), run from a background ssh session.
   - A process started through WMI (Win32_Process Create) fails "start stub:
     The system cannot find the file specified". Run tests from an ssh
     session (a background ssh for long ones).
