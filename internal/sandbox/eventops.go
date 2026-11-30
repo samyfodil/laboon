@@ -243,6 +243,11 @@ func epollExclusiveCheck(op int64, events uint32, epollTarget bool) lxErrno {
 // Linux's EP_MAX_NESTS.
 const epMaxNests = 4
 
+// epNestMu holds the epoll topology still from a nesting check to the add it
+// allows, as Linux's epnested_mutex: two adds that each pass alone cannot
+// together close a loop.
+var epNestMu sync.Mutex
+
 // epollNestCheck is Linux's ep_loop_check for adding epoll target (nil for
 // another kind) to ep: ELOOP for a loop or a chain deeper than epMaxNests.
 func epollNestCheck(op int64, ep, target *epoll) lxErrno {

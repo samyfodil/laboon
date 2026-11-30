@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -359,6 +360,45 @@ static void nestedEpoll(void) {
 	close(p[0]), close(p[1]), close(in), close(lt), close(et);
 }
 
+static int raceEp[2], raceRet[2];
+static volatile int raceGo[2], raceDone[2];
+
+static void *nestRacer(void *arg) {
+	int i = (int)(long)arg;
+	for (int gen = 1;; gen++) {
+		while (__atomic_load_n(&raceGo[i], __ATOMIC_ACQUIRE) < gen)
+			;
+		if (raceEp[0] < 0)
+			return 0;
+		struct epoll_event e = {.events = EPOLLIN};
+		raceRet[i] = epoll_ctl(raceEp[i], EPOLL_CTL_ADD, raceEp[1 - i], &e);
+		__atomic_store_n(&raceDone[i], gen, __ATOMIC_RELEASE);
+	}
+}
+
+static void nestLoopRace(void) {
+	const char *what = "nest-loop-race";
+	pthread_t t[2];
+	for (long i = 0; i < 2; i++)
+		CHECK(pthread_create(&t[i], 0, nestRacer, (void *)i) == 0);
+	int both = 0;
+	for (int gen = 1; gen <= 3000; gen++) {
+		raceEp[0] = epoll_create1(0), raceEp[1] = epoll_create1(0);
+		for (int i = 0; i < 2; i++)
+			__atomic_store_n(&raceGo[i], gen, __ATOMIC_RELEASE);
+		for (int i = 0; i < 2; i++)
+			while (__atomic_load_n(&raceDone[i], __ATOMIC_ACQUIRE) < gen)
+				;
+		both += raceRet[0] == 0 && raceRet[1] == 0;
+		close(raceEp[0]), close(raceEp[1]);
+	}
+	CHECK(both == 0);
+	raceEp[0] = -1;
+	for (int i = 0; i < 2; i++)
+		__atomic_store_n(&raceGo[i], 3001, __ATOMIC_RELEASE);
+	pthread_join(t[0], 0), pthread_join(t[1], 0);
+}
+
 static int fdinfo(int fd, char *b, int n) {
 	char p[64];
 	snprintf(p, sizeof p, "/proc/self/fdinfo/%d", fd);
@@ -630,6 +670,7 @@ int main(void) {
 	fdinfos();
 	xattrs();
 	nestedEpoll();
+	nestLoopRace();
 	printf("kinds fails=%d\n", fails);
 	return fails != 0;
 }

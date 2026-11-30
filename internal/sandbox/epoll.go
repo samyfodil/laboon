@@ -137,6 +137,10 @@ func (g *dguest) epollCtl(epfd int64, op int64, fd int64, evAddr uint64) int64 {
 	if e := epollExclusiveCheck(op, events, d.ep != nil); e != 0 {
 		return sErr(e)
 	}
+	if op == lxEpollCtlAdd && d.ep != nil {
+		epNestMu.Lock()
+		defer epNestMu.Unlock()
+	}
 	if e := epollNestCheck(op, ep, d.ep); e != 0 {
 		return sErr(e)
 	}
