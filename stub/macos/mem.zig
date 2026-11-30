@@ -2829,6 +2829,7 @@ fn mincore(addr: u64, len: u64, vec: u64) u64 {
     const n = rdUp(len);
     if (n == 0) return 0;
     if (!mapped(addr, addr + n)) return neg(ENOMEM);
+    _ = sig.touch(vec, n / PAGE, true);
     const r = sys(SYS_mincore, addr, n, vec, 0, 0, 0);
     if (r < 0) return lx(r);
     // Linux defines only bit 0 (resident); Darwin also reports referenced,

@@ -59,7 +59,10 @@ func init() {
 	}
 	syscalls[lxMadvise] = func(g *dguest, a [6]uint64) int64 { return g.advise(unix.SYS_MADVISE, a) }
 	syscalls[lxMsync] = func(g *dguest, a [6]uint64) int64 { return g.advise(unix.SYS_MSYNC, a) }
-	syscalls[lxMincore] = func(g *dguest, a [6]uint64) int64 { return g.advise(unix.SYS_MINCORE, a) }
+	syscalls[lxMincore] = func(g *dguest, a [6]uint64) int64 {
+		g.pageInOut(a[2], alignUp(a[1])/pageSize)
+		return g.advise(unix.SYS_MINCORE, a)
+	}
 }
 
 // advise runs madvise, msync or mincore on the guest's memory. The stub's own

@@ -420,6 +420,8 @@ static int stubmem(void) {
 		f |= badErr("rt_sigprocmask into a private page not touched yet");
 	if (syscall(SYS_sigaltstack, 0, p + 9 * PG) != 0 || !restOK(p + 9 * PG, sizeof(stack_t), 9))
 		f |= badErr("sigaltstack into a private page not touched yet");
+	if (mincore(s, 4 * PG, (unsigned char *)p + 10 * PG) != 0 || !restOK(p + 10 * PG, 4, 10))
+		f |= badErr("mincore into a private page not touched yet");
 	char b[sizeof(struct timespec)];
 	if (pread(fd, b, sizeof b, 7 * PG) != (ssize_t)sizeof b || memcmp(b, s + 7 * PG, sizeof b) != 0)
 		return bad("shared store not in the file");
