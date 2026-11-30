@@ -25,6 +25,7 @@ type shBacking struct {
 	id    core.NodeID
 	mu    sync.Mutex
 	f     *os.File  // the mapping-capable host object; the stub maps this
+	ro    *os.File  // a read-only handle on f, mapped for a reader (Linux)
 	vn    core.Node // the file, reopened for writing when a writer first uses the backing
 	vf    core.File // the backing's own handle on the file: written back to, closed with it
 	rw    bool      // vf is open for writing
@@ -280,6 +281,9 @@ func fillFrom(w *os.File, r io.ReaderAt, size int64) error {
 // (Windows).
 func (sb *shBacking) closeFile() {
 	sb.f.Close()
+	if sb.ro != nil {
+		sb.ro.Close()
+	}
 	sb.vf.Close()
 	if sb.path != "" {
 		os.Remove(sb.path)
@@ -346,6 +350,15 @@ func (fs *dfs) backing(id core.NodeID) *shBacking {
 	sb := fs.shared[id]
 	fs.shMu.Unlock()
 	return sb
+}
+
+// liveSize gives st the size of vnode id's live shared backing, which leads
+// the backend while writes go to it. A host file has no backing.
+func (fs *dfs) liveSize(id core.NodeID, st *lxStat) {
+	if sb := fs.backing(id); sb != nil {
+		st.size = sb.size0()
+		st.blocks = (st.size + 511) / 512
+	}
 }
 
 // putBacking records sb as vnode id's backing. fs.shMu held.

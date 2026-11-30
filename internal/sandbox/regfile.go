@@ -295,9 +295,8 @@ func (g *dguest) vfFstat(d *dfile) (lxStat, lxErrno) {
 		}
 		st = nodeStat(info.Attr(), id)
 	}
-	if sb := d.shared(); sb != nil { // the live size, which may lead the backend
-		st.size = sb.size0()
-		st.blocks = (st.size + 511) / 512
+	if d.shared() != nil {
+		d.fs.liveSize(d.vn.ID(), &st)
 	}
 	if p := d.perm().Load(); p&permSet != 0 {
 		st.mode = st.mode&^0o7777 | p&0o7777

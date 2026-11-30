@@ -12,6 +12,7 @@
 #include <signal.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -409,6 +410,85 @@ static int remapfd(void) {
 	return 0;
 }
 
+// pathstat: a write that lands in a shared mapping's backing past the end
+// grows the file at once, for stat by path as for fstat.
+static int pathstat(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0) {
+		return 1;
+	}
+	char *p = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED) {
+		return 2;
+	}
+	if (pwrite(fd, "X", 1, 8000) != 1) {
+		return 3;
+	}
+	struct stat fs, ps;
+	if (fstat(fd, &fs) != 0 || stat("/data/f", &ps) != 0) {
+		return 4;
+	}
+	if (fs.st_size != 8001 || ps.st_size != 8001) {
+		say("STAT-STALE\n");
+		return 5;
+	}
+	say("MMAP-OK\n");
+	return 0;
+}
+
+// readonly: a read-only shared mapping maps the file itself, not a snapshot:
+// a later pwrite through another descriptor shows through it, a page wholly
+// past the end raises SIGBUS, mprotect to writable fails for an O_RDONLY
+// descriptor (EACCES) and works for an O_RDWR one, whose stores then reach
+// read().
+static int readonly(void) {
+	long pg = sysconf(_SC_PAGESIZE);
+	struct sigaction sa;
+	memset(&sa, 0, sizeof sa);
+	sa.sa_handler = onbus;
+	sigaction(SIGBUS, &sa, 0);
+	int ro = open("/data/f", O_RDONLY);
+	int rw = open("/data/f", O_RDWR);
+	if (ro < 0 || rw < 0) {
+		return 1;
+	}
+	char *p = mmap(0, 2 * pg, PROT_READ, MAP_SHARED, ro, 0);
+	if (p == MAP_FAILED) {
+		say("RO-MMAP-FAIL\n");
+		return 2;
+	}
+	if (pwrite(rw, "LATER", 5, 10) != 5 || memcmp(p + 10, "LATER", 5) != 0) {
+		say("RO-SNAPSHOT\n");
+		return 3;
+	}
+	if (!faults(p + pg, 0)) {
+		say("RO-PAST-EOF-NO-SIGBUS\n");
+		return 4;
+	}
+	if (mprotect(p, pg, PROT_READ | PROT_WRITE) == 0 || errno != EACCES) {
+		say("RO-MPROTECT-ALLOWED\n");
+		return 5;
+	}
+	char *q = mmap(0, pg, PROT_READ, MAP_SHARED, rw, 0);
+	if (q == MAP_FAILED) {
+		return 6;
+	}
+	if (mprotect(q, pg, PROT_READ | PROT_WRITE) != 0) {
+		say("RW-MPROTECT-FAIL\n");
+		return 7;
+	}
+	memcpy(q + 20, "STORED", 6);
+	char b[6];
+	if (pread(ro, b, 6, 20) != 6 || memcmp(b, "STORED", 6) != 0 || memcmp(p + 20, "STORED", 6) != 0) {
+		say("RW-STORE-LOST\n");
+		return 8;
+	}
+	munmap(q, pg);
+	munmap(p, 2 * pg);
+	say("MMAP-OK\n");
+	return 0;
+}
+
 int main(int argc, char **argv) {
 	const char *mode = argc > 1 ? argv[1] : "coherence";
 	if (strcmp(mode, "closefd") == 0) {
@@ -434,6 +514,12 @@ int main(int argc, char **argv) {
 	}
 	if (strcmp(mode, "reevict") == 0) {
 		_exit(reevict());
+	}
+	if (strcmp(mode, "pathstat") == 0) {
+		_exit(pathstat());
+	}
+	if (strcmp(mode, "readonly") == 0) {
+		_exit(readonly());
 	}
 	if (strcmp(mode, "fork") == 0) {
 		_exit(forkshare());
