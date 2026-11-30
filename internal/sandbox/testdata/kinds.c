@@ -322,6 +322,13 @@ static void xattrs(void) {
 	errno = 0;
 	CHECK(getxattr("/dev/null", "foo.a", b, sizeof b) == -1 && errno == EOPNOTSUPP);
 	CHECK(listxattr("/dev/null", NULL, 0) == 0);
+	static char big[65537];
+	errno = 0;
+	CHECK(fsetxattr(p[0], "user.a", big, sizeof big, 0) == -1 && errno == E2BIG);
+	errno = 0;
+	CHECK(fsetxattr(ev, "security.a", big, sizeof big, 0) == -1 && errno == E2BIG);
+	errno = 0;
+	CHECK(fsetxattr(s[0], "user.a", "v", 1, 4) == -1 && errno == EINVAL);
 	close(p[0]), close(p[1]), close(s[0]), close(s[1]), close(d[0]), close(d[1]), close(ev), close(t), close(u);
 }
 

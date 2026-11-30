@@ -80,9 +80,6 @@ func (g *dguest) noXattrCall(op, kind uint64, a [6]uint64) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
-	if op == xattrSet && a[3] > xattrSizeMax {
-		return sErr(lxE2BIG)
-	}
 	return g.noXattr(x, op, name, a[2], int64(a[3]))
 }
 
@@ -120,6 +117,9 @@ func (g *dguest) noXattr(x xattrInode, op uint64, name string, buf uint64, size 
 			return 0
 		}
 		return g.xattrValue("system.sockprotoname\x00", buf, size)
+	}
+	if op == xattrSet && uint64(size) > xattrSizeMax {
+		return sErr(lxE2BIG)
 	}
 	write := op != xattrGet
 	fsObj := x.mode&lxSIFMT == lxSIFREG || x.mode&lxSIFMT == lxSIFDIR
