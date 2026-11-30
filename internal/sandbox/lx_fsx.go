@@ -61,30 +61,120 @@ const (
 )
 
 // procFs is the per-process filesystem context threads share (CLONE_FS): the
-// umask and the working directory. The cwd is a guest path that a rename of
+// umask and the working and root directories. Each directory is the object the
+// process entered, held, and the guest path that reaches it, which a rename of
 // it (or of a directory above it), by any process, moves along.
 type procFs struct {
 	umask   atomic.Uint32
-	cwd     atomic.Pointer[string]
-	root    atomic.Pointer[string] // chroot: the overlay path the guest sees as "/", nil for the overlay root
+	cwd     atomic.Pointer[dirRef]
+	root    atomic.Pointer[dirRef] // chroot: the directory the guest sees as "/", nil for the overlay root
 	pivoted atomic.Bool            // a pivot_root left an old root stacked here, awaiting one umount
+	users   atomic.Int32           // the guests sharing it
+}
+
+// dirRef is a directory a process keeps. Once the directory is removed (gone),
+// no name below it resolves, and ".." still leaves it for its parent as the
+// path last reached it.
+type dirRef struct {
+	path string
+	gone bool
+	pin  *dirPin
+}
+
+// dirPin holds the directory's node for one procFs.
+type dirPin struct {
+	node    core.Node
+	release func()
+}
+
+func pinDir(n core.Node) *dirPin {
+	if n == nil {
+		return nil
+	}
+	return &dirPin{node: n, release: core.Hold(n)}
+}
+
+func (p *dirPin) drop() {
+	if p != nil {
+		p.release()
+	}
+}
+
+// again is a second hold of the pinned directory, for another procFs.
+func (r *dirRef) again() *dirRef {
+	if r == nil {
+		return nil
+	}
+	c := *r
+	if r.pin != nil {
+		c.pin = pinDir(r.pin.node)
+	}
+	return &c
 }
 
 func newProcFs() *procFs {
 	p := &procFs{}
 	p.umask.Store(0o022)
-	root := "/"
-	p.cwd.Store(&root)
+	p.cwd.Store(&dirRef{path: "/"})
+	p.users.Store(1)
 	return p
 }
 
 func (p *procFs) clone() *procFs {
 	n := &procFs{}
 	n.umask.Store(p.umask.Load())
-	n.cwd.Store(p.cwd.Load())
-	n.root.Store(p.root.Load())
+	n.cwd.Store(p.cwd.Load().again())
+	n.root.Store(p.root.Load().again())
 	n.pivoted.Store(p.pivoted.Load())
+	n.users.Store(1)
 	return n
+}
+
+// share is another guest's reference to p.
+func (p *procFs) share() *procFs {
+	if p != nil {
+		p.users.Add(1)
+	}
+	return p
+}
+
+// drop ends a guest's reference to p; the last lets its directories go.
+func (p *procFs) drop() {
+	if p == nil || p.users.Add(-1) != 0 {
+		return
+	}
+	if c := p.cwd.Load(); c != nil {
+		c.pin.drop()
+	}
+	if r := p.root.Load(); r != nil {
+		r.pin.drop()
+	}
+}
+
+// setPfs makes p, a reference the caller passes over, g's filesystem context.
+func (g *dguest) setPfs(p *procFs) {
+	old := g.pfs
+	g.pfs = p
+	old.drop()
+}
+
+// setRoot makes the directory at gp g's root.
+func (g *dguest) setRoot(gp string) {
+	if g.pfs == nil {
+		g.pfs = newProcFs()
+	}
+	if old := g.pfs.root.Swap(&dirRef{path: gp, pin: g.pinPath(gp)}); old != nil {
+		old.pin.drop()
+	}
+}
+
+// pinPath holds the directory gp names.
+func (g *dguest) pinPath(gp string) *dirPin {
+	loc, err := g.vns().Resolve(gp, true)
+	if err != nil {
+		return nil
+	}
+	return pinDir(loc.Node)
 }
 
 // chrootRoot is the overlay-absolute directory the process sees as "/", or ""
@@ -93,8 +183,8 @@ func (g *dguest) chrootRoot() string {
 	if g.pfs == nil {
 		return ""
 	}
-	if r := g.pfs.root.Load(); r != nil && *r != "/" {
-		return *r
+	if r := g.pfs.root.Load(); r != nil && r.path != "/" {
+		return r.path
 	}
 	return ""
 }
@@ -119,10 +209,7 @@ func (g *dguest) chroot(pathAddr uint64) int64 {
 	if !fi.IsDir() {
 		return sErr(lxENOTDIR)
 	}
-	if g.pfs == nil {
-		g.pfs = newProcFs()
-	}
-	g.pfs.root.Store(&gp)
+	g.setRoot(gp)
 	return 0
 }
 
@@ -151,39 +238,71 @@ func (g *dguest) capableFs(cap uint) bool {
 }
 
 // getCwd is g's working directory, always rooted ("/").
-func (g *dguest) getCwd() string {
-	if g.pfs == nil {
-		return "/"
+func (g *dguest) getCwd() string { return g.cwdRef().path }
+
+func (g *dguest) cwdRef() *dirRef {
+	if g.pfs != nil {
+		if c := g.pfs.cwd.Load(); c != nil {
+			return c
+		}
 	}
-	return *g.pfs.cwd.Load()
+	return &dirRef{path: "/"}
 }
 
 func (g *dguest) setCwd(gp string) {
 	if g.pfs == nil {
 		g.pfs = newProcFs()
 	}
-	g.pfs.cwd.Store(&gp)
+	if old := g.pfs.cwd.Swap(&dirRef{path: gp, pin: g.pinPath(gp)}); old != nil {
+		old.pin.drop()
+	}
 }
 
-// moveCwds follows a rename of op to np (and np to op, for an exchange) in
-// every live process's working directory.
-func (fs *dfs) moveCwds(op, np string, exchange bool) {
+// dirRefs runs f on the working and root directory of every live process.
+func (fs *dfs) dirRefs(f func(*atomic.Pointer[dirRef])) {
 	fs.mu.Lock()
+	defer fs.mu.Unlock()
 	seen := map[*procFs]bool{}
 	for _, p := range fs.procs {
 		if p.g == nil || p.g.pfs == nil || seen[p.g.pfs] {
 			continue
 		}
-		pf := p.g.pfs
-		seen[pf] = true
-		cwd := *pf.cwd.Load()
-		if n, ok := movedPath(cwd, op, np); ok {
-			pf.cwd.Store(&n)
-		} else if n, ok := movedPath(cwd, np, op); ok && exchange {
-			pf.cwd.Store(&n)
-		}
+		seen[p.g.pfs] = true
+		f(&p.g.pfs.cwd)
+		f(&p.g.pfs.root)
 	}
-	fs.mu.Unlock()
+}
+
+// moveCwds follows a rename of op to np (and np to op, for an exchange) in
+// every live process's working and root directory.
+func (fs *dfs) moveCwds(op, np string, exchange bool) {
+	fs.dirRefs(func(at *atomic.Pointer[dirRef]) {
+		r := at.Load()
+		if r == nil {
+			return
+		}
+		n, ok := movedPath(r.path, op, np)
+		if !ok && exchange {
+			n, ok = movedPath(r.path, np, op)
+		}
+		if ok {
+			c := *r
+			c.path = n
+			at.CompareAndSwap(r, &c)
+		}
+	})
+}
+
+// removedDir marks every working or root directory the removed directory gp
+// was as gone.
+func (fs *dfs) removedDir(gp string) {
+	fs.dirRefs(func(at *atomic.Pointer[dirRef]) {
+		if r := at.Load(); r != nil && r.path == gp && !r.gone {
+			c := *r
+			c.gone = true
+			at.CompareAndSwap(r, &c)
+		}
+	})
 }
 
 func (g *dguest) getUmask() uint32 {
@@ -333,6 +452,9 @@ func (g *dguest) unlinkat(dirfd int64, pathAddr uint64, flags int64) int64 {
 	if err := ploc.FS.Remove(ploc.Node, path.Base(gp), fi.IsDir()); err != nil {
 		return sErr(osErrno(err))
 	}
+	if fi.IsDir() {
+		g.dfs.removedDir(gp)
+	}
 	g.notifyRemoved(gp, fi.IsDir())
 	return 0
 }
@@ -460,6 +582,9 @@ func (g *dguest) renameat2(odfd int64, oaddr uint64, ndfd int64, naddr uint64, f
 			return sErr(osErrno(err))
 		}
 		g.ov.retarget(op, np, false)
+		if dexists && dfi.IsDir() {
+			g.dfs.removedDir(np)
+		}
 		g.dfs.moveCwds(op, np, false)
 		g.notifyMoved(op, np, sfi.IsDir())
 		return 0

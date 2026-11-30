@@ -551,7 +551,7 @@ func (g *dguest) unshare(flags int64) int64 {
 		// daemon's other threads to keep their root -- without it the chroot
 		// leaks process-wide and the next absolute-path write (the layer's diff
 		// metadata) resolves inside the layer dir and fails ENOENT.
-		g.pfs = g.pfs.clone()
+		g.setPfs(g.pfs.clone())
 	}
 	return 0
 }

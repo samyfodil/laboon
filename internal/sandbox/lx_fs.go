@@ -941,7 +941,7 @@ func newDguest(fs *dfs, ch *hostChan, mem []byte, slot int, cfg Config) *dguest 
 // child builds a derived guest sharing this one's dfs, cwd and the given fd
 // table. fork and cloneThread differ only in that table and the address space.
 func (g *dguest) child(ch *hostChan, slot, pid int, ft *ftable) *dguest {
-	return &dguest{dfs: g.dfs, cfg: g.cfg, ch: ch, mem: g.mem, slot: slot, pid: pid, tgid: pid, ppid: g.pid, ft: ft, pfs: g.pfs, pi: g.pi}
+	return &dguest{dfs: g.dfs, cfg: g.cfg, ch: ch, mem: g.mem, slot: slot, pid: pid, tgid: pid, ppid: g.pid, ft: ft, pfs: g.pfs.share(), pi: g.pi}
 }
 
 // fork returns the child's copy of this process: same cwd, its own fd table
@@ -952,7 +952,7 @@ func (g *dguest) fork(ch *hostChan, slot, pid int) *dguest {
 	c.pi = g.pi.forked()
 	c.rseqReg = g.rseqReg
 	if g.pfs != nil {
-		c.pfs = g.pfs.clone()
+		c.setPfs(g.pfs.clone())
 	}
 	return c
 }
@@ -960,6 +960,7 @@ func (g *dguest) fork(ch *hostChan, slot, pid int) *dguest {
 // release drops this guest's reference to its fd table; the last thread out of
 // a shared table closes every fd it still holds (pipe ends, open files).
 func (g *dguest) release() {
+	g.setPfs(nil)
 	g.dropVcpu()
 	if g.mp != nil {
 		g.mp.release(g)
@@ -1142,7 +1143,7 @@ func (g *dguest) walkLocAt(dirfd int64, p string, followLast bool) (namespace.Lo
 	w := namespace.Walk{Root: g.rootDir(), FollowLast: followLast}
 	if !path.IsAbs(p) {
 		var e lxErrno
-		if w.Start, e = g.startDir(dirfd); e != 0 {
+		if w.Start, p, e = g.relStart(dirfd, p); e != 0 {
 			return namespace.Loc{}, e
 		}
 	}
@@ -1163,6 +1164,28 @@ func (g *dguest) startDir(dirfd int64) (string, lxErrno) {
 		return "", lxEBADF
 	}
 	return d.name(), 0
+}
+
+// relStart is where the relative path p from dirfd starts, and what of p is
+// left to walk from there. Below a removed working directory no name
+// resolves, while ".." leaves it for its parent, as on Linux.
+func (g *dguest) relStart(dirfd int64, p string) (string, string, lxErrno) {
+	start, e := g.startDir(dirfd)
+	if e != 0 || int64(int32(dirfd)) != lxAtFdcwd {
+		return start, p, e
+	}
+	c := g.cwdRef()
+	if !c.gone {
+		return start, p, 0
+	}
+	first, rest, _ := strings.Cut(p, "/")
+	if first != ".." {
+		return "", "", lxENOENT
+	}
+	if rest = strings.TrimLeft(rest, "/"); rest == "" {
+		rest = "."
+	}
+	return path.Dir(c.path), rest, 0
 }
 
 // linkTarget reads gp as a symlink through the overlay (upper wins, whiteouts
@@ -2319,8 +2342,9 @@ func HostDevIno(fi os.FileInfo) (dev, ino uint64) {
 }
 
 func (g *dguest) getcwd(bufAddr uint64, n int64) int64 {
-	cwd := g.getCwd()
-	if _, e := g.lstatGuest(cwd); e != 0 {
+	c := g.cwdRef()
+	cwd := c.path
+	if _, e := g.lstatGuest(cwd); e != 0 || c.gone {
 		return sErr(lxENOENT) // the cwd was removed
 	}
 	cwd = g.visibleCwd(cwd)
