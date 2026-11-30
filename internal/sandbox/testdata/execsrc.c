@@ -3,7 +3,8 @@
 // descriptor on it (fd), that descriptor's /proc/self/fd link (procfd), or a
 // memfd copy of it run through its /proc/self/fd link (memfd), or a memfd
 // copy written through a shared mapping that is still mapped when it runs
-// (memfdmap).
+// (memfdmap), or a copy at /livemap-prog written with pwrite while a shared
+// read-only mapping of it is in place, run by its path (livemap).
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -28,6 +29,30 @@ int main(int argc, char **argv) {
 		int fd = open(p, O_RDONLY);
 		if (fd < 0) {
 			printf("EXEC-FAILED open %s errno=%d\n", p, errno);
+			return 99;
+		}
+		if (!strcmp(mode, "livemap")) {
+			off_t size = lseek(fd, 0, SEEK_END);
+			const char *q = "/livemap-prog";
+			int w = open(q, O_RDWR | O_CREAT | O_TRUNC, 0755);
+			if (w < 0 || ftruncate(w, size))
+				return 95;
+			close(w);
+			int r = open(q, O_RDONLY);
+			if (r < 0 || mmap(0, size, PROT_READ, MAP_SHARED, r, 0) == MAP_FAILED)
+				return 94;
+			char buf[65536];
+			w = open(q, O_WRONLY);
+			for (off_t o = 0; o < size;) {
+				ssize_t n = pread(fd, buf, sizeof buf, o);
+				if (n <= 0 || pwrite(w, buf, n, o) != n)
+					return 93;
+				o += n;
+			}
+			close(w);
+			close(fd);
+			execve(q, av, environ);
+			printf("EXEC-FAILED %s %s errno=%d\n", mode, p, errno);
 			return 99;
 		}
 		if (!strcmp(mode, "memfdmap")) {

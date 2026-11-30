@@ -37,7 +37,7 @@ func TestExecSources(t *testing.T) {
 	}
 	for _, r := range roots {
 		for _, p := range progs {
-			for _, mode := range []string{"path", "fd", "procfd", "memfd", "memfdmap"} {
+			for _, mode := range []string{"path", "fd", "procfd", "memfd", "memfdmap", "livemap"} {
 				t.Run(r.name+p.path+"/"+mode, func(t *testing.T) {
 					ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 					defer cancel()
