@@ -33,9 +33,57 @@ type pollReq struct {
 	fifo       bool
 	wronly     bool
 	sock       bool
+	q          *dfile // a file with readiness of its own (pollQueue), asked through its ops
 }
 
-type pollRes struct{ in, out, pri, rdhup, hup, err bool }
+// pollRes is one answer; q marks one from a pollQueue file, whose Linux mask
+// is exact.
+type pollRes struct {
+	in, out, pri, rdhup, hup, err bool
+	q                             bool
+	mask                          uint16
+}
+
+// queueRes is the answer for a pollQueue file whose poll reported mask m.
+func queueRes(m uint16) pollRes {
+	if m == 0 {
+		return pollRes{}
+	}
+	return pollRes{q: true, mask: m,
+		in:  m&(lxPollIn|lxPollRdnorm|lxPollRdband) != 0,
+		out: m&(lxPollOut|lxPollWrnorm|lxPollWrband) != 0,
+		pri: m&lxPollPri != 0, rdhup: m&lxPollRdhup != 0,
+		hup: m&lxPollHup != 0, err: m&lxPollErr != 0}
+}
+
+// queueArm queues a waiter that wakes thread t's wait on every pollQueue file
+// among reqs, before their first poll, so no change after that poll is missed.
+func (g *dguest) queueArm(reqs []pollReq, t *sigThread) *waiter {
+	var w *waiter
+	for _, r := range reqs {
+		if r.q == nil {
+			continue
+		}
+		if w == nil {
+			w = &waiter{wake: func(uint16) bool {
+				t.wakeWrite()
+				return true
+			}}
+		}
+		r.q.ops.poll(g, r.q, w)
+	}
+	return w
+}
+
+// queuePoll asks every pollQueue file among reqs for its readiness now.
+func (g *dguest) queuePoll(reqs []pollReq, res []pollRes) {
+	for i, r := range reqs {
+		if r.q != nil {
+			m, _ := r.q.ops.poll(g, r.q, nil)
+			res[i] = queueRes(m)
+		}
+	}
+}
 
 // pollReqOf maps an open-file description to the host fds that carry its
 // readiness. ok is false for one with nothing to watch (always ready).
@@ -44,8 +92,11 @@ func pollReqOf(d *dfile) (pollReq, bool) {
 		return h.hostReq(d)
 	}
 	if d.ops != nil {
-		if _, k := d.ops.poll(nil, d, nil); k == pollFixed {
+		switch _, k := d.ops.poll(nil, d, nil); k {
+		case pollFixed:
 			return pollReq{}, false
+		case pollQueue:
+			return pollReq{rfd: -1, wfd: -1, xfd: -1, q: d}, true
 		}
 	}
 	if d.f == nil {
@@ -293,12 +344,8 @@ func (g *dguest) selectFor(nfds int64, rAddr, wAddr, xAddr uint64, timeout time.
 }
 
 // kqFds returns the host fds a kqueue watches for d's read and write
-// readiness. An eventfd's readiness lives on its pipe: read end for IN, write
-// end for OUT; a terminal's on its side's two pipes (tty_unix.go).
+// readiness: a terminal's are its side's two pipes (tty_unix.go).
 func kqFds(d *dfile) (rfd, wfd int) {
-	if d.ev != nil {
-		return hostFd(d.f), hostFd(d.ev.w)
-	}
 	if d.pty != nil {
 		return hostFd(d.f), d.pty.readyOut()
 	}

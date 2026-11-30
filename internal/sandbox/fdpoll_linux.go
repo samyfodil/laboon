@@ -31,6 +31,9 @@ func (g *dguest) hostPoll(reqs []pollReq, always []bool, timeout time.Duration, 
 			hot = hot || r.in || r.out
 			continue
 		}
+		if r.q != nil {
+			continue
+		}
 		var ev int16
 		if r.in {
 			ev |= unix.POLLIN
@@ -60,6 +63,9 @@ func (g *dguest) hostPoll(reqs []pollReq, always []bool, timeout time.Duration, 
 		return nil, e
 	}
 	defer wt.putWake()
+	if w := g.queueArm(reqs, wt); w != nil {
+		defer w.done()
+	}
 	fds = append(fds, unix.PollFd{Fd: int32(wake), Events: unix.POLLIN})
 	if hot {
 		timeout = 0
@@ -116,6 +122,7 @@ func (g *dguest) hostPoll(reqs []pollReq, always []bool, timeout time.Duration, 
 				drainWake(wake)
 			}
 		}
+		g.queuePoll(reqs, res)
 		if ready(res) || (timeout >= 0 && !time.Now().Before(deadline)) {
 			return res, 0
 		}
@@ -167,6 +174,9 @@ func vnetHalfOpen(d *dfile) bool {
 // mutes an fd here. A terminal's state is the supervisor's; its pipes only
 // wake the wait.
 func pollRevents(r pollRes, ev uint16, d *dfile) uint16 {
+	if r.q {
+		return r.mask & (ev | lxPollHup | lxPollErr)
+	}
 	if d != nil && d.pty != nil {
 		return d.pty.pollState().mask & (ev | lxPollHup | lxPollErr)
 	}

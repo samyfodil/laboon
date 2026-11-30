@@ -19,6 +19,7 @@ import (
 
 type epoll struct {
 	epfd     int
+	eq       epollQueue
 	mu       sync.Mutex
 	interest map[int]epollReg
 	seq      uint32
@@ -45,6 +46,7 @@ type epollReg struct {
 	dupR, dupW bool   // rfd or wfd is a private dup, which the registration closes
 	dupX       bool
 	hostEvents uint32
+	qr         *queueReg // a file with readiness of its own, watched through its wait queue
 }
 
 func (g *dguest) epollCreate1(flags int64) int64 {
@@ -53,6 +55,10 @@ func (g *dguest) epollCreate1(flags int64) int64 {
 		return sErr(osErrno(err))
 	}
 	ep := &epoll{epfd: epfd, interest: map[int]epollReg{}}
+	if e := ep.eq.open(epfd); e != 0 {
+		unix.Close(epfd)
+		return sErr(e)
+	}
 	fd := g.ft.add(&dfile{f: os.NewFile(uintptr(epfd), "anon_inode:[eventpoll]"), gp: "anon_inode:[eventpoll]", stub: -1, ep: ep}, 0)
 	if flags&lxOCloexec != 0 {
 		g.ft.setCloexec(fd, true)
@@ -73,13 +79,16 @@ func (g *dguest) epollCtl(epfd int64, op int64, fd int64, evAddr uint64) int64 {
 	if !ok {
 		return sErr(lxEBADF)
 	}
-	if d.f == nil || d == epd {
+	if (d.f == nil && d.ops == nil) || d == epd {
 		return sErr(lxEPERM)
 	}
+	queued := false
 	if d.ops != nil {
-		if _, k := d.ops.poll(g, d, nil); k == pollFixed {
+		_, k := d.ops.poll(nil, d, nil)
+		if k == pollFixed {
 			return sErr(lxEPERM) // no poll of its own
 		}
+		queued = k == pollQueue
 	}
 	var events uint32
 	var data uint64
@@ -89,6 +98,9 @@ func (g *dguest) epollCtl(epfd int64, op int64, fd int64, evAddr uint64) int64 {
 			return sErr(lxEFAULT)
 		}
 		events, data = le32(b), le64(b[epollEventSize-8:])
+	}
+	if e := epollExclusiveCheck(op, events, d.ep != nil); e != 0 {
+		return sErr(e)
 	}
 	ep.mu.Lock()
 	defer ep.mu.Unlock()
@@ -106,10 +118,13 @@ func (g *dguest) epollCtl(epfd int64, op int64, fd int64, evAddr uint64) int64 {
 		if !have {
 			return sErr(lxENOENT)
 		}
+		if op == lxEpollCtlMod && cur.events&lxEpollExclusive != 0 {
+			return sErr(lxEINVAL)
+		}
 	default:
 		return sErr(lxEINVAL)
 	}
-	if op == lxEpollCtlMod {
+	if op == lxEpollCtlMod && !queued {
 		// A registration watching one host fd changes in place, as the
 		// host's does, keeping its id.
 		if hostRfd, hostWfd := kqFds(d); hostWfd == hostRfd && cur.wfd < 0 && cur.xfd < 0 && vloFd(d) < 0 {
@@ -129,7 +144,7 @@ func (g *dguest) epollCtl(epfd int64, op int64, fd int64, evAddr uint64) int64 {
 		return 0
 	}
 	ep.seq++
-	r, err := ep.register(d, int(fd), events, data, ep.seq)
+	r, err := ep.register(g, d, int(fd), events, data, ep.seq)
 	if err != nil {
 		return sErr(osErrno(err))
 	}
@@ -140,8 +155,14 @@ func (g *dguest) epollCtl(epfd int64, op int64, fd int64, evAddr uint64) int64 {
 
 // register watches the host fds behind d for guest fd gfd's registration id.
 // ep.mu held.
-func (ep *epoll) register(d *dfile, gfd int, events uint32, data uint64, id uint32) (epollReg, error) {
+func (ep *epoll) register(g *dguest, d *dfile, gfd int, events uint32, data uint64, id uint32) (epollReg, error) {
 	r := epollReg{d: d, events: events, data: data, id: id, rfd: -1, wfd: -1, xfd: -1}
+	if d.ops != nil {
+		if _, k := d.ops.poll(nil, d, nil); k == pollQueue {
+			r.qr = ep.eq.arm(g, d, events)
+			return r, nil
+		}
+	}
 	hostRfd, hostWfd := kqFds(d)
 	ev := events & epollPassed
 	var err error
@@ -176,13 +197,13 @@ func (ep *epoll) rewatch(d *dfile) {
 	ep.mu.Lock()
 	defer ep.mu.Unlock()
 	for gfd, r := range ep.interest {
-		if r.d != d {
+		if r.d != d || r.qr != nil {
 			continue
 		}
 		ep.unwatch(r.rfd, r.dupR)
 		ep.unwatch(r.wfd, r.dupW)
 		ep.unwatch(r.xfd, r.dupX)
-		nr, err := ep.register(d, gfd, r.events, r.data, r.id)
+		nr, err := ep.register(nil, d, gfd, r.events, r.data, r.id)
 		if err != nil {
 			delete(ep.interest, gfd)
 			d.epw.done(ep)
@@ -231,10 +252,14 @@ func (ep *epoll) close() {
 	for fd, r := range ep.interest {
 		ep.drop(fd, r)
 	}
+	ep.eq.close()
 }
 
 // drop removes fd's registration r. ep.mu held.
 func (ep *epoll) drop(fd int, r epollReg) {
+	if r.qr != nil {
+		r.qr.w.done()
+	}
 	ep.unwatch(r.rfd, r.dupR)
 	ep.unwatch(r.wfd, r.dupW)
 	ep.unwatch(r.xfd, r.dupX)
@@ -328,7 +353,7 @@ func (g *dguest) epollWait(epfd int64, evAddr uint64, maxEvents int64, timeout i
 			return sErr(osErrno(err))
 		}
 		if n > 0 {
-			if evs := ep.collect(hev[:n], room, s); len(evs) > 0 {
+			if evs := ep.collect(g, hev[:n], room, s); len(evs) > 0 {
 				if !first {
 					g.epSkips = epSkipRun
 				} else if skip {
@@ -411,10 +436,18 @@ func encodeEvents(out []byte, evs []pendEv) []byte {
 
 // collect folds the host events into one ready event per guest fd, in s's
 // buffer: copies taken under the lock, for the calling wait alone.
-func (ep *epoll) collect(hev []unix.EpollEvent, max int, s *epScratch) []pendEv {
+func (ep *epoll) collect(g *dguest, hev []unix.EpollEvent, max int, s *epScratch) []pendEv {
 	ep.mu.Lock()
 	defer ep.mu.Unlock()
 	evs := s.evs[:0]
+	if ep.eq.take() {
+		for gfd, r := range ep.interest {
+			if ev, ok := ep.eq.ready(g, r.d, r.qr, r.events); ok {
+				evs = append(evs, pendEv{gfd: gfd, id: r.id, ev: ev, data: r.data})
+			}
+		}
+		ep.eq.settle()
+	}
 	for _, e := range hev {
 		gfd := int(e.Fd)
 		r, ok := ep.interest[gfd]
@@ -491,3 +524,31 @@ func (ep *epoll) takePending(max int) []pendEv {
 	ep.pending = kept
 	return out
 }
+
+// open makes the queue's host side: an eventfd in the host epoll epfd, under
+// no guest fd.
+func (q *epollQueue) open(epfd int) lxErrno {
+	fd, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
+	if err != nil {
+		return osErrno(err)
+	}
+	if err := unix.EpollCtl(epfd, unix.EPOLL_CTL_ADD, fd, &unix.EpollEvent{Events: unix.EPOLLIN, Fd: -1}); err != nil {
+		unix.Close(fd)
+		return osErrno(err)
+	}
+	q.fd = fd
+	return 0
+}
+
+func (q *epollQueue) signal() {
+	var b [8]byte
+	b[0] = 1
+	unix.Write(q.fd, b[:])
+}
+
+func (q *epollQueue) drain() {
+	var b [8]byte
+	unix.Read(q.fd, b[:])
+}
+
+func (q *epollQueue) release() { unix.Close(q.fd) }

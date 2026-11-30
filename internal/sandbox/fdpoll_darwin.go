@@ -51,7 +51,7 @@ func (g *dguest) hostPoll(reqs []pollReq, always []bool, timeout time.Duration, 
 	var keys []key
 	level := map[key]bool{}
 	for i, r := range reqs {
-		if always[i] {
+		if always[i] || r.q != nil {
 			continue
 		}
 		add := func(fd int, filter int16, lvl bool) {
@@ -112,6 +112,9 @@ func (g *dguest) hostPoll(reqs []pollReq, always []bool, timeout time.Duration, 
 		return nil, e
 	}
 	defer wt.putWake()
+	if w := g.queueArm(reqs, wt); w != nil {
+		defer w.done()
+	}
 	changes = append(changes, unix.Kevent_t{Ident: uint64(wake), Filter: unix.EVFILT_READ, Flags: unix.EV_ADD | unix.EV_RECEIPT})
 	if len(changes) > 0 {
 		out := make([]unix.Kevent_t, len(changes))
@@ -182,6 +185,7 @@ func (g *dguest) hostPoll(reqs []pollReq, always []bool, timeout time.Duration, 
 				}
 			}
 		}
+		g.queuePoll(reqs, res)
 		if ready(res) || (timeout >= 0 && !time.Now().Before(deadline)) {
 			return res, 0
 		}
@@ -208,6 +212,9 @@ func (g *dguest) pollHangup(d *dfile) (uint16, bool) {
 // events ev on d. A socket hangup is reinterpreted through sockPollState
 // because Darwin and Linux disagree on when a stream socket has hung up.
 func pollRevents(r pollRes, ev uint16, d *dfile) uint16 {
+	if r.q {
+		return r.mask & (ev | lxPollHup | lxPollErr)
+	}
 	if d != nil && d.pty != nil {
 		return d.pty.pollState().mask & (ev | lxPollHup | lxPollErr)
 	}

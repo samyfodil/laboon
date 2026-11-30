@@ -3,19 +3,16 @@
 package sandbox
 
 import (
-	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 )
 
-// signalfd and pidfd. Both are guest fds whose readiness lives on a host pipe
-// (read end = the dfile's f, as for an eventfd), so epoll and poll watch them
-// like any pipe: a signalfd's pipe holds a byte while a signal in its mask is
-// pending for a process holding it (or any of that process's threads), a
-// pidfd's once its process has exited. Readiness is shared by every holder, so
-// it can be reported to a thread that then finds nothing of its own to read.
+// signalfd and pidfd, anonymous files with readiness of their own (sfOps,
+// pidOps): a signalfd is readable for a thread while a signal in its mask is
+// pending for that thread or its process, a pidfd once its process has exited.
+// armed is a signalfd's readiness for any holder, which Windows waits on.
 
 const (
 	sfdNonblock   = 0x800
@@ -29,7 +26,6 @@ type sigFile struct {
 	pidfd bool
 	mask  atomic.Uint64
 	tgid  int // pidfd: the process it names
-	r, w  *os.File
 
 	holders map[int]bool // signalfd: tgids that may hold it; guarded by sr.mu
 
@@ -50,12 +46,12 @@ func (sr *sigRun) fileList() []*sigFile {
 }
 
 func (sr *sigRun) newSigFile(g *dguest, gp string, pidfd bool, tgid int, nonblock, cloexec bool) (int64, *sigFile) {
-	r, w, err := os.Pipe()
-	if err != nil {
-		return sErr(osErrno(err)), nil
+	f, e := anonFile(gp)
+	if e != 0 {
+		return sErr(e), nil
 	}
-	sf := &sigFile{pollNote: g.pollNote(), sr: sr, pidfd: pidfd, tgid: tgid, r: r, w: w, holders: map[int]bool{g.tgid: true}}
-	d := &dfile{f: r, gp: gp, stub: -1, sf: sf}
+	sf := &sigFile{pollNote: g.pollNote(), sr: sr, pidfd: pidfd, tgid: tgid, holders: map[int]bool{g.tgid: true}}
+	d := &dfile{f: f, gp: gp, stub: -1, sf: sf}
 	d.nonblock.Store(nonblock)
 	fd := g.ft.add(d, 0)
 	if cloexec {
@@ -72,23 +68,19 @@ func (sf *sigFile) close() {
 	sf.sr.mu.Lock()
 	delete(sf.sr.files, sf)
 	sf.sr.mu.Unlock()
-	sf.w.Close()
 }
 
 func (sf *sigFile) setArmed(on bool) {
 	sf.mu.Lock()
 	defer sf.mu.Unlock()
-	if on == sf.armed {
-		return
-	}
-	if on {
-		sf.w.Write([]byte{1})
-	} else {
-		var b [1]byte
-		readNonblock(sf.r, b[:])
-	}
 	sf.armed = on
 	sf.touch()
+}
+
+// pendingFor reports whether a signal in mask is pending for g's thread or
+// its process.
+func (sr *sigRun) pendingFor(g *dguest, mask uint64) bool {
+	return (sr.ld(tOff(g.slot)+stPending)|sr.ld(pOff(g.procSlot())+spPending))&mask != 0
 }
 
 // refreshFiles re-evaluates every signalfd's readiness after a pending set
@@ -165,9 +157,9 @@ func sysSignalfd4(g *dguest, a [6]uint64) int64 {
 	mask := le64(b) &^ killStopMask
 	sr := g.sigs()
 	if fd != -1 {
-		d, e := g.file(fd)
-		if e != 0 {
-			return sErr(e)
+		d, ok := g.ft.get(int(fd))
+		if !ok {
+			return sErr(lxEBADF)
 		}
 		if d.sf == nil || d.sf.pidfd {
 			return sErr(lxEINVAL)
@@ -187,8 +179,9 @@ func sysSignalfd4(g *dguest, a [6]uint64) int64 {
 // sigFileRead reads a signalfd: as many signalfd_siginfo records as fit, each
 // dequeuing a pending signal in the mask (the reading thread's own first, as
 // Linux does). A pidfd is not readable.
-func (g *dguest) sigFileRead(d *dfile, bufAddr uint64, n int64) int64 {
+func (g *dguest) sigFileRead(d *dfile, v [][2]uint64) int64 {
 	sf := d.sf
+	n := int64(iovTotal(v))
 	if sf.pidfd || n < sigfdInfoSize {
 		return sErr(lxEINVAL)
 	}
@@ -206,16 +199,15 @@ func (g *dguest) sigFileRead(d *dfile, bufAddr uint64, n int64) int64 {
 		}
 		sr.refreshFiles()
 		if len(out) > 0 {
-			if err := g.writeMem(bufAddr, out); err != nil {
-				return sErr(lxEFAULT)
+			if e := g.scatter(v, 0, out); e != 0 {
+				return sErr(e)
 			}
 			return int64(len(out))
 		}
 		if d.nonblock.Load() {
 			return sErr(lxEAGAIN)
 		}
-		// Nothing of its own to read, whatever the pipe says (another
-		// thread's pending signal arms it too): wait for a signal to be sent.
+		// Nothing of its own to read: wait for a signal to be sent.
 		if !g.awaitChange(t, changed) {
 			return sErr(lxEINTR)
 		}

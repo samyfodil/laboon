@@ -15,9 +15,6 @@ import (
 // Other files are always ready.
 
 const (
-	lxPollRdband = 0x80
-	lxPollWrband = 0x200
-
 	// x86-64 poll(2), select(2), pause(2) arrive under these keys
 	// (run_windows_amd64.go).
 	winPoll   = 0x4c43f007
@@ -88,27 +85,35 @@ func (g *dguest) pollOf(d *dfile) pollState {
 		defer n.mu.Unlock()
 		var m uint16
 		if d.ev.count > 0 {
-			m |= pollInSet
+			m |= lxPollIn
 		}
 		if d.ev.count < eventfdMax {
-			m |= pollOutSet
+			m |= lxPollOut
 		}
 		return pollState{mask: m, stamp: d.ev.stamp}
 	case d.tfd != nil:
 		t := d.tfd
 		t.mu.Lock()
 		defer t.mu.Unlock()
-		return noteState(t.count != 0, t.stamp)
+		return noteState(t.count != 0, lxPollIn, t.stamp)
 	case d.sf != nil:
 		sf := d.sf
 		sf.mu.Lock()
 		defer sf.mu.Unlock()
-		return noteState(sf.armed, sf.stamp)
+		if sf.pidfd {
+			return noteState(sf.armed, pollInSet, sf.stamp)
+		}
+		return noteState(sf.armed, lxPollIn, sf.stamp)
+	case d.px != nil:
+		x := d.px
+		x.mu.Lock()
+		defer x.mu.Unlock()
+		return noteState(x.done, pollInSet, x.stamp)
 	case d.fx.in != nil:
 		in := d.fx.in
 		in.mu.Lock()
 		defer in.mu.Unlock()
-		return noteState(len(in.q) != 0, in.stamp)
+		return noteState(len(in.q) != 0, pollInSet, in.stamp)
 	case d.pty != nil:
 		return d.pty.pollState()
 	case d.ep != nil:
@@ -121,10 +126,11 @@ func (g *dguest) pollOf(d *dfile) pollState {
 	return pollState{mask: pollInSet | pollOutSet}
 }
 
-func noteState(ready bool, stamp uint64) pollState {
+// noteState is the state of a file that is readable (with mask) or not.
+func noteState(ready bool, mask uint16, stamp uint64) pollState {
 	st := pollState{stamp: stamp}
 	if ready {
-		st.mask = pollInSet
+		st.mask = mask
 	}
 	return st
 }
@@ -384,8 +390,8 @@ func (ev *eventfd) touch() {
 	ev.n.notify()
 }
 
-func (g *dguest) eventfdRead(d *dfile, bufAddr uint64, size int64) int64 {
-	if size < 8 {
+func (g *dguest) eventfdRead(d *dfile, vec [][2]uint64) int64 {
+	if iovTotal(vec) < 8 {
 		return sErr(lxEINVAL)
 	}
 	ev := d.ev
@@ -410,19 +416,19 @@ func (g *dguest) eventfdRead(d *dfile, bufAddr uint64, size int64) int64 {
 	n.mu.Unlock()
 	var b [8]byte
 	put64(b[:], v)
-	if err := g.writeMem(bufAddr, b[:]); err != nil {
-		return sErr(lxEFAULT)
+	if e := g.scatter(vec, 0, b[:]); e != 0 {
+		return sErr(e)
 	}
 	return 8
 }
 
-func (g *dguest) eventfdWrite(d *dfile, bufAddr uint64, size int64) int64 {
-	if size < 8 {
+func (g *dguest) eventfdWrite(d *dfile, vec [][2]uint64) int64 {
+	if iovTotal(vec) < 8 {
 		return sErr(lxEINVAL)
 	}
-	b, err := g.readMem(bufAddr, 8)
-	if err != nil {
-		return sErr(lxEFAULT)
+	b, e := g.gather(vec, 0, 8)
+	if e != 0 {
+		return sErr(e)
 	}
 	v := le64(b)
 	if v == ^uint64(0) {
@@ -463,12 +469,10 @@ type epollReg struct {
 }
 
 const (
-	lxEpollPri       = 0x2
-	lxEpollRdnorm    = 0x40
-	lxEpollWrnorm    = 0x100
-	lxEpollExclusive = 1 << 28
-	lxEpollWakeup    = 1 << 29
-	unreported       = ^uint64(0)
+	lxEpollPri    = 0x2
+	lxEpollRdnorm = 0x40
+	lxEpollWrnorm = 0x100
+	unreported    = ^uint64(0)
 )
 
 func (g *dguest) epollCreate1(flags int64) int64 {
@@ -517,6 +521,9 @@ func (g *dguest) epollCtl(epfd, op, fd int64, evAddr uint64) int64 {
 		}
 		events = le32(b)
 		data = le64(b[epollEventSize-8:])
+	}
+	if e := epollExclusiveCheck(op, events, d.ep != nil); e != 0 {
+		return sErr(e)
 	}
 	ep := ed.ep
 	ep.mu.Lock()
@@ -692,4 +699,26 @@ func (ep *epoll) forget(d *dfile) {
 			d.epw.done(ep)
 		}
 	}
+}
+
+// evOps is an eventfd; the run bus carries its readiness changes.
+type evOps struct{ anonOps }
+
+func (evOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 { return g.eventfdRead(d, v) }
+func (evOps) write(g *dguest, d *dfile, v [][2]uint64) int64 {
+	return eachVec(v, func(b [][2]uint64) int64 { return g.eventfdWrite(d, b) })
+}
+
+func (evOps) poll(_ *dguest, d *dfile, _ *waiter) (uint16, pollKind) {
+	n := d.ev.n
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var m uint16
+	if d.ev.count > 0 {
+		m |= lxPollIn
+	}
+	if d.ev.count < eventfdMax {
+		m |= lxPollOut
+	}
+	return m, pollQueue
 }

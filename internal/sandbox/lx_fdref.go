@@ -47,9 +47,6 @@ func (d *dfile) releaseAll() {
 	if c := d.pinCopy.Load(); c != nil {
 		c.unref()
 	}
-	if d.ev != nil {
-		d.ev.w.Close()
-	}
 	if d.ep != nil {
 		d.ep.close()
 	}

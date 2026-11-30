@@ -713,6 +713,7 @@ type dfile struct {
 	fifo     *fifoRv     // set for a named-pipe end: its open rendezvous, to drop its count on close
 	sk       *dsock      // set for a socket (f is the host socket)
 	pid      int         // set for a pidfd: the process it refers to
+	px       *pidExit    // a pidfd's process exit
 	sf       *sigFile    // set for a signalfd (f is its readiness pipe)
 	full     bool        // /dev/full: writes fail with ENOSPC
 	null     bool        // the run's null device for discarded stdio (windows: the stub serves it)
@@ -1439,9 +1440,6 @@ func (g *dguest) writeFile(fd int64, bufAddr uint64, n int64) int64 {
 	if n < 0 {
 		return sErr(lxEINVAL)
 	}
-	if d.ev != nil {
-		return g.eventfdWrite(d, bufAddr, n)
-	}
 	if r, ok := g.termWrite(d, bufAddr, n); ok {
 		return r
 	}
@@ -1579,23 +1577,11 @@ func (g *dguest) readAsking(fd int64, bufAddr uint64, n, ask int64) int64 {
 	}
 	want := n
 	n = min(n, ioChunk)
-	if d.sf != nil {
-		return g.sigFileRead(d, bufAddr, n)
-	}
-	if d.ev != nil {
-		return g.eventfdRead(d, bufAddr, n)
-	}
 	if d.pid != 0 {
 		return sErr(lxEINVAL)
 	}
 	if r, ok := g.termRead(d, bufAddr, n); ok {
 		return r
-	}
-	if d.fx.in != nil {
-		return g.inotifyRead(d, bufAddr, n)
-	}
-	if d.tfd != nil {
-		return g.timerfdRead(d, bufAddr, n)
 	}
 	if d.stub >= 0 {
 		return g.stdioRead(d, bufAddr, n, min(max(ask, n), ioChunk))
