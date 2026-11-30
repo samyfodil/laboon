@@ -196,21 +196,21 @@ func (op *outPipe) copyTo(dst io.Writer) {
 // its pipeEnd.
 func stdioFile(f *os.File, n int) *dfile {
 	if f == nil {
-		return &dfile{stub: -1}
+		return nil
 	}
 	self := windows.CurrentProcess()
 	var h windows.Handle
 	if err := windows.DuplicateHandle(self, windows.Handle(f.Fd()), self, &h, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
-		return &dfile{stub: -1}
+		return nil
 	}
 	if f.Name() == hostNull {
-		return &dfile{f: os.NewFile(uintptr(h), hostNull), stub: -1, gp: "/dev/null", null: true}
+		return &dfile{f: os.NewFile(uintptr(h), hostNull), stub: -1, gp: "/dev/null", null: true, ops: hostStreamOps{}}
 	}
 	if d := hostPipeFile(h, n > 0); d != nil {
 		windows.CloseHandle(h)
 		return d
 	}
-	return &dfile{f: os.NewFile(uintptr(h), f.Name()), stub: -1, gp: "/dev/stdio"}
+	return &dfile{f: os.NewFile(uintptr(h), f.Name()), stub: -1, gp: "/dev/stdio", ops: hostStreamOps{}}
 }
 
 // winTraced marks the slot's thread as ptrace-traced for the stub. The low

@@ -946,6 +946,9 @@ func newDguest(fs *dfs, ch *hostChan, mem []byte, slot int, cfg Config) *dguest 
 		if d == nil {
 			d = stdioFile(hf, fd)
 		}
+		if d == nil {
+			continue // no file: the fd is not open
+		}
 		if fd == 0 && fs.feed != nil && hf == fs.feed.in {
 			d.feed = fs.feed
 		}
@@ -1438,11 +1441,6 @@ func (g *dguest) writeFile(fd int64, bufAddr uint64, n int64) int64 {
 	if d.fx.in != nil || d.tfd != nil || d.pid != 0 {
 		return sErr(lxEINVAL)
 	}
-	if d.fx.memfd {
-		if e := d.sealCheckWrite(-1, int(n)); e != 0 {
-			return sErr(e)
-		}
-	}
 	return g.writeHost(d, [][2]uint64{{bufAddr, uint64(n)}}, n)
 }
 
@@ -1451,7 +1449,7 @@ func (g *dguest) writeFile(fd int64, bufAddr uint64, n int64) int64 {
 func (g *dguest) plainHost(fd int64, d *dfile) bool {
 	_, e := g.file(fd)
 	return e == 0 && d.ev == nil && d.pty == nil &&
-		d.fx.in == nil && d.tfd == nil && d.pid == 0 && !d.fx.memfd
+		d.fx.in == nil && d.tfd == nil && d.pid == 0
 }
 
 // writeHost writes the n bytes at the guest's iovecs v to d's host file, a
@@ -2089,31 +2087,8 @@ func (g *dguest) fdStatOf(d *dfile) (lxStat, lxErrno) {
 		}
 		return nodeStat(a, d.mem.vn.ID()), 0
 	}
-	if h := d.metaFile(); h != nil { // a host-backed file: fstat through its vfs handle, not the raw fd
-		info, err := h.Stat()
-		if err != nil {
-			return lxStat{}, osErrno(err)
-		}
-		id := info.ID()
-		if d.sn != nil {
-			id = d.sn.ID()
-		}
-		st := nodeStat(info.Attr(), id)
-		if p := d.perm().Load(); p&permSet != 0 {
-			st.mode = st.mode&^0o7777 | p&0o7777
-		}
-		return st, 0
-	}
-	if d.sn != nil {
-		a, err := d.sn.Stat()
-		if err != nil {
-			return lxStat{}, osErrno(err)
-		}
-		st := nodeStat(a, d.sn.ID())
-		if p := d.perm().Load(); p&permSet != 0 {
-			st.mode = st.mode&^0o7777 | p&0o7777
-		}
-		return st, 0
+	if d.metaFile() != nil || d.sn != nil {
+		return g.specialStat(d)
 	}
 	if d.dirIDok { // a directory: its vfs node's live stat, not the raw directory fd's
 		st := nodeStat(d.dinfo.Attr(), d.dinfo.ID())

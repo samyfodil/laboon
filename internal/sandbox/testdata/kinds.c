@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -134,10 +135,54 @@ static void pty(void) {
 	close(m);
 }
 
+static void unnamed(void) {
+	const char *what = "unnamed";
+	int fd = memfd_create("k", MFD_ALLOW_SEALING);
+	CHECK(fd >= 0);
+	CHECK(write(fd, "abc", 3) == 3);
+	CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_GROW) == 0);
+	CHECK(write(fd, "d", 1) == -1 && errno == EPERM);
+	CHECK(pwrite(fd, "B", 1, 1) == 1);
+	CHECK(pwrite(fd, "xy", 2, 2) == -1 && errno == EPERM);
+	CHECK(lseek(fd, 0, SEEK_SET) == 0 && write(fd, "AB", 2) == 2);
+	CHECK(ftruncate(fd, 10) == -1 && errno == EPERM);
+	CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK) == 0);
+	CHECK(ftruncate(fd, 1) == -1 && errno == EPERM);
+	CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE) == 0);
+	CHECK(pwrite(fd, "z", 1, 0) == -1 && errno == EPERM);
+	char b[8] = {0};
+	CHECK(pread(fd, b, sizeof b, 0) == 3 && memcmp(b, "ABc", 3) == 0);
+	CHECK(fcntl(fd, F_GET_SEALS) == (F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE));
+	struct stat st;
+	CHECK(fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 3);
+	char p[64];
+	snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+	int r = open(p, O_RDONLY);
+	CHECK(r >= 0 && read(r, b, 3) == 3 && memcmp(b, "ABc", 3) == 0);
+	close(r);
+	close(fd);
+
+	fd = open("/tmp", O_TMPFILE | O_RDWR, 0640);
+	CHECK(fd >= 0);
+	struct iovec w[2] = {{"he", 2}, {"llo", 3}};
+	CHECK(writev(fd, w, 2) == 5);
+	CHECK(fstat(fd, &st) == 0 && st.st_size == 5 && (st.st_mode & 0777) == 0640);
+	CHECK(fchmod(fd, 0600) == 0 && fstat(fd, &st) == 0 && (st.st_mode & 0777) == 0600);
+	snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+	unlink("/tmp/kinds-linked");
+	CHECK(linkat(AT_FDCWD, p, AT_FDCWD, "/tmp/kinds-linked", AT_SYMLINK_FOLLOW) == 0);
+	close(fd);
+	fd = open("/tmp/kinds-linked", O_RDONLY);
+	CHECK(fd >= 0 && read(fd, b, 5) == 5 && memcmp(b, "hello", 5) == 0);
+	close(fd);
+	unlink("/tmp/kinds-linked");
+}
+
 int main(void) {
 	synth();
 	procdir();
 	pty();
+	unnamed();
 	printf("kinds fails=%d\n", fails);
 	return fails != 0;
 }

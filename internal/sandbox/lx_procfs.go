@@ -584,14 +584,14 @@ func (g *dguest) reopen(d *dfile, flags int64) (*dfile, lxErrno) {
 			return g.openMemDev(devNull, loc.Node, "/dev/null"), 0
 		}
 		if f, e := dupMode(h, acc); e == 0 {
-			return &dfile{f: f, stub: -1}, 0
+			return &dfile{f: f, stub: -1, ops: hostStreamOps{}}, 0
 		}
 		hf := goOpenFlags(flags)
 		if flags&lxONonblock != 0 {
 			hf |= hostfs.HostONonblock
 		}
 		if f, e := reopenMode(h, hf); e == 0 {
-			return &dfile{f: f, stub: -1}, 0
+			return &dfile{f: f, stub: -1, ops: hostStreamOps{}}, 0
 		}
 		return nil, lxENXIO
 	}
@@ -713,7 +713,7 @@ func (g *dguest) reopen(d *dfile, flags int64) (*dfile, lxErrno) {
 	if e != 0 {
 		return nil, e
 	}
-	nd := &dfile{f: f, gp: d.name(), isDir: d.isDir, stub: -1, dinfo: d.dinfo, dirID: d.dirID, dirIDok: d.dirIDok}
+	nd := &dfile{f: f, gp: d.name(), isDir: d.isDir, stub: -1, dinfo: d.dinfo, dirID: d.dirID, dirIDok: d.dirIDok, ops: d.ops}
 	if d.dirIDok && strings.HasPrefix(nd.gp, "/") {
 		g.ov.trackFile(nd)
 	}

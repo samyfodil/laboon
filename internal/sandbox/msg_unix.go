@@ -643,10 +643,17 @@ func adoptHostFd(fd int) *dfile {
 	case unix.S_IFIFO:
 		unix.CloseOnExec(fd)
 		unix.SetNonblock(fd, true)
-		return &dfile{f: os.NewFile(uintptr(fd), "pipe:"), gp: "pipe:", stub: -1}
+		return &dfile{f: os.NewFile(uintptr(fd), "pipe:"), gp: "pipe:", stub: -1, ops: hostStreamOps{}}
 	}
 	unix.CloseOnExec(fd)
-	return &dfile{f: os.NewFile(uintptr(fd), "file:"), gp: "/", isDir: st.Mode&unix.S_IFMT == unix.S_IFDIR, stub: -1}
+	f := os.NewFile(uintptr(fd), "file:")
+	if st.Mode&unix.S_IFMT == unix.S_IFREG {
+		if d := inheritedFile(f); d != nil {
+			f.Close()
+			return d
+		}
+	}
+	return &dfile{f: f, gp: "file:", stub: -1, ops: hostStreamOps{}}
 }
 
 // ---- syscalls ------------------------------------------------------------------

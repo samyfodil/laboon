@@ -4,7 +4,6 @@ package sandbox
 
 import (
 	"encoding/binary"
-	"os"
 )
 
 const (
@@ -43,11 +42,7 @@ func (g *dguest) bpf(cmd, attrAddr, size uint64) int64 {
 		if le32(pt) != bpfProgTypeCgroupDevice {
 			return sErr(lxEINVAL)
 		}
-		f, err := os.Open(os.DevNull)
-		if err != nil {
-			return sErr(osErrno(err))
-		}
-		d := &dfile{f: f, gp: "anon_inode:bpf-prog", stub: -1}
+		d := &dfile{gp: "anon_inode:bpf-prog", stub: -1, ops: bpfOps{}}
 		fd := g.ft.add(d, 0)
 		g.ft.setCloexec(fd, true) // the kernel creates bpf fds close-on-exec
 		return int64(fd)
@@ -68,3 +63,9 @@ func (g *dguest) bpf(cmd, attrAddr, size uint64) int64 {
 	}
 	return sErr(lxENOSYS)
 }
+
+// bpfOps is a loaded program's file, anon_inode:bpf-prog: no I/O, no poll of
+// its own.
+type bpfOps struct{ anonOps }
+
+func (bpfOps) poll(*dguest, *dfile, *waiter) (uint16, pollKind) { return pollDefaultMask, pollFixed }

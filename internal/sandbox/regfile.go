@@ -471,6 +471,11 @@ func (g *dguest) regWrite(d *dfile, v [][2]uint64, off int64) int64 {
 	if seq {
 		off = d.fpos
 	}
+	if n > 0 {
+		if e := d.sealCheckWrite(off, n); e != 0 {
+			return sErr(e)
+		}
+	}
 	// A vector gathers into a buffer of its own (see writeHost).
 	buf := g.ioBuf(min(n, ioChunk))
 	if len(v) > 1 {

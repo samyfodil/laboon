@@ -73,6 +73,6 @@ func (g *dguest) openDeviceBacking(d *dfile, rdev uint64, flags int64) (int64, b
 		d.releaseNode()
 		return sErr(osErrno(err)), true
 	}
-	d.f = os.NewFile(uintptr(nfd), d.gp)
+	d.f, d.ops = os.NewFile(uintptr(nfd), d.gp), specialOps{}
 	return g.installD(d, flags), true
 }

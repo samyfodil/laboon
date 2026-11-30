@@ -630,7 +630,7 @@ func (g *dguest) install(fsys core.FileSystem, node core.Node, nf core.File, gp 
 			nf.Close()
 			return sErr(lxEBADF)
 		}
-		d.f, d.hf, d.sn = f, nf, node
+		d.f, d.hf, d.sn, d.ops = f, nf, node, specialOps{}
 	}
 	return g.installD(d, flags)
 }
@@ -721,22 +721,17 @@ func (fs *dfs) anonFile(spec core.CreateSpec) (core.Node, core.File, error) {
 	return n, f, nil
 }
 
-// anonDesc is a description of a new unnamed file with mode perm, owned by the
-// caller: its File for metadata, and a descriptor of it as its data plane.
+// anonDesc is a description of a new unnamed regular file with mode perm,
+// owned by the caller, read and written through its File like any other.
 func (g *dguest) anonDesc(gp string, perm uint32) (*dfile, lxErrno) {
 	g.dfs.mu.Lock()
 	uid, gid := g.ps.cred.fsuid, g.ps.cred.fsgid
 	g.dfs.mu.Unlock()
-	_, nf, err := g.dfs.anonFile(core.CreateSpec{Kind: core.Reg, Mode: perm, Uid: uid, Gid: gid})
+	n, nf, err := g.dfs.anonFile(core.CreateSpec{Kind: core.Reg, Mode: perm, Uid: uid, Gid: gid})
 	if err != nil {
 		return nil, osErrno(err)
 	}
-	f, ok := hostDupOf(nf, gp)
-	if !ok {
-		nf.Close()
-		return nil, lxEBADF
-	}
-	d := &dfile{f: f, hf: nf, gp: gp, stub: -1}
+	d := &dfile{vf: nf, vn: n, hf: nf, gp: gp, stub: -1, fs: g.dfs}
 	d.fx.unnamed = true
 	return d, 0
 }

@@ -32,19 +32,19 @@ const (
 // open-file description: the supervisor's own dup of the same host open file.
 func stdioFile(f *os.File, n int) *dfile {
 	if f == nil {
-		return &dfile{stub: -1}
+		return nil
 	}
 	src := hostFd(f)
 	fd, err := unix.Dup(src)
 	if err != nil {
-		return &dfile{stub: -1}
+		return nil
 	}
 	unix.CloseOnExec(fd)
 	gp := "pipe:"
 	if fi, err := f.Stat(); err == nil && (fi.Mode().IsRegular() || fi.Mode()&os.ModeCharDevice != 0) {
 		gp = "" // a file, or a device such as the /dev/null of discarded stdio
 	}
-	return &dfile{f: os.NewFile(uintptr(fd), f.Name()), gp: gp, stub: n}
+	return &dfile{f: os.NewFile(uintptr(fd), f.Name()), gp: gp, stub: n, ops: hostStreamOps{}}
 }
 
 // storeStdio publishes the slot's stdio word.
