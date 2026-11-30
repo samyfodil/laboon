@@ -162,6 +162,19 @@ int main(void) {
 		CHECK(m == n && memcmp(got, want, n) == 0, "readv %s %zd", names[i], m);
 	}
 
+	static const int queued[] = {STREAM, DGRAM, UDP};
+	for (int k = 0; k < 3; k++) {
+		int i = queued[k];
+		CHECK(write(peer[i], "ab", 2) == 2 && write(peer[i], "cde", 3) == 3, "two writes %s", names[i]);
+		struct pollfd w = {.fd = fd[i], .events = POLLIN};
+		CHECK(poll(&w, 1, 1000) == 1, "poll %s", names[i]);
+		int q = -1, want = i == DGRAM || i == UDP ? 2 : 5;
+		CHECK(ioctl(fd[i], FIONREAD, &q) == 0 && q == want, "FIONREAD of two writes %s %d", names[i], q);
+		char got[8];
+		while (recv(fd[i], got, sizeof got, MSG_DONTWAIT) > 0)
+			;
+	}
+
 	errno = 0;
 	CHECK(write(fd[PIPE], "x", 1) < 0 && errno == EBADF, "write to a read end");
 	close(peer[PIPE]);

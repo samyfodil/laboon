@@ -18,7 +18,7 @@ Item: pipes, FIFOs and sockets onto fileOps (phase B). Base wf/vfs-complete 33fa
   socket ops name their own host descriptors (ring fds, host pipe with its
   write-only flag, socket plus its vlo side) for poll/select (`pollReqOf`).
 - Linux-behaviour fixes found by the new probe: darwin SIOCINQ/FIONREAD of a
-  datagram/seqpacket/UDP socket reported every queued datagram plus address
+  datagram/UDP socket reported every queued datagram plus address
   (now SO_NREAD = next datagram, `sockinq_darwin.go`); Windows epoll_ctl ADD of
   a FIFO failed EPERM (regular-file check now only for kinds without ops).
 - Test: testdata/kindio.c + TestKindIO (pipe, FIFO, unix stream/dgram/seqpacket,
@@ -61,3 +61,12 @@ Item: pipes, FIFOs and sockets onto fileOps (phase B). Base wf/vfs-complete 33fa
    or socket (unverified what fchown/futimens answer there; Linux changes the
    pipefs/sockfs inode). Move into streamOps.setattr with the perm store.
 5. F_SETPIPE_SZ/F_GETPIPE_SZ stay in fcntl on d.pipe.
+6. darwin SIOCINQ of an emulated SOCK_SEQPACKET (seqPair, host SOCK_DGRAM)
+   is wrong with more than one record queued: Linux (unix_inq_len) sums every
+   queued record, the host answers SO_NREAD = the first record ("ab" then
+   "cde" gives 2, Linux 5). The host's FIONREAD is data + 16 per record
+   (sun_noname), and SO_NUMRCVPKT is a separate call, so no atomic host
+   answer exists; the exact fix is the supervisor keeping the pair's queued
+   bytes itself (seqPair counter on send/recv/end datagram). kindio.c's
+   two-record FIONREAD check covers stream, dgram and UDP only until then;
+   add SEQ to its `queued` list with the fix.
