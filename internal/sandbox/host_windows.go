@@ -15,6 +15,33 @@ import (
 
 func hostFd(f *os.File) int { return int(f.Fd()) }
 
+// hostStatusFlags is the access mode and O_APPEND that f's handle was granted,
+// in Linux bits: a handle that may append but not write anywhere is one opened
+// to append.
+func hostStatusFlags(f *os.File) (int64, bool) {
+	const fileAccessInformation = 8
+	var access uint32
+	var iosb windows.IO_STATUS_BLOCK
+	if windows.NtQueryInformationFile(windows.Handle(f.Fd()), &iosb, (*byte)(unsafe.Pointer(&access)), 4, fileAccessInformation) != nil {
+		return 0, false
+	}
+	r := access&windows.FILE_READ_DATA != 0
+	w := access&(windows.FILE_WRITE_DATA|windows.FILE_APPEND_DATA) != 0
+	var lx int64
+	switch {
+	case r && w:
+		lx = lxORdwr
+	case w:
+		lx = lxOWronly
+	case !r:
+		return 0, false
+	}
+	if access&windows.FILE_APPEND_DATA != 0 && access&windows.FILE_WRITE_DATA == 0 {
+		lx |= lxOAppend
+	}
+	return lx, true
+}
+
 // readNonblock reads what a pipe holds without waiting (EAGAIN when it is
 // empty); other files read as usual.
 func readNonblock(f *os.File, buf []byte) (int, error) {

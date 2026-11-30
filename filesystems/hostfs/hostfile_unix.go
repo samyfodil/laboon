@@ -3,6 +3,7 @@
 package hostfs
 
 import (
+	"io"
 	"os"
 
 	"golang.org/x/sys/unix"
@@ -51,4 +52,43 @@ func AnonFile(dir, prefix string) (*os.File, error) {
 	}
 	os.Remove(f.Name())
 	return f, nil
+}
+
+// writeAtFd writes p at off on f's descriptor as pwrite(2) does, whatever
+// append mode os.File noted when it wrapped a descriptor someone else opened.
+func writeAtFd(f *os.File, p []byte, off int64) (int, error) {
+	rc, err := f.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	var werr error
+	cerr := rc.Write(func(fd uintptr) bool {
+		for n < len(p) {
+			m, err := unix.Pwrite(int(fd), p[n:], off+int64(n))
+			if err == unix.EINTR {
+				continue
+			}
+			if err == unix.EAGAIN {
+				return false
+			}
+			if err != nil {
+				werr = err
+				return true
+			}
+			if m == 0 {
+				werr = io.ErrUnexpectedEOF
+				return true
+			}
+			n += m
+		}
+		return true
+	})
+	if werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		werr = &os.PathError{Op: "write", Path: f.Name(), Err: werr}
+	}
+	return n, werr
 }

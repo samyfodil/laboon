@@ -657,6 +657,37 @@ func (h hostFile) Dup() (core.File, error) {
 	return hostFile{File: f, meta: h.meta, name: h.name}, nil
 }
 
+// Inherited is f, a regular file opened outside the sandbox (a caller's
+// redirected stdio), as a core.File that owns it. It is a core.OffsetHolder: its
+// offset is f's open file description's, shared with every other holder of
+// it. Its metadata is the host's alone.
+func Inherited(f *os.File) core.File { return inheritedFile{hostFile{File: f, name: f.Name()}} }
+
+type inheritedFile struct{ hostFile }
+
+func (h inheritedFile) WriteAt(p []byte, off int64) (int, error) { return writeAtFd(h.File, p, off) }
+
+// Dup is a new description of h's file (a reopen through /proc/<pid>/fd), with
+// an offset and flags of its own where the host can open it again.
+func (h inheritedFile) Dup() (core.File, error) {
+	f, err := reopenOf(h.File)
+	if err != nil {
+		return nil, err
+	}
+	return reopenedFile{hostFile{File: f, name: h.name}}, nil
+}
+
+// reopenedFile is a second description of an inherited file.
+type reopenedFile struct{ hostFile }
+
+func (h reopenedFile) WriteAt(p []byte, off int64) (int, error) { return writeAtFd(h.File, p, off) }
+
+func (h inheritedFile) ReadSeq(p []byte) (int, error)  { return h.File.Read(p) }
+func (h inheritedFile) WriteSeq(p []byte) (int, error) { return h.File.Write(p) }
+func (h inheritedFile) SeekSeq(off int64, whence int) (int64, error) {
+	return h.File.Seek(off, whence)
+}
+
 // HostFd is the host descriptor behind h, borrowed: h keeps owning it and closes
 // it on Close. It is for what only the host object can do (map it, poll it,
 // lend it to the stub); bytes and metadata go through the File interface.

@@ -123,7 +123,7 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 		return 0, err
 	}
 	defer std.finish()
-	fs.feed, fs.con = std.feed, std.con
+	fs.feed, fs.con, fs.stdReg = std.feed, std.con, std.reg
 	cfg.Stdin, cfg.Stdout, cfg.Stderr = std.files[0], std.files[1], std.files[2]
 
 	// The stub execs from its fd 6, which it closes at start with every fd

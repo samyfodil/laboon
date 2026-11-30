@@ -19,8 +19,10 @@ import (
 // and whose input comes from it. The guest's termios, window size and job
 // control live in laboon's line discipline, so they never reach the caller's
 // terminal, and a guest that dies in raw mode leaves nothing behind. A host
-// terminal is put in raw mode for the run while laboon is its foreground
-// process group, and restored when the run ends.
+// terminal is only written to, unless the run may take it over (HostTerminal):
+// then it is put in raw mode for the run while laboon is its foreground process
+// group, read for the guest's input, its size followed, and restored when the
+// run ends.
 
 type console struct {
 	fds    [3]bool // the guest stdio fds that are the terminal
@@ -29,6 +31,7 @@ type console struct {
 	stopIn func()
 
 	seed    *lxTermios // the guest's first termios; nil keeps Linux's defaults
+	hostOut bool       // the host terminal, not taken over, does output processing itself
 	ws      [4]uint16
 	size    func() ([4]uint16, bool)
 	winch   chan os.Signal // host SIGWINCH, for a host terminal
@@ -59,8 +62,9 @@ func terminalConsole(t Terminal) *console {
 }
 
 // hostConsole serves the caller's host terminal files (tty[i] set for each
-// stdio fd that is one) as the guest's terminal.
-func hostConsole(tty [3]*os.File) (*console, error) {
+// stdio fd that is one) as the guest's terminal, taking the terminal over if
+// take.
+func hostConsole(tty [3]*os.File, take bool) (*console, error) {
 	c := newConsole()
 	var outFd int
 	switch {
@@ -86,6 +90,10 @@ func hostConsole(tty [3]*os.File) (*console, error) {
 	}
 	if ws, ok := c.size(); ok {
 		c.ws = ws
+	}
+	if !take {
+		c.hostOut = true
+		return c, nil
 	}
 	c.winch = make(chan os.Signal, 1)
 	signal.Notify(c.winch, unix.SIGWINCH)
@@ -168,10 +176,15 @@ func hostConsole(tty [3]*os.File) (*console, error) {
 	return c, nil
 }
 
-// hostForeground reports whether this process's group is the foreground
-// group of the terminal at fd.
+// hostForeground reports whether this process may use the terminal at fd as
+// its foreground: its group is the terminal's foreground group, or the
+// terminal is not this process's controlling terminal, so job control does
+// not stand between them.
 func hostForeground(fd int) bool {
 	fg, err := unix.IoctlGetInt(fd, unix.TIOCGPGRP)
+	if err == unix.ENOTTY {
+		return true
+	}
 	return err == nil && fg == unix.Getpgrp()
 }
 
@@ -311,6 +324,9 @@ func (c *console) input(d *ttyDev, in []byte) {
 func (c *console) write(d *ttyDev, b []byte) lxErrno {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
+	if c.hostOut {
+		return c.writeOut(b)
+	}
 	d.mu.Lock()
 	d.ld.output(b)
 	out := d.ld.takeOut(len(d.ld.out))

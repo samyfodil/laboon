@@ -502,3 +502,35 @@ func darwinRdev(r uint64) uint64 {
 func lxMakedev(major, minor uint64) uint64 {
 	return minor&0xff | (major&0xfff)<<8 | (minor&^0xff)<<12 | (major&^0xfff)<<32
 }
+
+// reopenOf is a new open file description of f's file, with f's access mode
+// but an offset and status flags of its own, opened by the path the host
+// reports for f while that path still names f's file (opened without waiting,
+// should it name a FIFO by then). A file that will not open again is shared
+// instead.
+func reopenOf(f *os.File) (*os.File, error) {
+	fd := int(fdOf(f))
+	fl, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, unix.PathMax)
+	if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETPATH, int(uintptr(unsafe.Pointer(&buf[0])))); err != nil {
+		return dupOf(f)
+	}
+	p := unix.ByteSliceToString(buf)
+	nfd, err := unix.Open(p, fl&unix.O_ACCMODE|unix.O_CLOEXEC|unix.O_NOCTTY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return dupOf(f)
+	}
+	var a, b unix.Stat_t
+	if unix.Fstat(fd, &a) != nil || unix.Fstat(nfd, &b) != nil || a.Dev != b.Dev || a.Ino != b.Ino {
+		unix.Close(nfd)
+		return dupOf(f)
+	}
+	if _, err := unix.FcntlInt(uintptr(nfd), unix.F_SETFL, 0); err != nil {
+		unix.Close(nfd)
+		return nil, err
+	}
+	return os.NewFile(uintptr(nfd), f.Name()), nil
+}

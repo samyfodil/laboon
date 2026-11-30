@@ -78,6 +78,11 @@ pieces do the work:
   applies window sizes. Interactive job control (`^Z`/`fg`) is limited on this
   path.
 
+A program whose `WithStdio` files are the caller's terminal also runs on
+laboon's own terminal, but laboon never changes or reads the caller's terminal
+unless `WithHostTerminal()` lets it: then the terminal is raw for the run, its
+keys and size reach the program, and its settings come back when the run ends.
+
 ## `device/` — a direct host↔guest channel
 
 Attach a character device backed by the host: the host and the guest exchange

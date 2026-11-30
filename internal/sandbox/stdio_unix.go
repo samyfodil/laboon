@@ -16,16 +16,19 @@ import (
 // so that it can close, dup and redirect them like any other (a shell's
 // background job reopens fd 0 on /dev/null) and never acts on the caller's
 // descriptors. A terminal (a host one, or a WithTerminal Terminal) is the
-// run's console, a supervisor terminal (console_unix.go). Output that is not
-// a terminal is joined to its writer through a pipe and a copier; so is a
-// stdin reader that is not a file, while a stdin file that is not a terminal
-// is the guest's as it is. A missing reader, and a missing or io.Discard
-// writer, is /dev/null: the stub reads and writes its own fd for those, so
-// discarded output never reaches the supervisor.
+// run's console, a supervisor terminal (console_unix.go). A regular file is
+// the guest's open file, served by the supervisor on a duplicate of its own
+// (inheritedFile), and the stub's fd is /dev/null. Other output is joined to
+// its writer through a pipe and a copier; so is a stdin reader that is not a
+// file, while a stdin file of any other kind is the guest's as it is. A
+// missing reader, and a missing or io.Discard writer, is /dev/null: the stub
+// reads and writes its own fd for those, so discarded output never reaches
+// the supervisor.
 type stdio struct {
-	files [3]*os.File
-	own   []*os.File // ours to close once the guest is gone
-	pumps []pump     // the output copiers
+	files [3]*os.File // the stub's
+	reg   [3]*os.File // the caller's regular files
+	own   []*os.File  // ours to close once the guest is gone
+	pumps []pump      // the output copiers
 	wg    sync.WaitGroup
 	feed  *stdinFeed // the copier of a stdin reader that is not a file
 	con   *console   // the run's terminal, if its stdio has one
@@ -63,7 +66,7 @@ func newStdio(cfg Config) (*stdio, error) {
 			}
 		}
 		if found {
-			c, err := hostConsole(tty)
+			c, err := hostConsole(tty, cfg.HostTerminal)
 			if err != nil {
 				return nil, err
 			}
@@ -84,7 +87,11 @@ func newStdio(cfg Config) (*stdio, error) {
 	}
 	switch r := cfg.Stdin.(type) {
 	case *os.File:
-		s.files[0] = r
+		if isRegular(r) {
+			s.reg[0] = r
+		} else {
+			s.files[0] = r
+		}
 	case nil:
 	default:
 		pr, pw, err := os.Pipe()
@@ -105,6 +112,14 @@ func newStdio(cfg Config) (*stdio, error) {
 	for i, w := range []io.Writer{cfg.Stdout, cfg.Stderr} {
 		fd := i + 1
 		if discarded(w) || s.con != nil && s.con.fds[fd] {
+			if err := null(fd, os.O_WRONLY); err != nil {
+				s.finish()
+				return nil, err
+			}
+			continue
+		}
+		if f, ok := w.(*os.File); ok && isRegular(f) {
+			s.reg[fd] = f
 			if err := null(fd, os.O_WRONLY); err != nil {
 				s.finish()
 				return nil, err
@@ -149,6 +164,14 @@ func newStdio(cfg Config) (*stdio, error) {
 }
 
 func (c *console) has(fd int) bool { return c != nil && c.fds[fd] }
+
+func isRegular(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	fi, err := f.Stat()
+	return err == nil && fi.Mode().IsRegular()
+}
 
 // sameOutput reports whether a and b are one writer, or files open on one
 // host pipe or file (a caller's 2>&1), whose order one pipe keeps.

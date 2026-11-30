@@ -17,10 +17,14 @@ import (
 // A guest whose stdio is the caller's terminal runs on laboon's own terminal:
 // it is a terminal of the caller's size to the guest, but the raw mode, size
 // and exclusive mode the guest sets, and its death by SIGKILL, leave the
-// caller's terminal as it was.
+// caller's terminal as it was. Without HostTerminal the run does not read it:
+// what the caller typed ahead is still there.
 func TestStdioTerminalUntouched(t *testing.T) {
 	m, s := hostPty(t)
 	if err := unix.IoctlSetWinsize(hostFd(s), unix.TIOCSWINSZ, &unix.Winsize{Row: 40, Col: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Write([]byte("typed\n")); err != nil {
 		t.Fatal(err)
 	}
 	before, err := unix.IoctlGetTermios(hostFd(s), ioctlGetTermios)
@@ -38,6 +42,11 @@ func TestStdioTerminalUntouched(t *testing.T) {
 	})
 	after, terr := unix.IoctlGetTermios(hostFd(s), ioctlGetTermios)
 	ws, werr := unix.IoctlGetWinsize(hostFd(s), unix.TIOCGWINSZ)
+	if _, err := m.Write([]byte("after\n")); err != nil {
+		t.Fatal(err)
+	}
+	line := make([]byte, 64)
+	n, rerr := s.Read(line)
 	s.Close()
 	<-copied
 	if err != nil || code != 128+9 || !strings.Contains(out.String(), "ttyraw OK") {
@@ -49,11 +58,96 @@ func TestStdioTerminalUntouched(t *testing.T) {
 	if werr != nil || ws.Row != 40 || ws.Col != 100 {
 		t.Fatalf("caller's window size changed: %+v (%v)", ws, werr)
 	}
+	if rerr != nil || string(line[:n]) != "typed\n" {
+		t.Fatalf("caller's typeahead: read %q (%v)", line[:n], rerr)
+	}
 	fd, err := unix.Open(ptsName(t, m), unix.O_RDWR|unix.O_NOCTTY, 0)
 	if err != nil {
 		t.Fatalf("caller's terminal left exclusive: %v", err)
 	}
 	unix.Close(fd)
+}
+
+// A guest's newline reaches the caller's terminal as one CR LF whether or not
+// the run takes the terminal over: output processing happens once, in the
+// caller's terminal when it is left as it is, in laboon's when it is raw.
+func TestStdioTerminalOutput(t *testing.T) {
+	m, s := hostPty(t)
+	for _, take := range []bool{false, true} {
+		type result struct {
+			code int
+			err  error
+		}
+		done := make(chan result, 1)
+		go func() {
+			code, err := Run(context.Background(), guestPath(t, "hello"), Config{
+				Args: []string{"hello"}, Stdout: s, Stderr: s, HostTerminal: take,
+			})
+			done <- result{code, err}
+		}()
+		var out []byte
+		buf := make([]byte, 256)
+		for !bytes.HasSuffix(out, []byte("\n")) {
+			n, err := m.Read(buf)
+			if err != nil {
+				t.Fatalf("HostTerminal %v: output %q: %v", take, out, err)
+			}
+			out = append(out, buf[:n]...)
+		}
+		if r := <-done; r.err != nil || r.code != 7 {
+			t.Fatalf("HostTerminal %v: code %d err %v", take, r.code, r.err)
+		}
+		if !bytes.HasSuffix(out, []byte("(none)\r\n")) {
+			t.Fatalf("HostTerminal %v: output %q, want one CR LF", take, out)
+		}
+	}
+}
+
+// With HostTerminal the run takes the caller's terminal over: it is raw while
+// the guest runs, its keys reach the guest, and the guest's death by SIGKILL
+// gives it back its settings.
+func TestStdioHostTerminal(t *testing.T) {
+	m, s := hostPty(t)
+	before, err := unix.IoctlGetTermios(hostFd(s), ioctlGetTermios)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		code int
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		code, err := Run(context.Background(), guestPath(t, "ttyraw"), Config{
+			Args: []string{"ttyraw", "hold"}, Stdin: s, Stdout: s, Stderr: s, HostTerminal: true,
+		})
+		done <- result{code, err}
+	}()
+	var out bytes.Buffer
+	buf := make([]byte, 256)
+	for !strings.Contains(out.String(), "held") {
+		n, err := m.Read(buf)
+		if err != nil {
+			t.Fatalf("output %q: %v", out.String(), err)
+		}
+		out.Write(buf[:n])
+	}
+	during, err := unix.IoctlGetTermios(hostFd(s), ioctlGetTermios)
+	if err != nil || during.Lflag&(unix.ICANON|unix.ECHO|unix.ISIG) != 0 || during.Oflag&unix.OPOST != 0 {
+		t.Fatalf("caller's terminal not raw during the run: %+v (%v)", during, err)
+	}
+	if _, err := m.Write([]byte("q")); err != nil {
+		t.Fatal(err)
+	}
+	r := <-done
+	after, terr := unix.IoctlGetTermios(hostFd(s), ioctlGetTermios)
+	s.Close()
+	if r.err != nil || r.code != 128+9 {
+		t.Fatalf("code %d err %v, output %q", r.code, r.err, out.String())
+	}
+	if terr != nil || *after != *before {
+		t.Fatalf("caller's termios not restored: %+v, was %+v (%v)", after, before, terr)
+	}
 }
 
 // testTerm is a Terminal over pipes that records what the guest writes.

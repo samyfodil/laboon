@@ -36,6 +36,30 @@ func hostDupOf(f core.File, name string) (*os.File, bool) {
 	return nf, e == 0
 }
 
+// inheritedFile is the guest's open file for f, a caller's stdio file, if it is
+// a regular file: a host-backed File on the supervisor's own duplicate of it,
+// whose offset is the caller's open file description's (core.OffsetHolder), so
+// the guest's reads, writes and seeks move the offset the caller sees, and its
+// fstat, ftruncate and O_APPEND are the file's. nil for anything else.
+func inheritedFile(f *os.File) *dfile {
+	if f == nil {
+		return nil
+	}
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		return nil
+	}
+	nf, e := dupFd(hostFd(f), f.Name())
+	if e != 0 {
+		return nil
+	}
+	vf := hostfs.Inherited(nf)
+	d := &dfile{vf: vf, hf: vf, stub: -1}
+	if fl, ok := hostStatusFlags(nf); ok {
+		d.fx.oflags, d.fx.hasFlags = fl|lxOLargefile, true
+	}
+	return d
+}
+
 // hostFd is d's host descriptor: its own for a supervisor-owned object, its
 // backing's (borrowed) for a host-backed regular file.
 func (d *dfile) hostFd() (int, bool) {

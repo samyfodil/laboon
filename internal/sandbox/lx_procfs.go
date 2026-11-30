@@ -779,6 +779,15 @@ func (g *dguest) pseudoOpen(gp string, flags int64) (int64, bool) {
 		if d, e = g.reopen(n.fd, flags); e != 0 {
 			return sErr(e), true
 		}
+		if wr && flags&lxOTrunc != 0 && d.vf != nil {
+			if err := d.vf.Truncate(0); err != nil {
+				if d != n.fd {
+					d.refs.Add(1)
+					d.unref()
+				}
+				return sErr(osErrno(err)), true
+			}
+		}
 	case pLink:
 		// A magic namespace link (net:[inode], user:[inode], ...) opens like the
 		// kernel's nsfs: a handle to the namespace, not a path to follow. A plain
@@ -1221,23 +1230,25 @@ func (fs *dfs) fdTarget(d *dfile) string {
 	if d.f != nil && strings.HasPrefix(d.gp, "anon_inode:") || d.pty != nil && strings.HasPrefix(d.gp, "/dev/") {
 		return d.gp
 	}
-	if f == nil {
+	if f == nil && d.vf == nil {
 		return "/dev/null"
 	}
-	st, err := hostfs.FstatOf(f)
-	if err != nil {
-		return "/dev/null"
-	}
-	switch st.Mode() & lxSIFMT {
-	case lxSIFIFO:
-		return "pipe:[" + strconv.FormatUint(st.Ino()&0xffffffff, 10) + "]"
-	case lxSIFSCK:
-		return "socket:[" + strconv.FormatUint(st.Ino()&0xffffffff, 10) + "]"
-	case lxSIFCHR:
-		if hostIsTTY(f) {
-			return "/dev/pts/0"
+	if f != nil {
+		st, err := hostfs.FstatOf(f)
+		if err != nil {
+			return "/dev/null"
 		}
-		return "/dev/null"
+		switch st.Mode() & lxSIFMT {
+		case lxSIFIFO:
+			return "pipe:[" + strconv.FormatUint(st.Ino()&0xffffffff, 10) + "]"
+		case lxSIFSCK:
+			return "socket:[" + strconv.FormatUint(st.Ino()&0xffffffff, 10) + "]"
+		case lxSIFCHR:
+			if hostIsTTY(f) {
+				return "/dev/pts/0"
+			}
+			return "/dev/null"
+		}
 	}
 	if d.gp != "" && !strings.HasSuffix(d.gp, ":") {
 		return d.gp
