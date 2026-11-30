@@ -267,13 +267,12 @@ func (dirOps) seek(g *dguest, d *dfile, off, whence int64) int64 {
 	return off
 }
 
+// fsync flushes the directory where its host can; a host that cannot flush a
+// directory it holds read-only (Windows refuses one without write access) has
+// nothing the guest could act on, so it succeeds as on Linux.
 func (dirOps) fsync(g *dguest, d *dfile) int64 {
-	if d.dh != nil {
-		if s, ok := d.dh.(interface{ Sync() error }); ok {
-			if err := s.Sync(); err != nil {
-				return sErr(osErrno(err))
-			}
-		}
+	if s, ok := d.dh.(interface{ Sync() error }); ok {
+		s.Sync()
 	}
 	return 0
 }

@@ -59,6 +59,9 @@ static void probe(const char *dir) {
 	check("lseek dir end", lseek(d, 0, SEEK_END) < 0 && errno == EINVAL);
 	errno = 0;
 	check("ftruncate dir", ftruncate(d, 0) < 0 && errno == EINVAL);
+	check("fsync dir", fsync(d) == 0);
+	check("fdatasync dir", fdatasync(d) == 0);
+	check("fsync file", fsync(f) == 0);
 	errno = 0;
 	check("getdents file", syscall(SYS_getdents64, f, p, sizeof p) < 0 && errno == ENOTDIR);
 	close(ep);
