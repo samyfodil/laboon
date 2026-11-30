@@ -269,11 +269,12 @@ func TestOpenReadStable(t *testing.T) {
 	cfg := Config{Mounts: []Mount{{"/ro", readonly.ReadOnly(HostRoot(ro))}, {"/rw", HostRoot(rw)}, {"/mem", mem}}}
 	g := newDguest(fs, nil, nil, 0, cfg)
 	for p, want := range map[string]bool{"/lower": true, "/built": false, "/ro/p": true, "/rw/p": false, "/mem/p": false} {
-		f, stable, e := g.openRead(p)
+		po, e := g.openProg(p)
 		if e != 0 {
 			t.Fatalf("%s: errno %d", p, e)
 		}
-		f.Close()
+		stable := po.stable
+		po.release()
 		if stable != want {
 			t.Errorf("%s: stable = %v, want %v", p, stable, want)
 		}

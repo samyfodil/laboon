@@ -21,6 +21,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
 	"github.com/samyfodil/laboon/internal/namespace"
 	"github.com/samyfodil/laboon/internal/rewrite"
@@ -1149,14 +1150,21 @@ func (r *progResolver) host(gp string) (string, error) {
 	if !info.Mode().IsRegular() {
 		return "", fmt.Errorf("%s: not a regular file", gp)
 	}
+	return copyProg(r.tmp, f, info)
+}
+
+// copyProg is privateCopy of the program f, of stat fi: a clone of the host
+// object its core.Mapper lends, else its bytes read through the File.
+func copyProg(dir string, f core.File, fi os.FileInfo) (string, error) {
 	var p string
+	var err error
 	ok, merr := withMapObject(f, false, func(fd int) error {
-		p, err = privateCopy(r.tmp, fd, f, info.Size(), info.Mode().Perm())
+		p, err = privateCopy(dir, fd, f, fi.Size(), fi.Mode().Perm())
 		return nil
 	})
 	switch {
 	case !ok:
-		return privateCopy(r.tmp, -1, f, info.Size(), info.Mode().Perm())
+		return privateCopy(dir, -1, f, fi.Size(), fi.Mode().Perm())
 	case merr != nil:
 		return "", merr
 	}

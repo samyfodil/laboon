@@ -5,7 +5,7 @@ import (
 	"debug/elf"
 	"errors"
 	"fmt"
-	"os"
+	"io"
 	"runtime/debug"
 	"slices"
 
@@ -52,58 +52,64 @@ type patch struct {
 	b    []byte
 }
 
-// progFile is a program opened for exec. It is read once: the ELF parse and
-// the rewriting use its view, the whole file mapped copy-on-write, so
-// rewriting patches it in place; the guest maps the file itself (mapImage).
+// progFile is a program opened for exec, through the Namespace. It is read
+// once: the ELF parse and the rewriting use its view, the whole file mapped
+// copy-on-write from the host object its core.Mapper lends, else read through
+// its File, so rewriting patches it in place; the guest maps the host object
+// itself, or gets the segments copied in (mapImage).
 type progFile struct {
-	f    *os.File
-	id   rewrite.FileID
-	size int64
-	data []byte // the view, once mapped
+	progOpen
+	id     rewrite.FileID
+	hasID  bool
+	size   int64
+	data   []byte // the view, once made
+	mapped bool   // the view is a host mapping
 }
 
-func (g *dguest) openProgram(src execSrc) (*progFile, error) {
-	f := src.f
-	if f != nil {
-		if src.own {
-			defer f.Close() // a reopened O_PATH handle; the dup below owns it now
-		}
-		df, e := dupFile(f)
-		if e != 0 {
-			return nil, lxErr(e)
-		}
-		f = df
-	} else {
-		rp, e := g.resolve(src.gp, true)
-		if e != 0 {
-			return nil, lxErr(e)
-		}
-		if f, e = g.openFile(rp); e != 0 {
-			return nil, lxErr(e)
-		}
+func (g *dguest) openProgram(src *execSrc) (*progFile, error) {
+	po, e := g.open(src)
+	if e != 0 {
+		return nil, lxErr(e)
 	}
-	var st unix.Stat_t
-	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
-		f.Close()
+	fi, err := po.f.Stat()
+	if err != nil {
+		po.release()
 		return nil, err
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		f.Close()
+	if !fi.Mode().IsRegular() {
+		po.release()
 		return nil, unix.EACCES
 	}
-	return &progFile{f: f, id: statIdentity(&st), size: st.Size}, nil
+	id, ok := infoIdentity(fi)
+	return &progFile{progOpen: po, id: id, hasID: ok, size: fi.Size()}, nil
 }
 
-// view maps the file for reading and patching, once.
+// view maps the file for reading and patching, once: a private mapping of the
+// host object, or the file's bytes read into memory.
 func (pf *progFile) view() ([]byte, error) {
-	if pf.data == nil && pf.size > 0 {
-		data, err := unix.Mmap(int(pf.f.Fd()), 0, int(pf.size), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE)
-		if err != nil {
-			return nil, err
-		}
-		pf.data = data
+	if pf.data != nil || pf.size <= 0 {
+		return pf.data, nil
 	}
-	return pf.data, nil
+	ok, err := withMapObject(pf.f, false, func(fd int) error {
+		data, err := unix.Mmap(fd, 0, int(pf.size), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE)
+		if err == nil {
+			pf.data, pf.mapped = data, true
+		}
+		return err
+	})
+	if ok {
+		return pf.data, err
+	}
+	data := make([]byte, pf.size)
+	n, err := pf.f.ReadAt(data, 0)
+	if n < len(data) {
+		if err == nil || err == io.EOF {
+			err = errTruncated
+		}
+		return nil, err
+	}
+	pf.data = data
+	return data, nil
 }
 
 func statIdentity(st *unix.Stat_t) rewrite.FileID {
@@ -120,10 +126,11 @@ func (src *codeSource) identity() (rewrite.FileID, bool) {
 }
 
 func (pf *progFile) close() {
-	if pf.data != nil {
+	if pf.mapped {
 		unix.Munmap(pf.data)
 	}
-	pf.f.Close()
+	pf.data = nil
+	pf.release()
 }
 
 // errTruncated is a program file that shrank while it was being read.
@@ -151,13 +158,18 @@ func (g *dguest) loadELF(pf *progFile, dynBias uint64, mm mmapLayout) (*image, e
 		bias = w
 	}
 	key := preparedKey{pf.id}
-	img := g.run.prepared(key)
+	var img *image
+	if pf.hasID {
+		img = g.run.prepared(key)
+	}
 	if img == nil {
 		var err error
 		if img, err = g.prepareELF(pf, bias); err != nil {
 			return nil, err
 		}
-		g.run.keepPrepared(key, img)
+		if pf.hasID {
+			g.run.keepPrepared(key, img)
+		}
 	}
 	if img.dyn && img.interp == "" && !wantsWindow(data) {
 		g.mp.mu.Lock()
@@ -445,10 +457,13 @@ func (g *dguest) mapSegments(img *image) (err error) {
 		}
 	}()
 	sfd := -1
-	if e := lxErrno(0); len(img.segs) > 0 {
-		if sfd, e = g.passFd(hostFd(img.file.f)); e != 0 {
-			sfd = -1
-		}
+	if len(img.segs) > 0 {
+		withMapObject(img.file.f, false, func(fd int) error {
+			if s, e := g.passFd(fd); e == 0 {
+				sfd = s
+			}
+			return nil
+		})
 	}
 	for _, s := range img.segs {
 		if s.filesz == 0 {

@@ -278,7 +278,7 @@ func initProgram(dg *dguest, exe string, argv []string) (execSrc, []string, lxEr
 		if e != 0 {
 			return execSrc{}, nil, e
 		}
-		s, e := dg.execSource(rp, nil)
+		s, e := dg.execSource(rp, progOpen{})
 		if e != 0 {
 			return execSrc{}, nil, e
 		}
@@ -337,7 +337,7 @@ func boot(dg *dguest, src execSrc, argv, env []string) error {
 		dg.run.latekick = ch.page.args[0] + dg.run.entryOff.latekick
 	}
 	ch.page.self = slotsAddr
-	pf, err := dg.openProgram(src)
+	pf, err := dg.openProgram(&src)
 	if err != nil {
 		return err
 	}
@@ -350,7 +350,7 @@ func boot(dg *dguest, src execSrc, argv, env []string) error {
 	defer exe.release()
 	var interp *image
 	if exe.interp != "" {
-		ipf, err := dg.openProgram(execSrc{gp: exe.interp})
+		ipf, err := dg.openProgram(&execSrc{gp: exe.interp})
 		if err != nil {
 			return fmt.Errorf("interpreter %s: %w", exe.interp, err)
 		}

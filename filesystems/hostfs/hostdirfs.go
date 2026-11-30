@@ -920,6 +920,11 @@ func (h hostFile) Dup() (core.File, error) {
 // it. Its metadata is the host's alone.
 func Inherited(f *os.File) core.File { return inheritedFile{hostFile{File: f, name: f.Name()}} }
 
+// Adopt is f, a host file of the supervisor's own (a reopened pin, an
+// anonymous file it made), as a core.File that owns it, read positionally and
+// mapped from f itself. Its metadata is the host's alone.
+func Adopt(f *os.File) core.File { return hostFile{File: f, name: f.Name()} }
+
 type inheritedFile struct{ hostFile }
 
 func (h inheritedFile) WriteAt(p []byte, off int64) (int, error) { return writeAtFd(h.File, p, off) }

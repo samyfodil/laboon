@@ -57,7 +57,7 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	}
 	// The images load before the point of no return, so a program that
 	// cannot run (or a missing interpreter) fails the call instead.
-	pf, err := dg.openProgram(t.src)
+	pf, err := dg.openProgram(&t.src)
 	if err != nil {
 		return fail(osErrno(err))
 	}
@@ -74,7 +74,7 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 		if e != 0 {
 			return fail(e)
 		}
-		ipf, err := dg.openProgram(execSrc{gp: ip})
+		ipf, err := dg.openProgram(&execSrc{gp: ip})
 		if err != nil {
 			return fail(osErrno(err))
 		}
@@ -113,7 +113,7 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 		ch.awaitGone()
 	}
 	dg.execDone(t.comm)
-	dg.noteExec(t.gp, t.comm, argv, exePinOf(pf.f, t.gp))
+	dg.noteExec(t.gp, t.comm, argv, dg.exePin(&t, pf.node))
 	dg.mp.detachAll(dg) // exec detaches every SysV segment
 	m := dg.mp
 	m.mu.Lock()

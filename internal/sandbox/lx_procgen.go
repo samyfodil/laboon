@@ -721,12 +721,12 @@ func (g *dguest) interpOf(p *dguest) string {
 	if e != 0 {
 		return ""
 	}
-	src, e := g.openFile(rp)
+	po, e := g.openProg(rp)
 	if e != 0 {
 		return ""
 	}
-	defer src.Close()
-	f, err := elf.NewFile(src) // read the ELF through the routed overlay node, not a host path
+	defer po.release()
+	f, err := elf.NewFile(po.f) // read the ELF through the routed overlay node, not a host path
 	if err != nil {
 		return ""
 	}

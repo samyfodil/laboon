@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/samyfodil/laboon/core"
 )
 
 // execve prepares the exec target and hands the load to the stub. It resolves
@@ -33,14 +35,14 @@ func (g *dguest) execve(dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 		return fail(e)
 	}
 	defer t.drop()
-	host, prefix, skip, gp := t.src, t.prefix, t.skip, t.gp
+	host, prefix, skip, gp := string(t.src), t.prefix, t.skip, t.gp
 	// The dynamic linker is resolved from the process root and made a private
 	// copy through the Namespace, the same as the program (execTarget) was.
 	linkerHost := func(ip string) (string, error) {
 		gp, e := g.walkAt(lxAtFdcwd, ip, true)
 		if e == 0 {
 			var s execSrc
-			if s, e = g.execSource(gp, nil); e == 0 {
+			if s, e = g.execSource(gp, progOpen{}); e == 0 {
 				return string(s), nil
 			}
 		}
@@ -100,7 +102,7 @@ func (g *dguest) execve(dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	execHook(g)
 	g.endRseq()
 	g.execDone(t.comm)
-	g.noteExec(gp, t.comm, argv, g.exePin(&t))
+	g.noteExec(gp, t.comm, argv, g.exePin(&t, nil))
 	g.dfs.mu.Lock()
 	c := g.ps.cred
 	g.dfs.mu.Unlock()
@@ -140,30 +142,32 @@ func elfMach(g *dguest) elf.Machine {
 }
 
 // execSrc is the host path of the ELF an execve runs.
-type execSrc = string
+type execSrc string
 
-// execSource gives the host path of the program at guest path gp, or of f, the
-// open file execveat(AT_EMPTY_PATH) runs. A guest path is opened through the
-// Namespace (resolving symlinks, mounts and the overlay there); fexecHost then
-// gives the darwin loader a private host copy of that open file — the same
-// routed-node, fexecve-like path the linux loader takes, so no guest path is
-// mapped to a host path outside the Namespace.
-func (g *dguest) execSource(gp string, f *os.File) (execSrc, lxErrno) {
-	if f == nil {
+// release is a no-op: the private copy belongs to the run.
+func (*execSrc) release() {}
+
+// execSource gives the host path of the program at guest path gp, or of po,
+// the open file execveat(AT_EMPTY_PATH) runs, which it releases. A guest path
+// is opened through the Namespace (resolving symlinks, mounts and the overlay
+// there); fexecHost then gives the darwin loader a private host copy of that
+// open file, so no guest path is mapped to a host path outside the Namespace.
+func (g *dguest) execSource(gp string, po progOpen) (execSrc, lxErrno) {
+	defer po.release()
+	if po.f == nil {
 		rp, e := g.resolve(gp, true)
 		if e != 0 {
 			return "", e
 		}
-		var e2 lxErrno
-		if f, e2 = g.openFile(rp); e2 != 0 {
-			return "", e2
+		if po, e = g.openProg(rp); e != 0 {
+			return "", e
 		}
-		defer f.Close()
 	}
-	return g.fexecHost(f)
+	p, e := g.fexecHost(po.f)
+	return execSrc(p), e
 }
 
-func (g *dguest) execSrcHead(s execSrc) ([]byte, lxErrno) { return execHead(s) }
+func (g *dguest) execSrcHead(s execSrc) ([]byte, lxErrno) { return execHead(string(s)) }
 
 // execHead checks that host is something execve may run (a regular file with
 // an execute bit; root needs only one) and returns its first bytes.
@@ -327,7 +331,7 @@ func (g *dguest) execRespawn(t *execTarget, host, interpHost, mainSites, interpS
 	}
 	g.takeOverGroup()
 	g.execDone(t.comm)
-	g.noteExec(gp, t.comm, argv, g.exePin(t))
+	g.noteExec(gp, t.comm, argv, g.exePin(t, nil))
 
 	fs.mu.Lock()
 	c := g.ps.cred
@@ -411,7 +415,7 @@ const darwinArgMax = 1 << 20
 // execveat(fd, "", AT_EMPTY_PATH) runs the open file, which may since have been
 // unlinked or replaced at its path. One copy (an APFS clone when it can be)
 // per file version per run.
-func (g *dguest) fexecHost(f *os.File) (string, lxErrno) {
+func (g *dguest) fexecHost(f core.File) (string, lxErrno) {
 	fi, err := f.Stat()
 	if err != nil {
 		return "", osErrno(err)
@@ -428,7 +432,7 @@ func (g *dguest) fexecHost(f *os.File) (string, lxErrno) {
 	if ok {
 		return p, 0
 	}
-	p, err = privateCopy(g.dfs.tmpDir, int(f.Fd()), f, fi.Size(), fi.Mode().Perm())
+	p, err = copyProg(g.dfs.tmpDir, f, fi)
 	if err != nil {
 		return "", lxEIO
 	}
@@ -445,9 +449,6 @@ func (g *dguest) fexecHost(f *os.File) (string, lxErrno) {
 	fs.mu.Unlock()
 	return p, 0
 }
-
-// markSrcOwn is a no-op here: execSrc is a host path, not an owned handle.
-func markSrcOwn(*execSrc, bool) {}
 
 // The channel page's alive word tells the stub that runs an exec how to lay
 // the program out (stub/macos/chan.zig): unrandomized (personality
