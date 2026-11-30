@@ -79,6 +79,16 @@ func TestMmapLazyThreads(t *testing.T) {
 	runMmapGuest(t, guestPath(t, "mmaplazy"), patternFS(512), "LAZY-OK", "threads")
 }
 
+// A truncate that shrinks the file and grows it again leaves zero pages that
+// the guest's later stores land in and keep: a read through the file sees them.
+func TestMmapLazyRegrow(t *testing.T) {
+	c := patternFS(4)
+	runMmapGuest(t, guestPath(t, "mmaplazy"), c, "LAZY-OK", "regrow")
+	if got := wbData(c, 3*4096, 1); got != "y" {
+		t.Fatalf("file page 3 = %q, want the store after the regrow", got)
+	}
+}
+
 // A fork child shares the parent's shared mapping of a non-host file (its
 // stores reach the parent and the file) and copies its private one.
 func TestMmapLazyFork(t *testing.T) {

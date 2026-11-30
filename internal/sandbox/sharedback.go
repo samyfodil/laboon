@@ -183,7 +183,6 @@ func (sb *shBacking) truncate(size int64) error {
 	}
 	sb.truncPagesLocked(size)
 	sb.size, sb.eof = size, size
-	sb.growPagesLocked(size)
 	return nil
 }
 

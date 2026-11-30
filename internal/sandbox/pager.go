@@ -149,14 +149,25 @@ func (sb *shBacking) openWritableLocked(p int64, d int32) {
 	}
 }
 
-// truncPagesLocked forgets the pages past a new end of size: their content
-// went with the object's tail. sb.mu held.
+// truncPagesLocked sets the pages for a truncate to size, before the end
+// moves there: the pages past it are forgotten, their content gone with the
+// object's tail, and the pages a grow adds past the old end are ready, zero in
+// the object and the file alike (a mapping may already hold one open and
+// store to it). sb.mu held.
 func (sb *shBacking) truncPagesLocked(size int64) {
 	if !sb.lazy {
 		return
 	}
+	sb.growPagesLocked(sb.size)
 	if n := pagesOf(size); int64(len(sb.pg)) > n {
 		sb.pg = sb.pg[:n]
+	}
+	for p := int64(len(sb.pg)); p < pagesOf(size); p++ {
+		st := pgReady
+		if sb.wopen[p] > 0 {
+			st |= pgDirty
+		}
+		sb.pg = append(sb.pg, st)
 	}
 }
 
