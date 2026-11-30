@@ -24,7 +24,7 @@ type ringPipe struct {
 	readers, writers int
 	inR, inW         *os.File
 	outR, outW       *os.File
-	q                waitQueue
+	rq, wq           waitQueue // the read ends' pollers, the write ends'
 }
 
 func (g *dguest) pipeFiles() (*os.File, *os.File, pipeIO, error) {
@@ -75,12 +75,21 @@ func (p *ringPipe) free() {
 	}
 }
 
-// touch wakes the waiters: those blocked in a read or write, and those
-// polling either end. Called with p.mu held.
-func (p *ringPipe) touch() {
+// touch wakes the waiters blocked in a read or write, and those polling the
+// read ends (rd: bytes came in) or the write ends (wr: room was made), as
+// Linux's rd_wait and wr_wait. Called with p.mu held.
+func (p *ringPipe) touch(rd, wr bool) {
 	close(p.bus)
 	p.bus = make(chan struct{})
-	p.q.wakeAll(^uint16(0))
+	switch {
+	case rd && wr:
+		p.rq.wakeAll(^uint16(0))
+		p.wq.wakeAll(^uint16(0))
+	case rd:
+		p.rq.wakeAll(lxPollIn | lxPollRdnorm)
+	case wr:
+		p.wq.wakeAll(lxPollOut | lxPollWrnorm)
+	}
 }
 
 func (p *ringPipe) wait(g *dguest) lxErrno {
@@ -100,7 +109,7 @@ func (p *ringPipe) open(mode int64) {
 	if mode != lxORdonly {
 		p.writers++
 	}
-	p.touch()
+	p.touch(true, true)
 }
 
 func (p *ringPipe) close(mode int64) {
@@ -116,7 +125,7 @@ func (p *ringPipe) close(mode int64) {
 		p.free()
 		return
 	}
-	p.touch()
+	p.touch(true, true)
 }
 
 func (p *ringPipe) resize(size int32) lxErrno {
@@ -129,7 +138,7 @@ func (p *ringPipe) resize(size int32) lxErrno {
 	k := copy(b, p.buf[p.head:min(p.head+p.used, len(p.buf))])
 	copy(b[k:], p.buf[:p.used-k])
 	p.buf, p.head = b, 0
-	p.touch()
+	p.touch(true, true)
 	return 0
 }
 
@@ -165,7 +174,7 @@ func (p *ringPipe) read(g *dguest, d *dfile, b []byte, nb, whole bool) (int, err
 	copy(b[k:take], p.buf[:take-k])
 	p.head = (p.head + take) % len(p.buf)
 	p.used -= take
-	p.touch()
+	p.touch(false, true)
 	return take, nil
 }
 
@@ -195,7 +204,7 @@ func (p *ringPipe) write(g *dguest, d *dfile, b []byte, nb bool) (int, error) {
 			k := copy(p.buf[tail:], b[:take])
 			copy(p.buf, b[k:take])
 			p.used += take
-			p.touch()
+			p.touch(true, false)
 			return take, nil
 		}
 		if nb {
@@ -245,8 +254,14 @@ func ringPoll(d *dfile, w *waiter) (uint16, bool) {
 	if !ok {
 		return 0, false
 	}
-	queue(&p.q, w)
-	return p.poll(d.fx.oflags & lxOAccmod).mask, true
+	mode := d.fx.oflags & lxOAccmod
+	if mode != lxOWronly {
+		queue(&p.rq, w)
+	}
+	if mode != lxORdonly {
+		queue(&p.wq, w)
+	}
+	return p.poll(mode).mask, true
 }
 
 // ringQueued is what a supervisor pipe holds (FIONREAD).
