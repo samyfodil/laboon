@@ -8,6 +8,7 @@
 const std = @import("std");
 const sig = @import("sig.zig");
 const chan = @import("chan.zig");
+const mem = @import("mem.zig");
 
 const NR_READ: u64 = 63;
 const NR_WRITE: u64 = 64;
@@ -44,6 +45,8 @@ pub fn handle(ch: *chan.Chan, nr: u64, a: [*]const u64) ?u64 {
         NR_READV => if (mask >> @intCast(8 + fd) & 1 != 0) SYS_readv else return null,
         else => return null,
     };
+    // A buffer in a lazy mapping goes through the supervisor, which fills it.
+    if (if (nr == NR_WRITEV or nr == NR_READV) mem.lazyAny() else mem.lazyIn(a[1], a[2])) return null;
     // It may block (a pipe), so a signal must be able to cut it short.
     return linuxRet(sig.cpSys(sys, .{ fd, a[1], a[2], 0, 0, 0 }));
 }

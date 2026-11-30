@@ -138,21 +138,37 @@ func (c *channel) reply(kind uint64) {
 // its arguments: a tracer reads a stopped tracee's memory through its channel,
 // and the call goes on with them after the stop.
 func (c *channel) copyOp(kind uint64, addr, n uint64) error {
-	held := [2]uint64{c.page.args[0], c.page.args[1]}
-	defer func() { c.page.args[0], c.page.args[1] = held[0], held[1] }()
-	c.page.args[0] = addr
-	c.page.args[1] = n
-	c.reply(kind)
-	if err := c.wait(); err != nil {
+	r, a, err := c.askArgs(kind, addr, n, 0)
+	switch {
+	case err != nil:
 		return err
-	}
-	if c.page.kind != msgHostRet {
-		return errors.New("stub protocol: expected copy ack")
-	}
-	if c.page.ret == 1 {
+	case r == 1:
 		return errGuestFault
+	case r == 2:
+		return &errLazy{page: a[2], id: a[3], off: a[4], op: a[5] & 0xff, n: a[5] >> 8}
 	}
 	return nil
+}
+
+// askArgs makes request kind of the stub with args a0, a1, a2 and returns its
+// answer and the args it left; the args the slot's syscall holds are kept.
+func (c *channel) askArgs(kind, a0, a1, a2 uint64) (uint64, [6]uint64, error) {
+	held := c.page.args
+	defer func() { c.page.args = held }()
+	c.page.args = [6]uint64{a0, a1, a2}
+	c.reply(kind)
+	if err := c.wait(); err != nil {
+		return 0, c.page.args, err
+	}
+	if c.page.kind != msgHostRet {
+		return 0, c.page.args, errors.New("stub protocol: expected an answer")
+	}
+	return c.page.ret, c.page.args, nil
+}
+
+func (c *channel) ask(kind, a0, a1, a2 uint64) (uint64, error) {
+	r, _, err := c.askArgs(kind, a0, a1, a2)
+	return r, err
 }
 
 // errGuestFault is a peek or poke of a guest range that faults.
@@ -191,7 +207,7 @@ func (g *dguest) readMem(addr uint64, n int) ([]byte, error) {
 	out := make([]byte, n)
 	for off := 0; off < n; {
 		chunk := min(n-off, winSize)
-		if err := g.ch.copyOp(repPeek, addr+uint64(off), uint64(chunk)); err != nil {
+		if err := g.copyOp(repPeek, addr+uint64(off), uint64(chunk)); err != nil {
 			return nil, err
 		}
 		copy(out[off:off+chunk], g.window()[:chunk])
@@ -214,7 +230,7 @@ func (g *dguest) pokeMem(kind, addr uint64, data []byte) error {
 	for off := 0; off < len(data); {
 		chunk := min(len(data)-off, winSize)
 		copy(g.window()[:chunk], data[off:off+chunk])
-		if err := g.ch.copyOp(kind, addr+uint64(off), uint64(chunk)); err != nil {
+		if err := g.copyOp(kind, addr+uint64(off), uint64(chunk)); err != nil {
 			return err
 		}
 		off += chunk
@@ -242,7 +258,7 @@ func (g *dguest) putBuf(addr uint64, b []byte) error {
 	}
 	if g.atWindow(b) {
 		g.flushOuts()
-		return g.ch.copyOp(repPoke, addr, uint64(len(b)))
+		return g.copyOp(repPoke, addr, uint64(len(b)))
 	}
 	return g.writeMem(addr, b)
 }
@@ -255,11 +271,11 @@ func (g *dguest) getBuf(addr uint64, b []byte) error {
 	}
 	g.flushOuts()
 	if g.atWindow(b) {
-		return g.ch.copyOp(repPeek, addr, uint64(len(b)))
+		return g.copyOp(repPeek, addr, uint64(len(b)))
 	}
 	for off := 0; off < len(b); {
 		chunk := min(len(b)-off, winSize)
-		if err := g.ch.copyOp(repPeek, addr+uint64(off), uint64(chunk)); err != nil {
+		if err := g.copyOp(repPeek, addr+uint64(off), uint64(chunk)); err != nil {
 			return err
 		}
 		copy(b[off:off+chunk], g.window()[:chunk])

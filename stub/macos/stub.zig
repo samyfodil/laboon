@@ -619,10 +619,15 @@ fn x64gen(nr: u64) u64 {
     };
 }
 
-// cutsFile reports whether the x86-64 call in frame may have cut a file
-// short: truncate, ftruncate, or an open with O_TRUNC.
+// cutsFile reports whether the call in frame may have cut a file short:
+// truncate, ftruncate, or an open with O_TRUNC.
 fn cutsFile(frame: [*]const u64) bool {
     const O_TRUNC: u64 = 0o1000;
+    if (tstate.arm64) return switch (frame[8]) {
+        45, 46 => true,
+        56 => frame[2] & O_TRUNC != 0,
+        else => false,
+    };
     return switch (frame[8]) {
         76, 77 => true,
         2 => frame[1] & O_TRUNC != 0,
@@ -743,7 +748,10 @@ fn serveSyscall(frame: [*]u64) u64 {
     ch.ret = mem.outPrefix(gen, frame);
     const outs = argarea.prefetch(argArea(ch), ch.stdio & STDIO_TRACED != 0, frame[8], frame[0..6].*);
     const r = serveReplies(ch, frame, outs);
-    if (!tstate.arm64 and @as(i64, @bitCast(r)) >= 0 and cutsFile(frame)) mem.refence();
+    if (@as(i64, @bitCast(r)) >= 0 and cutsFile(frame)) {
+        if (!tstate.arm64) mem.refence();
+        mem.relazy();
+    }
     // A tracer may have edited the registers during a stop; apply them before
     // the guest resumes, overriding the syscall result in x0.
     if (ch.stdio & STDIO_TRACED != 0 and sig.traceState().dirty != 0) return sig.traceRestore(frame);
@@ -799,12 +807,22 @@ pub fn serveRequest(ch: *chan.Chan) bool {
         },
         chan.REP_PEEK => {
             // Copy args[1] bytes at guest args[0] into the slot window so
-            // the supervisor can read guest memory; ret 1: the range faults.
-            ch.ret = @intFromBool(!sig.copyGuest(@intFromPtr(window(ch)), ch.args[0], ch.args[1]));
+            // the supervisor can read guest memory; ret 1: the range faults,
+            // 2: a lazy page waits on the supervisor (lazyRet).
+            ch.ret = if (sig.copyGuest(@intFromPtr(window(ch)), ch.args[0], ch.args[1])) 0 else lazyRet(ch, false);
             ch.kind = chan.MSG_HOSTRET;
         },
         chan.REP_POKE => {
-            ch.ret = @intFromBool(!sig.copyGuest(ch.args[0], @intFromPtr(window(ch)), ch.args[1]));
+            ch.ret = if (sig.copyGuest(ch.args[0], @intFromPtr(window(ch)), ch.args[1])) 0 else lazyRet(ch, true);
+            ch.kind = chan.MSG_HOSTRET;
+        },
+        chan.REP_LAZYFIND => {
+            ch.ret = lazyRet(ch, ch.args[2] != 0);
+            if (ch.ret == 1) ch.ret = 0;
+            ch.kind = chan.MSG_HOSTRET;
+        },
+        chan.REP_LAZYOPEN => {
+            ch.ret = @intFromBool(!mem.lazyApply(ch.args[0], ch.args[1], ch.args[2] != 0));
             ch.kind = chan.MSG_HOSTRET;
         },
         chan.REP_OUTS => {
@@ -813,7 +831,7 @@ pub fn serveRequest(ch: *chan.Chan) bool {
         },
         chan.REP_FORCEPOKE => {
             const src = @intFromPtr(window(ch));
-            ch.ret = @intFromBool(!sig.copyGuest(ch.args[0], src, ch.args[1]) and !mem.forceWrite(ch.args[0], src, ch.args[1]));
+            ch.ret = if (sig.copyGuest(ch.args[0], src, ch.args[1])) 0 else if (lazyRet(ch, true) == 2) 2 else @intFromBool(!mem.forceWrite(ch.args[0], src, ch.args[1]));
             ch.kind = chan.MSG_HOSTRET;
         },
         chan.REP_REWRITE => lcRewrite(ch), // rewrite a runtime-loaded lib's sites
@@ -834,6 +852,19 @@ pub fn serveRequest(ch: *chan.Chan) bool {
         else => return false,
     }
     return true;
+}
+
+// lazyRet is the answer to a copy of [args[0], +args[1]) that faulted: 2,
+// with the first lazy page it waits on in args[2..5] (its address, open-file
+// id, file offset, and op | page size << 8) for the supervisor to fill and
+// open (REP_LAZYOPEN) before it copies again, else 1.
+fn lazyRet(ch: *chan.Chan, write: bool) u64 {
+    const k = mem.lazyBlock(ch.args[0], ch.args[1], write) orelse return 1;
+    ch.args[2] = k.page;
+    ch.args[3] = k.id;
+    ch.args[4] = k.off;
+    ch.args[5] = k.op | mem.PAGE << 8;
+    return 2;
 }
 
 // lcFork is the parent's side of a fork. The child is not a fork() of this

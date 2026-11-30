@@ -32,10 +32,10 @@ func TestMmapLazySparse(t *testing.T) {
 	for _, r := range c.file.reads {
 		read += r[1]
 	}
-	if read > 5*faultAround*4096 {
-		t.Fatalf("read %d bytes in %d reads for 5 touched pages, want at most %d", read, len(c.file.reads), 5*faultAround*4096)
+	if read > 5*faultAround*bpage {
+		t.Fatalf("read %d bytes in %d reads for 5 touched pages, want at most %d", read, len(c.file.reads), 5*faultAround*bpage)
 	}
-	if len(c.file.wrote) != 1 || c.file.wrote[0] != [2]int64{3000 * 4096, 4096} {
+	if len(c.file.wrote) != 1 || c.file.wrote[0] != [2]int64{3000 * 4096 &^ (bpage - 1), bpage} {
 		t.Fatalf("write-backs %v, want the one stored page", c.file.wrote)
 	}
 }
@@ -50,7 +50,7 @@ func TestMmapLazyPrivate(t *testing.T) {
 // through shared and private mappings, also after a truncate shrinks it; the
 // last page's tail reads zero and is never written back.
 func TestMmapLazySigbus(t *testing.T) {
-	c := patternFS(4)
+	c := patternFS(16)
 	runMmapGuest(t, guestPath(t, "mmaplazy"), c, "LAZY-OK", "sigbus")
 	if n := wbSize(c); n != 100 {
 		t.Fatalf("size %d, want 100", n)

@@ -335,6 +335,7 @@ const Tls = struct {
     alt: u64 = 0, // this thread's Darwin alternate stack
 };
 threadlocal var tl: Tls = .{};
+threadlocal var lazy_seen: u64 = 0; // mem.lazyGen as this thread's last lazy fault was served
 
 fn bit(sig: u32) u64 {
     return @as(u64, 1) << @intCast(sig - 1);
@@ -1881,6 +1882,27 @@ fn onFault(dsig_in: c_int, si: *std.c.siginfo_t, ctx: ?*anyopaque) callconv(.C) 
     if (!tstate.arm64 and (dsig_in == DW_SIGSEGV or dsig_in == DW_SIGBUS) and mc.es.trapno == 14) {
         if (mem.unfence(mc.es.faultvaddr)) return;
     }
+    // A touch of a lazy mapping's page not filled yet: the supervisor fills
+    // it and the access is tried again, or it lies past the file's end.
+    var lazy_bus = false;
+    if ((dsig_in == DW_SIGSEGV or dsig_in == DW_SIGBUS) and (tstate.arm64 or mc.es.trapno == 14) and tl.ready and !tl.busy and mem.lazyAny()) {
+        const far = if (tstate.arm64) mc.es.far else mc.es.faultvaddr;
+        const write = if (tstate.arm64) mc.es.esr >> 26 >= 0x24 and mc.es.esr & (1 << 6) != 0 else mc.es.err & 2 != 0;
+        // A touch of a page another thread opened since this one's last
+        // lazy fault was served may have faulted before the page opened: it
+        // is tried again. With none opened since, the fault is the guest's.
+        const seen = lazy_seen;
+        if (mem.lazyAsk(far, write)) |k| {
+            const res = if (k.op == mem.PG_NONE) 0 else goCallArgs(mem.LC_PAGER, .{ k.id, k.off, k.op, mem.PAGE, 0, 0 });
+            const ok = mem.lazyApply(far, res, write);
+            lazy_seen = mem.lazyGen();
+            if (ok) return;
+            lazy_bus = true;
+        } else {
+            lazy_seen = mem.lazyGen();
+            if (seen != lazy_seen and mem.lazyLets(far, write)) return;
+        }
+    }
     var dsig = dsig_in;
     if ((dsig == DW_SIGSEGV or dsig == DW_SIGBUS) and (tstate.arm64 or mc.es.trapno == 14)) {
         const pc = tstate.pc(mc);
@@ -1942,7 +1964,13 @@ fn onFault(dsig_in: c_int, si: *std.c.siginfo_t, ctx: ?*anyopaque) callconv(.C) 
     // Linux's force_sigsegv on a failed setup_rt_frame.
     if (tl.in_handler) die(SIGSEGV);
     var info: Info = undefined;
-    const sig = faultSignal(dsig, mc, &info);
+    var sig = faultSignal(dsig, mc, &info);
+    if (lazy_bus) {
+        sig = SIGBUS;
+        info.signo = SIGBUS;
+        info.code = BUS_ADRERR;
+        info.a = if (tstate.arm64) mc.es.far else mc.es.faultvaddr;
+    }
     var c: Ctx = undefined;
     fromMc(&c, mc);
     tl.in_handler = true;

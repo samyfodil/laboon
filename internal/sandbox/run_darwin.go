@@ -704,6 +704,7 @@ func serveLoop(g *dguest, cfg Config) (code int, err error) {
 			// pipe or file) takes the in-stub fast path; everything else the
 			// supervisor performs on the guest's open file.
 			if sfd := g.stubFd(int64(a[0])); sfd >= 0 {
+				g.pageInRange(a[1], a[2], false)
 				call := g.traceStart(gnr, ga)
 				ch.page.nr = dwWrite
 				ch.page.args[0] = uint64(sfd)
@@ -723,6 +724,7 @@ func serveLoop(g *dguest, cfg Config) (code int, err error) {
 
 		case lxRead:
 			if sfd := g.stubFd(int64(a[0])); sfd >= 0 {
+				g.pageInRange(a[1], a[2], true)
 				call := g.traceStart(gnr, ga)
 				ch.page.nr = dwRead
 				ch.page.args[0] = uint64(sfd)
@@ -742,6 +744,7 @@ func serveLoop(g *dguest, cfg Config) (code int, err error) {
 
 		case lxWritev:
 			if sfd := g.stubFd(int64(a[0])); sfd >= 0 {
+				g.pageInVec(a[1], a[2], false)
 				call := g.traceStart(gnr, ga)
 				ch.page.nr = dwWritev
 				ch.page.args[0] = uint64(sfd)
@@ -761,6 +764,7 @@ func serveLoop(g *dguest, cfg Config) (code int, err error) {
 
 		case lxReadv:
 			if sfd := g.stubFd(int64(a[0])); sfd >= 0 {
+				g.pageInVec(a[1], a[2], true)
 				call := g.traceStart(gnr, ga)
 				ch.page.nr = dwReadv
 				ch.page.args[0] = uint64(sfd)

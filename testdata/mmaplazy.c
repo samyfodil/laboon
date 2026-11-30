@@ -95,21 +95,22 @@ static int sigbus(void) {
 	if (fd < 0)
 		return bad("open");
 	signal(SIGBUS, onbus);
-	if (ftruncate(fd, PG + 100) != 0)
+	long ps = sysconf(_SC_PAGESIZE);
+	if (ftruncate(fd, ps + 100) != 0)
 		return bad("ftruncate");
-	char *p = mmap(0, 3 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-	char *q = mmap(0, 3 * PG, PROT_READ, MAP_PRIVATE, fd, 0);
+	char *p = mmap(0, 3 * ps, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	char *q = mmap(0, 3 * ps, PROT_READ, MAP_PRIVATE, fd, 0);
 	if (p == MAP_FAILED || q == MAP_FAILED)
 		return bad("mmap");
-	if (touch(p + PG) || p[PG + 99] != 'B' || p[PG + 100] != 0)
+	if (touch(p + ps) || p[ps + 99] != 'A' + (ps + 99) / PG % 26 || p[ps + 100] != 0)
 		return bad("last page");
-	if (!touch(p + 2 * PG) || !touch(q + 2 * PG))
+	if (!touch(p + 2 * ps) || !touch(q + 2 * ps))
 		return bad("no SIGBUS past the end");
-	if (q[PG] != 'B')
+	if (q[ps] != 'A' + ps / PG % 26)
 		return bad("private last page");
 	if (ftruncate(fd, 100) != 0)
 		return bad("shrink");
-	if (!touch(p + PG) || !touch(q + PG))
+	if (!touch(p + ps) || !touch(q + ps))
 		return bad("no SIGBUS after truncate");
 	if (touch(p) || p[99] != 'A' || p[100] != 0)
 		return bad("first page");

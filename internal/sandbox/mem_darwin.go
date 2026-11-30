@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"sync/atomic"
 
 	"github.com/samyfodil/laboon/filesystems/hostfs"
 	"golang.org/x/sys/unix"
@@ -33,7 +34,9 @@ const (
 	lcSyncFile    = 0x4c430007 // (open-file id): msync of a non-host file's MAP_SHARED mapping; write its backing back
 	lcUnmapFile   = 0x4c430008 // (open-file id): the stub's last MAP_SHARED mapping of that non-host file is unmapped
 
-	kindZero = 1
+	kindZero   = 1
+	kindLazy   = 2 // a non-host file's backing, filled on demand (pager_darwin.go)
+	kindLazyRO = 3 // the same, through a descriptor not open for writing
 )
 
 // repFdSync has the stub drop the closed ids packed in the slot scratch
@@ -82,6 +85,9 @@ func init() {
 		g.mp.mu.Lock()
 		r := g.mp.backing[a[0]]
 		delete(g.mp.backing, a[0])
+		if r != nil {
+			g.mp.letGoLocked(a[0], r.sb)
+		}
 		g.mp.mu.Unlock()
 		if r != nil {
 			g.dfs.release(r.sb, int64(r.refs))
@@ -127,63 +133,62 @@ func (g *dguest) mmapFd(fd int64, shared, wshared, code bool) int64 {
 	}
 	if d.nonHost() {
 		// A non-host file (in-memory, user-defined, network): the guest never
-		// touches the real backing. A shared mapping maps the one per-vnode
-		// shared backing (sharedback.go), so every mapping and fork child is
-		// coherent and its stores are written back to the file; one through a
-		// descriptor not open for writing maps the backing read-only, so it
-		// cannot be made writable. A shared executable mapping would have to
-		// be rewritten per process, which a shared file cannot be, so refuse
-		// it. A private mapping maps a snapshot the stub copies on write,
-		// materialized through the file's ReadAt. A private executable mapping
-		// is rewritten in place afterwards (lcRewrite -> libSites reads the
-		// materialized file).
+		// touches the real backing. A mapping maps the one per-vnode backing
+		// (sharedback.go), filled on demand (pager_darwin.go): every mapping
+		// and fork child is coherent, a shared one's stores are written back
+		// to the file, and a private one is the stub's view of it that copies
+		// a page on its first store. One through a descriptor not open for
+		// writing maps the backing read-only. A shared executable mapping
+		// would have to be rewritten per process, which a shared file cannot
+		// be, so refuse it; a private one is filled for its range and
+		// rewritten in place (lcRewrite -> libSites reads the backing).
 		if code {
 			return sErr(lxENODEV)
 		}
-		if shared {
+		if g.ps.hvf {
 			// Under the hypervisor the guest's memory is VM RAM the stub fills
-			// from the fd (a copy), not a shared mapping of the host file: its
-			// stores would never reach the backing and later writes would not
-			// show through it. Keeping it coherent needs dirty-page tracking in
-			// VM RAM, which is not done yet; refuse rather than map a snapshot.
-			// The rewriter backend maps the backing directly.
-			if g.ps.hvf {
+			// from the fd (a copy), not a mapping of the host file: a shared
+			// mapping's stores would never reach the backing, so it is
+			// refused, and a private one maps a snapshot.
+			if shared {
 				return sErr(lxENODEV)
 			}
-			sb, e := g.sharedBackingDarwin(d)
+			if e := g.materializeMapf(d); e != 0 {
+				return sErr(e)
+			}
+			sfd, e := g.mp.stubFd(g, d)
 			if e != 0 {
 				return sErr(e)
 			}
-			obj := sb.f
-			if !d.writable() {
-				obj = sb.ro
-			}
-			sfd, e := g.mp.stubFdOf(g, d, obj, false) // the mapping is coherent at the inode, across opens
-			if e != 0 {
-				return sErr(e)
-			}
-			// Record the backing under the stub's id for it, with one more
-			// reference for the mapping just made (reserved in sharedBackingDarwin),
-			// so the stub's msync writes it back (syncFile) and its last unmap
-			// releases it (unmapFile).
-			id := stubFiles.id(d, g.mp)
-			g.mp.mu.Lock()
-			if r := g.mp.backing[id]; r != nil {
-				r.refs++
-			} else {
-				g.mp.backing[id] = &backingRef{sb: sb, refs: 1}
-			}
-			g.mp.mu.Unlock()
 			return int64(sfd)
 		}
-		if e := g.materializeMapf(d); e != 0 {
-			return sErr(e)
-		}
-		sfd, e := g.mp.stubFd(g, d)
+		sb, e := g.sharedBackingDarwin(d)
 		if e != 0 {
 			return sErr(e)
 		}
-		return int64(sfd)
+		obj, kind := sb.f, int64(kindLazy)
+		if !d.writable() {
+			obj, kind = sb.ro, kindLazyRO
+		}
+		sfd, e := g.mp.stubFdOf(g, d, obj, false) // the mapping is coherent at the inode, across opens
+		if e != 0 {
+			g.dfs.release(sb, 1)
+			return sErr(e)
+		}
+		// Record the backing under the stub's id for it, with one more
+		// reference for the mapping just made (reserved in sharedBackingDarwin),
+		// so the stub's faults fill it (lcPager), its msync writes it back
+		// (syncFile) and its last unmap releases it (unmapFile).
+		id := stubFiles.id(d, g.mp)
+		g.mp.mu.Lock()
+		if r := g.mp.backing[id]; r != nil {
+			r.refs++
+		} else {
+			g.mp.backing[id] = &backingRef{sb: sb, refs: 1}
+		}
+		g.mp.mu.Unlock()
+		g.mp.hadLazy.Store(true)
+		return kind<<32 | int64(sfd)
 	}
 	if !d.held() || d.ev != nil || d.ep != nil || d.kio() != nil {
 		return sErr(lxENODEV)
@@ -252,9 +257,9 @@ func (g *dguest) materializeMapf(d *dfile) lxErrno {
 	return 0
 }
 
-// sharedBackingDarwin returns the one host object every MAP_SHARED mapping of
-// d's vnode maps: an unlinked temp file holding the whole content, filled
-// through the file's ReadAt, with a read-only description of it opened before
+// sharedBackingDarwin returns the one host object every mapping of d's vnode
+// maps: an unlinked temp file as long as the file, filled page by page
+// through the file's ReadAt (pager.go), with a read-only description of it opened before
 // the unlink for the mappings of readers. All opens and fork children map the same
 // inode, so the mapping is coherent, and sharedback.go writes its stores back to
 // the file at teardown. mmapFd carries no offset or length, so the backing is the
@@ -290,19 +295,14 @@ func (g *dguest) sharedBackingDarwin(d *dfile) (*shBacking, lxErrno) {
 		ro.Close()
 		return nil, e
 	}
-	if a.Size > 0 {
-		if err := tf.Truncate(a.Size); err != nil {
-			return fail(osErrno(err))
-		}
-		if e := g.fillFile(tf, d.vf, a.Size); e != 0 {
-			return fail(e)
-		}
+	if err := tf.Truncate(a.Size); err != nil {
+		return fail(osErrno(err))
 	}
 	sb, err := newShBacking(d, tf, a.Size, a.Size)
 	if err != nil {
 		return fail(osErrno(err))
 	}
-	sb.ro = ro
+	sb.ro, sb.lazy = ro, true
 	sb.reserve(1) // as above
 	fs.putBacking(id, sb)
 	return sb, 0
@@ -341,7 +341,9 @@ type memProc struct {
 	shm    map[uint64]*shmAttach  // SysV segments attached, by address
 	semadj map[int]map[uint16]int // SEM_UNDO adjustments, by set and semaphore
 
-	backing map[uint64]*backingRef // open-file id -> the MAP_SHARED backing the stub maps for it (sharedback.go)
+	backing map[uint64]*backingRef // open-file id -> the backing the stub maps for it (sharedback.go)
+	held    map[uint64]map[int64]int32 // open-file id -> backing page -> its mappings here holding it writable (pager_darwin.go)
+	hadLazy atomic.Bool                // the stub has mapped a backing filled on demand
 
 	anon anonCode // what is known of its code made executable at run time (anoncode.go)
 }
@@ -365,7 +367,7 @@ func newMemProc() (*memProc, *os.File, error) {
 	}
 	unix.CloseOnExec(fds[0])
 	unix.CloseOnExec(fds[1])
-	m := &memProc{sock: fds[0], sent: map[uint64]int32{}, sentf: map[uint64]*os.File{}, names: map[uint64]fileName{}, refs: 1, shm: map[uint64]*shmAttach{}, semadj: map[int]map[uint16]int{}, backing: map[uint64]*backingRef{}}
+	m := &memProc{sock: fds[0], sent: map[uint64]int32{}, sentf: map[uint64]*os.File{}, names: map[uint64]fileName{}, refs: 1, shm: map[uint64]*shmAttach{}, semadj: map[int]map[uint16]int{}, backing: map[uint64]*backingRef{}, held: map[uint64]map[int64]int32{}}
 	return m, os.NewFile(uintptr(fds[1]), "fdlink"), nil
 }
 
@@ -406,7 +408,8 @@ func (m *memProc) release(g *dguest) {
 	if last {
 		m.sent, m.sentf = nil, nil
 		unix.Close(m.sock)
-		for _, r := range m.backing {
+		for id, r := range m.backing {
+			m.letGoLocked(id, r.sb)
 			refs = append(refs, r)
 		}
 		m.backing = nil
@@ -545,6 +548,10 @@ func (m *memProc) adopt(c *memProc, g *dguest) error {
 	for id, r := range m.backing {
 		c.backing[id] = &backingRef{sb: r.sb, refs: r.refs} // the child inherits the mappings
 		r.sb.reserve(int64(r.refs))                         // and keeps their backings live
+	}
+	m.adoptHeld(c)
+	if m.hadLazy.Load() {
+		c.hadLazy.Store(true)
 	}
 	c.mu.Unlock()
 	stubFiles.adopt(c, c.sent)
