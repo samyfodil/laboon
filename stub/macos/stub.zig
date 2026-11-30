@@ -2208,23 +2208,54 @@ fn readSites(path: [*:0]const u8) []const u32 {
     return p[0..n];
 }
 
+// openSrc opens the image the supervisor names: a host path (the run's clone
+// of a host program), or "fd:<fd>:<size>" / "fdlink:<id>:<size>" (hex), a pipe
+// this process inherited or was lent through fdlink, carrying the bytes of a
+// program with no host file, which are read into memory.
+fn openSrc(path: [*:0]const u8, code: u8) ElfSrc {
+    const p = std.mem.span(path);
+    const lent = std.mem.startsWith(u8, p, "fdlink:");
+    if (!lent and !std.mem.startsWith(u8, p, "fd:")) return .{ .file = std.fs.cwd().openFileZ(path, .{}) catch _exit(code) };
+    var it = std.mem.splitScalar(u8, p[(std.mem.indexOfScalar(u8, p, ':') orelse unreachable) + 1 ..], ':');
+    const n = std.fmt.parseInt(u64, it.next() orelse _exit(code), 16) catch _exit(code);
+    const size = std.fmt.parseInt(usize, it.next() orelse _exit(code), 16) catch _exit(code);
+    const fd: i32 = if (lent) fdlink.take(n) orelse _exit(code) else @intCast(n);
+    defer fdlink.close(fd);
+    if (size == 0) _exit(code);
+    const buf = std.heap.page_allocator.alloc(u8, size) catch _exit(code);
+    var got: usize = 0;
+    while (got < size) {
+        const r = std.posix.read(fd, buf[got..]) catch _exit(code);
+        if (r == 0) _exit(code);
+        got += r;
+    }
+    return .{ .mem = buf };
+}
+
+fn closeSrc(s: ElfSrc) void {
+    switch (s) {
+        .file => |f| f.close(),
+        .mem => |m| std.heap.page_allocator.free(m),
+    }
+}
+
 fn loadAndEnter(path: [*:0]const u8, interpPath: ?[*:0]const u8, mainSites: [*:0]const u8, interpSites: [*:0]const u8, argv: []const [*:0]const u8, envp: []const [*:0]const u8) noreturn {
     procinfo.publish(g_chan);
     mem.drawLayout(g_chan.flags);
-    const mf = std.fs.cwd().openFileZ(path, .{}) catch _exit(3);
+    const mf = openSrc(path, 3);
     // A program with an interpreter goes at ELF_ET_DYN_BASE, one without in
     // the mmap area, as Linux loads them.
-    const main_img = mapElf(.{ .file = mf }, readSites(mainSites), if (interpPath != null) mem.hint_exe else 0);
-    mf.close();
+    const main_img = mapElf(mf, readSites(mainSites), if (interpPath != null) mem.hint_exe else 0);
+    closeSrc(mf);
     mem.placeBreak(if (main_img.exec) main_img.hi else if (interpPath != null) main_img.hi + ISLAND_CAP else mem.ET_DYN_BASE);
 
     var enter = main_img.entry;
     var atBase: u64 = 0;
     procinfo.info = .{ .sp = 0, .main_lo = main_img.lo, .main_hi = main_img.hi, .interp_lo = 0, .interp_hi = 0, .stack_lo = 0, .stack_hi = 0 };
     if (interpPath) |ip| {
-        const fi = std.fs.cwd().openFileZ(ip, .{}) catch _exit(8);
-        const interp = mapElf(.{ .file = fi }, readSites(interpSites), 0);
-        fi.close();
+        const fi = openSrc(ip, 8);
+        const interp = mapElf(fi, readSites(interpSites), 0);
+        closeSrc(fi);
         enter = interp.entry;
         atBase = interp.base;
         procinfo.info.interp_lo = interp.lo;

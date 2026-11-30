@@ -6,14 +6,11 @@ import (
 	"crypto/sha256"
 	"debug/elf"
 	"fmt"
-	"io"
 	"os"
 	"sync"
 	"sync/atomic"
 
 	"golang.org/x/sys/unix"
-
-	"github.com/samyfodil/laboon/core"
 )
 
 // execve prepares the exec target and hands the load to the stub. It resolves
@@ -35,30 +32,34 @@ func (g *dguest) execve(dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 		return fail(e)
 	}
 	defer t.drop()
-	host, prefix, skip, gp := string(t.src), t.prefix, t.skip, t.gp
-	// The dynamic linker is resolved from the process root and made a private
-	// copy through the Namespace, the same as the program (execTarget) was.
-	linkerHost := func(ip string) (string, error) {
-		gp, e := g.walkAt(lxAtFdcwd, ip, true)
-		if e == 0 {
-			var s execSrc
-			if s, e = g.execSource(gp, progOpen{}); e == 0 {
-				return string(s), nil
-			}
-		}
-		return "", fmt.Errorf("dynamic linker %q: errno %d", ip, e)
-	}
-	interpHost, ierr := resolveInterp(host, linkerHost)
+	prefix, skip, gp := t.prefix, t.skip, t.gp
+	main := &t.src
+	// The dynamic linker is resolved from the process root and opened through
+	// the Namespace, the same as the program (execTarget) was.
+	var interp *execSrc
+	ip, ierr := main.interp()
 	if ierr != nil {
-		return fail(lxENOENT) // the ELF's dynamic linker is missing
+		return fail(lxENOENT)
 	}
-	mainSites, serr := g.writeExecSites(host)
+	if ip != "" {
+		lgp, e := g.walkAt(lxAtFdcwd, ip, true)
+		if e != 0 {
+			return fail(lxENOENT) // the ELF's dynamic linker is missing
+		}
+		s, e := g.execSource(lgp, progOpen{})
+		if e != 0 {
+			return fail(lxENOENT)
+		}
+		defer s.release()
+		interp = &s
+	}
+	mainSites, serr := g.writeExecSites(main)
 	if serr != nil {
 		return fail(lxENOEXEC)
 	}
 	interpSites := ""
-	if interpHost != "" {
-		interpSites, serr = g.writeExecSites(interpHost)
+	if interp != nil {
+		interpSites, serr = g.writeExecSites(interp)
 		if serr != nil {
 			return fail(lxENOEXEC)
 		}
@@ -68,7 +69,7 @@ func (g *dguest) execve(dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	// stub can't map it (the __PAGEZERO wall), and the in-place reload below is a
 	// native-stub operation, so such a target always forces a fresh stub of the
 	// right kind -- the per-exec backend handoff.
-	targetHvf := needsHvf(host)
+	targetHvf := needsHvf(main)
 	fs.mu.Lock()
 	// In-place reload is a native-stub operation, so it is only for a native
 	// process execing a native target; any other combination (either side HVF)
@@ -80,12 +81,25 @@ func (g *dguest) execve(dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	// reads how to place it here.
 	atomic.StoreUint32(&g.ch.page.alive, layout)
 	if respawn {
-		return g.execRespawn(&t, host, interpHost, mainSites, interpSites, prefix, argvAddr, skip, envpAddr, gp, targetHvf)
+		return g.execRespawn(&t, main, interp, mainSites, interpSites, prefix, argvAddr, skip, envpAddr, gp, targetHvf)
 	}
 
+	link := imgLink{mp: g.mp}
+	defer link.done()
+	host, err := link.add(main)
+	if err != nil {
+		return fail(lxENOMEM)
+	}
+	interpHost, err := link.add(interp)
+	if err != nil {
+		return fail(lxENOMEM)
+	}
 	strs := append([]string{host, interpHost, mainSites, interpSites}, prefix...)
 	if !packStrings(g.scratch(), strs) {
 		return fail(lxE2BIG)
+	}
+	if link.commit() != nil {
+		return fail(lxENOMEM)
 	}
 	// Reading argv and detaching SysV segments use the channel scratch, so
 	// the strings are packed again after them.
@@ -119,17 +133,6 @@ func (g *dguest) execve(dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 // Silicon), detected per guest by guestIsX64, not by this constant.
 const elfMachine = elf.EM_AARCH64
 
-// guestIsX64 reports whether the guest ELF at path is x86-64 (so it runs in the
-// x86-64 stub, under Rosetta on an arm64 host), rather than the native machine.
-func guestIsX64(path string) (bool, error) {
-	f, err := elf.Open(path)
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
-	return f.Machine == elf.EM_X86_64, nil
-}
-
 // elfMach is the ELF machine execve's checkELF requires: the guest's own, so an
 // x86-64 guest (under Rosetta) execs x86-64 and an arm64 guest execs arm64.
 // Cross-arch exec (x86-64 execing an arm64 binary, say) stays unsupported -- a
@@ -141,55 +144,41 @@ func elfMach(g *dguest) elf.Machine {
 	return elfMachine
 }
 
-// execSrc is the host path of the ELF an execve runs.
-type execSrc string
-
-// release is a no-op: the private copy belongs to the run.
-func (*execSrc) release() {}
-
-// execSource gives the host path of the program at guest path gp, or of po,
-// the open file execveat(AT_EMPTY_PATH) runs, which it releases. A guest path
-// is opened through the Namespace (resolving symlinks, mounts and the overlay
-// there); fexecHost then gives the darwin loader a private host copy of that
-// open file, so no guest path is mapped to a host path outside the Namespace.
+// execSource opens the program at guest path gp, or takes po, the open file
+// execveat(AT_EMPTY_PATH) runs, through the Namespace (resolving symlinks,
+// mounts and the overlay there), so no guest path is mapped to a host path
+// outside the Namespace.
 func (g *dguest) execSource(gp string, po progOpen) (execSrc, lxErrno) {
-	defer po.release()
 	if po.f == nil {
 		rp, e := g.resolve(gp, true)
 		if e != 0 {
-			return "", e
+			return execSrc{}, e
 		}
 		if po, e = g.openProg(rp); e != 0 {
-			return "", e
+			return execSrc{}, e
 		}
 	}
-	p, e := g.fexecHost(po.f)
-	return execSrc(p), e
+	s, err := openExecSrc(g.dfs.tmpDir, po, g.dfs.cloneOf)
+	if err == errNotRegular {
+		return execSrc{}, lxEACCES
+	}
+	if err != nil {
+		return execSrc{}, osErrno(err)
+	}
+	return s, 0
 }
 
-func (g *dguest) execSrcHead(s execSrc) ([]byte, lxErrno) { return execHead(string(s)) }
-
-// execHead checks that host is something execve may run (a regular file with
+// execSrcHead checks that s is something execve may run (a regular file with
 // an execute bit; root needs only one) and returns its first bytes.
-func execHead(host string) ([]byte, lxErrno) {
-	fi, err := os.Stat(host)
-	if err != nil {
-		return nil, osErrno(err)
-	}
-	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 {
+func (g *dguest) execSrcHead(s execSrc) ([]byte, lxErrno) {
+	if s.fi.Mode().Perm()&0o111 == 0 {
 		return nil, lxEACCES
 	}
-	f, err := os.Open(host)
+	b, err := s.head()
 	if err != nil {
-		return nil, osErrno(err)
-	}
-	defer f.Close()
-	b := make([]byte, binprmBuf)
-	n, err := io.ReadFull(f, b)
-	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
 		return nil, lxEIO
 	}
-	return b[:n], 0
+	return b, 0
 }
 
 // runInfo is what starting another stub process needs: the signed stub, the
@@ -221,7 +210,7 @@ func (run *runInfo) stubFor(hvf bool) string {
 	return run.stub
 }
 
-func (run *runInfo) spawn(stub string, args []string, mu *sync.Mutex) (*stubCmd, *memProc, error) {
+func (run *runInfo) spawn(stub string, args []string, imgs []*os.File, mu *sync.Mutex) (*stubCmd, *memProc, error) {
 	mp, link, err := newMemProc()
 	if err != nil {
 		return nil, nil, err
@@ -230,11 +219,11 @@ func (run *runInfo) spawn(stub string, args []string, mu *sync.Mutex) (*stubCmd,
 	mu.Lock()
 	pgid := run.pgid
 	mu.Unlock()
-	cmd, err := run.startStub(stub, args, pgid, link)
+	cmd, err := run.startStub(stub, args, pgid, link, imgs)
 	if err == nil {
 		return cmd, mp, nil
 	}
-	if cmd, err = run.startStub(stub, args, 0, link); err != nil {
+	if cmd, err = run.startStub(stub, args, 0, link, imgs); err != nil {
 		unix.Close(mp.sock)
 		return nil, nil, err
 	}
@@ -246,8 +235,9 @@ func (run *runInfo) spawn(stub string, args []string, mu *sync.Mutex) (*stubCmd,
 
 // startStub starts a stub process with args in process group pgid (0: a new
 // group). Its own environment is empty; the guest's travels in args.
-func (run *runInfo) startStub(stub string, args []string, pgid int, link *os.File) (*stubCmd, error) {
-	cmd := &stubCmd{Path: stub, Args: args, Files: []*os.File{run.stdin, run.stdout, run.stderr, link, run.life}, Pgid: pgid, Bootstrap: run.broker.port}
+func (run *runInfo) startStub(stub string, args []string, pgid int, link *os.File, imgs []*os.File) (*stubCmd, error) {
+	files := append([]*os.File{run.stdin, run.stdout, run.stderr, link, run.life}, imgs...)
+	cmd := &stubCmd{Path: stub, Args: args, Files: files, Pgid: pgid, Bootstrap: run.broker.port}
 	return cmd, cmd.Start()
 }
 
@@ -268,7 +258,7 @@ func (fs *dfs) isMainStub(ospid int) bool {
 // carry over. argv and envp are read from the old image first, so a bad
 // pointer still fails the call with EFAULT. A CLONE_VM child's old stub is
 // its parent's: only its thread there ends.
-func (g *dguest) execRespawn(t *execTarget, host, interpHost, mainSites, interpSites string, prefix []string, argvAddr, skip, envpAddr uint64, gp string, targetHvf bool) bool {
+func (g *dguest) execRespawn(t *execTarget, main, interp *execSrc, mainSites, interpSites string, prefix []string, argvAddr, skip, envpAddr uint64, gp string, targetHvf bool) bool {
 	fail := func(e lxErrno) bool {
 		g.ch.page.ret = errno(e)
 		return false
@@ -346,19 +336,34 @@ func (g *dguest) execRespawn(t *execTarget, host, interpHost, mainSites, interpS
 	var err error
 	if !targetHvf { // the pool holds native stubs only; an HVF target spawns fresh
 		if p := fs.takePooled(); p != nil {
+			link := imgLink{mp: p.mp}
+			host, herr := link.add(main)
+			interpHost, ierr := link.add(interp)
 			job := []string{fmt.Sprintf("%x", slotOff), fmt.Sprintf("%x", uids), fmt.Sprintf("%x", gids),
 				fmt.Sprintf("%x", len(argv)), host, interpHost, mainSites, interpSites}
-			if p.assign(fs, append(append(job, argv...), envv...)) {
+			if herr == nil && ierr == nil && link.commit() == nil && p.assign(fs, append(append(job, argv...), envv...)) {
 				cmd, mp = p.cmd, p.mp
 			} else {
 				p.mp.release(g)
 			}
+			link.done()
 		}
 	}
 	if cmd == nil {
+		link := imgLink{base: stubImageFd}
+		var host, interpHost string
+		if host, err = link.add(main); err == nil {
+			interpHost, err = link.add(interp)
+		}
 		marker := fmt.Sprintf("lc-stub@%x@%x@%x@%x", slotOff, uids, gids, len(argv))
 		args := append(append([]string{marker, run.chanPath, host, interpHost, mainSites, interpSites}, argv...), envv...)
-		if cmd, mp, err = run.spawn(run.stubFor(targetHvf), args, &fs.mu); err == nil {
+		if err == nil {
+			if cmd, mp, err = run.spawn(run.stubFor(targetHvf), args, link.files, &fs.mu); err == nil {
+				err = link.commit()
+			}
+		}
+		link.done()
+		if err == nil {
 			fs.noteStub(cmd.Process.Pid)
 			fs.wg.Add(1)
 			go func() {
@@ -411,35 +416,21 @@ func (g *dguest) execRespawn(t *execTarget, host, interpHost, mainSites, interpS
 // darwinArgMax is kern.argmax: what a host exec can carry.
 const darwinArgMax = 1 << 20
 
-// fexecHost gives an open file a private host path the program loader can map:
-// execveat(fd, "", AT_EMPTY_PATH) runs the open file, which may since have been
-// unlinked or replaced at its path. One copy (an APFS clone when it can be)
-// per file version per run.
-func (g *dguest) fexecHost(f core.File) (string, lxErrno) {
-	fi, err := f.Stat()
-	if err != nil {
-		return "", osErrno(err)
-	}
-	if !fi.Mode().IsRegular() {
-		return "", lxEACCES
-	}
+// cloneOf is the run's one clone of a host program per file version (mk
+// makes it), removed with the run.
+func (fs *dfs) cloneOf(fi os.FileInfo, mk func() (string, error)) (string, error) {
 	dev, ino := HostDevIno(fi)
 	key := sha256.Sum256(fmt.Appendf(nil, "fexec %d %d %d %d", dev, ino, fi.Size(), fi.ModTime().UnixNano()))
-	fs := g.dfs
 	fs.mu.Lock()
 	p, ok := fs.run.sites[key]
 	fs.mu.Unlock()
 	if ok {
-		return p, 0
+		return p, nil
 	}
-	p, err = copyProg(g.dfs.tmpDir, f, fi)
-	if err != nil {
-		return "", lxEIO
+	p, err := mk()
+	if err != nil || p == "" {
+		return p, err
 	}
-	// The clone of a spilled source (a non-host file) inherits the spill's bare
-	// 0600; it is an exec source, verified executable by dacCheck against the
-	// guest mode, so give the clone the owner-exec bit execHead expects.
-	os.Chmod(p, fi.Mode().Perm()|0o100)
 	fs.addTmp(p)
 	fs.mu.Lock()
 	if fs.run.sites == nil {
@@ -447,7 +438,7 @@ func (g *dguest) fexecHost(f core.File) (string, lxErrno) {
 	}
 	fs.run.sites[key] = p
 	fs.mu.Unlock()
-	return p, 0
+	return p, nil
 }
 
 // The channel page's alive word tells the stub that runs an exec how to lay

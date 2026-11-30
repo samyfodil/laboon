@@ -18,36 +18,21 @@ import (
 // rounding so site offsets line up with the stub's load bias.
 const darwinPage = 0x4000
 
-// computeSites finds every `svc #0` the stub must rewrite in one guest ELF,
-// using the shared arm64 analysis (rewrite.A64SegmentSites: recursive descent
-// plus the inlined-syscall heuristic) rather than a linear scan: a bare
-// 0xd4000001 word in a literal pool or a GOT/reloc table is data, not a
-// syscall, and must not be patched. The stub also guards that the word is
-// svc #0. It adds the system-register sites only the macOS stub rewrites.
+// computeSitesFile finds every `svc #0` the stub must rewrite in the guest ELF
+// f (a program, its dynamic linker, or a runtime-loaded shared library), using
+// the shared arm64 analysis (rewrite.A64SegmentSites: recursive descent plus
+// the inlined-syscall heuristic) rather than a linear scan: a bare 0xd4000001
+// word in a literal pool or a GOT/reloc table is data, not a syscall, and must
+// not be patched. The stub also guards that the word is svc #0. It adds the
+// system-register sites only the macOS stub rewrites.
 //
 // Each returned offset is (vaddr - minbase): the stub maps the image at a
 // kernel-picked base with bias = base - minbase, so the instruction sits at
 // base + offset regardless of where the kernel placed it.
 //
 // The analysis takes about half a second for node, so results are cached by
-// file content, and in front of that by file identity, so a file seen before
-// is neither read nor hashed.
-func computeSites(c *rewrite.Cache, elfPath string) ([]uint32, error) {
-	f, err := os.Open(elfPath)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	fi, err := hostfs.FileStat(f)
-	if err != nil {
-		return nil, err
-	}
-	return computeSitesFile(c, f, fi)
-}
-
-// computeSitesFile is computeSites over an already-open file (a runtime-loaded
-// shared library) whose stat is fi, which keys the cache when it carries an
-// identity.
+// file content, and in front of that by f's identity from its stat fi, so a
+// file seen before is neither read nor hashed.
 func computeSitesFile(c *rewrite.Cache, f io.ReaderAt, fi os.FileInfo) ([]uint32, error) {
 	read := func() ([]uint32, error) {
 		b, err := io.ReadAll(io.NewSectionReader(f, 0, 1<<62))

@@ -190,6 +190,21 @@ fn recvOne() i64 {
     return 0;
 }
 
+// take removes id's file from the cache and returns its fd, which the caller
+// now owns, collecting queued datagrams until it is there: a file lent for
+// one read (an exec image's pipe), never cached.
+pub fn take(id: u64) ?i32 {
+    lock.lock();
+    defer lock.unlock();
+    while (true) {
+        if (by_id.fetchRemove(id)) |kv| {
+            _ = by_fd.remove(kv.value.fd);
+            return kv.value.fd;
+        }
+        if (recvOne() < 0) return null;
+    }
+}
+
 // sync serves REP_FDSYNC: drop the `ncl` closed ids packed as u64s in `ids`,
 // collect `nrecv` queued datagrams, and return the stub fd now cached for
 // `want` (-EBADF if none, 0 when want is 0).
