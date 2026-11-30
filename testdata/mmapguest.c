@@ -452,6 +452,10 @@ static int readonly(void) {
 	if (ro < 0 || rw < 0) {
 		return 1;
 	}
+	if (mmap(0, pg, PROT_READ | PROT_WRITE, MAP_SHARED, ro, 0) != MAP_FAILED || errno != EACCES) {
+		say("RO-WRITABLE-MMAP\n");
+		return 9;
+	}
 	char *p = mmap(0, 2 * pg, PROT_READ, MAP_SHARED, ro, 0);
 	if (p == MAP_FAILED) {
 		say("RO-MMAP-FAIL\n");
@@ -483,6 +487,34 @@ static int readonly(void) {
 		say("RW-STORE-LOST\n");
 		return 8;
 	}
+	char *r = mmap(0, pg, PROT_READ, MAP_SHARED, ro, 0);
+	if (r == MAP_FAILED || memcmp(r + 20, "STORED", 6) != 0) {
+		say("RO-AFTER-RW-FAIL\n");
+		return 10;
+	}
+	if (mprotect(r, pg, PROT_READ | PROT_WRITE) == 0 || errno != EACCES) {
+		say("RO-AFTER-RW-MPROTECT-ALLOWED\n");
+		return 11;
+	}
+	if (mmap(0, pg, PROT_READ | PROT_WRITE, MAP_SHARED, ro, 0) != MAP_FAILED || errno != EACCES) {
+		say("RO-AFTER-RW-WRITABLE-MMAP\n");
+		return 12;
+	}
+	char *w = mmap(0, 2 * pg, PROT_READ | PROT_WRITE, MAP_SHARED, rw, 0);
+	if (w == MAP_FAILED || ftruncate(rw, 2 * pg) != 0) {
+		return 13;
+	}
+	if (faults(w + pg, 1) || faults(p + pg, 0)) {
+		say("RW-GROWN-NOT-MAPPED\n");
+		return 14;
+	}
+	w[pg] = 'G';
+	if (p[pg] != 'G') {
+		say("RW-GROWN-NOT-SHARED\n");
+		return 15;
+	}
+	munmap(w, 2 * pg);
+	munmap(r, pg);
 	munmap(q, pg);
 	munmap(p, 2 * pg);
 	say("MMAP-OK\n");

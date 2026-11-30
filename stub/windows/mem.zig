@@ -566,11 +566,12 @@ fn release(i: usize, lo: u64, hi: u64) bool {
 }
 
 // adoptFile keeps fh, the file of a shared mapping with key, unless a region
-// holds that file already: the one handle serves them all.
-fn adoptFile(key: u64, fh: HANDLE) HANDLE {
+// holds that file already with the same right to write it (wmax): the one
+// handle serves them all, and a reader's handle is read-only.
+fn adoptFile(key: u64, fh: HANDLE, wmax: bool) HANDLE {
     if (fh == 0) return 0;
     for (regs[0..nreg]) |r| {
-        if (r.fh != 0 and r.key == key) {
+        if (r.fh != 0 and r.key == key and r.wmax == wmax) {
             _ = NtClose(fh);
             return r.fh;
         }
@@ -999,7 +1000,7 @@ fn mmap(hint: u64, len0: u64, prot: u64, flags: u64, fd: u64, off: u64) u64 {
     const key = root.slot().args[0];
     const size = root.slot().args[1];
     const wmax = root.slot().args[3] != 0;
-    const fh = adoptFile(key, root.slot().args[2]);
+    const fh = adoptFile(key, root.slot().args[2], wmax);
     const voff = if (anon) 0 else off;
     const vlen = @min(len, up(size -| voff));
     if (vlen < len) {

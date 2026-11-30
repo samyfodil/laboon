@@ -144,7 +144,7 @@ func (g *wguest) mapSection(dg *dguest, fd, off, n, prot uint64) int64 {
 			// its end, which raises SIGBUS until the file grows to reach it
 			// (eofGrow) and lets its views go for a truncate (detachFile).
 			h := windows.Handle(sb.f.Fd())
-			if e := g.fileToStub(dg, h); e != 0 {
+			if e := g.fileToStub(dg, h, d.writable()); e != 0 {
 				dg.dfs.release(sb, 1) // the mapping did not take: undo the reservation
 				return sErr(e)
 			}
@@ -176,7 +176,7 @@ func (g *wguest) mapSection(dg *dguest, fd, off, n, prot uint64) int64 {
 			// The stub holds the file too: the part of the mapping past the
 			// file's end maps once the file reaches it, and the views go
 			// for a truncate (detachFile).
-			if e := g.fileToStub(dg, h); e != 0 {
+			if e := g.fileToStub(dg, h, true); e != 0 {
 				return sErr(e)
 			}
 			sec, err = windows.CreateFileMapping(h, nil, page, uint32(end>>32), uint32(end), nil)
@@ -551,10 +551,11 @@ func (g *wguest) mapCode(dg *dguest, fd, off, n, addr, count uint64) int64 {
 
 // fileToStub duplicates host file h into g's stub as args[2] of the reply,
 // inheritable so a fork child keeps it, and marks the file as one the stub
-// maps shared.
-func (g *wguest) fileToStub(dg *dguest, h windows.Handle) lxErrno {
-	var sh windows.Handle
-	if err := windows.DuplicateHandle(windows.CurrentProcess(), h, g.sp.proc, &sh, 0, true, windows.DUPLICATE_SAME_ACCESS); err != nil {
+// maps shared. The guest can use whatever the stub holds, so the handle is
+// read-only unless write is set.
+func (g *wguest) fileToStub(dg *dguest, h windows.Handle, write bool) lxErrno {
+	sh, err := dupStubFile(g.sp.proc, h, write)
+	if err != nil {
 		return osErrno(err)
 	}
 	dg.ch.page.args[2] = uint64(sh)
@@ -562,4 +563,16 @@ func (g *wguest) fileToStub(dg *dguest, h windows.Handle) lxErrno {
 		w.run.code.mark(dg.ps.ospid, [2]uint64{futexFileKey(h), mappedShared})
 	}
 	return 0
+}
+
+// dupStubFile duplicates file h into process proc, inheritable, with h's own
+// access when write is set and read access only otherwise.
+func dupStubFile(proc, h windows.Handle, write bool) (windows.Handle, error) {
+	var sh windows.Handle
+	access, opts := uint32(windows.FILE_GENERIC_READ), uint32(0)
+	if write {
+		access, opts = 0, windows.DUPLICATE_SAME_ACCESS
+	}
+	err := windows.DuplicateHandle(windows.CurrentProcess(), h, proc, &sh, access, true, opts)
+	return sh, err
 }
