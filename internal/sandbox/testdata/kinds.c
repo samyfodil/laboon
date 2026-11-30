@@ -20,6 +20,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -344,7 +345,36 @@ static void streams(void) {
 	close(w), close(p[0]), close(p[1]), close(s[0]), close(s[1]);
 }
 
+/* splice waits as the file read from does: SPLICE_F_NONBLOCK reaches a pipe
+   and a unix stream socket; a wait for data is cut short by a signal whose
+   handler does not restart calls (EINTR). A periodic timer makes the signal
+   arrive while the call waits. */
+static void onAlarm(int sig) { (void)sig; }
+
+static void splices(void) {
+	const char *what = "splice";
+	int p[2], q[2], s[2];
+	CHECK(pipe(p) == 0 && pipe(q) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, s) == 0);
+	errno = 0;
+	CHECK(splice(s[1], NULL, p[1], NULL, 4, SPLICE_F_NONBLOCK) == -1 && errno == EAGAIN);
+	errno = 0;
+	CHECK(splice(q[0], NULL, p[1], NULL, 4, SPLICE_F_NONBLOCK) == -1 && errno == EAGAIN);
+	struct sigaction sa = {.sa_handler = onAlarm}, old;
+	CHECK(sigaction(SIGALRM, &sa, &old) == 0);
+	struct itimerval it = {{0, 20000}, {0, 20000}}, off = {{0, 0}, {0, 0}};
+	CHECK(setitimer(ITIMER_REAL, &it, NULL) == 0);
+	errno = 0;
+	CHECK(splice(s[1], NULL, p[1], NULL, 4, 0) == -1 && errno == EINTR);
+	errno = 0;
+	CHECK(splice(q[0], NULL, s[0], NULL, 4, 0) == -1 && errno == EINTR);
+	errno = 0;
+	CHECK(splice(q[0], NULL, p[1], NULL, 4, 0) == -1 && errno == EINTR);
+	CHECK(setitimer(ITIMER_REAL, &off, NULL) == 0 && sigaction(SIGALRM, &old, NULL) == 0);
+	close(p[0]), close(p[1]), close(q[0]), close(q[1]), close(s[0]), close(s[1]);
+}
+
 int main(void) {
+	splices();
 	synth();
 	streams();
 	procdir();

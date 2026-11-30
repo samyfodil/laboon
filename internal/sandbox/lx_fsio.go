@@ -420,7 +420,7 @@ func (g *dguest) splice(inFd int64, offInAddr uint64, outFd int64, offOutAddr ui
 	case ioff >= 0:
 		r, err = g.kread(in, buf, ioff, false)
 	default:
-		r, err = g.kread(in, buf, -1, nb && inPipe)
+		r, err = g.kread(in, buf, -1, nb)
 	}
 	if err != nil && r == 0 {
 		return sErr(ioErrno(err))

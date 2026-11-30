@@ -71,7 +71,7 @@ func (pipeOps) kread(g *dguest, d *dfile, b []byte, off int64, nonblock bool) (i
 	if d.pipe != nil && d.pipe.io != nil {
 		return d.pipe.io.read(g, d, b, nonblock || d.nonblock.Load(), false)
 	}
-	return hostKRead(d, b, -1, nonblock)
+	return hostKRead(g, d, b, -1, nonblock)
 }
 
 func (pipeOps) kwrite(g *dguest, d *dfile, b []byte, off int64, nonblock bool) (int, error) {
@@ -81,13 +81,14 @@ func (pipeOps) kwrite(g *dguest, d *dfile, b []byte, off int64, nonblock bool) (
 	if d.pipe != nil && d.pipe.io != nil {
 		return d.pipe.io.write(g, d, b, nonblock || d.nonblock.Load())
 	}
-	return hostKWrite(d, b, -1, nonblock)
+	return hostKWrite(g, d, b, -1, nonblock)
 }
 
-func (hostStreamOps) kread(_ *dguest, d *dfile, b []byte, off int64, nonblock bool) (int, error) {
-	return hostKRead(d, b, off, nonblock)
+// kread of a host stream: SPLICE_F_NONBLOCK (nonblock) is a pipe's alone.
+func (hostStreamOps) kread(g *dguest, d *dfile, b []byte, off int64, nonblock bool) (int, error) {
+	return hostKRead(g, d, b, off, nonblock && d.isPipe())
 }
 
-func (hostStreamOps) kwrite(_ *dguest, d *dfile, b []byte, off int64, nonblock bool) (int, error) {
-	return hostKWrite(d, b, off, nonblock)
+func (hostStreamOps) kwrite(g *dguest, d *dfile, b []byte, off int64, nonblock bool) (int, error) {
+	return hostKWrite(g, d, b, off, nonblock)
 }

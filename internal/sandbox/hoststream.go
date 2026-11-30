@@ -195,8 +195,9 @@ func (g *dguest) readHost(d *dfile, v [][2]uint64, n int) int64 {
 	return int64(m)
 }
 
-// hostKRead is kernel_read of a kind whose bytes are its host descriptor's.
-func hostKRead(d *dfile, b []byte, off int64, nonblock bool) (int, error) {
+// hostKRead is kernel_read of a kind whose bytes are its host descriptor's. A
+// wait for them is cut short by a signal to g's thread (errSigIntr).
+func hostKRead(g *dguest, d *dfile, b []byte, off int64, nonblock bool) (int, error) {
 	switch {
 	case d.f == nil:
 		return 0, lxErr(lxEINVAL)
@@ -205,10 +206,10 @@ func hostKRead(d *dfile, b []byte, off int64, nonblock bool) (int, error) {
 	case nonblock || d.nonblock.Load():
 		return readNonblock(d.f, b)
 	}
-	return noEOF(d.f.Read(b))
+	return noEOF(g.readIntr(d.f, b, d.readKind()))
 }
 
-func hostKWrite(d *dfile, b []byte, off int64, nonblock bool) (int, error) {
+func hostKWrite(g *dguest, d *dfile, b []byte, off int64, nonblock bool) (int, error) {
 	switch {
 	case d.f == nil:
 		return 0, lxErr(lxEINVAL)
@@ -217,7 +218,7 @@ func hostKWrite(d *dfile, b []byte, off int64, nonblock bool) (int, error) {
 	case off < 0 && (nonblock || d.nonblock.Load()):
 		return writeNonblock(d.f, b)
 	}
-	return d.f.Write(b)
+	return g.writeIntr(d.f, b)
 }
 
 func (hostStreamOps) hostMode(d *dfile) os.FileMode {
