@@ -499,13 +499,27 @@ fn stopSelf(sig: u32) void {
 pub fn get(comptime T: type, addr: u64) ?T {
     if (addr == 0) return null;
     var v: T = undefined;
-    if (!stub.arch.readGuest(@intFromPtr(&v), addr, @sizeOf(T))) return null;
-    return v;
+    if (stub.arch.readGuest(@intFromPtr(&v), addr, @sizeOf(T))) return v;
+    if (touch(addr, @sizeOf(T), false) and stub.arch.readGuest(@intFromPtr(&v), addr, @sizeOf(T))) return v;
+    return null;
 }
 
 pub fn put(comptime T: type, addr: u64, v: T) bool {
     if (addr == 0) return false;
-    return stub.arch.writeGuest(addr, @intFromPtr(&v), @sizeOf(T));
+    return stub.arch.writeGuest(addr, @intFromPtr(&v), @sizeOf(T)) or
+        touch(addr, @sizeOf(T), true) and stub.arch.writeGuest(addr, @intFromPtr(&v), @sizeOf(T));
+}
+
+// touch opens the lazy pages of [addr, addr+n) that an access the stub makes
+// for the guest's call waits on, as Linux's own access faults them in, and
+// reports whether it opened any.
+fn touch(addr: u64, n: u64, write: bool) bool {
+    var did = false;
+    var a = addr & ~@as(u64, 0xfff);
+    while (a < addr +% n) : (a += 0x1000) {
+        if (stub.mem.lazyTouch(@max(a, addr), write) == .handled) did = true;
+    }
+    return did;
 }
 
 // ---- frame build / restore -------------------------------------------------
