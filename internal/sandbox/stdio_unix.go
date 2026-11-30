@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"errors"
 	"io"
 	"os"
 	"sync"
@@ -30,10 +31,23 @@ type stdio struct {
 	con   *console   // the run's terminal, if its stdio has one
 }
 
-// pump copies the guest's output from r, a pipe's read end, to w.
+// pump copies the guest's output from r, a pipe's read end, to w. A caller's
+// file is written through dup, our own descriptor for it: a write to a gone
+// reader on the caller's fd 1 or 2 would end this process with SIGPIPE.
 type pump struct {
-	r *os.File
-	w io.Writer
+	r   *os.File
+	w   io.Writer
+	dup *os.File
+}
+
+// copy moves the guest's output until finish stops it. Output that can no
+// longer be delivered closes the pipe, so the guest's next write raises
+// SIGPIPE or fails with EPIPE, as a write to a pipe whose reader is gone.
+func (p pump) copy() {
+	_, err := io.Copy(p.w, p.r)
+	if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+		p.r.Close()
+	}
 }
 
 func newStdio(cfg Config) (*stdio, error) {
@@ -102,18 +116,33 @@ func newStdio(cfg Config) (*stdio, error) {
 			s.files[2] = s.files[1]
 			continue
 		}
+		p := pump{w: w}
+		if f, ok := w.(*os.File); ok {
+			nfd, err := unix.Dup(hostFd(f))
+			if err != nil {
+				s.finish()
+				return nil, err
+			}
+			unix.CloseOnExec(nfd)
+			p.dup = os.NewFile(uintptr(nfd), f.Name())
+			p.w = p.dup
+		}
 		pr, pw, err := os.Pipe()
 		if err != nil {
+			if p.dup != nil {
+				p.dup.Close()
+			}
 			s.finish()
 			return nil, err
 		}
+		p.r = pr
 		s.files[fd] = pw
 		s.own = append(s.own, pw)
-		s.pumps = append(s.pumps, pump{pr, w})
+		s.pumps = append(s.pumps, p)
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
-			io.Copy(w, pr)
+			p.copy()
 		}()
 	}
 	return s, nil
@@ -171,9 +200,14 @@ func (s *stdio) finish() {
 				if n <= 0 {
 					break
 				}
-				p.w.Write(buf[:n])
+				if _, err := p.w.Write(buf[:n]); err != nil {
+					break
+				}
 			}
 		}
 		p.r.Close()
+		if p.dup != nil {
+			p.dup.Close()
+		}
 	}
 }
