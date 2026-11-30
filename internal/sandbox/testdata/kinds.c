@@ -16,6 +16,7 @@
 #include <sys/timerfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/sysmacros.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -261,7 +262,7 @@ static int fdinfo(int fd, char *b, int n) {
 // inode and the open flags, then each kind's own.
 static void fdinfos(void) {
 	const char *what = "fdinfo";
-	char b[1024], want[64];
+	char b[1024], want[128];
 	struct stat st;
 	int ev = eventfd(3, EFD_SEMAPHORE);
 	CHECK(fstat(ev, &st) == 0 && fdinfo(ev, b, sizeof b) > 0);
@@ -284,6 +285,13 @@ static void fdinfos(void) {
 	int pf = syscall(SYS_pidfd_open, getpid(), 0);
 	snprintf(want, sizeof want, "Pid:\t%d\nNSpid:\t%d\n", getpid(), getpid());
 	CHECK(fdinfo(pf, b, sizeof b) > 0 && strstr(b, "flags:\t02000002\n") && strstr(b, want));
+	int ep = epoll_create1(0);
+	struct epoll_event e = {.events = EPOLLIN | EPOLLET, .data.u64 = 0x1234567890};
+	CHECK(ep >= 0 && epoll_ctl(ep, EPOLL_CTL_ADD, ev, &e) == 0 && fdinfo(ep, b, sizeof b) > 0);
+	snprintf(want, sizeof want, "tfd: %8d events: %8x data: %16llx  pos:0 ino:%lx sdev:%x\n", ev, EPOLLIN | EPOLLET | EPOLLERR | EPOLLHUP, 0x1234567890ULL,
+		(unsigned long)st.st_ino, (unsigned)(major(st.st_dev) << 20 | minor(st.st_dev)));
+	CHECK(strstr(b, want) != NULL);
+	close(ep);
 	int p[2];
 	CHECK(pipe(p) == 0 && fdinfo(p[0], b, sizeof b) > 0 && strstr(b, "flags:\t00\n"));
 	CHECK(fdinfo(p[1], b, sizeof b) > 0 && strstr(b, "flags:\t01\n"));

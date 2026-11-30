@@ -4,6 +4,9 @@ package sandbox
 
 import (
 	"fmt"
+	"io"
+	"slices"
+	"strings"
 	"sync/atomic"
 
 	"github.com/samyfodil/laboon/core"
@@ -197,6 +200,33 @@ func epollExclusiveCheck(op int64, events uint32, epollTarget bool) lxErrno {
 		return lxEINVAL
 	}
 	return 0
+}
+
+// epollInfo is one registration of an epoll, for its fdinfo.
+type epollInfo struct {
+	fd     int
+	d      *dfile
+	events uint32
+	data   uint64
+}
+
+// epollFdinfo lists an epoll's registrations, as Linux's ep_show_fdinfo: the
+// target's fd, events (with error and hangup, which every registration has),
+// data, offset, inode and device (the kernel's dev_t).
+func epollFdinfo(g *dguest, regs []epollInfo) string {
+	slices.SortFunc(regs, func(a, b epollInfo) int { return a.fd - b.fd })
+	var b strings.Builder
+	for _, r := range regs {
+		var pos int64
+		if p := r.d.ops.seek(g, r.d, 0, io.SeekCurrent); p >= 0 {
+			pos = p
+		}
+		st, _ := r.d.ops.stat(g, r.d)
+		major, minor := (st.dev>>8)&0xfff, st.dev&0xff|(st.dev>>12)&^0xff
+		fmt.Fprintf(&b, "tfd: %8d events: %8x data: %16x  pos:%d ino:%x sdev:%x\n",
+			r.fd, r.events|lxEpollErr|lxEpollHup, r.data, pos, st.ino, major<<20|minor)
+	}
+	return b.String()
 }
 
 // fdinfoer is a kind with lines of its own in /proc/<pid>/fdinfo/<fd>, after

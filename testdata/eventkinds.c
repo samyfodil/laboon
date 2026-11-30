@@ -471,6 +471,7 @@ static int epolls(void) {
 	close(inner);
 	close(e);
 
+	CHECK(epoll_create1(1) < 0 && errno == EINVAL);
 	int c[8];
 	for (int i = 0; i < 8; i++)
 		CHECK((c[i] = epoll_create1(0)) >= 0);

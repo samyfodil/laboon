@@ -478,6 +478,17 @@ const (
 	unreported    = ^uint64(0)
 )
 
+func (epOps) fdinfo(g *dguest, d *dfile) string {
+	ep := d.ep
+	ep.mu.Lock()
+	regs := make([]epollInfo, 0, len(ep.interest))
+	for fd, r := range ep.interest {
+		regs = append(regs, epollInfo{fd, r.d, r.events, r.data})
+	}
+	ep.mu.Unlock()
+	return epollFdinfo(g, regs)
+}
+
 func (g *dguest) epollCreate1(flags int64) int64 {
 	if flags&^lxOCloexec != 0 {
 		return sErr(lxEINVAL)

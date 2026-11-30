@@ -54,6 +54,9 @@ type epItem struct {
 const epMaxNests = 4
 
 func (g *dguest) epollCreate1(flags int64) int64 {
+	if flags&^lxOCloexec != 0 {
+		return sErr(lxEINVAL)
+	}
 	ep := &epoll{interest: map[int]*epItem{}}
 	ep.self = &dfile{gp: "anon_inode:[eventpoll]", stub: -1, ep: ep}
 	fd := g.ft.add(ep.self, 0)
@@ -354,6 +357,17 @@ func (ep *epoll) poll(g *dguest, w *waiter) uint16 {
 
 func (epOps) poll(g *dguest, d *dfile, w *waiter) (uint16, pollKind) {
 	return d.ep.poll(g, w), pollQueue
+}
+
+func (epOps) fdinfo(g *dguest, d *dfile) string {
+	ep := d.ep
+	ep.mu.Lock()
+	regs := make([]epollInfo, 0, len(ep.interest))
+	for fd, it := range ep.interest {
+		regs = append(regs, epollInfo{fd, it.d, it.events, it.data})
+	}
+	ep.mu.Unlock()
+	return epollFdinfo(g, regs)
 }
 
 // reaches reports whether to is ep or an epoll registered below it.
