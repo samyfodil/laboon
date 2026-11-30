@@ -28,7 +28,11 @@ Item: fileOps backbone (stage 2 step 3 of HANDOVER-ops.md). Base wf/vfs-complete
   `core.WritableInPlace(node)` (host bind, top layer of a union, tmpfs on host).
   fstat, fchmod, fchown, futimens, fchmodat(AT_EMPTY_PATH) through it follow
   the directory after rename and after rmdir, as Linux does (was ENOENT).
-  The handle is closed by release.
+  The handle is closed by release. A directory of a non-host backend (memfs,
+  `d.mem.vn`) uses its node as the handle when the node changes in place
+  (`dfile.memDir`), so the same holds there (review fix).
+- fsync/fdatasync of a directory succeeds even where the host refuses to
+  flush a read-only directory handle (Windows answered EACCES; review fix).
 - Tests: testdata/fileops.c + TestFileOps (poll/select masks, epoll EPERM on
   file and dir, FIONREAD on a regular file, EISDIR/EINVAL/ENOTDIR on dir/file
   misuse; host bind and overlay /tmp); testdata/fddirmove.c extended (fstat,
@@ -50,9 +54,17 @@ own); `d.ops` 0 -> 52.
 - go vet six GOOS/GOARCH on ./internal/sandbox ./cmd/laboon/... . clean
   (only the pre-existing mem_windows.go unsafe.Pointer warnings).
 - New guests built in scratchpad/fo-g/{a64,x64} (fileops, fddirmove, fdattr):
-  restage them into g3a64/g3x64.
+  restage them into g3a64/g3x64. fileops.c and fddirmove.c changed again in
+  review (scratchpad/rg/{a64,x64} hold the review builds); rebuild from source.
+- Review: linux full package green (76 s); TestFileOps TestFdDirMoved green on
+  darwin/arm64 and windows/amd64.
 
 ## Not done (next steps, phase A follow-up)
+
+0. Brief items still missing: fileOps has no xattr and no mmap-source method
+   (f*xattr and mmap still take the legacy route for regular files), and the
+   legacy boundary is `ops == nil` plus each handler's tail, not a legacyOps
+   type.
 
 1. memfd and O_TMPFILE (`anonDesc`, lx_fsopen.go) still have no ops: they
    are `f` (dup) + `hf`. Move them to `vf`+`vn`+`hf` like `copyUpPinned`'s copy,
