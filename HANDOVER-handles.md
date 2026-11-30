@@ -13,10 +13,9 @@ Branch wf/vfs4-handles, based on wf/vfs-complete 164ff8e.
 ## How it works now
 
 Walks (round 5, `internal/namespace/namespace.go`):
-- `Walk.From` (a held `Loc`): a relative walk begins at that node.
-  `walkFrom` first tries the cache: when the start path still reaches the
-  node (`reaches`, no clone) and the joined path resolves at the same
-  generation, that answer is used. Otherwise `walkIn` walks from the node.
+- `Walk.From` (a held `Loc`): a relative walk begins at that node, always
+  (`walkIn`); the cached fast path was removed in review (68f76c3, see
+  HANDOVER-handles-rev.md).
 - A removed start (dir, nlink 0): "." gives the node, a name below gives
   ENOENT, ".." walks from the parent of the path it had.
 - `Loc.Dir`: for a missing final name reached a name at a time, the
@@ -120,8 +119,6 @@ Logs in
   darwin pins, and Windows `heldPins`.
 - A walk begins at the held node, unless the node is PathBound; then it
   begins at the node its path reaches now.
-- The cached fast path of a held walk is trusted at one generation,
-  matching the resolve cache's own consistency model.
 - Windows never holds a live directory open (NTFS rename restriction).
 - select on an O_PATH fd reports it ready, as native Linux does; only poll
   gives POLLNVAL.
