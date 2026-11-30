@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"sort"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -267,11 +268,13 @@ func (g *dguest) pageInOut(addr, n uint64) {
 // reprotLazy is mprotect over [lo, hi), which a lazy mapping overlaps. The
 // rest of the range gets prot from the host; the lazy pages close, to reopen
 // at prot on their next touch, so none is ever open over bytes not yet read.
-// Made executable, they are filled and opened now instead, for the code to
-// be rewritten, and nothing of the range is executable yet: the caller makes
-// it so once rewritten. A shared mapping through a descriptor not open for writing
-// refuses write, as the host would. g.mp.mu held.
-func (g *dguest) reprotLazy(lo, hi, prot uint64) int64 {
+// Made executable, a private mapping's pages are filled and opened now
+// instead, for the code to be rewritten, and nothing private of the range is
+// executable yet: the caller makes it so once rewritten. Shared memory (sh)
+// is not rewritten: its pages open executable on their next touch. A shared
+// mapping through a descriptor not open for writing refuses write, as the
+// host would. g.mp.mu held.
+func (g *dguest) reprotLazy(lo, hi, prot uint64, sh runSet) int64 {
 	m := g.mp
 	for _, s := range m.shMaps {
 		if s.st != nil && s.lo < hi && s.hi > lo && !s.priv && s.ro && prot&unix.PROT_WRITE != 0 {
@@ -291,8 +294,21 @@ func (g *dguest) reprotLazy(lo, hi, prot uint64) int64 {
 			next = min(next, s.lo)
 		}
 		if k < 0 {
-			if r := g.host(unix.SYS_MPROTECT, at, next-at, prot&^unix.PROT_EXEC); r < 0 {
-				return r
+			for x := at; x < next; {
+				i := sort.Search(len(sh), func(i int) bool { return sh[i].hi > x })
+				y, p := next, prot
+				if i < len(sh) && sh[i].lo <= x {
+					y = min(sh[i].hi, next)
+				} else {
+					p &^= unix.PROT_EXEC
+					if i < len(sh) {
+						y = min(sh[i].lo, next)
+					}
+				}
+				if r := g.host(unix.SYS_MPROTECT, x, y-x, p); r < 0 {
+					return r
+				}
+				x = y
 			}
 			at = next
 			continue
@@ -324,7 +340,7 @@ func (g *dguest) reprotLazy(lo, hi, prot uint64) int64 {
 		// Made executable, the range is filled and opened without execute:
 		// the caller rewrites it before any of it runs.
 		p.prot = prot &^ unix.PROT_EXEC
-		if prot&unix.PROT_EXEC != 0 {
+		if prot&unix.PROT_EXEC != 0 && p.priv {
 			g.fillOpen(p, 0, len(p.st), -1)
 			for x := range p.st {
 				if p.st[x] == mpRead {

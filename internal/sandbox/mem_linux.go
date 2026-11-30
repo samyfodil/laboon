@@ -361,6 +361,26 @@ func (g *dguest) rewriteInto(addr uint64, code []byte, inPlace bool, apply func(
 // execNotWritable reports whether all of [addr, addr+n) is mapped
 // executable and not writable in the stub. Such memory only ever holds code
 // installCode or the loader rewrote, which cannot have changed since.
+// sharedRuns lists the parts of [lo, hi) the stub maps shared.
+func (g *dguest) sharedRuns(lo, hi uint64) runSet {
+	maps, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", g.mp.pid.Load()))
+	if err != nil {
+		return nil
+	}
+	var s runSet
+	for line := range strings.Lines(string(maps)) {
+		var a, b uint64
+		var perms string
+		if _, err := fmt.Sscanf(line, "%x-%x %s", &a, &b, &perms); err != nil || len(perms) < 4 {
+			continue
+		}
+		if perms[3] == 's' {
+			s.add(max(a, lo), min(b, hi))
+		}
+	}
+	return s
+}
+
 func (g *dguest) execNotWritable(addr, n uint64) bool {
 	maps, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", g.mp.pid.Load()))
 	if err != nil {

@@ -113,6 +113,18 @@ int main(void) {
 	void *x = mmap(NULL, page, PROT_READ | PROT_EXEC, MAP_SHARED, m, 0);
 	CHECK(x != MAP_FAILED && seeks(x), "a syscall in a shared executable mapping did not seek");
 
+	// A shared mapping made executable by mprotect runs its code, and the
+	// file keeps the bytes written to it.
+	int q = memfd_create("mprotect", 0);
+	CHECK(write(q, seekFn, sizeof seekFn) == sizeof seekFn, "write");
+	ftruncate(q, page);
+	void *xq = mmap(NULL, page, PROT_READ, MAP_SHARED, q, 0);
+	CHECK(xq != MAP_FAILED && mprotect(xq, page, PROT_READ | PROT_EXEC) == 0, "mprotect");
+	CHECK(seeks(xq), "a syscall in a shared mapping made executable did not seek");
+	unsigned char back[sizeof seekFn];
+	CHECK(pread(q, back, sizeof back, 0) == sizeof back && !memcmp(back, seekFn, sizeof seekFn),
+	      "the file changed under a shared mapping made executable");
+
 	// Two mappings of one memfd: writable here, executable there.
 	int d = memfd_create("dual", 0);
 	ftruncate(d, page);

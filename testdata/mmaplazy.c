@@ -275,6 +275,9 @@ static int lazyexec(void) {
 			return bad("mprotect");
 		if (((long (*)(void))p)() != getpid())
 			return bad("code");
+		char back[sizeof code];
+		if (pread(fd, back, sizeof back, 0) != sizeof back || memcmp(back, code, sizeof code))
+			return bad("code rewritten in the file");
 		munmap(p, PG);
 	}
 	printf("LAZY-OK\n");
