@@ -35,7 +35,6 @@ func (streamOps) truncate(*dguest, *dfile, int64) int64                { return 
 func (streamOps) fallocate(*dguest, *dfile, int64, int64, int64) int64 { return sErr(lxESPIPE) }
 func (streamOps) fsync(*dguest, *dfile, bool) int64                    { return sErr(lxEINVAL) }
 func (streamOps) setFlags(*dguest, *dfile, int64)                      {}
-func (streamOps) poll(*dguest, *dfile, *waiter) (uint16, pollKind)     { return 0, pollHost }
 func (streamOps) stat(g *dguest, d *dfile) (lxStat, lxErrno)           { return g.hostKindStat(d) }
 func (streamOps) statfs(g *dguest, d *dfile) (core.StatFS, error)      { return g.statfsOf(d) }
 

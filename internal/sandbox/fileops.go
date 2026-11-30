@@ -17,11 +17,8 @@ import (
 // checked; read, write and seek act at the description's offset, pread and
 // pwrite at off without moving it.
 //
-// regOps (any regular file, every backend), dirOps (a directory opened by
-// openat), pipeOps (a pipe or FIFO end) and sockOps (a socket) implement it. A description of any other kind has no ops (nil): it
-// keeps its state in dfile's per-kind fields, and each handler's code after
-// its ops dispatch is the legacy per-kind path it runs through, until the kind
-// gets an implementation of its own.
+// Every kind implements it (opsFor); an O_PATH descriptor, which does no I/O,
+// has none.
 type fileOps interface {
 	read(g *dguest, d *dfile, v [][2]uint64, ask int64) int64
 	write(g *dguest, d *dfile, v [][2]uint64) int64
@@ -30,10 +27,10 @@ type fileOps interface {
 	seek(g *dguest, d *dfile, off, whence int64) int64
 	getdents(g *dguest, d *dfile, buf uint64, count int64) int64
 	ioctl(g *dguest, d *dfile, req, arg uint64) int64
-	// poll reports the file's readiness (lxPoll* bits); with w set and nothing
-	// ready a blocking kind queues w on its wait queue. A legacy kind's
-	// readiness is its host descriptors' (pollHost), which the host wait
-	// watches (pollReqOf).
+	// poll reports the file's readiness (lxPoll* bits); with w set a kind
+	// with readiness of its own queues w on its wait queue. A host-backed
+	// kind's queue is woken by the host poller (hostwatch_unix.go); Windows
+	// still waits on those kinds through its own bus (pollHost).
 	poll(g *dguest, d *dfile, w *waiter) (uint16, pollKind)
 	stat(g *dguest, d *dfile) (lxStat, lxErrno)
 	setattr(g *dguest, d *dfile, u core.AttrUpdate) lxErrno
@@ -53,7 +50,7 @@ type pollKind uint8
 const (
 	pollFixed pollKind = iota // no poll of its own: always readable and writable, and epoll refuses it (EPERM), as Linux's DEFAULT_POLLMASK
 	pollQueue                 // a readiness of its own, signalled through a wait queue
-	pollHost                  // legacy: the readiness of its host descriptors
+	pollHost                  // Windows: the readiness its own wait reads from the kind (poll_windows.go)
 )
 
 const pollDefaultMask = lxPollIn | lxPollOut | lxPollRdnorm | lxPollWrnorm
@@ -115,6 +112,13 @@ func (q *waitQueue) remove(w *waiter) {
 		}
 	}
 	q.mu.Unlock()
+}
+
+// active reports whether a waiter is queued.
+func (q *waitQueue) active() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.ws) > 0
 }
 
 // wakeAll wakes the queued waiters with key, as wake_up_poll does: every

@@ -103,21 +103,16 @@ func (g *dguest) stdioRead(d *dfile, bufAddr uint64, n, ask int64) int64 {
 
 func (g *dguest) stdioReadHost(d *dfile, bufAddr uint64, n int64) int64 {
 	fd := hostFd(d.f)
-	r, watch := pollReqOf(d)
-	nonblock := d.nonblock.Load()
-	if watch {
-		timeout := time.Duration(-1)
-		if nonblock {
-			timeout = 0
-		}
-		r.in = true
-		res, e := g.hostPoll([]pollReq{r}, []bool{false}, timeout, nil)
-		if e != 0 {
-			return sErr(e)
-		}
-		if !res[0].in && !res[0].hup {
-			return sErr(lxEAGAIN)
-		}
+	timeout := time.Duration(-1)
+	if d.nonblock.Load() {
+		timeout = 0
+	}
+	rm, e := g.waitIn(d, timeout)
+	if e != 0 {
+		return sErr(e)
+	}
+	if rm&pollInSelect == 0 {
+		return sErr(lxEAGAIN)
 	}
 	buf := make([]byte, n)
 	m, err := unix.Read(fd, buf)

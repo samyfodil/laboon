@@ -182,11 +182,9 @@ func eventOpsFor(d *dfile) fileOps {
 	return nil
 }
 
-// epOps is an epoll instance: pollable through the host wait it is built on
-// (epoll_linux.go, epoll_darwin.go, poll_windows.go), so it nests.
+// epOps is an epoll instance, pollable so it nests (epoll_unix.go,
+// poll_windows.go).
 type epOps struct{ anonOps }
-
-func (epOps) poll(*dguest, *dfile, *waiter) (uint16, pollKind) { return 0, pollHost }
 
 // epollExclusiveCheck is Linux's validation of EPOLLEXCLUSIVE: only on an add,
 // with in/out/err/hup/wakeup/et alone, and not on an epoll file.

@@ -13,11 +13,9 @@ import (
 // A guest pipe on darwin is the supervisor's, as on windows: a host pipe has
 // no capacity the guest can set (F_SETPIPE_SZ), and its atomicity and
 // readiness follow Darwin's buffer sizing, not Linux's. ringPipe holds the
-// bytes. Its readiness is mirrored on two host pipes, as a terminal's is
-// (tty_unix.go), so the host poll and kqueue behind a guest's wait see it: in
-// holds bytes while the read end is readable or its writers are gone, out is
-// filled while the write end has no room. A read end's description is a dup
-// of in's read end, a write end's of out's write end.
+// bytes, and its wait queue signals its readiness (ringPoll). A read end's
+// description is a dup of a host pipe's read end, a write end's of another's
+// write end, which give the ends their host identity.
 type ringPipe struct {
 	mu               sync.Mutex
 	bus              chan struct{}
@@ -26,12 +24,8 @@ type ringPipe struct {
 	readers, writers int
 	inR, inW         *os.File
 	outR, outW       *os.File
-	in, full         bool
-	edges            int // bytes in inR: one more for each write, so each is an edge
+	q                waitQueue
 }
-
-// ringEdgeMax bounds the bytes in inR: past it, they are drained to one.
-const ringEdgeMax = 512
 
 func (g *dguest) pipeFiles() (*os.File, *os.File, pipeIO, error) {
 	p := &ringPipe{bus: make(chan struct{}), buf: make([]byte, lxPipeDefSize), readers: 1, writers: 1}
@@ -81,35 +75,12 @@ func (p *ringPipe) free() {
 	}
 }
 
-// touch wakes the waiters and mirrors the readiness now; wrote is whether
-// bytes went in, which is a new read edge. Called with p.mu held.
-func (p *ringPipe) touch(wrote bool) {
+// touch wakes the waiters: those blocked in a read or write, and those
+// polling either end. Called with p.mu held.
+func (p *ringPipe) touch() {
 	close(p.bus)
 	p.bus = make(chan struct{})
-	in := p.used > 0 || p.writers == 0
-	full := p.used == len(p.buf) && p.readers > 0
-	switch {
-	case in && (!p.in || wrote):
-		if p.edges >= ringEdgeMax {
-			drainPipe(p.inR)
-			p.edges = 0
-		}
-		if n, _ := p.inW.Write([]byte{1}); n == 1 {
-			p.edges++
-		}
-	case !in && p.in:
-		drainPipe(p.inR)
-		p.edges = 0
-	}
-	p.in = in
-	if full != p.full {
-		if full {
-			fillPipe(p.outW)
-		} else {
-			drainPipe(p.outR)
-		}
-		p.full = full
-	}
+	p.q.wakeAll(^uint16(0))
 }
 
 func (p *ringPipe) wait(g *dguest) lxErrno {
@@ -129,7 +100,7 @@ func (p *ringPipe) open(mode int64) {
 	if mode != lxORdonly {
 		p.writers++
 	}
-	p.touch(false)
+	p.touch()
 }
 
 func (p *ringPipe) close(mode int64) {
@@ -145,7 +116,7 @@ func (p *ringPipe) close(mode int64) {
 		p.free()
 		return
 	}
-	p.touch(false)
+	p.touch()
 }
 
 func (p *ringPipe) resize(size int32) lxErrno {
@@ -158,7 +129,7 @@ func (p *ringPipe) resize(size int32) lxErrno {
 	k := copy(b, p.buf[p.head:min(p.head+p.used, len(p.buf))])
 	copy(b[k:], p.buf[:p.used-k])
 	p.buf, p.head = b, 0
-	p.touch(false)
+	p.touch()
 	return 0
 }
 
@@ -194,7 +165,7 @@ func (p *ringPipe) read(g *dguest, d *dfile, b []byte, nb, whole bool) (int, err
 	copy(b[k:take], p.buf[:take-k])
 	p.head = (p.head + take) % len(p.buf)
 	p.used -= take
-	p.touch(false)
+	p.touch()
 	return take, nil
 }
 
@@ -224,7 +195,7 @@ func (p *ringPipe) write(g *dguest, d *dfile, b []byte, nb bool) (int, error) {
 			k := copy(p.buf[tail:], b[:take])
 			copy(p.buf, b[k:take])
 			p.used += take
-			p.touch(true)
+			p.touch()
 			return take, nil
 		}
 		if nb {
@@ -267,26 +238,15 @@ func ringOf(d *dfile) (*ringPipe, bool) {
 	return p, ok
 }
 
-// ringPollState is a supervisor pipe end's poll mask.
-func ringPollState(d *dfile) (pollState, bool) {
+// ringPoll is a supervisor pipe end's poll mask, with w queued for the
+// pipe's next change.
+func ringPoll(d *dfile, w *waiter) (uint16, bool) {
 	p, ok := ringOf(d)
 	if !ok {
-		return pollState{}, false
+		return 0, false
 	}
-	return p.poll(d.fx.oflags & lxOAccmod), true
-}
-
-// ringFds are the host fds whose readiness mirrors a supervisor pipe end's.
-func ringFds(d *dfile) (rfd, wfd int, ok bool) {
-	p, ok := ringOf(d)
-	if !ok {
-		return 0, 0, false
-	}
-	fd := hostFd(d.f)
-	if d.fx.oflags&lxOAccmod == lxORdwr {
-		return fd, hostFd(p.outW), true
-	}
-	return fd, fd, true
+	queue(&p.q, w)
+	return p.poll(d.fx.oflags & lxOAccmod).mask, true
 }
 
 // ringQueued is what a supervisor pipe holds (FIONREAD).

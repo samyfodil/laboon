@@ -23,6 +23,7 @@ func (d *dfile) releaseAll() {
 	d.epollRelease()
 	stubFiles.closed(d)
 	d.releaseFx()
+	d.unwatchHost()
 	if d.f != nil {
 		d.f.Close()
 	}

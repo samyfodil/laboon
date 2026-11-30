@@ -35,7 +35,7 @@ type termState struct {
 	devs map[int]*ttyDev
 }
 
-// touch wakes every waiter on d and mirrors its new readiness. d.mu is held.
+// touch wakes every waiter on d, its pollers with its new readiness. d.mu is held.
 func (d *ttyDev) touch() {
 	d.stamp++
 	close(d.bus)

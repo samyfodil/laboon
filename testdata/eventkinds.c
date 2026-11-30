@@ -449,11 +449,49 @@ static int child(char **argv) {
 	return 0;
 }
 
+// Epolls holding epolls: an inner epoll stops being readable the moment its
+// last ready file is drained, also after an outer one reported it (level);
+// chains nest at most five epolls deep and never in a loop.
+static int epolls(void) {
+	int e = eventfd(0, EFD_NONBLOCK), inner = epoll_create1(0), outer = epoll_create1(0);
+	CHECK(e >= 0 && inner >= 0 && outer >= 0);
+	struct epoll_event ev = {.events = EPOLLIN}, out;
+	CHECK(epoll_ctl(inner, EPOLL_CTL_ADD, e, &ev) == 0 && epoll_ctl(outer, EPOLL_CTL_ADD, inner, &ev) == 0);
+	uint64_t v = 1;
+	CHECK(write(e, &v, 8) == 8);
+	CHECK(waitone(outer, 0, &out) == 1 && pollone(inner, POLLIN, 0) == POLLIN);
+	CHECK(read(e, &v, 8) == 8);
+	CHECK(pollone(inner, POLLIN, 0) == 0);
+	CHECK(waitone(outer, 0, &out) == 0 && pollone(outer, POLLIN, 0) == 0);
+	CHECK(write(e, &v, 8) == 8);
+	CHECK(pollone(outer, POLLIN, 0) == POLLIN && waitone(outer, 0, &out) == 1);
+	CHECK(epoll_ctl(inner, EPOLL_CTL_ADD, inner, &ev) < 0 && errno == EINVAL);
+	CHECK(epoll_ctl(inner, EPOLL_CTL_ADD, outer, &ev) < 0 && errno == ELOOP);
+	close(outer);
+	close(inner);
+	close(e);
+
+	int c[8];
+	for (int i = 0; i < 8; i++)
+		CHECK((c[i] = epoll_create1(0)) >= 0);
+	for (int i = 0; i < 4; i++)
+		CHECK(epoll_ctl(c[i], EPOLL_CTL_ADD, c[i + 1], &ev) == 0);
+	CHECK(epoll_ctl(c[4], EPOLL_CTL_ADD, c[5], &ev) < 0 && errno == ELOOP);
+	CHECK(epoll_ctl(c[5], EPOLL_CTL_ADD, c[0], &ev) < 0 && errno == ELOOP);
+	CHECK(epoll_ctl(c[6], EPOLL_CTL_ADD, c[7], &ev) == 0 && epoll_ctl(c[5], EPOLL_CTL_ADD, c[6], &ev) == 0);
+	CHECK(epoll_ctl(c[4], EPOLL_CTL_ADD, c[6], &ev) < 0 && errno == ELOOP);
+	CHECK(epoll_ctl(c[3], EPOLL_CTL_ADD, c[6], &ev) < 0 && errno == ELOOP);
+	CHECK(epoll_ctl(c[2], EPOLL_CTL_ADD, c[6], &ev) == 0);
+	for (int i = 0; i < 8; i++)
+		close(c[i]);
+	return 0;
+}
+
 int main(int argc, char **argv) {
 	if (argc > 5 && strcmp(argv[1], "child") == 0)
 		return child(argv);
 	int r;
-	if ((r = eventfds()) || (r = timerfds()) || (r = signalfds()) || (r = pidfds()) || (r = inotifys()) || (r = fdops()) || (r = vectors()))
+	if ((r = eventfds()) || (r = timerfds()) || (r = signalfds()) || (r = pidfds()) || (r = inotifys()) || (r = fdops()) || (r = vectors()) || (r = epolls()))
 		return r;
 	if ((r = execs("/proc/self/exe")))
 		return r;

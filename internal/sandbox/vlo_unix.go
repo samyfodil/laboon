@@ -95,18 +95,8 @@ func (d *dfile) swapFile(nf *os.File) {
 	old.Close()
 }
 
-// rewatch moves d's epoll registrations to the host fds now behind it.
-func (d *dfile) rewatch() {
-	d.epw.mu.Lock()
-	eps := make([]*epoll, 0, len(d.epw.eps))
-	for ep := range d.epw.eps {
-		eps = append(eps, ep)
-	}
-	d.epw.mu.Unlock()
-	for _, ep := range eps {
-		ep.rewatch(d)
-	}
-}
+// rewatch moves d's host poller registrations to the host fds now behind it.
+func (d *dfile) rewatch() { d.rewatchHost(sockSrcs(d)) }
 
 // vloFd is the host fd of d's side of the run's own loopback, -1 if it has
 // none.
@@ -393,8 +383,7 @@ func (g *dguest) dualIO(d *dfile, nonblock bool, timeo time.Duration, op func(h 
 				return unix.EAGAIN
 			}
 		}
-		reqs := []pollReq{{rfd: hostFd(d.f), wfd: -1, xfd: -1, in: true}, {rfd: hostFd(vlo), wfd: -1, xfd: -1, in: true}}
-		if _, e := g.hostPoll(reqs, []bool{false, false}, wait, nil); e != 0 {
+		if _, e := g.waitIn(d, wait); e != 0 {
 			return unix.Errno(e)
 		}
 	}
