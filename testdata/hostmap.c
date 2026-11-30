@@ -1,7 +1,8 @@
 // hostmap: a host-backed file is mapped from the host's own object (shared
 // coherence, private copy-on-write), reports its holes, punches and reserves
 // storage, syncs, and toggles O_APPEND on its open file description; a
-// read-only mount refuses a shared writable mapping.
+// read-only mount refuses a shared writable mapping. A file with no host object
+// (/m) keeps the same fallocate and SEEK_DATA/SEEK_HOLE contract.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -69,10 +70,10 @@ static void private_map(void) {
 	close(fd);
 }
 
-static void holes(void) {
-	int fd = open("/w/sparse", O_RDWR | O_CREAT | O_TRUNC, 0644);
+static void holes(const char *path) {
+	int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
 	CHECK(ftruncate(fd, 1 << 20) == 0, "ftruncate errno=%d", errno);
-	char buf[4096];
+	char buf[8192];
 	memset(buf, 'D', sizeof buf);
 	CHECK(pwrite(fd, buf, sizeof buf, 512 << 10) == sizeof buf, "pwrite errno=%d", errno);
 	off_t d = lseek(fd, 0, SEEK_DATA);
@@ -99,6 +100,8 @@ static void holes(void) {
 	CHECK(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 512 << 10, 4096) == 0, "punch errno=%d", errno);
 	char c = 1;
 	CHECK(pread(fd, &c, 1, (512 << 10) + 7) == 1 && c == 0, "punched byte %d", c);
+	CHECK(pread(fd, &c, 1, (512 << 10) + 4096) == 1 && c == 'D', "byte past the punch %d", c);
+
 	struct stat st;
 	fstat(fd, &st);
 	CHECK(st.st_size == 1 << 20, "punch changed size %lld", (long long)st.st_size);
@@ -159,7 +162,8 @@ int main(void) {
 	shared_map();
 	host_writer();
 	private_map();
-	holes();
+	holes("/w/sparse");
+	holes("/m/sparse");
 	append();
 	readonly();
 	if (fails)

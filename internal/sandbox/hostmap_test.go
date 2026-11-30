@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/samyfodil/laboon/filesystems/hostfs"
+	"github.com/samyfodil/laboon/filesystems/memfs"
 	"github.com/samyfodil/laboon/filesystems/readonly"
 	"github.com/samyfodil/laboon/internal/namespace"
 )
@@ -63,6 +64,7 @@ func TestHostMap(t *testing.T) {
 		Mounts: []Mount{
 			{Guest: "/w", FS: hostfs.Dir(w)},
 			{Guest: "/ro", FS: readonly.ReadOnly(hostfs.Dir(ro))},
+			{Guest: "/m", FS: memfs.NewMemFS()},
 		},
 		Stdin:  inR,
 		Stdout: out, Stderr: out,
