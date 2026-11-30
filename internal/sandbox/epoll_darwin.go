@@ -73,6 +73,11 @@ func (g *dguest) epollCtl(epfd int64, op int64, fd int64, evAddr uint64) int64 {
 	if d.f == nil || d == epd {
 		return sErr(lxEPERM)
 	}
+	if d.ops != nil {
+		if _, k := d.ops.poll(g, d, nil); k == pollFixed {
+			return sErr(lxEPERM) // no poll of its own
+		}
+	}
 	var events uint32
 	var data uint64
 	if op != lxEpollCtlDel {

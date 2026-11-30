@@ -64,6 +64,11 @@ func init() {
 }
 
 func (g *dguest) pollOf(d *dfile) pollState {
+	if d.ops != nil {
+		if _, k := d.ops.poll(g, d, nil); k == pollFixed {
+			return pollState{mask: pollInSet | pollOutSet}
+		}
+	}
 	switch {
 	case d.pipe != nil && d.pipe.io != nil:
 		switch p := d.pipe.io.(type) {
@@ -494,8 +499,10 @@ func (g *dguest) epollCtl(epfd, op, fd int64, evAddr uint64) int64 {
 	if ed.ep == nil || epfd == fd {
 		return sErr(lxEINVAL)
 	}
-	if d.vf != nil {
-		return sErr(lxEPERM) // a regular file is always ready
+	if d.ops != nil {
+		if _, k := d.ops.poll(g, d, nil); k == pollFixed {
+			return sErr(lxEPERM)
+		}
 	}
 	if d.ep == nil && d.sk == nil && d.ev == nil && d.f != nil && !d.isPipe() && d.tfd == nil && d.sf == nil && d.fx.in == nil {
 		if mode, _, err := d.hostStat(); err == nil && (mode.IsRegular() || mode.IsDir()) {
