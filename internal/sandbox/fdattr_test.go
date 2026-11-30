@@ -22,6 +22,10 @@ func TestFdAttr(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ro, "f"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	before, err := os.Stat(filepath.Join(ro, "f"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	var out bytes.Buffer
@@ -38,7 +42,7 @@ func TestFdAttr(t *testing.T) {
 		t.Errorf("code=%d err=%v out=%q", code, err, out.String())
 	}
 	fi, err := os.Stat(filepath.Join(ro, "f"))
-	if err != nil || fi.Mode().Perm() != 0o644 {
+	if err != nil || fi.Mode() != before.Mode() || !fi.ModTime().Equal(before.ModTime()) {
 		t.Errorf("read-only file changed: %v %v", fi.Mode(), err)
 	}
 }
