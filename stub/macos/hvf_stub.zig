@@ -17,6 +17,7 @@ const vmm = @import("vmm.zig");
 const service = @import("service.zig");
 const smaps = @import("smaps.zig");
 const life = @import("life.zig");
+const fdlink = @import("fdlink.zig");
 
 // chan.zig calls root.deadThread() when the supervisor marks the slot ST_DEAD
 // (this thread's guest process is ending). For the VMM that is the vcpu thread.
@@ -563,6 +564,24 @@ fn forkChildMain(argv: [][*:0]u8) noreturn {
     readAll(rfd, std.mem.sliceAsBytes(maps));
     vmm.adoptMaps(maps);
     heap.free(maps);
+    // The files it inherited on the parent's fds, and the lazy mappings,
+    // which map their backings again.
+    var nf: u64 = 0;
+    if (read(rfd, @ptrCast(&nf), 8) != 8) _exit(1);
+    const files = heap.alloc(fdlink.ForkEnt, @intCast(nf)) catch _exit(1);
+    readAll(rfd, std.mem.sliceAsBytes(files));
+    if (!fdlink.inherit(files)) _exit(1);
+    heap.free(files);
+    var nl: u64 = 0;
+    if (read(rfd, @ptrCast(&nl), 8) != 8) _exit(1);
+    for (0..nl) |_| {
+        var r: vmm.LazyRec = undefined;
+        readAll(rfd, std.mem.asBytes(&r));
+        const st = heap.alloc(u8, @intCast((r.hhi - r.hlo) / 0x4000)) catch _exit(1);
+        readAll(rfd, st);
+        if (!vmm.adoptLazy(&vm, r, st)) _exit(1);
+        heap.free(st);
+    }
     service.start(serviceMaps, serviceSmaps, &lazy_code);
     _ = close(rfd);
     _ = unlink(vram_path); // the mmap keeps the RAM; the snapshot files are done

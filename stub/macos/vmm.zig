@@ -2688,30 +2688,63 @@ fn lazyDiscard(v: *Vmm, lo: u64, hi: u64) void {
     }
 }
 
-// lazyForFork opens every page of the lazy mappings for a fork child's
-// snapshot, which copies them (pages past the end stay closed, uncopied).
-fn lazyForFork(v: *Vmm, ch: *chan.Chan, exchange: ExchangeFn) void {
-    if (!g_lazy_any.load(.acquire)) return;
-    var rs: std.ArrayListUnmanaged([2]u64) = .{};
-    defer rs.deinit(gpa);
-    g_lazy_mu.lock();
-    for (g_lazy.items) |e| rs.append(gpa, .{ e.lo, e.hi }) catch {};
-    g_lazy_mu.unlock();
-    for (rs.items) |r| {
-        var a = r[0];
-        while (a < r[1]) : (a = rdHP(a) + HP) {
-            _ = lazyTouch(v, ch, a, 1, false, exchange);
-        }
-    }
-}
-
-// lazyClosed reports whether a is in a lazy page not open, which holds no
-// bytes of its own to copy.
-fn lazyClosed(a: u64) bool {
+// lazyBacked reports whether a is in a lazy page the backing holds (not a
+// private copy): a fork child maps the backing there, not a copy.
+fn lazyBacked(a: u64) bool {
     g_lazy_mu.lock();
     defer g_lazy_mu.unlock();
     const e = lazyAtLocked(a) orelse return false;
-    return e.st[@intCast((a - e.hlo) / HP)] & 7 == 0;
+    return e.st[@intCast((a - e.hlo) / HP)] & LST_COPY == 0;
+}
+
+// LazyRec is a lazy mapping as a fork child takes it, its page states after.
+pub const LazyRec = extern struct { lo: u64, hi: u64, hlo: u64, hhi: u64, boff: u64, id: u64, sfd: i32, flags: u32 };
+
+// lazyList writes the lazy mappings for a fork child to fd.
+fn lazyList(fd: c_int, off: *i64) bool {
+    g_lazy_mu.lock();
+    defer g_lazy_mu.unlock();
+    var n: u64 = g_lazy.items.len;
+    if (!pwriteAll(fd, @ptrCast(&n), 8, off.*)) return false;
+    off.* += 8;
+    for (g_lazy.items) |e| {
+        const r = LazyRec{ .lo = e.lo, .hi = e.hi, .hlo = e.hlo, .hhi = e.hhi, .boff = e.boff, .id = e.id, .sfd = e.sfd, .flags = @as(u32, @intFromBool(e.shared)) | @as(u32, @intFromBool(e.ro)) << 1 };
+        if (!pwriteAll(fd, @ptrCast(&r), @sizeOf(LazyRec), off.*) or !pwriteAll(fd, e.st.ptr, e.st.len, off.* + @sizeOf(LazyRec))) return false;
+        off.* += @intCast(@sizeOf(LazyRec) + e.st.len);
+    }
+    return true;
+}
+
+// adoptLazy takes a fork parent's lazy mapping r, st its page states, in a
+// fork child, whose RAM holds the parent's private copies: the rest maps the
+// backing (on the fd the child inherited) again, closed, so the child's
+// touches open them as the parent's did, coherent with it.
+pub fn adoptLazy(v: *Vmm, r: LazyRec, st: []const u8) bool {
+    const own = gpa.dupe(u8, st) catch return false;
+    const e = LazyVma{ .lo = r.lo, .hi = r.hi, .hlo = r.hlo, .hhi = r.hhi, .boff = r.boff, .id = r.id, .sfd = r.sfd, .shared = r.flags & 1 != 0, .ro = r.flags & 2 != 0, .st = own };
+    var j: usize = 0;
+    while (j < own.len) {
+        const page = e.hlo + j * HP;
+        if (own[j] & LST_COPY != 0) {
+            _ = hv_vm_protect(page, HP, s2Flags(own[j]));
+            j += 1;
+            continue;
+        }
+        var k = j;
+        while (k < own.len and own[k] & LST_COPY == 0) : (k += 1) own[k] &= 0x70;
+        const lo = page;
+        const n = (k - j) * HP;
+        const host = v.ram + @as(usize, @intCast(lo));
+        if (hv_vm_unmap(lo, n) != HV_SUCCESS or
+            mmap(host, @intCast(n), 3, D_MAP_FIXED | D_MAP_SHARED, e.sfd, @intCast(e.boff + j * HP)) < 0 or
+            hv_vm_map(host, lo, n, 0) != HV_SUCCESS) return false;
+        j = k;
+    }
+    g_lazy_mu.lock();
+    defer g_lazy_mu.unlock();
+    g_lazy.append(gpa, e) catch return false;
+    g_lazy_any.store(true, .release);
+    return true;
 }
 
 // lazyFault serves a stage-2 fault: a touch of a lazy page opens it, or
@@ -3336,6 +3369,10 @@ extern "c" fn _NSGetExecutablePath(buf: [*]u8, size: *u32) c_int;
 extern "c" fn pthread_sigmask(how: c_int, set: ?*const u32, old: ?*u32) c_int;
 const SIG_BLOCK: c_int = 1;
 const SIG_SETMASK: c_int = 3;
+extern "c" fn posix_spawn_file_actions_init(fa: *?*anyopaque) c_int;
+extern "c" fn posix_spawn_file_actions_destroy(fa: *?*anyopaque) c_int;
+extern "c" fn posix_spawn_file_actions_adddup2(fa: *?*anyopaque, fd: c_int, to: c_int) c_int;
+extern "c" fn posix_spawn_file_actions_addclose(fa: *?*anyopaque, fd: c_int) c_int;
 extern "c" fn posix_spawn(pid: *c_int, path: [*:0]const u8, fa: ?*anyopaque, attr: ?*anyopaque, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) c_int;
 extern "c" var environ: [*:null]?[*:0]u8;
 
@@ -3456,13 +3493,14 @@ fn copyRam(v: *Vmm, fd: c_int, lo: u64, hi: u64) bool {
     return pwriteAll(fd, v.ram + @as(usize, @intCast(lo)), @intCast(hi - lo), @intCast(lo));
 }
 
-// copyMapped is copyRam over a mapping, but its lazy pages not open.
+// copyMapped is copyRam over a mapping, but its pages a lazy mapping's
+// backing holds, which the child maps itself.
 fn copyMapped(v: *Vmm, fd: c_int, lo: u64, hi: u64) bool {
     if (!lazyIn(lo, hi)) return copyRam(v, fd, lo, hi);
     var a = lo;
     while (a < hi) {
         const b = @min(hi, rdHP(a) + HP);
-        if (!lazyClosed(a) and !copyRam(v, fd, a, b)) return false;
+        if (!lazyBacked(a) and !copyRam(v, fd, a, b)) return false;
         a = b;
     }
     return true;
@@ -3515,7 +3553,6 @@ fn forkSpawn(v: *Vmm, ch: *chan.Chan, sc: Syscall, exchange: ExchangeFn) u64 {
     const regs_path = std.fmt.bufPrintZ(&regs_buf, "/tmp/lc-fork-{d}-{d}-s", .{ pid, gpid }) catch return neg(EAGAIN);
 
     // 1. Snapshot the used RAM (reading v.ram, coherent with guest writes).
-    lazyForFork(v, ch, exchange);
     const maps = mapsSnapshot();
     defer gpa.free(maps);
     const cfd = open(vram_path.ptr, O_RDWR_V | O_CREAT_V | O_TRUNC_V, @as(c_int, 0o600));
@@ -3535,8 +3572,19 @@ fn forkSpawn(v: *Vmm, ch: *chan.Chan, sc: Syscall, exchange: ExchangeFn) u64 {
     _ = write(rfd, @ptrCast(&regs), @sizeOf(ForkRegs));
     // and the mappings, for the child's /proc/self/maps.
     const count: u64 = maps.len;
-    const ok = pwriteAll(rfd, @ptrCast(&count), 8, @sizeOf(ForkRegs)) and
+    var ok = pwriteAll(rfd, @ptrCast(&count), 8, @sizeOf(ForkRegs)) and
         pwriteAll(rfd, @ptrCast(maps.ptr), maps.len * @sizeOf(MapEnt), @sizeOf(ForkRegs) + 8);
+    // and the files it inherits on the same fds, and its lazy mappings.
+    var off: i64 = @intCast(@sizeOf(ForkRegs) + 8 + maps.len * @sizeOf(MapEnt));
+    var files = std.ArrayList(fdlink.ForkEnt).init(gpa);
+    defer files.deinit();
+    const listed = fdlink.forkList(&files);
+    const nf: u64 = files.items.len;
+    ok = ok and listed and pwriteAll(rfd, @ptrCast(&nf), 8, off) and
+        pwriteAll(rfd, @ptrCast(files.items.ptr), files.items.len * @sizeOf(fdlink.ForkEnt), off + 8);
+    fdlink.forkListEnd();
+    off += @intCast(8 + files.items.len * @sizeOf(fdlink.ForkEnt));
+    ok = ok and lazyList(rfd, &off);
     _ = close(rfd);
     if (!ok) return neg(EAGAIN);
 
@@ -3553,8 +3601,25 @@ fn forkSpawn(v: *Vmm, ch: *chan.Chan, sc: Syscall, exchange: ExchangeFn) u64 {
     var kick: u32 = 1 << (30 - 1);
     var old_mask: u32 = 0;
     _ = pthread_sigmask(SIG_BLOCK, &kick, &old_mask);
+    // The child's own pairing with the supervisor, sent ahead (OP_LINK),
+    // is its fd 3.
+    var fa: ?*anyopaque = null;
+    const link = fdlink.link;
+    fdlink.link = -1;
+    if (link >= 0 and (posix_spawn_file_actions_init(&fa) != 0 or
+        posix_spawn_file_actions_adddup2(&fa, link, 3) != 0 or
+        posix_spawn_file_actions_addclose(&fa, link) != 0))
+    {
+        _ = close(link);
+        _ = pthread_sigmask(SIG_SETMASK, &old_mask, null);
+        return neg(EAGAIN);
+    }
     var cpid: c_int = 0;
-    const spawned = posix_spawn(&cpid, self_z, null, null, @ptrCast(&argv), environ);
+    const spawned = posix_spawn(&cpid, self_z, if (link >= 0) @ptrCast(&fa) else null, null, @ptrCast(&argv), environ);
+    if (link >= 0) {
+        _ = posix_spawn_file_actions_destroy(&fa);
+        _ = close(link);
+    }
     _ = pthread_sigmask(SIG_SETMASK, &old_mask, null);
     if (spawned != 0) return neg(EAGAIN);
 

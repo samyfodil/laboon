@@ -51,6 +51,7 @@ const repForkChild = 21
 // fdlink datagram ops: {op, id} riding one fd.
 const (
 	fdOpInstall = 1
+	fdOpLink    = 2 // the pairing end of the HVF stub's fork child to be
 )
 
 func init() {
@@ -367,6 +368,31 @@ func (m *memProc) release(g *dguest) {
 	}
 }
 
+// hvfForkPairing makes the pairing of an HVF fork child: the parent stub
+// gets its end (fdOpLink) and spawns the child on it, which inherits the
+// parent's files on the same fds and maps its lazy mappings' backings again.
+func (g *dguest) hvfForkPairing() *memProc {
+	c, link, err := newMemProc()
+	if err != nil {
+		return nil
+	}
+	defer link.Close()
+	m := g.mp
+	m.mu.Lock()
+	if err = m.send(fdOpLink, 0, int(link.Fd())); err == nil && m.sync(g, 1, 0) < 0 {
+		err = unix.EIO
+	}
+	m.mu.Unlock()
+	if err == nil {
+		err = m.adopt(c, g, false)
+	}
+	if err != nil {
+		c.release(g)
+		return nil
+	}
+	return c
+}
+
 func (m *memProc) send(op, id uint64, fd int) error {
 	var b [16]byte
 	binary.LittleEndian.PutUint64(b[:], op)
@@ -468,8 +494,10 @@ func (m *memProc) stubFdOf(g *dguest, d *dfile, obj *os.File, write bool) (int, 
 // adopt gives c, a pooled stub's pairing taken for a fork child of m's
 // process, m's cache: the parent stub hands the child its files on the same
 // fds (sfork.zig), so the supervisor's record of them is m's. The parent first
-// drops the closed ones, so the two agree on what it holds.
-func (m *memProc) adopt(c *memProc, g *dguest) error {
+// drops the closed ones, so the two agree on what it holds. held: the
+// child's mappings hold the pages m's do writable (an HVF child's start
+// closed, holding none).
+func (m *memProc) adopt(c *memProc, g *dguest, held bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if r := m.sync(g, 0, 0); r < 0 {
@@ -486,7 +514,9 @@ func (m *memProc) adopt(c *memProc, g *dguest) error {
 		c.backing[id] = &backingRef{sb: r.sb, refs: r.refs} // the child inherits the mappings
 		r.sb.reserve(int64(r.refs))                         // and keeps their backings live
 	}
-	m.adoptHeld(c)
+	if held {
+		m.adoptHeld(c)
+	}
 	if m.hadLazy.Load() {
 		c.hadLazy.Store(true)
 	}

@@ -158,13 +158,17 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 	cch.page.rip = 0
 	// A native child is a fresh stub, a pooled one adopted for it, which gets
 	// the parent's memory from the parent stub (sfork.zig) and its file cache
-	// on its own pairing. The HVF stub keeps no such cache (file I/O goes
-	// through the supervisor) and snapshot-copies its memory itself
-	// (forkSpawn), so it shares the (unused) memProc.
+	// on its own pairing. An HVF child is spawned by the parent stub, which
+	// snapshot-copies its memory (forkSpawn), on a pairing made for it.
 	var mp *memProc
 	var pooled *pooledStub
 	if g.ps.hvf {
-		mp = g.mp.share()
+		if mp = g.hvfForkPairing(); mp == nil {
+			fs.freeSlot(idx)
+			g.ch.page.ret = errno(lxEAGAIN)
+			g.ch.reply(repResult)
+			return -1
+		}
 	} else if pooled, mp = g.forkTarget(idx, gpid); pooled == nil {
 		fs.freeSlot(idx)
 		g.ch.page.ret = errno(lxEAGAIN)
@@ -337,7 +341,7 @@ func (g *dguest) forkTarget(idx, gpid int) (*pooledStub, *memProc) {
 			return nil, nil
 		}
 	}
-	if g.mp.adopt(p.mp, g) != nil {
+	if g.mp.adopt(p.mp, g, true) != nil {
 		p.mu.Lock()
 		p.released = true // ours to end
 		p.mu.Unlock()

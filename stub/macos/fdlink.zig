@@ -13,6 +13,10 @@ const std = @import("std");
 const tstate = @import("tstate.zig");
 
 pub const OP_INSTALL: u64 = 1;
+pub const OP_LINK: u64 = 2; // the pairing end for the fork child about to be made (the HVF stub's)
+
+// link is the fork child's pairing end OP_LINK delivered, -1 when none waits.
+pub var link: i32 = -1;
 
 // This process's end of its pairing, set up by the supervisor before exec.
 pub var sock: i32 = 3;
@@ -185,6 +189,10 @@ fn recvOne() i64 {
             close(fd);
             return -ENFILE;
         },
+        OP_LINK => {
+            if (link >= 0) close(link);
+            link = fd;
+        },
         else => close(fd),
     }
     return 0;
@@ -235,6 +243,18 @@ const SYS_dup2: u64 = 90;
 const SYS_fstat64: u64 = 339;
 
 extern "c" fn fileport_makefd(port: u32) c_int;
+
+// inherit installs a fork child's cache from its parent's list, each file on
+// the fd the child inherited it on (the HVF stub's posix_spawn).
+pub fn inherit(ents: []align(1) const ForkEnt) bool {
+    lock.lock();
+    defer lock.unlock();
+    for (ents) |e| {
+        if (!install(e.id, e.fd)) return false;
+        if (e.open == 0) by_id.getPtr(e.id).?.open = false;
+    }
+    return true;
+}
 
 // forkAdopt installs a fork child's cache from its parent's list, each file
 // (ports[i] carries entry i's) on the fd it had there; false if that fd is
