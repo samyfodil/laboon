@@ -45,7 +45,7 @@ describes the handle machinery and its decisions.
 - linux/amd64:
   - hostfs: PASS.
   - Targeted TestCwdIdentity, TestChrootConfined: PASS.
-  - Full sandbox package: see the structured result. Log:
+  - Full sandbox package log (first run):
     /tmp/claude-1000/-home-samy-Documents-laboon/e75e51a8-f5dd-4382-82c3-345c816bc966/scratchpad/h2/sandbox-full.log
 - mac (darwin/arm64), in ~/wfv-handles2:
   - hostfs: PASS.
@@ -54,6 +54,36 @@ describes the handle machinery and its decisions.
 - Windows x64, in C:\Users\samy\wfv-handles2:
   - hostfs: PASS.
   - The same four sandbox tests: PASS.
+
+- Full linux/amd64 sandbox package: green twice (76 s, then 80 s after the
+  last hostfs change).
+  - In one earlier run, at load average 8, TestPtraceFollow hit its 60 s
+    context and was killed. An isolated rerun right after failed the same
+    way.
+  - It then passed 206 times: 6 single runs, -count=20, and 6 concurrent
+    -count=30 runs. It also passed once on base.
+  - This branch does not touch ptrace. Treat it as a load-sensitive flake
+    to watch, not as fixed.
+- A Linux file handle keeps the whole rel path below the directory it was
+  looked up from, so the lookup is a single openat2. An earlier per-component
+  version made StatBindDeep 3.4x slower.
+
+## Benchmarks (linux/amd64, load average about 5; base is wf/vfs-complete)
+
+| benchmark | base | this branch |
+| --- | --- | --- |
+| StatBindDeep | 8.1 us | 8.2-8.8 us |
+| StatTmpfsDeep | ~1.0 us | 0.78-0.80 us |
+| StatNoRootDeep | ~1.05 us | 0.80-0.84 us |
+| StatDirect | ~1.2 us | 0.74-0.84 us |
+| StatResolve | ~5.8 us | 5.4-5.6 us |
+| HReadDir | ~2.4 ms | 1.8 ms |
+| HLstatDeep | about 2 us | 1.56 us |
+| HOpenDeep | about 2.2 us | 1.41 us |
+
+Only StatBindDeep was re-measured on base in this session. The other base
+figures are the "after" column of HANDOVER-handles.md, taken at a different
+load, so those rows are indicative only.
 
 ## Not done / next steps (in order of value)
 
