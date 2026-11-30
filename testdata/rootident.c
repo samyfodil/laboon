@@ -34,6 +34,8 @@ int main(int argc, char **argv) {
 		perror("enter r");
 		return 1;
 	}
+	struct stat r0;
+	CHECK(stat("/", &r0) == 0, "stat /");
 	int fd = open("/mine", O_CREAT | O_WRONLY, 0644);
 	CHECK(fd >= 0, "create /mine");
 	close(fd);
@@ -41,8 +43,8 @@ int main(int argc, char **argv) {
 	fflush(stdout);
 	CHECK(read(0, &c, 1) == 1, "read the go-ahead");
 	if (argc > 2 && strcmp(argv[2], "removed") == 0) {
-		CHECK(stat("/", &st) == 0 && st.st_nlink == 0, "stat / of a removed root");
-		CHECK(stat("/..", &st) == 0 && st.st_nlink == 0, "stat /.. of a removed root");
+		CHECK(stat("/", &st) == 0 && st.st_ino == r0.st_ino, "stat / of a removed root");
+		CHECK(stat("/..", &st) == 0 && st.st_ino == r0.st_ino, "stat /.. of a removed root");
 		CHECK(stat("/impostor", &st) < 0 && errno == ENOENT, "/impostor reached after the root was removed");
 		CHECK(open("/made", O_CREAT | O_WRONLY, 0644) < 0 && errno == ENOENT, "create in a removed root");
 		printf("done fails=%d\n", fails);
