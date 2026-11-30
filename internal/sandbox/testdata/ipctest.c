@@ -12,11 +12,17 @@
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
+#include <sched.h>
 
 static int fails;
 #define CHECK(c, ...) do { if (c) { printf("ok   "); } else { printf("FAIL "); fails++; } printf(__VA_ARGS__); printf("\n"); } while (0)
 
 union semun { int val; struct semid_ds *buf; unsigned short *array; };
+
+// waitncnt returns once n processes are blocked on semaphore 0 of id.
+static void waitncnt(int id, int n) {
+    while (semctl(id, 0, GETNCNT) != n) sched_yield();
+}
 
 static int waitexit(pid_t c) {
     int st;
@@ -82,8 +88,7 @@ static void t_sem(void) {
         struct sembuf down = {0, -1, 0};
         _exit(semop(id, &down, 1) == 0 ? 0 : 1);
     }
-    struct timespec ts = {0, 200000000};
-    nanosleep(&ts, NULL);
+    waitncnt(id, 1);
     CHECK(semctl(id, 0, GETNCNT) == 1, "a child waits on the semaphore (ncnt=%d)", semctl(id, 0, GETNCNT));
     struct sembuf up = {0, 1, 0};
     CHECK(semop(id, &up, 1) == 0, "semop +1");
@@ -122,7 +127,7 @@ static void t_sem(void) {
         struct sembuf down = {0, -1, 0};
         _exit(semop(id, &down, 1) == -1 && errno == EIDRM ? 0 : 1);
     }
-    nanosleep(&ts, NULL);
+    waitncnt(id, 1);
     CHECK(semctl(id, 0, IPC_RMID) == 0, "IPC_RMID");
     CHECK(waitexit(c) == 0, "waiter gets EIDRM");
 }
