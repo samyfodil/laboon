@@ -589,9 +589,11 @@ func (f *HostDirFS) rootHandle() (*hostHandle, bool) {
 }
 
 // trusted is, for a tree nothing but this filesystem changes, the epoch a
-// name it looked up still reaches what it did within; nil for any other.
+// name it looked up still reaches what it did within; nil for any other,
+// and for one whose host reaches a directory by several spellings, where a
+// change made through one leaves the names looked up through another.
 func (f *HostDirFS) trusted() *atomic.Uint64 {
-	if f.gens == nil {
+	if f.gens == nil || !f.gens.exact {
 		return nil
 	}
 	return &f.gens.epoch
