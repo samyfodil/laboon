@@ -5,11 +5,15 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
+#include <sys/signalfd.h>
+#include <sys/timerfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -243,12 +247,56 @@ static void nameless(void) {
 	unlink("/tmp/kinds-ra");
 }
 
+static int fdinfo(int fd, char *b, int n) {
+	char p[64];
+	snprintf(p, sizeof p, "/proc/self/fdinfo/%d", fd);
+	int f = open(p, O_RDONLY);
+	int r = f < 0 ? -1 : read(f, b, n - 1);
+	b[r > 0 ? r : 0] = 0;
+	close(f);
+	return r;
+}
+
+// /proc/self/fdinfo of the anonymous kinds: the common lines with the shared
+// inode and the open flags, then each kind's own.
+static void fdinfos(void) {
+	const char *what = "fdinfo";
+	char b[1024], want[64];
+	struct stat st;
+	int ev = eventfd(3, EFD_SEMAPHORE);
+	CHECK(fstat(ev, &st) == 0 && fdinfo(ev, b, sizeof b) > 0);
+	snprintf(want, sizeof want, "ino:\t%lu\n", (unsigned long)st.st_ino);
+	CHECK(strstr(b, "pos:\t0\nflags:\t02\n") != NULL && strstr(b, want) != NULL);
+	CHECK(strstr(b, "eventfd-count:                3\n") && strstr(b, "eventfd-id: ") && strstr(b, "eventfd-semaphore: 1\n"));
+	sigset_t m;
+	sigemptyset(&m);
+	sigaddset(&m, SIGUSR1);
+	int sf = signalfd(-1, &m, SFD_CLOEXEC);
+	CHECK(fdinfo(sf, b, sizeof b) > 0 && strstr(b, "flags:\t02000002\n") && strstr(b, "sigmask:\t0000000000000200\n"));
+	int tf = timerfd_create(CLOCK_MONOTONIC, 0);
+	struct itimerspec it = {{1, 0}, {50, 0}};
+	CHECK(timerfd_settime(tf, 0, &it, 0) == 0 && fdinfo(tf, b, sizeof b) > 0);
+	/* the time left is at most the 50 s set: a coarse host clock may not have moved */
+	CHECK(strstr(b, "clockid: 1\nticks: 0\nsettime flags: 00\nit_value: (") && strstr(b, "it_interval: (1, 0)\n"));
+	CHECK(strstr(b, "it_value: (49, ") || strstr(b, "it_value: (50, 0)"));
+	int in = inotify_init1(IN_NONBLOCK);
+	CHECK(fdinfo(in, b, sizeof b) > 0 && strstr(b, "flags:\t04000\n"));
+	int pf = syscall(SYS_pidfd_open, getpid(), 0);
+	snprintf(want, sizeof want, "Pid:\t%d\nNSpid:\t%d\n", getpid(), getpid());
+	CHECK(fdinfo(pf, b, sizeof b) > 0 && strstr(b, "flags:\t02000002\n") && strstr(b, want));
+	int p[2];
+	CHECK(pipe(p) == 0 && fdinfo(p[0], b, sizeof b) > 0 && strstr(b, "flags:\t00\n"));
+	CHECK(fdinfo(p[1], b, sizeof b) > 0 && strstr(b, "flags:\t01\n"));
+	close(ev), close(sf), close(tf), close(in), close(pf), close(p[0]), close(p[1]);
+}
+
 int main(void) {
 	synth();
 	procdir();
 	pty();
 	unnamed();
 	nameless();
+	fdinfos();
 	printf("kinds fails=%d\n", fails);
 	return fails != 0;
 }

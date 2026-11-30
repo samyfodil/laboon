@@ -2,7 +2,12 @@
 
 package sandbox
 
-import "github.com/samyfodil/laboon/core"
+import (
+	"fmt"
+	"sync/atomic"
+
+	"github.com/samyfodil/laboon/core"
+)
 
 // anonOps is what every anonymous-inode file (eventfd, timerfd, signalfd,
 // pidfd, inotify, epoll) shares: Linux's anon_inodefs inode, no positional
@@ -194,4 +199,44 @@ func epollExclusiveCheck(op int64, events uint32, epollTarget bool) lxErrno {
 		return lxEINVAL
 	}
 	return 0
+}
+
+// fdinfoer is a kind with lines of its own in /proc/<pid>/fdinfo/<fd>, after
+// the common ones, as Linux's show_fdinfo.
+type fdinfoer interface {
+	fdinfo(g *dguest, d *dfile) string
+}
+
+// eventfdIDs numbers eventfds, as Linux's eventfd_ida.
+var eventfdIDs atomic.Int64
+
+func eventfdInfo(n uint64, id int64, sem bool) string {
+	s := 0
+	if sem {
+		s = 1
+	}
+	return fmt.Sprintf("eventfd-count: %16x\neventfd-id: %d\neventfd-semaphore: %d\n", n, id, s)
+}
+
+func (sfOps) fdinfo(_ *dguest, d *dfile) string {
+	return fmt.Sprintf("sigmask:\t%016x\n", d.sf.mask.Load())
+}
+
+func (tfdOps) fdinfo(_ *dguest, d *dfile) string {
+	t := d.tfd
+	t.mu.Lock()
+	b := t.current()
+	clock, count, flags := t.clock, t.count, t.flags
+	t.mu.Unlock()
+	return fmt.Sprintf("clockid: %d\nticks: %d\nsettime flags: 0%o\nit_value: (%d, %d)\nit_interval: (%d, %d)\n",
+		clock, count, flags, le64(b[16:]), le64(b[24:]), le64(b), le64(b[8:]))
+}
+
+// fdinfo names the process in the reader's pid namespace, -1 once it is gone.
+func (pidOps) fdinfo(g *dguest, d *dfile) string {
+	nr := -1
+	if !d.px.ended() {
+		nr = g.nsPid(d.pid)
+	}
+	return fmt.Sprintf("Pid:\t%d\nNSpid:\t%d\n", nr, nr)
 }

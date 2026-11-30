@@ -1086,6 +1086,12 @@ func (x *pidExit) end() {
 	x.mu.Unlock()
 }
 
+func (x *pidExit) ended() bool {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.done
+}
+
 // pidfdPid returns the process a pidfd refers to.
 func (g *dguest) pidfdPid(fd int64) (int, lxErrno) {
 	d, ok := g.ft.get(int(fd))

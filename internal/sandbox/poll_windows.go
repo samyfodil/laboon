@@ -120,6 +120,11 @@ func (g *dguest) pollOf(d *dfile) pollState {
 		}
 		return st
 	}
+	if d.ops != nil {
+		if m, k := d.ops.poll(g, d, nil); k == pollQueue {
+			return pollState{mask: m} // always ready, as /dev/random
+		}
+	}
 	return pollState{mask: pollInSet | pollOutSet}
 }
 
@@ -357,6 +362,7 @@ type eventfd struct {
 	n     *dnet
 	count uint64
 	sem   bool
+	id    int64
 	stamp uint64
 	w     *os.File
 }
@@ -371,7 +377,7 @@ func (g *dguest) eventfd2(initval uint64, flags int64) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
-	ev := &eventfd{n: g.netState(), count: initval, sem: flags&lxEfdSemaphore != 0}
+	ev := &eventfd{n: g.netState(), count: initval, sem: flags&lxEfdSemaphore != 0, id: eventfdIDs.Add(1) - 1}
 	d := &dfile{f: f, gp: "anon_inode:[eventfd]", stub: -1, ev: ev}
 	d.nonblock.Store(flags&lxONonblock != 0)
 	fd := g.ft.add(d, 0)
@@ -718,4 +724,11 @@ func (evOps) poll(_ *dguest, d *dfile, _ *waiter) (uint16, pollKind) {
 		m |= lxPollOut
 	}
 	return m, pollQueue
+}
+
+func (evOps) fdinfo(_ *dguest, d *dfile) string {
+	ev := d.ev
+	ev.n.mu.Lock()
+	defer ev.n.mu.Unlock()
+	return eventfdInfo(ev.count, ev.id, ev.sem)
 }

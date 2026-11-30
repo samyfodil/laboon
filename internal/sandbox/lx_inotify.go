@@ -108,7 +108,13 @@ func (g *dguest) inotifyInit(flags int64) int64 {
 	}
 	g.ov.watchers = append(g.ov.watchers, in)
 	g.ov.inotifyMu.Unlock()
-	return g.installD(d, flags|lxORdonly)
+	d.fx.oflags, d.fx.hasFlags = lxORdonly, true
+	d.nonblock.Store(flags&lxONonblock != 0)
+	fd := g.ft.add(d, 0)
+	if flags&lxOCloexec != 0 {
+		g.ft.setCloexec(fd, true)
+	}
+	return int64(fd)
 }
 
 func (g *dguest) inotifyOf(fd int64) (*inotify, lxErrno) {
