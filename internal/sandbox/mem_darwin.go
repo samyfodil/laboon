@@ -186,10 +186,7 @@ func (g *dguest) mmapFd(fd int64, shared, wshared, code bool) int64 {
 		g.mp.hadLazy.Store(true)
 		return kind<<32 | int64(sfd)
 	}
-	if !d.held() || d.ev != nil || d.ep != nil || d.kio() != nil {
-		return sErr(lxENODEV)
-	}
-	if d.vf == nil {
+	if !d.held() || d.vf == nil {
 		return sErr(lxENODEV)
 	}
 	fi, err := d.vf.Stat()
