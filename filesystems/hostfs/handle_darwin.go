@@ -122,6 +122,7 @@ func (fs *DarwinFS) openH(h *hostHandle, flags int) (*os.File, error) {
 	d, name := h.fd, "."
 	flags &^= unix.O_CREAT | unix.O_EXCL
 	of := flags &^ os.O_APPEND
+	trunc := false
 	if d < 0 {
 		d, name = h.parent.fd, h.name
 		fi, err := named(h)
@@ -131,6 +132,9 @@ func (fs *DarwinFS) openH(h *hostHandle, flags int) (*os.File, error) {
 		if HostKind(fi) != core.Fifo {
 			of |= unix.O_NONBLOCK
 		}
+		// A truncation waits until the descriptor is known to be h's.
+		trunc = flags&unix.O_TRUNC != 0 && HostKind(fi) == core.Reg
+		of &^= unix.O_TRUNC
 	}
 	var fd int
 	var err error
@@ -147,6 +151,9 @@ func (fs *DarwinFS) openH(h *hostHandle, flags int) (*os.File, error) {
 		if err == nil && of&unix.O_NONBLOCK != flags&unix.O_NONBLOCK {
 			err = unix.SetNonblock(fd, false)
 		}
+		if err == nil && trunc {
+			err = fs.truncNamed(h, fd, flags)
+		}
 		if err != nil {
 			unix.Close(fd)
 			return nil, &os.PathError{Op: "open", Path: h.name, Err: err}
@@ -157,6 +164,21 @@ func (fs *DarwinFS) openH(h *hostHandle, flags int) (*os.File, error) {
 		return nil, &os.PathError{Op: "open", Path: h.name, Err: err}
 	}
 	return os.NewFile(uintptr(fd), h.name), nil
+}
+
+// truncNamed empties h's file, opened as fd, as an O_TRUNC open does: through
+// fd when it was opened for writing, else through a checked writable open of
+// the same name, which needs the write access O_TRUNC does.
+func (fs *DarwinFS) truncNamed(h *hostHandle, fd, flags int) error {
+	if flags&unix.O_ACCMODE != unix.O_RDONLY {
+		return unix.Ftruncate(fd, 0)
+	}
+	w, err := fs.openH(h, unix.O_WRONLY)
+	if err != nil {
+		return err
+	}
+	defer w.Close()
+	return unix.Ftruncate(int(w.Fd()), 0)
 }
 
 // sameObject fails ENOENT when the descriptor fd is not of the object id.
