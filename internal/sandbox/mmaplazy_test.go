@@ -151,3 +151,10 @@ func TestMmapLazyExec(t *testing.T) {
 func TestMmapLazyStubMem(t *testing.T) {
 	runMmapGuest(t, guestPath(t, "mmaplazy"), patternFS(16), "LAZY-OK", "stubmem")
 }
+
+// A page past the end after another process's truncate faults SIGBUS in a
+// mapping that had it open, shared or private, as Linux unmaps the pages a
+// truncate cuts from every mapping.
+func TestMmapLazyTruncCross(t *testing.T) {
+	runMmapGuest(t, guestPath(t, "mmaplazy"), patternFS(16), "LAZY-OK", "trunccross")
+}

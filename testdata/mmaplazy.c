@@ -13,6 +13,8 @@
 //            and private mappings and by a fork child, reads right
 //   msyncfork: a page a fork child stores to is written back once by the
 //            parent's msync, not again by a second one
+//   trunccross: a page past the end after another process's truncate
+//            faults SIGBUS, though this one had it open
 //   stubmem: calls whose memory argument lies in a page not touched yet
 //            (futex, clock_gettime, sigaltstack, rt_sigprocmask) act on it
 // build: -static-pie -pthread
@@ -352,6 +354,34 @@ static int msyncfork(void) {
 	return 0;
 }
 
+static int trunccross(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0)
+		return bad("open");
+	signal(SIGBUS, onbus);
+	long ps = sysconf(_SC_PAGESIZE);
+	if (ftruncate(fd, 4 * ps) != 0)
+		return bad("ftruncate");
+	char *p = mmap(0, 4 * ps, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	char *q = mmap(0, 4 * ps, PROT_READ, MAP_PRIVATE, fd, 0);
+	if (p == MAP_FAILED || q == MAP_FAILED)
+		return bad("mmap");
+	if (touch(p + 3 * ps) || touch(q + 3 * ps))
+		return bad("touch");
+	pid_t c = fork();
+	if (c == 0)
+		_exit(ftruncate(fd, ps) == 0 ? 0 : 2);
+	int st;
+	if (c < 0 || waitpid(c, &st, 0) != c || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+		return bad("child");
+	if (!touch(p + 3 * ps) || !touch(q + 3 * ps))
+		return bad("no SIGBUS after another process's truncate");
+	if (touch(p) || p[0] != 'A' || q[0] != 'A')
+		return bad("first page");
+	printf("LAZY-OK\n");
+	return 0;
+}
+
 static int restOK(const char *p, int from, int k) {
 	for (int i = from; i < PG; i++)
 		if (p[i] != 'A' + k % 26)
@@ -422,6 +452,8 @@ int main(int argc, char **argv) {
 		return budget();
 	if (!strcmp(m, "msyncfork"))
 		return msyncfork();
+	if (!strcmp(m, "trunccross"))
+		return trunccross();
 	if (!strcmp(m, "stubmem"))
 		return stubmem();
 	return bad("mode");

@@ -37,7 +37,7 @@ type shBacking struct {
 	path  string       // the backing file to delete on release (Windows, which cannot unlink an open file); empty when already unlinked
 	key   uint64       // the shared-futex key every mapping of this backing uses (Windows)
 
-	closePast func(off int64) // closes every mapping's lazy pages from off on, after a shrink kept the object's length (Windows)
+	closePast func(off int64) // closes every mapping's lazy pages from off on, after a shrink (darwin, Windows)
 
 	lazy  bool            // filled on demand, page by page (pager.go); else filled whole when made
 	pg    []uint8         // per page: pgReady, pgDirty (lazy)
@@ -176,17 +176,17 @@ func (sb *shBacking) writeAtLocked(p []byte, off int64) (int, error) {
 // end reads zeros), and the logical end moves.
 func (sb *shBacking) truncate(size int64) error {
 	sb.mu.Lock()
-	kept, err := sb.truncateLocked(size)
+	cut, err := sb.truncateLocked(size)
 	sb.mu.Unlock()
-	if kept && sb.closePast != nil {
+	if cut && sb.closePast != nil {
 		sb.closePast(size)
 	}
 	return err
 }
 
-// truncateLocked is truncate under sb.mu; kept reports an object that kept
-// its length for a shrink (resizeLocked), whose mappings close past the end.
-func (sb *shBacking) truncateLocked(size int64) (kept bool, err error) {
+// truncateLocked is truncate under sb.mu; cut reports a shrink whose
+// mappings close their pages past the end (resizeLocked).
+func (sb *shBacking) truncateLocked(size int64) (cut bool, err error) {
 	if sb.gone {
 		return false, errEvicted
 	}
@@ -196,12 +196,12 @@ func (sb *shBacking) truncateLocked(size int64) (kept bool, err error) {
 	if err := sb.vf.Truncate(size); err != nil {
 		return false, err
 	}
-	if kept, err = sb.resizeLocked(size); err != nil {
+	if cut, err = sb.resizeLocked(size); err != nil {
 		return false, err
 	}
 	sb.truncPagesLocked(size)
 	sb.eof = size
-	return kept, nil
+	return cut, nil
 }
 
 // size0 is the current logical size (for SEEK_END, O_APPEND and fstat). An

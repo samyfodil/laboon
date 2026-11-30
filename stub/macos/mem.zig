@@ -932,11 +932,12 @@ pub fn serveLazy(id: u64, lo: u64, hi: u64, how: u64) u64 {
             if (e.off < hi and e.off + (e.hi - e.lo) > lo) return 1;
         }
     }
+    const from = rdUp(lo);
     for (vmas.items) |e| {
         if (e.lazy == 0 or e.id != id) continue;
         const vend = e.off + (e.hi - e.lo);
-        if (lo >= vend or hi <= e.off) continue;
-        var a = e.lo + (@max(lo, e.off) - e.off);
+        if (from >= vend or hi <= e.off) continue;
+        var a = e.lo + (@max(from, e.off) - e.off);
         const end = e.lo + (@min(hi, vend) - e.off);
         while (a < end) {
             const r = regionAt(a) orelse break;
