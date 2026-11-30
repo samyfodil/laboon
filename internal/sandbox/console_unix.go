@@ -31,6 +31,7 @@ type console struct {
 	stopIn func()
 
 	seed    *lxTermios // the guest's first termios; nil keeps Linux's defaults
+	hostOut bool       // the host terminal, not taken over, does output processing itself
 	ws      [4]uint16
 	size    func() ([4]uint16, bool)
 	winch   chan os.Signal // host SIGWINCH, for a host terminal
@@ -91,6 +92,7 @@ func hostConsole(tty [3]*os.File, take bool) (*console, error) {
 		c.ws = ws
 	}
 	if !take {
+		c.hostOut = true
 		return c, nil
 	}
 	c.winch = make(chan os.Signal, 1)
@@ -322,6 +324,9 @@ func (c *console) input(d *ttyDev, in []byte) {
 func (c *console) write(d *ttyDev, b []byte) lxErrno {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
+	if c.hostOut {
+		return c.writeOut(b)
+	}
 	d.mu.Lock()
 	d.ld.output(b)
 	out := d.ld.takeOut(len(d.ld.out))

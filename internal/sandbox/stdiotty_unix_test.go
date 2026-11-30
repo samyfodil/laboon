@@ -68,6 +68,33 @@ func TestStdioTerminalUntouched(t *testing.T) {
 	unix.Close(fd)
 }
 
+// A guest's newline reaches the caller's terminal as one CR LF whether or not
+// the run takes the terminal over: output processing happens once, in the
+// caller's terminal when it is left as it is, in laboon's when it is raw.
+func TestStdioTerminalOutput(t *testing.T) {
+	m, s := hostPty(t)
+	for _, take := range []bool{false, true} {
+		code, err := Run(context.Background(), guestPath(t, "hello"), Config{
+			Args: []string{"hello"}, Stdout: s, Stderr: s, HostTerminal: take,
+		})
+		if err != nil || code != 7 {
+			t.Fatalf("HostTerminal %v: code %d err %v", take, code, err)
+		}
+		var out []byte
+		buf := make([]byte, 256)
+		for !bytes.HasSuffix(out, []byte("\n")) {
+			n, err := m.Read(buf)
+			if err != nil {
+				t.Fatalf("HostTerminal %v: output %q: %v", take, out, err)
+			}
+			out = append(out, buf[:n]...)
+		}
+		if !bytes.HasSuffix(out, []byte("(none)\r\n")) {
+			t.Fatalf("HostTerminal %v: output %q, want one CR LF", take, out)
+		}
+	}
+}
+
 // With HostTerminal the run takes the caller's terminal over: it is raw while
 // the guest runs, its keys reach the guest, and the guest's death by SIGKILL
 // gives it back its settings.
