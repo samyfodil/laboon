@@ -40,8 +40,18 @@ except for the walk fast path, which is gone (see below).
 - windows/arm64 (C:\Users\samy\wfv4-handles-rev): hostfs PASS. The same
   list PASSES, except TestCwdSwapRace, which was not run (still expected to
   fail on Windows). TestHandleCountStable takes 187 s there.
-- windows/amd64: see the final report of this round (log at
-  scratchpad/r4/winx64.log).
+- windows/amd64 (VM, host .11 at load 13-15; log scratchpad/r4/winx64.log):
+  TestChrootConfined, TestCwdIdentity, TestCwdFollowsOutsideRename,
+  TestFifoIdentity and TestFifoBlockedOpenSignals PASS.
+  - TestFifoReuse FAILED after 120 s. Rounds 2-4 saw the same flake on
+    this overloaded VM, but it has not been ruled out as a regression from
+    6e3a5b2, which changed the FIFO open path. Rerun it alone with -test.v.
+  - TestHandleCountStable was still running after 50 min (sandbox.test pid
+    231640, started 11:40 VM time). The review could not stop it; it may
+    still be running. It needs a cheaper Windows variant, or a lower N on
+    Windows.
+  - hostfs, TestMountMove, TestOPath* and TestProcExe have not run on x64
+    (they come after it in the list).
 - Benchmark (namespace, linux/amd64, load about 6):
   `BenchmarkResolveStat/relativeHeld` is about 2.8 us (1 lookup, 23
   allocs), against about 0.6 us for `relative`. The fast path that hid
