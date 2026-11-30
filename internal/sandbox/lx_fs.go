@@ -44,6 +44,7 @@ type dfs struct {
 	keepRoot  bool            // the root's writable layer is the caller's, kept after the run
 	tmpDir    string          // the run's temp directory (newRunTmp)
 	feed      *stdinFeed      // the run's stdin, when it is a reader that is not a file
+	con       *console        // the run's terminal, when its stdio has one (unix)
 	emptyOnce sync.Once
 	shmOnce   sync.Once
 	shm       core.FileSystem // the run's /dev/shm (shmFS)

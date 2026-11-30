@@ -3,7 +3,6 @@
 package sandbox
 
 import (
-	"fmt"
 	"os"
 	"sync/atomic"
 	"time"
@@ -20,10 +19,9 @@ import (
 // own fd directly (stdio.zig), with no supervisor round trip. The slot's stdio
 // word tells it which: bit i allows write/writev on fd i, bit 8+i read/readv.
 //
-// Reads from a terminal never take the stub path: the stub runs in its own
-// process group, a background group to the terminal, and a background read
-// from a terminal stops the reader (SIGTTIN). The supervisor, in the
-// foreground group, reads it instead.
+// None of them is a terminal: the run's terminal is a supervisor one
+// (console_unix.go), so the stub writes only to pipes and files the
+// supervisor owns, never to the caller's terminal.
 
 const (
 	stdioWriteBits = 0
@@ -42,27 +40,11 @@ func stdioFile(f *os.File, n int) *dfile {
 		return &dfile{stub: -1}
 	}
 	unix.CloseOnExec(fd)
-	name := f.Name()
-	tty := isHostTTY(fd)
 	gp := "pipe:"
-	if tty {
-		if p, err := hostTTYName(fd); err == nil {
-			name = p
-			gp = guestTTYName(p)
-		}
-	} else if fi, err := f.Stat(); err == nil && (fi.Mode().IsRegular() || fi.Mode()&os.ModeCharDevice != 0) {
+	if fi, err := f.Stat(); err == nil && (fi.Mode().IsRegular() || fi.Mode()&os.ModeCharDevice != 0) {
 		gp = "" // a file, or a device such as the /dev/null of discarded stdio
 	}
-	return &dfile{f: os.NewFile(uintptr(fd), name), gp: gp, stub: n, tty: tty}
-}
-
-// guestTTYName maps a host terminal path to the guest's name for it: a host
-// pty slave /dev/ttysNNN is /dev/pts/N.
-func guestTTYName(host string) string {
-	if n, ok := hostPtsNum(host); ok {
-		return fmt.Sprintf("/dev/pts/%d", n)
-	}
-	return host
+	return &dfile{f: os.NewFile(uintptr(fd), f.Name()), gp: gp, stub: n}
 }
 
 // storeStdio publishes the slot's stdio word.
@@ -153,46 +135,4 @@ func (g *dguest) stdioReadHost(d *dfile, bufAddr uint64, n int64) int64 {
 		return sErr(lxEFAULT)
 	}
 	return int64(m)
-}
-
-// ttyGuard restores the run's terminal settings when the guest leaves, as a
-// shell would after a job that put the terminal in raw mode and died.
-type ttyGuard struct {
-	fd int
-	t  *unix.Termios
-}
-
-func saveTTY(f *os.File) *ttyGuard {
-	if f == nil {
-		return nil
-	}
-	fd := hostFd(f)
-	t, err := unix.IoctlGetTermios(fd, ioctlGetTermios)
-	if err != nil {
-		return nil
-	}
-	return &ttyGuard{fd: fd, t: t}
-}
-
-// restore puts the saved settings back if the guest changed them. Only a
-// foreground process may: from the background, tcsetattr stops the whole
-// supervisor with SIGTTOU.
-func (t *ttyGuard) restore() {
-	cur, err := unix.IoctlGetTermios(t.fd, ioctlGetTermios)
-	if err != nil || termiosEqual(cur, t.t) {
-		return
-	}
-	fg, err := unix.IoctlGetInt(t.fd, unix.TIOCGPGRP)
-	if err != nil || fg != unix.Getpgrp() {
-		return
-	}
-	unix.IoctlSetTermios(t.fd, ioctlSetTermiosW, t.t)
-}
-
-// termiosEqual ignores PENDIN, which Darwin sets on its own.
-func termiosEqual(a, b *unix.Termios) bool {
-	x, y := *a, *b
-	x.Lflag &^= unix.PENDIN
-	y.Lflag &^= unix.PENDIN
-	return x == y
 }

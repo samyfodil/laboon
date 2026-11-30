@@ -54,6 +54,10 @@ become an I/O engine.
   control (`clone`/`futex`/thread-exit), signal trampolines, and the hot stdio
   fast path on a held descriptor. Everything else is a channel round-trip to the
   supervisor.
+- The stub's stdio fast path writes into a supervisor-owned bridge (a pipe,
+  or the null device of discarded output), never the caller's descriptor; a
+  terminal is laboon's own (the supervisor line discipline), bridged to the
+  caller's, so guest terminal ioctls never reach the caller's terminal.
 - Moving fs/net I/O into the stub is a rejected design. Performance comes from a
   cheaper transport (in-stub fast paths, batching, spin tuning), never from
   relocating the data plane.

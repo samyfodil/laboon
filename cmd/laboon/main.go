@@ -172,6 +172,10 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
+	// The run puts the terminal in raw mode and gives it back as it ends;
+	// laboon makes sure of it however it leaves, a panic included.
+	restoreTerminal = saveTerminal()
+	defer restoreTerminal()
 
 	plans := planCache()
 	opts := []laboon.Option{
@@ -263,6 +267,7 @@ func main() {
 	if err != nil {
 		fail(err)
 	}
+	restoreTerminal()
 	os.Exit(code)
 }
 
@@ -279,7 +284,11 @@ func planCache() *laboon.Cache {
 	return laboon.NewCache(filepath.Join(d, "laboon", "plans"))
 }
 
+// restoreTerminal gives the terminal laboon was started on its settings back.
+var restoreTerminal = func() {}
+
 func fail(err error) {
+	restoreTerminal()
 	fmt.Fprintln(os.Stderr, "laboon:", err)
 	os.Exit(125)
 }

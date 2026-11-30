@@ -81,7 +81,11 @@ func WithStderr(w io.Writer) Option {
 	return func(o *options) { o.cfg.Stderr = w }
 }
 
-// WithStdio sets all three standard streams.
+// WithStdio sets all three standard streams. A stream that is a terminal (an
+// *os.File open on one) is bridged to a terminal laboon owns: the program's
+// termios, window size and job control act on that one, never on the
+// caller's, which laboon keeps in raw mode for the run while it is in the
+// terminal's foreground and gives back its settings when the run ends.
 func WithStdio(in io.Reader, out, err io.Writer) Option {
 	return func(o *options) { o.cfg.Stdin, o.cfg.Stdout, o.cfg.Stderr = in, out, err }
 }

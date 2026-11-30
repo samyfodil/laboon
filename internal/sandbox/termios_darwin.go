@@ -2,80 +2,16 @@
 
 package sandbox
 
-import (
-	"sync"
-	"unsafe"
+import "golang.org/x/sys/unix"
 
-	"golang.org/x/sys/unix"
-)
+// A host terminal's settings seed the guest's terminal (console_unix.go).
+// Darwin's struct termios differs from Linux's in nearly every bit (flag
+// positions, the c_cc indices, the "disabled" char, field widths, Linux's
+// speed codes in c_cflag vs Darwin's numeric speeds), so it is translated
+// here.
 
-// The host terminal is Darwin's: its request numbers and struct termios
-// differ from Linux's in nearly every bit (flag positions, the c_cc indices,
-// the "disabled" char, field widths, Linux's speed codes in c_cflag vs
-// Darwin's numeric speeds), so they are translated here.
-
-// Darwin requests x/sys does not name.
-const (
-	dwFIONREAD = 0x4004667f
-	dwFREAD    = 1
-	dwFWRITE   = 2
-)
-
-// ttyLibc is the libSystem terminal API reached through goffi: these take
-// buffers x/sys has no wrapper for.
-var (
-	ttyLibcOnce sync.Once
-	ttyLibcErr  error
-	ttTtynameR  *ffiCall // ttyname_r
-	ttPtsnameR  *ffiCall // ptsname_r
-	ttGrantpt   *ffiCall // grantpt
-	ttUnlockpt  *ffiCall // unlockpt
-)
-
-func initTTYLibc() error {
-	ttyLibcOnce.Do(func() {
-		lib, err := ffiOpenLibSystem()
-		if err != nil {
-			ttyLibcErr = err
-			return
-		}
-		if ttTtynameR, ttyLibcErr = ffiPrep(lib, "ttyname_r", ffiS32, ffiS32, ffiPtr, ffiU64); ttyLibcErr != nil {
-			return
-		}
-		if ttPtsnameR, ttyLibcErr = ffiPrep(lib, "ptsname_r", ffiS32, ffiS32, ffiPtr, ffiU64); ttyLibcErr != nil {
-			return
-		}
-		if ttGrantpt, ttyLibcErr = ffiPrep(lib, "grantpt", ffiS32, ffiS32); ttyLibcErr != nil {
-			return
-		}
-		ttUnlockpt, ttyLibcErr = ffiPrep(lib, "unlockpt", ffiS32, ffiS32)
-	})
-	return ttyLibcErr
-}
-
-func libcTtynameR(fd int32, buf *byte, n uint64) int32 {
-	var r int32
-	ttTtynameR.call(unsafe.Pointer(&r), unsafe.Pointer(&fd), unsafe.Pointer(&buf), unsafe.Pointer(&n))
-	return r
-}
-
-func libcPtsnameR(fd int32, buf *byte, n uint64) int32 {
-	var r int32
-	ttPtsnameR.call(unsafe.Pointer(&r), unsafe.Pointer(&fd), unsafe.Pointer(&buf), unsafe.Pointer(&n))
-	return r
-}
-
-func libcGrantpt(fd int32) int32 {
-	var r int32
-	ttGrantpt.call(unsafe.Pointer(&r), unsafe.Pointer(&fd))
-	return r
-}
-
-func libcUnlockpt(fd int32) int32 {
-	var r int32
-	ttUnlockpt.call(unsafe.Pointer(&r), unsafe.Pointer(&fd))
-	return r
-}
+// dwFIONREAD is Darwin's FIONREAD, which x/sys does not name.
+const dwFIONREAD = 0x4004667f
 
 // bitMap pairs a Linux flag bit (or multi-bit field value) with Darwin's.
 type bitMap struct{ lx, dw uint64 }
@@ -139,18 +75,6 @@ func mapTo(v uint64, m []bitMap, toLx bool) uint64 {
 	return out
 }
 
-func mapMask(m []bitMap, lx bool) uint64 {
-	var out uint64
-	for _, b := range m {
-		if lx {
-			out |= b.lx
-		} else {
-			out |= b.dw
-		}
-	}
-	return out
-}
-
 func toLxTermios(d *unix.Termios) *lxTermios {
 	t := &lxTermios{
 		iflag: uint32(mapTo(d.Iflag, iflagMap, true)),
@@ -184,75 +108,4 @@ func toLxTermios(d *unix.Termios) *lxTermios {
 	return t
 }
 
-// applyLxTermios folds a Linux termios into the host's current settings,
-// keeping the Darwin-only bits and chars (VSTATUS, NOKERNINFO, ...) as they are.
-func applyLxTermios(d *unix.Termios, t *lxTermios, two bool) {
-	keep := func(cur, mask uint64) uint64 { return cur &^ mask }
-	d.Iflag = keep(d.Iflag, mapMask(iflagMap, false)) | mapTo(uint64(t.iflag), iflagMap, false)
-	om := mapMask(oflagMap, false)
-	for _, f := range oflagFields {
-		om |= f.dwMask
-	}
-	d.Oflag = keep(d.Oflag, om) | mapTo(uint64(t.oflag), oflagMap, false)
-	for _, f := range oflagFields {
-		for _, v := range f.vals {
-			if uint64(t.oflag)&f.lxMask == v.lx {
-				d.Oflag |= v.dw
-			}
-		}
-	}
-	d.Cflag = keep(d.Cflag, mapMask(cflagMap, false)|unix.CSIZE) |
-		mapTo(uint64(t.cflag), cflagMap, false) | (uint64(t.cflag)&lxCSIZE)<<4
-	d.Lflag = keep(d.Lflag, mapMask(lflagMap, false)) | mapTo(uint64(t.lflag), lflagMap, false)
-	for _, c := range ccMap {
-		v := t.cc[c.lx]
-		if v == 0 && c.dw != unix.VMIN && c.dw != unix.VTIME {
-			v = dwVDISABL
-		}
-		d.Cc[c.dw] = v
-	}
-	ocode := uint64(t.cflag) & lxCBAUD
-	icode := (uint64(t.cflag) & lxCIBAUD) >> 16
-	ospeed := codeBaud(ocode)
-	if two && ocode == lxBOTHER {
-		ospeed = uint64(t.ospeed)
-	}
-	ispeed := ospeed
-	if icode != 0 {
-		ispeed = codeBaud(icode)
-		if two && icode == lxBOTHER {
-			ispeed = uint64(t.ispeed)
-		}
-	}
-	d.Ospeed, d.Ispeed = ospeed, ispeed
-}
-
 const hostFIONREAD = dwFIONREAD
-
-// hostVDisable is the c_cc value that disables a control char.
-const hostVDisable = dwVDISABL
-
-// hostSetTermios applies cur with the Darwin request matching Linux's req
-// (TCSETS, TCSETSW, TCSETSF and their termios2 forms).
-func hostSetTermios(fd int, req uint64, cur *unix.Termios) error {
-	dreq := map[uint64]uint{
-		lxTCSETS: unix.TIOCSETA, lxTCSETSW: unix.TIOCSETAW, lxTCSETSF: unix.TIOCSETAF,
-		lxTCSETS2: unix.TIOCSETA, lxTCSETSW2: unix.TIOCSETAW, lxTCSETSF2: unix.TIOCSETAF,
-	}[req]
-	return unix.IoctlSetTermios(fd, dreq, cur)
-}
-
-// hostFlush discards input (0), output (1) or both (2).
-func hostFlush(fd, which int) error {
-	return unix.IoctlSetPointerInt(fd, unix.TIOCFLUSH, []int{dwFREAD, dwFWRITE, dwFREAD | dwFWRITE}[which])
-}
-
-// hostOutput suspends or resumes output.
-func hostOutput(fd int, on bool) error {
-	if on {
-		return unix.IoctlSetInt(fd, unix.TIOCSTART, 0)
-	}
-	return unix.IoctlSetInt(fd, unix.TIOCSTOP, 0)
-}
-
-func hostDrain(fd int) error { return unix.IoctlSetInt(fd, unix.TIOCDRAIN, 0) }

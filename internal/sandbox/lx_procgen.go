@@ -545,11 +545,10 @@ func (g *dguest) state(t *dguest) (byte, string) {
 	return 'S', "S (sleeping)"
 }
 
-func (g *dguest) ttyNr() uint64 {
-	if f := g.pst.stdio[0]; f != nil {
-		if hostIsTTY(f) {
-			return lxMakedev(136, 0)
-		}
+// ttyNr is the device of session sid's controlling terminal, 0 for none.
+func (g *dguest) ttyNr(sid int) uint64 {
+	if d := g.term.cttyOf(sid); d != nil {
+		return lxMakedev(136, uint64(d.idx))
 	}
 	return 0
 }
@@ -583,7 +582,7 @@ func (g *dguest) pidStat(t, p *dguest) []byte {
 	pid, ppid := g.nsPid(t.pid), g.nsPid(v.PPid)
 	pgid, sid := g.nsPid(v.Pgid), g.nsPid(v.Sid)
 	return []byte(fmt.Sprintf("%d (%s) %c %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
-		pid, g.commOf(t), st, ppid, pgid, sid, g.ttyNr(), -1, 4194560,
+		pid, g.commOf(t), st, ppid, pgid, sid, g.ttyNr(v.Sid), -1, 4194560,
 		u.ti.faults, 0, u.ti.pageins, 0, utime, stime, 0, 0, 20+v.Nice, v.Nice, u.threads, 0, startTicks,
 		u.vsz, u.ti.rss/darwinPage, lxRlimInfinity, code0, code1, stk, 0, 0,
 		0, 0, 0, 0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0,
