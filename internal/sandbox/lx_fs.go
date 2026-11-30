@@ -1301,7 +1301,18 @@ func (g *dguest) openRead(gp string) (*os.File, bool, lxErrno) {
 	if err != nil {
 		return nil, false, osErrno(err)
 	}
-	of, ok := hostDupOf(f, gp)
+	var of *os.File
+	var ok bool
+	if loc.Node.Kind() == core.Reg { // the loader maps a descriptor of its own
+		withMapObject(f, false, func(fd int) error {
+			var e lxErrno
+			of, e = dupFd(fd, gp)
+			ok = e == 0
+			return nil
+		})
+	} else {
+		of, ok = hostDupOf(f, gp)
+	}
 	if !ok {
 		// A non-host regular file (an in-memory backend: tmpfs, WithMount) a caller
 		// here must read as a host file — loading an executable to map and rewrite.

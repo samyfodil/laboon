@@ -46,7 +46,8 @@ Base wf/vfs-complete d7b7a20. Commit 35d9484.
 1. HostFd() still exists on hostfs.hostFile (and roHostFile/roMapHostFile
    forward it) for ONE user: `hostDupOf` (hostfile.go, via `hostStreamer`),
    the stream plane of host specials (dirs, FIFOs, devices, O_PATH pins:
-   fifo_unix/windows.go, lx_fsopen.go:645/751, lx_fs.go:1304/1367,
+   fifo_unix/windows.go, lx_fsopen.go:645/751, lx_fs.go openRead (non-regular
+   kinds only; a regular program is dup'd inside WithMapping) and openDir,
    opath_linux.go:36) and `hostBacked()` (install/holdNode/copiedUp/
    unnamed-file hf). Those kinds belong to phase B (kind-io/kind-dev fileOps);
    when they own their fds, delete HostFd, hostStreamer and hostBacked.
