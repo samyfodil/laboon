@@ -865,6 +865,9 @@ func (g *dguest) inPlaceTarget(d *dfile) (attrTarget, lxErrno) {
 	}
 	n := d.sn
 	if n == nil && d.dirIDok {
+		n = d.memDir()
+	}
+	if n == nil && d.dirIDok {
 		_, dn, ok := g.dirAt(d)
 		if !ok {
 			return attrTarget{}, lxENOENT

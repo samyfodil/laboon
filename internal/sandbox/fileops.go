@@ -279,9 +279,10 @@ func (dirOps) fsync(g *dguest, d *dfile) int64 {
 }
 
 // dirStat is fstat of an opened directory: through its handle, which follows
-// it after it is renamed or removed, else its vfs node reached by its current
-// name (dirAt) while that is still the same directory, else its stat at open.
-// Its identity is the node's from open (the overlay's, stable across copy-up).
+// it after it is renamed or removed, else the non-host node it opened, else its
+// vfs node reached by its current name (dirAt) while that is still the same
+// directory, else its stat at open. Its identity is the node's from open (the
+// overlay's, stable across copy-up).
 func (g *dguest) dirStat(d *dfile) (lxStat, lxErrno) {
 	st := nodeStat(d.dinfo.Attr(), d.dinfo.ID())
 	if d.dh != nil {
@@ -290,6 +291,12 @@ func (g *dguest) dirStat(d *dfile) (lxStat, lxErrno) {
 			return lxStat{}, osErrno(err)
 		}
 		st = nodeStat(info.Attr(), d.dinfo.ID())
+	} else if d.mem != nil && d.mem.vn != nil {
+		a, err := d.mem.vn.Stat()
+		if err != nil {
+			return lxStat{}, osErrno(err)
+		}
+		st = nodeStat(a, d.mem.vn.ID())
 	} else if _, n, ok := g.dirAt(d); ok {
 		a, err := n.Stat()
 		if err != nil {
@@ -304,11 +311,14 @@ func (g *dguest) dirStat(d *dfile) (lxStat, lxErrno) {
 }
 
 // dirSetAttr changes an opened directory's attributes through its handle, else
-// its node while its name still reaches it; ENOENT once it is gone.
+// the non-host node it opened when that node changes in place, else its node
+// while its name still reaches it; ENOENT once it is gone.
 func (g *dguest) dirSetAttr(d *dfile, u core.AttrUpdate) lxErrno {
 	var err error
 	if d.dh != nil {
 		err = d.dh.SetAttr(u)
+	} else if n := d.memDir(); n != nil {
+		err = n.SetAttr(u)
 	} else {
 		_, n, ok := g.dirAt(d)
 		if !ok {
@@ -339,4 +349,13 @@ func dirHandle(n core.Node) core.File {
 		return nil
 	}
 	return h
+}
+
+// memDir is the non-host directory node d opened when that node is changed in
+// place, so it is the directory's handle wherever its name goes; nil otherwise.
+func (d *dfile) memDir() core.Node {
+	if d.mem == nil || d.mem.vn == nil || !core.WritableInPlace(d.mem.vn) {
+		return nil
+	}
+	return d.mem.vn
 }

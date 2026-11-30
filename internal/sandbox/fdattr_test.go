@@ -65,7 +65,7 @@ func TestFdDirMoved(t *testing.T) {
 	code, err := Run(ctx, exe, Config{
 		Args:   []string{exe},
 		RootFS: HostRoot(root),
-		Mounts: []Mount{{Guest: "/w", FS: hostfs.Dir(t.TempDir())}},
+		Mounts: []Mount{{Guest: "/w", FS: hostfs.Dir(t.TempDir())}, {Guest: "/m", FS: memfs.NewMemFS()}},
 		Stdout: &out, Stderr: &out,
 	})
 	if err != nil || code != 0 || !strings.Contains(out.String(), "FDDIRMOVE-OK") {
