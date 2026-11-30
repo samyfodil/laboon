@@ -271,22 +271,39 @@ func (c *console) pump(d *ttyDev) {
 }
 
 // input runs typed bytes through the line discipline, writes their echo and
-// raises the signals they generate.
+// raises the signals they generate. Out of canonical mode, bytes beyond the
+// room left wait for the guest to read, as a pty master's writer does.
 func (c *console) input(d *ttyDev, in []byte) {
-	c.wmu.Lock()
-	d.mu.Lock()
-	if !d.ld.canon() {
-		in = in[:min(len(in), d.ld.room())]
-	}
-	sigs := d.ld.receive(in)
-	out := d.ld.takeOut(len(d.ld.out))
-	fg := d.pgrp
-	d.touch()
-	d.mu.Unlock()
-	c.writeOut(out)
-	c.wmu.Unlock()
-	for _, s := range sigs {
-		d.fs.signalPgrp(fg, s)
+	for len(in) > 0 {
+		d.mu.Lock()
+		for !d.ld.canon() && d.ld.room() == 0 {
+			ch := d.bus
+			d.mu.Unlock()
+			select {
+			case <-ch:
+			case <-c.quit:
+				return
+			}
+			d.mu.Lock()
+		}
+		d.mu.Unlock()
+		c.wmu.Lock()
+		d.mu.Lock()
+		n := len(in)
+		if !d.ld.canon() {
+			n = min(n, d.ld.room())
+		}
+		sigs := d.ld.receive(in[:n])
+		in = in[n:]
+		out := d.ld.takeOut(len(d.ld.out))
+		fg := d.pgrp
+		d.touch()
+		d.mu.Unlock()
+		c.writeOut(out)
+		c.wmu.Unlock()
+		for _, s := range sigs {
+			d.fs.signalPgrp(fg, s)
+		}
 	}
 }
 

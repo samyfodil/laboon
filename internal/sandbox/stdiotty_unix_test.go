@@ -119,6 +119,29 @@ func TestTerminalInput(t *testing.T) {
 	}
 }
 
+// Input typed faster than the guest reads it waits for room in the line
+// discipline, as a pty master's writer does; none of it is lost.
+func TestTerminalInputFull(t *testing.T) {
+	tt := newTestTerm()
+	done := make(chan struct{})
+	var code int
+	var err error
+	go func() {
+		code, err = Run(context.Background(), guestPath(t, "ttyraw"), Config{Args: []string{"ttyraw", "fill", "16384"}, Terminal: tt})
+		close(done)
+	}()
+	tt.await("ready\n")
+	tt.inW.Write(bytes.Repeat([]byte{'a'}, 16384))
+	tt.inW.Write([]byte{'Z'})
+	<-done
+	tt.mu.Lock()
+	got := tt.out.String()
+	tt.mu.Unlock()
+	if err != nil || code != 0 {
+		t.Fatalf("code %d err %v, output %q", code, err, got)
+	}
+}
+
 func ptsName(t *testing.T, m *os.File) string {
 	t.Helper()
 	n, err := hostPtsName(m)

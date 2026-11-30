@@ -2,6 +2,8 @@
 //   ttyraw kill ROWS COLS: stdio is a terminal of ROWS x COLS controlled by
 //     the guest; put it in raw mode, resize it, and die by SIGKILL.
 //   ttyraw input: read a line, then wait for SIGWINCH and ^C (SIGINT).
+//   ttyraw fill N: in raw mode, let the terminal's input buffer fill before
+//     reading, then read until a Z; the N bytes before it must all arrive.
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -82,10 +84,39 @@ static int inputmode(void) {
 	return 0;
 }
 
+static int fillmode(long want) {
+	struct termios t;
+	if (tcgetattr(0, &t) != 0)
+		fail("tcgetattr");
+	cfmakeraw(&t);
+	if (tcsetattr(0, TCSANOW, &t) != 0)
+		fail("tcsetattr");
+	dprintf(1, "ready\n");
+	int queued = 0;
+	while (queued < 4095)
+		if (ioctl(0, FIONREAD, &queued) != 0)
+			fail("FIONREAD");
+	long got = 0;
+	for (;;) {
+		char buf[4096];
+		ssize_t n = read(0, buf, sizeof buf);
+		if (n <= 0)
+			fail("read");
+		char *z = memchr(buf, 'Z', n);
+		got += z ? z - buf : n;
+		if (z)
+			break;
+	}
+	dprintf(1, "got %ld\n", got);
+	return got == want ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
 	if (argc == 4 && strcmp(argv[1], "kill") == 0)
 		return killmode(atoi(argv[2]), atoi(argv[3]));
 	if (argc == 2 && strcmp(argv[1], "input") == 0)
 		return inputmode();
+	if (argc == 3 && strcmp(argv[1], "fill") == 0)
+		return fillmode(atol(argv[2]));
 	fail("usage");
 }
