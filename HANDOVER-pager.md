@@ -1,120 +1,121 @@
-# Handover: wf/vfs4-pager (lazy pager port), after round 4
+# Handover: wf/vfs4-pager (lazy pager port), after round 5
 
-Base: wf/vfs-complete 164ff8e. Round 1 = 354acef (darwin native stub), round
-2 = 183e2a5 (Windows x64 + arm64, Linux exec ordering), round 3 = 2500e62
-(Linux page-cache budget + reclaim, msync re-arm across processes), round 4 =
-607ca7d (the same on darwin and Windows, dead darwin eager path removed).
+Base: wf/vfs-complete 164ff8e. Rounds 1-4 (354acef, 183e2a5, 2500e62,
+607ca7d): darwin native stub, Windows x64+arm64, Linux page-cache budget +
+reclaim, msync re-arm, exec ordering, the same reclaim/re-arm on darwin and
+Windows (`pager_stub.go`, `codeLazy` how 0 close / 1 rearm / 2 cut). Review
+fixes beab8a5 (darwin truncate shrink cuts in every process). The review
+notes (HANDOVER-pager-rev.md) are folded in here.
 
-## Round 4 (607ca7d)
+## Round 5: darwin HVF is lazy (ccc7502..9e1585c)
 
-- Reclaim and msync re-arm on the stub OSes (`pager_stub.go`, replaces
-  `pagecache_stub.go`): `reclaims = true`. `sb.stubUsers(skip)` lists every
-  address space (from `fs.procs`, deduped by memProc) whose `m.backing` holds
-  sb, with its stub's id for it (Windows: the section key; darwin: the
-  open-file id) and ospid. `askStubs` sends `codeLazy` {id, lo, hi, how} to
-  each stub's service (`codeReg.ask`; a stopped stub answers false = keep):
-  - how 0 (`lazyClose`, reclaim): the stub closes its lazy pages there, or
-    answers 1 and closes nothing if a mapping not served by the pager maps
-    the range (darwin: a non-lazy `backed` file vma not copied; Windows: a
-    non-lazy view, an executable view, or a hot shadow). closeAcross then
-    keeps the run (`sb.opened`).
-  - how 1 (`lazyRearm`, msync): the supervisor first lets that address
-    space's holds in the range go (`m.held`), then the stub makes its
-    writable shared lazy pages read-only (a racing store re-holds; Windows
-    applyLocked's "one too many" LET keeps the count right).
-  - how 2 (`lazyCut`, Windows truncate shrink, was `codeCloseFile`): close
-    every page from lo on, private copies too.
-  - Stub side: Windows `mem.zig lazyRange` (serveCode op 6, answer in
-    ch.ret); darwin `mem.zig serveLazy` via `service.zig` ID_LAZY
-    (0x4c43011a), the ack now carries a u64 (`Ack`); Go `brokerLink.tell` /
-    `winLink.tell` return (answer, ok).
-  - Punch: Windows FSCTL_SET_ZERO_DATA, darwin F_PUNCHHOLE (via
-    `unix.FcntlFstore`, fpunchhole = fstore_t's first fields).
-  - `pagerServe` read/write marks the answered run `opened` (clears
-    pgEvict) and calls `g.dfs.settle()` after its locks. `settle` now uses
-    `pc.mu.TryLock`: a reclaim never waits on another (a stub thread can sit
-    in a call that ends in settle while holding its own lock).
-  - msync: Windows `syncBacking` / darwin `lcSyncFile` call
-    `sb.rearmAcross(g.mp, lo, hi)` before `syncRange`. The Windows stub's
-    msync now releases its lock around LC_SYNCBACKING (else two processes'
-    msyncs deadlock on each other's service).
-- darwin `materializeMapf`, `d.mapf`, `fillFile` deleted: no stub reaches
-  them (the HVF stub, vmm.zig, maps every file by a forwarded pread of the
-  mapping's range and never sends lcMmapFd). Grep evidence:
-  `grep -rn 'materializeMapf\|fillFrom\|mapf\b' internal/sandbox` = nothing.
-- Windows vet warning at mem_windows.go:583 fixed (uintptr -> pointer via
-  `*(*unsafe.Pointer)(unsafe.Pointer(&base))`). vet clean on all 6 targets.
+The HVF stub (stub/macos/vmm.zig, guest at EL1 in Hypervisor.framework, RAM
+= one MAP_SHARED file at IPA 0) maps a non-host file's mapping lazily at
+stage 2:
+- `lcMmapFd` with a[4]=1 = "lazy only": the supervisor answers 0 for host
+  files and /dev/zero (they keep the pread copy), else sends the bridge fd
+  (the writable sb.f: hv_vm_map refuses a mapping from an O_RDONLY fd) on
+  fdlink fd 3. The stub hv_vm_unmaps the mapping's 16 KiB host pages, mmaps
+  the bridge MAP_FIXED|MAP_SHARED there and hv_vm_maps them with no access.
+  A non-fixed file mapping is placed congruent (address = offset mod 16 KiB)
+  in host pages of its own.
+- Per host page state (LST_R/W/COPY + guest prot): a stage-2 fault (EC 0x20
+  /0x24, `Fault.s2`) asks LC_PAGER and hv_vm_protects the answered run (one
+  call per run, c177456). A private store copies the page into anonymous RAM
+  (a MAP_PRIVATE file mapping under hv_vm_map is snapshotted, so it cannot
+  be used). Margins of a host page outside the mapping fault SEGV_MAPERR.
+- The stub's own accesses: REP_PEEK/POKE answer errLazy (2) for closed
+  pages; `lazyArgs` opens the pointer arguments of the calls it serves in
+  place (clocks, futex, sigprocmask, sigaltstack, getrandom, mincore, ...).
+- munmap/mremap shrink/msync/mprotect/madvise go through lazyUnmap/Sync/
+  Protect/Discard; LET for writable pages, LC_UNMAPFILE for the last vma.
+- `serveLazy` answers codeLazy (hvf_stub.zig `lazy_code`), so reclaim,
+  msync re-arm and truncate cut reach HVF processes.
+- cafa979: a mapping placed over part of a lazy one (MAP_FIXED, mremap's
+  target, a munmap hole inside one host page) first makes the shared host
+  pages plain RAM with the bytes the guest saw (`lazyCede`/`cede`), so no
+  later store reaches the file's backing. Congruent MAP_FIXED file maps are
+  lazy too.
+- 11415a5: fork. The supervisor makes the child its own pairing
+  (`hvfForkPairing`, fdOpLink sends the end to the parent stub, spawned as
+  the child's fd 3), the child inherits the files on the same fds
+  (`fdlink.inherit`) and the lazy vmas (`LazyRec` after the file list in the
+  fork regs file). The snapshot skips backing-held pages; the child maps the
+  backings again, closed. The eager `lazyForFork` is gone.
+- 9e1585c: mincore with its vector in an untouched lazy page returned EFAULT
+  on Linux (advise) and darwin/amd64 (native stub mem.zig); both open it
+  first now. stubmem mode checks it.
+- Tests: TestMmapLazyFixed (all platforms, checked against native Linux);
+  TestMmapLazyHvf (darwin/arm64, guest `mmaplazy4k` = 4 KiB-linked
+  static-pie, scripts/guests.sh) runs sparse, private, copy, threads,
+  regrow, exec, budget, fixed, fork, msyncfork on HVF.
 
-### Results at 607ca7d
+### Results at 9e1585c
 
-`-run 'TestMmap|TestMemtest|TestTmpfs|TestSharedExec|TestSelfStore'` (all 10
-TestMmapLazy* incl. Budget, MsyncFork, Private, Sigbus, Fork, Exec):
-darwin/arm64 39/39 (+TestPage4K/TestHvf/TestExec: 45/45), darwin/amd64 39/39
-(+TestExec 41/41), windows/amd64 38/38, windows/arm64 38/38, linux/arm64
-39/39 (TCG VM), linux/amd64 full sandbox suite ok (77.6 s,
-scratchpad/wfv4p/linux-full-r4.log; rerun after the darwin cleanup:
-linux-full-r4b.log). TestSharedExec on the Windows x64 VM takes minutes
-(slow, not hung).
+`-run 'TestMmap|TestMemtest|TestTmpfs|TestSharedExec|TestSelfStore'`:
+windows/amd64 41/41, windows/arm64 41/41, linux/arm64 42/42 (VM),
+darwin/amd64 44/44 (+TestExec), darwin/arm64 53/53 (+TestPage4K, TestHvf,
+TestExec, TestX64Dynamic, Fork*); full darwin/arm64 sandbox suite passes
+(11415a5); linux/amd64 full sandbox suite ok 78.8 s. vet clean on all six.
 
-### Benchmarks (ms; harness not committed: scratchpad/wfv4p/base/internal/
-sandbox/zz_bench_test.go + bench/lazybench.c, bench/zz_node_test.go)
+### Benchmarks (ms)
 
-1 GiB non-host file, guest maps PROT_READ and reads one byte per page at
-every 100th page (1%) or every page (100%); guest's map+touch, two runs each.
-Default budget 512 MiB (100% reclaims).
-- linux/amd64 (load 5-7), before = 164ff8e / after = 607ca7d:
-  private 1% 165,145 / 153,144; private 100% 1151,798 / 910,938;
-  shared 1% 95,116 / 103,116; shared 100% 575,629 / 764,738.
-- mac M4 darwin/arm64: private 1% 4533,3409 / 77,67; private 100%
-  2859,4190 / 3939,1632; shared 1% 3006,5683 / 283,349; shared 100%
-  8884,8576 / 3659,2657.
-- node -e 0 from a tarfs root (node:22-alpine exported tar, non-host files),
-  6 runs: linux/amd64 before 273-333 / after 271-325 (no change; Linux had
-  the pager at base); mac before 127-174 (median ~140) / after 125-259
-  (median ~133); the Mac is noisy, first rounds had 1 s outliers both sides.
-- node via `laboon -image node:22-alpine` (host rootfs, pager not involved),
-  linux: before 82-86 / after 83-87 avg of 5.
+1 GiB non-host file, guest reads one byte per 4 KiB page at every 100th
+page (1%) or every page (100%); guest-measured map+touch. Harness (not
+committed): a test that runs `lazybench.c` with `patternFS(1<<30/4096)` at
+/data, args `pct [s]`.
+- HVF (mac M4, load ~1.4), before f35411b (eager pread) / after c177456:
+  private 1% 219,158 / 258,231; private 100% 195,193 / 821,604;
+  shared 1% 123,119 / 671,323; shared 100% 184,178 / 1566,778.
+  Lazy HVF is SLOWER than the eager copy for an in-memory filesystem: each
+  stage-2 fault costs ~90 us (native darwin stub: ~25 us). Map time is
+  0.3 ms instead of 120-215 ms, so it wins for files much larger than what
+  is touched or for slow backends; see open item 1.
+- Native darwin stub, linux/amd64 and node startup: unchanged code since
+  round 4. Round 4 numbers: linux private 1% 153,144, 100% 910,938, shared
+  1% 103,116, 100% 764,738; mac native private 1% 77,67, shared 1% 283,349;
+  node -e 0 from a tarfs root linux 271-325 (before 273-333), mac median
+  ~133 (before ~140).
 
-## Open (next steps, in order)
+## Open (in order)
 
-1. darwin HVF lazy paging: the HVF stub copies a mapping's range by pread at
-   mmap (host and non-host files alike) and writes writable shared ranges
-   back at msync/munmap; it is neither lazy nor coherent across processes
-   (also for host files). Making it lazy needs stage-2 / guest-PTE fault
-   exits routed to lcPager and a RAM copy range check in vmm.zig
-   REP_PEEK/POKE. The HVF stub has no codeLazy service (code_fns null:
-   answers 0), fine while it maps no backing.
-2. Reclaim vs deferred copies: reclaim can close a page between
-   `pageInOut`/`pageIn` opening it and the stub's own copy into it (darwin
-   deferred result, Linux the same). pgRef makes it need a full clock sweep
-   first. A per-page pin count held across open..copy would close it.
-3. Fork window: a fork child whose stub already has the parent's views but
-   whose memProc is not yet in `fs.procs` / has no `m.backing` copy is not
-   asked by reclaim; a page punched then reads zeros in it. Needs the child
-   registered (or the backing reserved against reclaim) before its stub runs.
-4. A stopped stub (ptrace / SIGSTOP) answers false, so reclaim keeps the
-   pages; but a request already sent when it stops waits until it resumes,
-   blocking that reclaim (others skip via TryLock). Truncate's lazyCut has
-   the same wait, as fileTell did before.
-5. (fixed in review, beab8a5: a darwin shrink sends lazyCut to every stub.)
-6. darwin refuses a shared executable mapping of a non-host file (ENODEV);
+1. HVF fault cost: ~90 us per stage-2 fault (exit, lcCall round trip,
+   hv_vm_protect). Profile: the exit path, whether the pager's answered
+   run could be larger, batching LET/hv_vm_protect.
+2. HVF SIGBUS granularity is the 16 KiB host page, the guest's is 4 KiB:
+   modes sigbus and trunccross are not in TestMmapLazyHvf.
+3. HVF futex FUTEX_WAKE returns the requested count, not the number woken
+   (bucket broadcast, no waiter count): mode stubmem not in the HVF test.
+   Pre-existing.
+4. HVF mremap moving a lazy mapping returns ENOMEM; an incongruent or
+   non-exclusive MAP_FIXED file mapping still preads its range eagerly
+   (vmm.zig NR_MMAP fixed path; ld.so segments). A store into the margin of
+   an open shared W host page outside the mapping reaches the backing only
+   through the stub's own paths now (guest access faults SEGV_MAPERR).
+5. Reclaim vs deferred copies: reclaim can close a page between a page-in
+   (`pageInOut`/`pageIn`, the stub touches) and the copy that needed it. A
+   per-page pin count held across open..copy closes it.
+6. Fork window: a child not yet in `fs.procs` / without `m.backing` is not
+   asked by reclaim; a page punched then reads zeros in it. Register the
+   child (or reserve the backing) before its stub runs.
+7. A stopped stub (ptrace/SIGSTOP) holds a reclaim or truncate cut already
+   sent until it resumes (others skip via TryLock).
+8. darwin refuses a shared executable mapping of a non-host file (ENODEV);
    Linux allows it.
-7. Pre-existing Windows x64: map + mprotect(PROT_EXEC) + call + munmap in a
-   loop hangs after ~1500 iterations (also host files); with a concurrent
-   caller the backstop kills within ~10. snapView of a dirtied private view
-   races a reader on another thread. Pages ready past eof (Windows
-   kept-length truncate, regrow) count toward the budget, never reclaimed.
-   MAP_FIXED over / mremap shrink of a lazy shared range keeps holds until
-   unmap.
+9. Pre-existing Windows x64: map + mprotect(PROT_EXEC) + call + munmap loop
+   hangs after ~1500 iterations (host files too); snapView of a dirtied
+   private view races a reader; pages ready past EOF are never reclaimed;
+   holds stay after MAP_FIXED over / mremap shrink of a lazy shared range.
 
-## Where things are
+## How to test (remote dirs were removed at the end of round 5)
 
-- Scratchpad (this session): wfv4p/{wx.sh,wxcp.sh,wa.sh,wacp.sh,macrun.sh,
-  tail.ps1, stage/run.ps1, mmaplazy.{x64,a64}, bench/, node/node-*.tar}.
-- Remote dirs (remove when the track is done): Mac ~/wfv4-pager (src, g, gx,
-  test binaries, logs da/dx/h.log; 417 MB), Windows x64 VM
-  C:\Users\samy\wfv4-pager (gx64, sel4.log), Windows arm64 VM
-  C:\Users\samy\wfv4-pager (ga64, sel4.log), linux/arm64 VM ~/wfv4-pager
-  (src, sandbox.test, sel.log).
-- Guests: x64 `gcc -O2 -static-pie -pthread`; arm64 built on the linux/arm64
-  VM the same way (zig musl gives non-PIE: don't).
+- Mac (`ssh mac`, keep the dir under 1.5 GB, ~4.7 GB free): rsync the tree
+  to ~/wfv4-pager/src, guests in ~/wfv4-pager/g (arm64: zig cc -target
+  aarch64-linux-musl -O2 -static-pie -fPIE; mmaplazy4k adds
+  -Wl,-z,max-page-size=4096) and gx (x64: gcc -O2 -static-pie -pthread).
+  Build `GOOS=darwin GOARCH=arm64 go test -c`, `codesign -s - -f`, run from
+  src/internal/sandbox with `LC_GUEST_DIR=~/wfv4-pager/g`. HVF stub:
+  `sh stub/macos/build-hvf.sh`; native stubs `sh stub/macos/build.sh`.
+- Windows VMs: test exe + guests dir, run with `LC_GUEST_DIR` set
+  (PowerShell script). linux/arm64 VM: test binary run from a source tree
+  (guestPath compiles testdata there).
