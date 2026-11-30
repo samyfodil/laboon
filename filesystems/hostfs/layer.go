@@ -4,6 +4,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -72,12 +73,18 @@ func writeMeta(dir string, b []byte) error {
 		return err
 	}
 	defer r.Close()
-	if fi, err := r.Lstat(core.MetaFileName); err == nil && !fi.Mode().IsRegular() {
-		if err := r.RemoveAll(core.MetaFileName); err != nil {
+	return writeRegular(r, core.MetaFileName, b, 0o600)
+}
+
+// writeRegular writes name in r as a regular file. Whatever else holds the
+// name, a symlink say, is replaced rather than written through.
+func writeRegular(r *os.Root, name string, b []byte, perm os.FileMode) error {
+	if fi, err := r.Lstat(name); err == nil && !fi.Mode().IsRegular() {
+		if err := r.RemoveAll(name); err != nil {
 			return err
 		}
 	}
-	return r.WriteFile(core.MetaFileName, b, 0o600)
+	return r.WriteFile(name, b, perm)
 }
 
 // readSidecar is dir's sidecar, or nil when dir holds none or holds something
@@ -113,11 +120,6 @@ func split(p string) []string {
 		return nil
 	}
 	return strings.Split(p, "/")
-}
-
-// host is the host path of a layer path.
-func (l *Layer) host(p string) string {
-	return filepath.Join(l.dir, filepath.FromSlash(clean(p)))
 }
 
 func (l *Layer) ov(p string) *core.Override {
@@ -162,7 +164,9 @@ func (l *Layer) Mkdir(p string, mode uint32) error {
 	if err := l.mkparent(p); err != nil {
 		return err
 	}
-	return os.Mkdir(l.host(p), core.HostMode(mode, true))
+	return l.at(p, func(r *os.Root, name string) error {
+		return r.Mkdir(name, core.HostMode(mode, true))
+	})
 }
 
 // Put creates a regular file at p with the given bytes and mode.
@@ -172,7 +176,9 @@ func (l *Layer) Put(p string, mode uint32, data []byte) error {
 	if err := l.mkparent(p); err != nil {
 		return err
 	}
-	if err := os.WriteFile(l.host(p), data, core.HostMode(mode, false)); err != nil {
+	if err := l.at(p, func(r *os.Root, name string) error {
+		return writeRegular(r, name, data, core.HostMode(mode, false))
+	}); err != nil {
 		return err
 	}
 	l.recordMode(p, mode, false)
@@ -232,8 +238,10 @@ func (l *Layer) Hardlink(newp, oldp string) error {
 	if err := l.mkparent(newp); err != nil {
 		return err
 	}
-	os.Remove(l.host(newp))
-	return os.Link(l.host(oldp), l.host(newp))
+	return l.at(newp, func(r *os.Root, name string) error {
+		r.Remove(name)
+		return r.Link(filepath.FromSlash(clean(oldp)), name)
+	})
 }
 
 // Special records a device, fifo or socket node at p as a placeholder file with
@@ -266,11 +274,12 @@ func (l *Layer) Whiteout(p string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	cp := clean(p)
-	dir, base := path.Split(cp)
-	if err := os.MkdirAll(l.host(dir), 0o755); err != nil {
+	if err := l.mkparent(cp); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(l.host(dir), core.WhiteoutPrefix+base), nil, 0o600); err != nil {
+	if err := l.at(whiteoutName(cp), func(r *os.Root, name string) error {
+		return writeRegular(r, name, nil, 0o600)
+	}); err != nil {
 		return err
 	}
 	l.wh[cp] = true
@@ -282,9 +291,14 @@ func (l *Layer) Unwhiteout(p string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	cp := clean(p)
-	dir, base := path.Split(cp)
-	os.Remove(filepath.Join(l.host(dir), core.WhiteoutPrefix+base))
+	l.at(whiteoutName(cp), func(r *os.Root, name string) error { return r.Remove(name) })
 	delete(l.wh, cp)
+}
+
+// whiteoutName is the layer path of the marker that whites out p.
+func whiteoutName(p string) string {
+	dir, base := path.Split(p)
+	return dir + core.WhiteoutPrefix + base
 }
 
 // IsWhiteout reports whether p is whited out in this layer.
@@ -301,7 +315,18 @@ func (l *Layer) DropDir(p string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	cp := clean(p)
-	if err := os.RemoveAll(l.host(cp)); err != nil {
+	if err := l.at(cp, func(r *os.Root, name string) error {
+		if name != "." {
+			return r.RemoveAll(name)
+		}
+		ents, err := readDirAt(r, name)
+		for _, e := range ents {
+			if err := r.RemoveAll(e.Name()); err != nil {
+				return err
+			}
+		}
+		return err
+	}); err != nil {
 		return err
 	}
 	prefix := cp + "/"
@@ -317,10 +342,12 @@ func (l *Layer) DropDir(p string) error {
 func (l *Layer) SetOpaque(p string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if err := os.MkdirAll(l.host(p), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(l.host(p), core.OpaqueMarker), nil, 0o600)
+	return l.at(p, func(r *os.Root, name string) error {
+		if err := r.MkdirAll(name, 0o755); err != nil {
+			return err
+		}
+		return writeRegular(r, filepath.Join(name, core.OpaqueMarker), nil, 0o600)
+	})
 }
 
 // SetMode sets the guest permission bits at p.
@@ -422,25 +449,30 @@ func (l *Layer) Stat(p string) (core.Attr, bool) {
 	if l.wh[p] {
 		return core.Attr{Whiteout: true}, true
 	}
-	fi, err := os.Lstat(l.host(p))
-	if err != nil {
+	var a core.Attr
+	if l.at(p, func(r *os.Root, name string) error {
+		fi, err := r.Lstat(name)
+		if err == nil {
+			a = l.attrLocked(r, p, name, fi)
+		}
+		return err
+	}) != nil {
 		return core.Attr{}, false
 	}
-	a := l.attrLocked(p, fi)
 	return a, true
 }
 
-func (l *Layer) attrLocked(p string, fi os.FileInfo) core.Attr {
+func (l *Layer) attrLocked(r *os.Root, p, name string, fi os.FileInfo) core.Attr {
 	a := core.Attr{Mode: uint32(fi.Mode().Perm())}
 	switch {
 	case fi.IsDir():
 		a.Kind = core.Dir
-		if _, err := os.Lstat(filepath.Join(l.host(p), core.OpaqueMarker)); err == nil {
+		if _, err := r.Lstat(filepath.Join(name, core.OpaqueMarker)); err == nil {
 			a.Opaque = true
 		}
 	case fi.Mode()&os.ModeSymlink != 0:
 		a.Kind, a.Mode = core.Symlink, 0o777
-		if t, err := os.Readlink(l.host(p)); err == nil {
+		if t, err := r.Readlink(name); err == nil {
 			a.Target = guestLink(t)
 		}
 	default:
@@ -451,7 +483,7 @@ func (l *Layer) attrLocked(p string, fi os.FileInfo) core.Attr {
 			a.Kind, a.Rdev = o.Kind, o.Rdev
 			if o.Kind == core.Symlink {
 				a.Mode = 0o777
-				if b, err := os.ReadFile(l.host(p)); err == nil {
+				if b, err := readRegular(r, name); err == nil {
 					a.Target = string(b)
 				}
 			}
@@ -468,7 +500,40 @@ func (l *Layer) attrLocked(p string, fi os.FileInfo) core.Attr {
 
 // ReadFile returns the bytes of the regular file at p.
 func (l *Layer) ReadFile(p string) ([]byte, error) {
-	return os.ReadFile(l.host(p))
+	var b []byte
+	err := l.at(p, func(r *os.Root, name string) error {
+		var err error
+		b, err = r.ReadFile(name)
+		return err
+	})
+	return b, err
+}
+
+// open opens the regular file at p for reading, never through a symlink.
+func (l *Layer) open(p string) (*os.File, error) {
+	r, err := os.OpenRoot(l.dir)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	name := filepath.FromSlash(clean(p))
+	if fi, err := r.Lstat(name); err != nil {
+		return nil, err
+	} else if !fi.Mode().IsRegular() {
+		return nil, &os.PathError{Op: "open", Path: name, Err: os.ErrInvalid}
+	}
+	return r.Open(name)
+}
+
+// readRegular reads name in r when it is a regular file, never through a
+// symlink.
+func readRegular(r *os.Root, name string) ([]byte, error) {
+	if fi, err := r.Lstat(name); err != nil {
+		return nil, err
+	} else if !fi.Mode().IsRegular() {
+		return nil, &os.PathError{Op: "read", Path: name, Err: os.ErrInvalid}
+	}
+	return r.ReadFile(name)
 }
 
 // adopt copies the path p from src into this layer with the attributes a — a
@@ -479,7 +544,9 @@ func (l *Layer) adopt(src *Layer, p string, a core.Attr) error {
 	}
 	switch {
 	case a.Kind == core.Dir:
-		if err := os.MkdirAll(l.host(p), core.HostMode(a.Mode, true)); err != nil {
+		if err := l.at(p, func(r *os.Root, name string) error {
+			return r.MkdirAll(name, core.HostMode(a.Mode, true))
+		}); err != nil {
 			return err
 		}
 	case a.Kind == core.Symlink:
@@ -490,11 +557,22 @@ func (l *Layer) adopt(src *Layer, p string, a core.Attr) error {
 			return err
 		}
 	case a.Kind >= core.Fifo: // a special node placeholder
-		if err := os.WriteFile(l.host(p), nil, 0o600); err != nil {
+		if err := l.at(p, func(r *os.Root, name string) error {
+			return writeRegular(r, name, nil, 0o600)
+		}); err != nil {
 			return err
 		}
 	default: // regular file
-		if err := copyFile(src.host(p), l.host(p), core.HostMode(a.Mode, false)); err != nil {
+		if err := src.at(p, func(sr *os.Root, name string) error {
+			in, err := sr.Open(name)
+			if err != nil {
+				return err
+			}
+			defer in.Close()
+			return l.at(p, func(r *os.Root, name string) error {
+				return copyInto(r, name, in, core.HostMode(a.Mode, false))
+			})
+		}); err != nil {
 			return err
 		}
 	}
@@ -524,8 +602,12 @@ func (l *Layer) removeOverride(p string) {
 // Entries lists directory p's own entries, whether it is opaque, and whether it
 // is a directory in this layer.
 func (l *Layer) Entries(p string) (entries []core.Entry, opaque, ok bool) {
-	ents, err := os.ReadDir(l.host(p))
-	if err != nil {
+	var ents []os.DirEntry
+	if l.at(p, func(r *os.Root, name string) error {
+		var err error
+		ents, err = readDirAt(r, name)
+		return err
+	}) != nil {
 		return nil, false, false
 	}
 	for _, e := range ents {
@@ -542,6 +624,18 @@ func (l *Layer) Entries(p string) (entries []core.Entry, opaque, ok bool) {
 		}
 	}
 	return entries, opaque, true
+}
+
+// readDirAt lists directory name in r, sorted by name as os.ReadDir lists.
+func readDirAt(r *os.Root, name string) ([]os.DirEntry, error) {
+	d, err := r.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	ents, err := d.ReadDir(-1)
+	slices.SortFunc(ents, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	return ents, err
 }
 
 func kindOf(e os.DirEntry) core.Kind {

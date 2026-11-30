@@ -2,7 +2,11 @@
 
 package hostfs
 
-import "os"
+import (
+	"os"
+
+	"golang.org/x/sys/windows"
+)
 
 // fileIdent is a file's NTFS file id and link count, for spotting the names that
 // share an inode (a hardlink group). The os.FileInfo of a walk or lstat carries
@@ -13,6 +17,15 @@ func fileIdent(hp string, _ os.FileInfo) (id uint64, nlink uint64, ok bool) {
 		return 0, 0, false
 	}
 	return k.id, uint64(fi.NumberOfLinks), true
+}
+
+// fileIdentOf is fileIdent for an open file, read from its handle.
+func fileIdentOf(f *os.File) (id uint64, nlink uint64, ok bool) {
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &fi); err != nil {
+		return 0, 0, false
+	}
+	return handleKey(&fi).id, uint64(fi.NumberOfLinks), true
 }
 
 // pathDevIno is the identity a node of the file at hp reports: its volume serial

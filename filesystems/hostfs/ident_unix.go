@@ -36,3 +36,12 @@ func guestLink(t string) string { return t }
 // hostTyped is the guest mode, type bits included, the host keeps for hp
 // beside the file itself; a unix host file carries its own.
 func hostTyped(string) (uint32, bool) { return 0, false }
+
+// fileIdentOf is fileIdent for an open file.
+func fileIdentOf(f *os.File) (id uint64, nlink uint64, ok bool) {
+	fi, err := f.Stat()
+	if err != nil {
+		return 0, 0, false
+	}
+	return core.FileID(fi)
+}
