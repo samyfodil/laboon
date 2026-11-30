@@ -1,114 +1,115 @@
-# wf/vfs4-kinds handover (after round 4)
+# wf/vfs4-kinds handover (after round 5)
 
 Track: finish fileOps and decision 2a for every fd kind except O_PATH (handles
 track). Branch wf/vfs4-kinds, base wf/vfs-complete 164ff8e. Read the brief's
-done criteria; this file says where the work stands.
+done criteria; this file says where the work stands. HANDOVER-kind-io.md and
+HANDOVER-kind-event.md are folded in here (their open items are below).
 
 ## Done
 
-- Round 1 (d94bec1..a467b5e): memOps, dirOps for /proc dirs, ptyOps, hostStreamOps,
-  specialOps, bpfOps, regOps for memfd/O_TMPFILE. TestKinds (testdata/kinds.c).
-- Round 2 (a2655a6..9e4dc77): no ops==nil path. `opsFor` (fileops.go) covers
-  every kind and panics otherwise; it runs at both install points (`ftable.add`,
-  `installAt`, lx_fs.go); O_PATH alone keeps nil ops (every handler answers
-  EBADF). nodeAttrs, readahead, fadvise, /dev/random poll + EPERM ioctls,
-  synthetic /dev,/proc,/sys times, anon reopen EACCES, fdinfo per kind.
-- Round 3 (f5da0e4..f9940fc): decision 2a on linux and darwin (host poller,
-  `hostwatch_unix.go`; supervisor eventpoll; poll/select ask only ops.poll),
-  darwin ring pipe rd/wr wait queues, pipeKind/sockOps lookups, epoll fdinfo,
-  ELOOP nesting check.
-- Round 4:
-  - 3cc98e9 Windows decision 2a. `epoll.go` and `fdpoll.go` (were
-    epoll_unix.go/fdpoll_unix.go) serve all three OSes; the only platform piece
-    is the thread's block, `threadWait` (threadwait_unix.go: wake pipe;
-    threadwait_windows.go: a one-token channel + `waitOn`). Windows kinds have
-    wait queues: bufferPipe `q[2]` (rd/wr, keys IN|RDNORM / OUT|WRNORM),
-    pipeEnd `wq` (watcher's `changed`), dsock `wq` (woken by `dnet.changed`
-    with the socket's pollMask as key), Windows eventfd `wq` (key by direction),
-    ttyHub `q[2]` (like unix). `kindpoll_windows.go`: pipeOps/sockOps poll;
-    hostStreamOps is pollFixed (stdio file or NUL, as Linux's regular files and
-    /dev/null). ptmx.poll moved to tty.go (shared). Deleted: pollOf, noteState,
-    the Windows epoll (stamps, epollReg, collect, levelState), the Windows
-    ppoll/pselect6/pollFds/selectFds, pollState, pollHost, all readiness
-    stamps (dnet.seq, pipe/tty/socket/pollNote stamps), pipeEnd buses +
-    forgetPipeBus, epollBufMax. The run bus (`n.notify`) now only wakes a
-    kind's own blocked reads/writes. TestEpollExclusiveWake now
-    epoll_test.go (all OSes).
-  - 651da32 readHost/writeHost moved from lx_fs.go to hoststream.go (the host
-    descriptor kinds' I/O), with hostKRead/hostKWrite.
-  - f927dc3 `kernelIO` (kernelio.go): Linux kernel_read/kernel_write per kind
-    (`kread/kwrite(g, d, b, off, nonblock)`; off<0 = description offset), on
-    regOps, devOps, pipeOps, hostStreamOps, sockOps (unix only,
-    kernelio_unix.go). A kind without it: EINVAL. sendfile/splice/
-    copy_file_range use g.kread/g.kwrite; readAt/writeAt/readSome/writeAll/
-    seqRead are gone; give-back seeks go through ops.seek. sendfile's source
-    check is `positional()` (regOps, devOps, or a host regular file).
-    memOps deliberately has no kernelIO: native 6.8 refuses splice from
-    /proc/self/status (proc_single_file_operations has no splice_read).
-    eventkinds.c timerfd check uses a far deadline for its EAGAIN read (the
-    20 ms one failed once on the loaded x64 VM).
-  - e78554b signalfd dead code: sigFile.armed/setArmed/mu/holders and
-    sigFileFork removed; refreshFiles just wakes every signalfd's queue (Linux's
-    signalfd_notify wakes on every signal; each poller asks for its own
-    thread).
+- Rounds 1-2: an ops type per kind (memOps, dirOps, ptyOps, hostStreamOps,
+  specialOps, bpfOps, regOps for memfd/O_TMPFILE, devOps, anonOps kinds);
+  `opsFor` (fileops.go) covers every kind and panics otherwise, at both
+  install points (`ftable.add`, `installAt`); O_PATH alone keeps nil ops.
+- Round 3: decision 2a on linux/darwin (host poller hostwatch_unix.go,
+  supervisor eventpoll, darwin ring wait queues).
+- Round 4: Windows decision 2a (epoll.go/fdpoll.go shared by all OSes, only
+  `threadWait` is per platform), kernelIO for splice/sendfile/copy_file_range,
+  signalfd dead code gone.
+- Round 5:
+  - 8da96f3 fileOps gains `xattrs` (fsXattrs / noXattrs; darwin's f*xattr
+    goes through it), `mapObject` (mmap source: regOps lends its core.Mapper,
+    specialOps its own host descriptor, every other kind ENODEV; linux,
+    darwin and windows mmap use it) and `reopen` (open of /proc/<pid>/fd/N:
+    regOps dup, devOps, pipeOps, hostStreamOps via `reopenHost`, sockOps
+    ENXIO, anonOps EACCES, memOps/streams keep the description). No regular
+    file host fallbacks: size0/tell/seek/SEEK_DATA/O_APPEND/hostStat/
+    hostDevIno/guestDevIno d.f branches deleted (`g.ident(d)` = ops.stat
+    identity). fcntl locks and copy_file_range use ops.seek/ops.stat;
+    hostStreamOps.seek seeks a regular host file. /proc/self/fd link of a pipe
+    or socket is `pipe:[ino]`/`socket:[ino]` of ops.stat. kinds.c `streams()`.
+  - 111d320 Windows: no NUL placeholder (`hostless`/`anonFile` deleted) for
+    anon kinds, sockets, pipes; supervisor pipes report a pipefs inode
+    (pipeObj ino/uid/gid/born, `newPipe`/`newPipeObj`, dev 0xe), sockets a
+    sockfs one (dev 8, creator cred); hostfs Windows FileStat's pipe:/socket:
+    name hack removed. FIONREAD of pipes/host streams through the kind's
+    `fionread` (unix termios_unix.go, windows tty_windows.go); unix
+    sockIoctl serves sockets only. darwin seqPair counts queued bytes per end
+    (`queue`/`inq`, also in kernelio_unix kread/kwrite): SIOCINQ sums every
+    record. fexecve/libFile/modified host fallbacks gone. fdpoll_{linux,darwin}
+    -> sockpoll_*, poll_darwin -> sockstate_darwin (socket kind files).
+  - next commit: Windows SIOCINQ of seqpacket = s.rx.n (all records).
 
-## Gates (round 4)
+## Gates (round 5, at the Windows SIOCINQ commit)
 
-- 3cc98e9: linux/amd64 full ./internal/sandbox green (scratchpad/k4/full1.log);
-  darwin/arm64 targeted set 60 PASS; windows/arm64 targeted set 54 PASS;
-  windows/amd64 53 PASS + TestEventKinds failing once on the 20 ms timerfd
-  window (passes 8/8 rerun; test fixed in f927dc3).
-- f927dc3 (before the 651da32 move, same code): linux full green
-  (full2.log); darwin/arm64 60 PASS; windows/arm64 54 PASS; windows/amd64
-  54 PASS (incl. TestEventKinds).
-- e78554b (HEAD): linux/amd64 full green (scratchpad/k4/full4.log, 81 s);
-  darwin/arm64 targeted set 62 PASS (mac ~/wfv4-kinds/d3.log); windows/arm64
-  56 PASS and windows/amd64 56 PASS (C:\Users\samy\wfv4-kinds\run5.log on each VM).
-- Targeted regex: scratchpad/k4/run.ps1 (Windows) and scratchpad/k4/darwin.sh
-  (darwin). Scripts: scratchpad/k4/upwx.sh, upwa.sh (upload exe + guests +
-  run), vet.sh (six GOOS/GOARCH + gofmt). Guests: scratchpad/k4/{ga64,gx64}
-  (eventkinds rebuilt, kinds from kinds3). zig: /tmp/zig-linux-x86_64-0.13.0/zig.
-- Mac ~/wfv4-kinds was removed. C:\Users\samy\wfv4-kinds on both
-  Windows VMs are this track's.
+- linux/amd64 full ./internal/sandbox green (scratchpad/k5/full5.log, 82 s).
+  full4.log failed once in TestEpollClose ("readable after mod": write to a
+  host socketpair, then epoll_wait(0) missed EPOLLIN) under load avg 6; it
+  passed 600/600 isolated (4 parallel x 150) and the next full run. Open:
+  find the window (hostwatch_unix.go drainHost / hostpoller_linux.go drain
+  vs a MOD re-registration) rather than treat it as noise.
+- darwin/arm64 targeted set 62 PASS (mac d4.log).
+- windows/arm64 56 PASS, windows/amd64 56 PASS (scratchpad/k5/wa3.out,
+  wx3.out; C:\Users\samy\wfv4-kinds\run5.log on each VM). The x64 VM is
+  shared with another agent (load ~93%).
+- Scripts in scratchpad/k5: vet.sh (six GOOS/GOARCH + gofmt), darwin.sh
+  <log>, upwx.sh / upwa.sh (upload exe + kinds/eventkinds/kindio + run.ps1),
+  fails.ps1 (print each FAIL's context). Guests: k5/gx64, k5/ga64 (symlinks to
+  k4's dirs, kinds/kindio rebuilt this round). zig 0.13 at
+  /tmp/zig-linux-x86_64-0.13.0/zig. Mac dir ~/wfv4-kinds (remove when done).
 
 ## Done-criteria status
 
-- ops==nil: only O_PATH (opsFor panics otherwise). MET except O_PATH.
-- epoll/poll/select per-kind switches: MET on all three OSes (epoll.go,
-  fdpoll.go call only ops.poll; no pollOf).
-- d.f / hostFd( outside kind implementations: NOT met. Non-test counts 117
-  `d.f`, 80 `hostFd(`. Classes: socket kind (net_unix, vlo_unix, lx_vnet,
-  sockopt_unix, seqpacket_unix, msg_unix, sockio_windows, fdpoll_*,
-  kindpoll_unix, kernelio_unix); host stream kind (hoststream.go,
-  kernelio.go host pipes); mapping (mem_darwin, mmap_linux, mem_windows,
-  codereg_darwin, shm*, vmcast: core.Mapper exception); loader/exec
-  (run_darwin, lx_exec); still to move: regfile.go (tell/seek/SEEK_DATA host
-  fallbacks: are they reachable now that every regular file has d.vf?),
-  hostfile.go (fsFile/hostStat/hostDevIno host fallbacks), lx_procfs.go
-  (reopen through /proc/self/fd of a host stream), fileops.go regOps.setFlags
-  host O_APPEND fallback, lx_fsio.go setPipeSize (host pipe), termios_unix
-  FIONREAD, lx_pipe.go dup, lx_fdref.go close, device_unix/lx_fsopen (special
-  file open: the kind's constructor).
+- ops==nil: only O_PATH. MET except O_PATH (handles track).
+- epoll/poll/select per-kind switches: MET (epoll.go, fdpoll.go call only
+  ops.poll on every OS).
+- d.f / hostFd(: 89 `d.f`, 78 `hostFd(` non-test. Every hit, by class:
+  - host stream kind (hostStreamOps/specialOps): hoststream.go, hoststream_unix.go,
+    kernelio_unix.go 14, kindops.go 125,219 (streamOps stat of a host
+    descriptor), stdiofd_unix.go 37,105 (stub stdio), fault_linux.go
+    51,54,97, fault_darwin.go 16, signal_unix.go 222,236 (helpers of the
+    host-descriptor read/write), host_unix.go 51,163 (status flags of a
+    handed-in descriptor), device_unix.go 76 and lx_fsopen.go 630 (specialOps
+    constructors).
+  - socket kind: net_unix.go, vlo_unix.go, lx_vnet.go, msg_unix.go 673,701,
+    sockopt_unix.go 117,294, seqpacket_unix.go 155,175, sockpoll_linux.go,
+    sockpoll_darwin.go, sockstate_darwin.go 29, kindpoll_unix.go 43-68,
+    vmcast_unix.go 241 (WithNet / BindSocket exceptions).
+  - pipe kind: lx_pipe.go 85,88,113 (linux host pipe), pipe_darwin.go 62
+    (ring's host pipes), kindpoll_windows.go 57 (host stdio pipe FIONREAD).
+  - mapping (core.Mapper / bridge exception): mem_darwin.go 487, mmap_linux.go
+    905 (xfer channel), shm_linux.go 61, shmback_windows.go 12 (SysV),
+    load_linux.go 449 (loader image).
+  - stdio bridge / caller terminal (AGENTS exception): console_unix.go
+    72-110, stdio_unix.go 136,188, stdinfeed_unix.go 13, host_linux.go 21,
+    host_darwin.go 26 (hostIsTTY), hostfile.go 70 (inheritedFile).
+  - description plumbing: lx_fdref.go 27,28 (releaseAll closes what the
+    description holds), hostfile.go 105 (held), host_unix.go 68 /
+    host_windows.go 15 (hostFd itself).
+  Judgement call left: whether the plumbing class counts as "inside a kind";
+  moving releaseAll's d.f close into each kind's release would end it.
 
 ## Next steps (in order)
 
-1. d.f reduction: give regular files no d.f fallback (check `d.vf == nil`
-   reachability in regfile.go/hostfile.go), move regOps.setFlags' host
-   fallback into the backend (core.AppendSetter only), move setPipeSize,
-   termios FIONREAD and the /proc reopen of host streams into
-   pipeOps/hostStreamOps methods. Windows anon kinds still hold `hostless`
-   NUL placeholders as d.f (eventfd, timerfd, signalfd, pidfd, inotify,
-   epoll via anonFile): drop them (unix has none).
-2. darwin seqpacket SIOCINQ per-seqPair counter (HANDOVER-kind-io item 6).
-3. Directory listing through the directory handle; union dirs below the top
-   and procfs dir reopens get handles (HANDOVER-fileops items 2-4).
-4. inotify fdinfo lines; TFD_TIMER_CANCEL_ON_SET has no source.
-5. darwin ring pipes: drop the host pipes behind d.f.
-6. fileOps xattr and mmap-source methods (brief), F_SETPIPE_SZ on Windows
-   host pipe ends, fchmod/fchown/futimens on pipes/sockets audit.
-7. Windows sockets have no kernelIO (sendfile/splice to a socket EINVAL;
-   Linux allows it): implement sockOps kread/kwrite on Windows over the
-   socket queues.
+1. Directory listing through the directory handle (needs core: ReadDir on an
+   open File; `dirAt` still resolves by name), union directories below the
+   top (overlay Open must return a copy-up-on-SetAttr File) and procfs
+   directory reopens (Dup on directory Files): HANDOVER-fileops items 2-4.
+2. send/recv/shutdown/getsockopt/setsockopt still reach d.sk directly (Linux
+   reaches them via sock_from_file too); move onto sockOps if wanted.
+3. Windows sockets have no kernelIO: sendfile/splice to a socket is EINVAL
+   (Linux allows). Needs byte-slice send/recv helpers over the socket queues
+   (sendIov/recv take guest iovecs today).
+4. EPOLLEXCLUSIVE single wake for host-backed registrations (unix host
+   poller and Windows socket wake key = whole pollMask).
+5. Nested epoll precision after a level-triggered report: verify against
+   native with the supervisor eventpoll (HANDOVER-kind-event item 1).
+6. inotify fdinfo `inotify wd:` lines (need f_handle); TFD_TIMER_CANCEL_ON_SET
+   has no clock-set source (clock_settime refused).
+7. F_SETPIPE_SZ on Windows host pipe ends; darwin ring pipes still hold host
+   pipes (pipe_darwin.go) for the stub's fast path.
+8. Linux/Windows xattrs: lx_xattr.go answers "no xattrs" there; only darwin
+   serves them (now via fileOps.xattrs). Making it all-OS is a vfs item.
 
 ## Known gaps (not fixed)
 
@@ -117,21 +118,17 @@ done criteria; this file says where the work stands.
   description; Linux opens anew.
 - No mmap seal checks. Stdio null is the host /dev/null (hostStreamOps).
 - write(2) on an inotify fd: Linux EBADF; check inOps.write.
-- hostStreamOps.seek is ESPIPE even for a regular-file stdio (Linux seeks).
-- Windows socket wake key is the whole pollMask, so a socket readable and
-  writable at once gives no EPOLLEXCLUSIVE single wake (as the linux host
-  poller).
-- bufferPipe (Windows) accepts a partial write > PIPE_BUF when blocking;
-  Linux blocks until all is written.
+- bufferPipe (Windows) accepts a partial write > PIPE_BUF when blocking.
+- unix pipes/sockets fstat is still the host inode (Windows is supervisor's).
 
 ## Decisions
 
 - Host stdio / received host fds are their own kind (hostStreamOps).
-- A nameless object's attributes live in the supervisor (nodeAttrs).
+- A nameless object's attributes live in the supervisor (nodeAttrs); on
+  Windows its identity too (pipefs/sockfs inode numbers).
 - The guest is root of a user namespace for anon-inode and random-device
   permission rules (checked with `unshare -Ur`).
 - One process-wide host poller (unix); Windows kinds wake their own queues.
-- The run bus on Windows serves only a kind's own blocked calls; pollers
-  never wait on it.
-- kernelIO is an optional fileOps extension, as Linux's read_iter/
-  write_iter may be NULL: no kernelIO = EINVAL.
+- kernelIO is an optional fileOps extension (no kernelIO = EINVAL).
+- mmap of a kind without a host object to lend is ENODEV, as Linux for
+  pipes, sockets, ttys and procfs files.

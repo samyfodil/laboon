@@ -61,10 +61,8 @@ own); `d.ops` 0 -> 52.
 
 ## Not done (next steps, phase A follow-up)
 
-0. Brief items still missing: fileOps has no xattr and no mmap-source method
-   (f*xattr and mmap still take the legacy route for regular files), and the
-   legacy boundary is `ops == nil` plus each handler's tail, not a legacyOps
-   type.
+0. Done on wf/vfs4-kinds (round 5): fileOps.xattrs and fileOps.mapObject;
+   no ops==nil path except O_PATH. Items 1 and 5 are done there too.
 
 1. memfd and O_TMPFILE (`anonDesc`, lx_fsopen.go) still have no ops: they
    are `f` (dup) + `hf`. Move them to `vf`+`vn`+`hf` like `copyUpPinned`'s copy,
