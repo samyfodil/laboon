@@ -210,6 +210,25 @@ func (n *dnet) changed(s *dsock) {
 	s.wq.wakeAll(s.pollMask())
 }
 
+// The keys of a one-direction wake-up, Linux's sock_def_readable and
+// sock_def_write_space: an EPOLLEXCLUSIVE registration takes one alone.
+const (
+	keyIn  = lxPollIn | lxPollPri | lxPollRdnorm | lxPollRdband
+	keyOut = lxPollOut | lxPollWrnorm | lxPollWrband
+)
+
+// readyIn wakes s's blocked calls and pollers for bytes or a connection that
+// came in, readyOut for room made. Called with n.mu held.
+func (n *dnet) readyIn(s *dsock) {
+	n.notify()
+	s.wq.wakeAll(keyIn)
+}
+
+func (n *dnet) readyOut(s *dsock) {
+	n.notify()
+	s.wq.wakeAll(keyOut)
+}
+
 // notify wakes the waiters without marking any readiness change. Called with
 // n.mu held.
 func (n *dnet) notify() {
@@ -904,7 +923,7 @@ func (n *dnet) acceptLoop(s *dsock, ln net.Listener) {
 		cs.peer = linuxAddr(addrPortOf(c.RemoteAddr()), s.family)
 		n.startTCP(cs, c)
 		s.backlog = append(s.backlog, cs)
-		n.changed(s)
+		n.readyIn(s)
 		n.mu.Unlock()
 	}
 }
@@ -1220,7 +1239,7 @@ func (g *dguest) unixConnect(d *dfile, raw []byte) int64 {
 	s.peerCred, srv.peerCred = l.cred, cr
 	s.peer = canon
 	l.backlog = append(l.backlog, srv)
-	n.changed(l)
+	n.readyIn(l)
 	n.changed(s)
 	return 0
 }

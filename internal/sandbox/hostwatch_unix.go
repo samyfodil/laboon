@@ -134,9 +134,12 @@ var (
 )
 
 // loop passes the host's events on as they come: it waits for the host's
-// wait to be readable and drains it.
+// waits to be readable and drains them.
 func (p *hostPoller) loop() {
-	fds := []unix.PollFd{{Fd: int32(p.fd()), Events: unix.POLLIN}}
+	var fds []unix.PollFd
+	for _, fd := range p.fds() {
+		fds = append(fds, unix.PollFd{Fd: int32(fd), Events: unix.POLLIN})
+	}
 	for {
 		if _, err := unix.Poll(fds, -1); err != nil && err != unix.EINTR {
 			return

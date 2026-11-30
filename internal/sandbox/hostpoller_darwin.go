@@ -115,7 +115,7 @@ func (p *hostPoller) drain() {
 	}
 }
 
-func (p *hostPoller) fd() int { return p.kq }
+func (p *hostPoller) fds() []int { return []int{p.kq} }
 
 // keventKey is the wake-up key of host event e: the direction its filter
 // watches, with hangup at end of file.

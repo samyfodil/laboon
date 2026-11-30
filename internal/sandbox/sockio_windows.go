@@ -69,7 +69,7 @@ func (n *dnet) readLoop(s *dsock, c net.Conn) {
 			n.mu.Unlock()
 			return
 		}
-		n.changed(s)
+		n.readyIn(s)
 		for !s.closed && s.rx.n >= sockRcvBuf {
 			n.cond.Wait()
 		}
@@ -121,7 +121,7 @@ func (n *dnet) writeLoop(s *dsock, c net.Conn) {
 			}
 			break
 		}
-		n.changed(s)
+		n.readyOut(s)
 	}
 	n.mu.Unlock()
 	c.Close()
@@ -158,7 +158,7 @@ func (n *dnet) udpLoop(s *dsock, pc *net.UDPConn) {
 		keep := !s.raddr.IsValid() || s.dns || sameHost(s.raddr, from)
 		if keep && s.rx.n+m <= sockRcvBuf {
 			s.rx.push(sockSeg{b: append([]byte(nil), buf[:m]...), from: linuxAddr(from, s.family)})
-			n.changed(s)
+			n.readyIn(s)
 		}
 		n.mu.Unlock()
 	}
@@ -480,7 +480,7 @@ func (g *dguest) unixSend(s *dsock, src sendSrc, total int, dest []byte, rights 
 						defer f.unref()
 					}
 				}
-				n.changed(p)
+				n.readyIn(p)
 				sent += take
 				buf = buf[take:]
 				if len(buf) == 0 {
@@ -664,7 +664,7 @@ func (g *dguest) recv(d *dfile, want, oobCap int, flags uint32) (recvResult, lxE
 	consumed := func() {
 		n.notify()
 		if p := s.pair; p != nil {
-			n.changed(p)
+			n.readyOut(p)
 		}
 	}
 	for {

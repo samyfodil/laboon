@@ -558,7 +558,7 @@ func (g *dguest) loopConnect(d *dfile, raw []byte) int64 {
 	s.peerCred, srv.peerCred = l.cred, cr
 	s.raddr, s.peer = ap, loopAs(ap, s.family)
 	l.backlog = append(l.backlog, srv)
-	n.changed(l)
+	n.readyIn(l)
 	n.changed(s)
 	return 0
 }
@@ -611,6 +611,6 @@ func (g *dguest) loopSend(s *dsock, src sendSrc, total int, dest []byte) int64 {
 		return int64(total)
 	}
 	to.rx.push(sockSeg{b: append([]byte(nil), buf...), from: loopAs(from, to.family)})
-	n.changed(to)
+	n.readyIn(to)
 	return int64(total)
 }
