@@ -4,9 +4,9 @@ package sandbox
 
 import (
 	"errors"
-	"os"
 	"path"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -84,8 +84,7 @@ type pstate struct {
 	ruPrev  rusage // usage of the stubs this process exec'd away from
 
 	vforkDone chan struct{} // closed when a vfork child execs or exits
-	pidfdR    *os.File      // exit notifier shared by this process's pidfds (each holds a dup)
-	pidfdW    *os.File      // its write end, written and closed at exit
+	exit      *pidExit      // what this process's pidfds wait on; guarded by dfs.mu
 
 	cred  creds
 	rlim  [rlimCount]rlimit
@@ -425,11 +424,8 @@ func (fs *dfs) processExit(ps *pstate, code int, clean bool) {
 			deathsig = append(deathsig, pid, c.pdeathsig)
 		}
 	}
-	if ps.pidfdW != nil {
-		ps.pidfdW.Write([]byte{1})
-		ps.pidfdW.Close()
-		ps.pidfdR.Close()
-		ps.pidfdR, ps.pidfdW = nil, nil
+	if ps.exit != nil {
+		ps.exit.end()
 	}
 	if ps.vforkDone != nil {
 		close(ps.vforkDone)
@@ -1058,30 +1054,14 @@ func (g *dguest) pidfdOpen(pid int, flags uint64) int64 {
 // newPidfd creates a pidfd for p (close-on-exec, as Linux makes them). The
 // caller holds mu.
 func (g *dguest) newPidfd(p *pstate, nonblock bool) int64 {
-	var f *os.File
-	if p.zombie {
-		r, w, err := os.Pipe()
-		if err != nil {
-			return sErr(osErrno(err))
-		}
-		w.Write([]byte{1})
-		w.Close()
-		f = r
-	} else {
-		if p.pidfdR == nil {
-			r, w, err := os.Pipe()
-			if err != nil {
-				return sErr(osErrno(err))
-			}
-			p.pidfdR, p.pidfdW = r, w
-		}
-		nf, e := dupFile(p.pidfdR)
-		if e != 0 {
-			return sErr(e)
-		}
-		f = nf
+	if p.exit == nil {
+		p.exit = &pidExit{pollNote: g.pollNote(), done: p.zombie}
 	}
-	d := &dfile{f: f, gp: "anon_inode:[pidfd]", stub: -1, pid: p.tgid}
+	f, e := anonFile("anon_inode:[pidfd]")
+	if e != 0 {
+		return sErr(e)
+	}
+	d := &dfile{f: f, gp: "anon_inode:[pidfd]", stub: -1, pid: p.tgid, px: p.exit}
 	d.nonblock.Store(nonblock)
 	fd := g.ft.add(d, 0)
 	if fd < 0 {
@@ -1089,6 +1069,21 @@ func (g *dguest) newPidfd(p *pstate, nonblock bool) int64 {
 	}
 	g.ft.setCloexec(fd, true)
 	return int64(fd)
+}
+
+// pidExit is a process's exit as its pidfds see it: readable once it has
+// exited.
+type pidExit struct {
+	pollNote
+	mu   sync.Mutex
+	done bool
+}
+
+func (x *pidExit) end() {
+	x.mu.Lock()
+	x.done = true
+	x.touch()
+	x.mu.Unlock()
 }
 
 // pidfdPid returns the process a pidfd refers to.

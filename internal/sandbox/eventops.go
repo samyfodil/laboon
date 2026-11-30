@@ -84,11 +84,11 @@ type pidOps struct{ anonOps }
 func (pidOps) seek(*dguest, *dfile, int64, int64) int64 { return sErr(lxESPIPE) }
 
 func (pidOps) poll(_ *dguest, d *dfile, w *waiter) (uint16, pollKind) {
-	sf := d.sf
-	sf.mu.Lock()
-	defer sf.mu.Unlock()
-	queue(&sf.wq, w)
-	if sf.armed {
+	x := d.px
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	queue(&x.wq, w)
+	if x.done {
 		return lxPollIn | lxPollRdnorm, pollQueue
 	}
 	return 0, pollQueue
@@ -134,7 +134,7 @@ func eventOpsFor(d *dfile) fileOps {
 		return evOps{}
 	case d.tfd != nil:
 		return tfdOps{}
-	case d.sf != nil && d.sf.pidfd:
+	case d.px != nil:
 		return pidOps{}
 	case d.sf != nil:
 		return sfOps{}
@@ -151,3 +151,16 @@ func eventOpsFor(d *dfile) fileOps {
 type epOps struct{ anonOps }
 
 func (epOps) poll(*dguest, *dfile, *waiter) (uint16, pollKind) { return 0, pollHost }
+
+// epollExclusiveCheck is Linux's validation of EPOLLEXCLUSIVE: only on an add,
+// with in/out/err/hup/wakeup/et alone, and not on an epoll file.
+func epollExclusiveCheck(op int64, events uint32, epollTarget bool) lxErrno {
+	if events&lxEpollExclusive == 0 || op == lxEpollCtlDel {
+		return 0
+	}
+	if op == lxEpollCtlMod || epollTarget ||
+		events&^(lxEpollIn|lxEpollOut|lxEpollErr|lxEpollHup|lxEpollWakeup|lxEpollEt|lxEpollExclusive) != 0 {
+		return lxEINVAL
+	}
+	return 0
+}

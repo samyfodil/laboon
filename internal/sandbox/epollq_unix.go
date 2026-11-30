@@ -112,16 +112,3 @@ func (q *epollQueue) close() {
 	}
 	q.km.Unlock()
 }
-
-// epollExclusiveCheck is Linux's validation of EPOLLEXCLUSIVE: only on an add,
-// with in/out/err/hup/wakeup/et alone, and not on an epoll file.
-func epollExclusiveCheck(op int64, events uint32, epollTarget bool) lxErrno {
-	if events&lxEpollExclusive == 0 || op == lxEpollCtlDel {
-		return 0
-	}
-	if op == lxEpollCtlMod || epollTarget ||
-		events&^(lxEpollIn|lxEpollOut|lxEpollErr|lxEpollHup|lxEpollWakeup|lxEpollEt|lxEpollExclusive) != 0 {
-		return lxEINVAL
-	}
-	return 0
-}

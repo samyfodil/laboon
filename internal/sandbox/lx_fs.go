@@ -713,6 +713,7 @@ type dfile struct {
 	fifo     *fifoRv     // set for a named-pipe end: its open rendezvous, to drop its count on close
 	sk       *dsock      // set for a socket (f is the host socket)
 	pid      int         // set for a pidfd: the process it refers to
+	px       *pidExit    // a pidfd's process exit
 	sf       *sigFile    // set for a signalfd (f is its readiness pipe)
 	full     bool        // /dev/full: writes fail with ENOSPC
 	null     bool        // the run's null device for discarded stdio (windows: the stub serves it)

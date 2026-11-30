@@ -85,27 +85,35 @@ func (g *dguest) pollOf(d *dfile) pollState {
 		defer n.mu.Unlock()
 		var m uint16
 		if d.ev.count > 0 {
-			m |= pollInSet
+			m |= lxPollIn
 		}
 		if d.ev.count < eventfdMax {
-			m |= pollOutSet
+			m |= lxPollOut
 		}
 		return pollState{mask: m, stamp: d.ev.stamp}
 	case d.tfd != nil:
 		t := d.tfd
 		t.mu.Lock()
 		defer t.mu.Unlock()
-		return noteState(t.count != 0, t.stamp)
+		return noteState(t.count != 0, lxPollIn, t.stamp)
 	case d.sf != nil:
 		sf := d.sf
 		sf.mu.Lock()
 		defer sf.mu.Unlock()
-		return noteState(sf.armed, sf.stamp)
+		if sf.pidfd {
+			return noteState(sf.armed, pollInSet, sf.stamp)
+		}
+		return noteState(sf.armed, lxPollIn, sf.stamp)
+	case d.px != nil:
+		x := d.px
+		x.mu.Lock()
+		defer x.mu.Unlock()
+		return noteState(x.done, pollInSet, x.stamp)
 	case d.fx.in != nil:
 		in := d.fx.in
 		in.mu.Lock()
 		defer in.mu.Unlock()
-		return noteState(len(in.q) != 0, in.stamp)
+		return noteState(len(in.q) != 0, pollInSet, in.stamp)
 	case d.pty != nil:
 		return d.pty.pollState()
 	case d.ep != nil:
@@ -118,10 +126,11 @@ func (g *dguest) pollOf(d *dfile) pollState {
 	return pollState{mask: pollInSet | pollOutSet}
 }
 
-func noteState(ready bool, stamp uint64) pollState {
+// noteState is the state of a file that is readable (with mask) or not.
+func noteState(ready bool, mask uint16, stamp uint64) pollState {
 	st := pollState{stamp: stamp}
 	if ready {
-		st.mask = pollInSet
+		st.mask = mask
 	}
 	return st
 }
@@ -513,6 +522,9 @@ func (g *dguest) epollCtl(epfd, op, fd int64, evAddr uint64) int64 {
 		}
 		events = le32(b)
 		data = le64(b[epollEventSize-8:])
+	}
+	if e := epollExclusiveCheck(op, events, d.ep != nil); e != 0 {
+		return sErr(e)
 	}
 	ep := ed.ep
 	ep.mu.Lock()
