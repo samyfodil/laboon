@@ -14,6 +14,8 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/shm.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -154,16 +156,30 @@ static void moved_outside(int fds) {
 	CHECK(mkdir(at("o"), 0755) == 0, "mkdir o");
 	CHECK(mkdir(at("o/p"), 0755) == 0, "mkdir o/p");
 	CHECK(chdir(at("o/p")) == 0, "chdir o/p");
-	int dfd = -1, pfd = -1;
+	int dfd = -1, pfd = -1, gfd = -1;
 	if (fds) {
 		dfd = open(at("o"), O_RDONLY | O_DIRECTORY);
 		CHECK(dfd >= 0, "open o");
 		pfd = open(at("o/p"), O_RDONLY | O_DIRECTORY);
 		CHECK(pfd >= 0, "open o/p");
+		int g = open(at("o/p/g"), O_CREAT | O_WRONLY, 0644);
+		CHECK(g >= 0, "create o/p/g");
+		close(g);
+		gfd = open(at("o/p/g"), O_PATH);
+		CHECK(gfd >= 0, "open o/p/g O_PATH");
 	}
 	printf("ready\n");
 	fflush(stdout);
 	CHECK(read(0, &c, 1) == 1, "read the go-ahead");
+	struct sockaddr_un sa = {.sun_family = AF_UNIX};
+	strcpy(sa.sun_path, "s");
+	int ls = socket(AF_UNIX, SOCK_STREAM, 0);
+	CHECK(ls >= 0 && bind(ls, (struct sockaddr *)&sa, sizeof sa) == 0 && listen(ls, 1) == 0, "bind a socket in a cwd moved outside");
+	CHECK(stat(at("q/p/s"), &st) == 0 && S_ISSOCK(st.st_mode), "socket landed in the cwd moved outside");
+	int cs = socket(AF_UNIX, SOCK_STREAM, 0);
+	CHECK(cs >= 0 && connect(cs, (struct sockaddr *)&sa, sizeof sa) == 0, "connect to a socket in a cwd moved outside");
+	close(cs);
+	close(ls);
 	CHECK(getcwd(buf, sizeof buf) && strcmp(buf, at("q/p")) == 0, "getcwd after an outside rename: %s", buf);
 	int fd = open("f", O_CREAT | O_WRONLY, 0644);
 	CHECK(fd >= 0, "create in a cwd moved outside");
@@ -182,6 +198,11 @@ static void moved_outside(int fds) {
 		CHECK(fstatat(dfd, "../q/p/f", &st, 0) == 0, "../ from a directory fd moved outside");
 		struct stat pq;
 		CHECK(fstatat(pfd, "..", &st, 0) == 0 && stat(at("q"), &pq) == 0 && st.st_ino == pq.st_ino, "stat .. of a directory fd moved outside");
+		snprintf(link, sizeof link, "/proc/self/fd/%d", gfd);
+		n = readlink(link, buf, sizeof buf - 1);
+		buf[n > 0 ? n : 0] = 0;
+		CHECK(strcmp(buf, at("q/p/g")) == 0, "O_PATH fd link of a file moved outside: %s", buf);
+		close(gfd);
 		close(pfd);
 		close(dfd);
 	}

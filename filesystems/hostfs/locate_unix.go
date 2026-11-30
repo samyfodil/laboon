@@ -12,16 +12,44 @@ import (
 // maxLocateDepth bounds the ".." chain Locate climbs.
 const maxLocateDepth = 4096
 
-// Locate is where the directory n is now below f's root, whoever moved it: the
-// names its descriptor's ".." chain is found under, up to the root. Each name
-// is the one in its parent that reaches the child's object. false when n was
-// removed, has no descriptor of its own, or is no longer below the root.
+// Locate is where n is now below f's root, whoever moved it. A directory is
+// found by the names its descriptor's ".." chain is found under, up to the
+// root, each the name in its parent that reaches the child's object; any other
+// object by a name that reaches it in the directory laboon found it in, located
+// the same way. false when n was removed or is no longer below the root.
 func (f *HostDirFS) Locate(n core.Node) (string, bool) {
 	hn, ok := n.(*HostNode)
-	if !ok || hn.fs != f || hn.ref == nil || hn.kind != core.Dir {
+	if !ok || hn.fs != f || hn.ref == nil {
 		return "", false
 	}
-	h := hn.ref.h
+	if hn.kind != core.Dir {
+		return f.locateLeaf(hn.ref.h)
+	}
+	return f.locateDir(hn.ref.h)
+}
+
+func (f *HostDirFS) locateLeaf(h *hostHandle) (string, bool) {
+	d, name, err := h.named()
+	if err != nil {
+		return "", false
+	}
+	defer d.unref()
+	dp, ok := f.locateDir(d)
+	if !ok {
+		return "", false
+	}
+	if id, ok := f.hh.idAt(d, name); !ok || id != h.id {
+		if name, ok = nameOf(f.hh, d, h.id); !ok {
+			return "", false
+		}
+	}
+	if dp == "" {
+		return name, true
+	}
+	return dp + "/" + name, true
+}
+
+func (f *HostDirFS) locateDir(h *hostHandle) (string, bool) {
 	r, ok := f.rootHandle()
 	if !ok || h.acquire() != nil {
 		return "", false

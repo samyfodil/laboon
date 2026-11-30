@@ -1173,11 +1173,14 @@ func (t *dguest) fdNode(d *dfile) *pnode {
 			// the container, once the fifo sits outside the new root. A followed
 			// stat reports the object's own identity (fdLinkStat), so fstat(fd) and
 			// stat(/proc/self/fd/<n>) agree the way a runtime's fifo check expects.
-			del := ""
 			if !t.reaches(name, d.path.Node) {
-				del = " (deleted)"
+				if l, ok := t.vns().Locate(namespace.Loc{FS: d.path.FS, Node: d.path.Node, Path: name}); ok {
+					name = l.Path
+				} else {
+					name += " (deleted)"
+				}
 			}
-			return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: name + del}
+			return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: name}
 		}
 		if !d.held() {
 			return plink(name) // a memfd named by a path: no host object to reopen
