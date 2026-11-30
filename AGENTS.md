@@ -71,6 +71,18 @@ become an I/O engine.
   everything else.
   Do not widen the guest filter or make the hop loop read writable memory for
   convenience; route the call through the hop thread instead.
+- A syscall handler reaches an open file only through its description's
+  `fileOps` and the `core.File`/`core.Node` behind it. A backend's host
+  descriptor or host path is used only inside that backend's implementation.
+  The fixed exceptions are: binding and reaching a host AF_UNIX socket
+  (`BindSocket`/`ReachSocket`); a `core.Mapper` handing its host object to
+  the hop thread or stub for one mapping; the stub channel, the hop thread's
+  descriptors and the bridge objects (shared backings, the image cache)
+  mapped into the stub; host sockets under `WithNet`; and the host terminal
+  in `cmd/laboon`. The supervisor's own host reads (host `/proc` for
+  process accounting and memory maps, run temp files, loader images) touch
+  no guest object. Devices are served by the supervisor (`devfs.go`), never
+  by opening a host device.
 
 ## Rule 4: native code is Zig, supervisor code is Go
 

@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/sendfile.h>
@@ -93,6 +94,9 @@ static void dev(const char *path, int minor) {
 	CHECK(read(fd2, b, 4) == (minor == 3 ? 0 : 4));
 	CHECK(write(fd2, "x", 1) == -1 && errno == EBADF);
 	close(fd2);
+	CHECK(flock(fd, LOCK_EX | LOCK_NB) == 0 && flock(fd, LOCK_UN) == 0);
+	struct flock fl = {.l_type = F_RDLCK, .l_whence = SEEK_SET};
+	CHECK(fcntl(fd, F_SETLK, &fl) == 0);
 	int wo = open(path, O_WRONLY);
 	CHECK(wo >= 0 && read(wo, b, 1) == -1 && errno == EBADF);
 	close(wo);
