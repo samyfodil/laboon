@@ -58,7 +58,7 @@ func (fs *DarwinFS) lookupH(dir *hostHandle, rel string) (*hostHandle, os.FileIn
 		return nil, nil, &os.PathError{Op: "lookup", Path: rel, Err: err}
 	}
 	if HostKind(fi) != core.Dir {
-		return newNamedHandle(dir, rel, fileID(fi)), fi, nil
+		return newNamedHandle(-1, dir, rel, fileID(fi)), fi, nil
 	}
 	fd, err := unix.Openat(dir.fd, rel, darwinDirOpen, 0)
 	if err != nil {

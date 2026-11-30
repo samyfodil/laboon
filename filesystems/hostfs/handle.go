@@ -37,9 +37,10 @@ type handleHost interface {
 type hostHandle struct {
 	fd int // the object's descriptor, or -1 where it is reached by parent and name
 	id core.NodeID
-	// parent and name reach an object the host can pin no descriptor of
-	// (darwin's non-directories): the name in its directory's handle, which
-	// this handle holds.
+	// parent and name are the non-directory's name in its directory's handle,
+	// which this handle holds: the only way to reach an object the host pins
+	// no descriptor of (darwin), and the way to open one without the host's
+	// /proc (Linux).
 	parent *hostHandle
 	name   string
 	refs   atomic.Int32 // holds plus operations in flight; -1 once closed
@@ -95,12 +96,12 @@ func newHandle(fd int, id core.NodeID) *hostHandle {
 	return h
 }
 
-// newNamedHandle is a handle of the object id reached by name in the
-// directory handle parent, which the caller has referenced; the new handle
-// holds the directory for as long as it lives.
-func newNamedHandle(parent *hostHandle, name string, id core.NodeID) *hostHandle {
+// newNamedHandle is a handle of the object id named name in the directory
+// handle parent, which the caller has referenced, pinned by fd or by nothing
+// (-1); the new handle holds the directory for as long as it lives.
+func newNamedHandle(fd int, parent *hostHandle, name string, id core.NodeID) *hostHandle {
 	parent.refs.Add(1)
-	h := &hostHandle{fd: -1, id: id, parent: parent, name: name}
+	h := &hostHandle{fd: fd, id: id, parent: parent, name: name}
 	h.refs.Store(1)
 	h.used.Store(true)
 	handles.add(h)

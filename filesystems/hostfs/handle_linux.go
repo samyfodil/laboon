@@ -2,6 +2,9 @@ package hostfs
 
 import (
 	"os"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
@@ -10,16 +13,39 @@ import (
 )
 
 // A Linux handle is an O_PATH descriptor of the object itself, opened below
-// its directory's handle with openat2 refusing symlinks and any escape.
+// its directory's handle with openat2 refusing symlinks and any escape. A
+// non-directory's handle also keeps its name in its directory, so it opens
+// without the host's /proc (absent, or synthetic under a nested laboon).
+
+func openBeneath(dir int, name string, flags int) (int, error) {
+	how := unix.OpenHow{
+		Flags:   uint64(flags | unix.O_NOFOLLOW | unix.O_CLOEXEC),
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS,
+	}
+	for {
+		fd, err := unix.Openat2(dir, name, &how)
+		if err != unix.EINTR {
+			return fd, err
+		}
+	}
+}
 
 func (fs *LinuxFS) lookupH(dir *hostHandle, rel string) (*hostHandle, os.FileInfo, error) {
 	if rel == "" {
 		rel = "."
 	}
-	fd, err := unix.Openat2(dir.fd, rel, &unix.OpenHow{
-		Flags:   unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS,
-	})
+	if i := strings.LastIndexByte(rel, '/'); i > 0 {
+		p, pfi, err := fs.lookupH(dir, rel[:i])
+		if err != nil {
+			return nil, nil, err
+		}
+		defer p.unref()
+		if HostKind(pfi) != core.Dir {
+			return nil, nil, &os.PathError{Op: "lookup", Path: rel, Err: unix.ENOTDIR}
+		}
+		return fs.lookupH(p, rel[i+1:])
+	}
+	fd, err := openBeneath(dir.fd, rel, unix.O_PATH)
 	if err != nil {
 		return nil, nil, &os.PathError{Op: "lookup", Path: rel, Err: err}
 	}
@@ -27,6 +53,9 @@ func (fs *LinuxFS) lookupH(dir *hostHandle, rel string) (*hostHandle, os.FileInf
 	if err := unix.Fstat(fd, (*unix.Stat_t)(unsafe.Pointer(&fi.st))); err != nil {
 		unix.Close(fd)
 		return nil, nil, err
+	}
+	if HostKind(fi) != core.Dir && rel != "." {
+		return newNamedHandle(fd, dir, rel, fileID(fi)), fi, nil
 	}
 	return newHandle(fd, fileID(fi)), fi, nil
 }
@@ -60,24 +89,89 @@ func (fs *LinuxFS) readlinkH(h *hostHandle) (string, error) {
 	}
 }
 
-// openH opens the object through its descriptor's /proc magic link, which
-// reaches the object itself with the usual permission checks; the handle
-// already refused a symlink, so O_NOFOLLOW would only trip on the link.
+// procFd names this process's descriptors as magic links, which reach an
+// object whatever became of its names.
+var procFd = "/proc/self/fd/"
+
+// openH opens the object itself: a directory below its own descriptor, any
+// other by its name in its directory while that name still reaches it, and
+// otherwise (renamed or unlinked) through its descriptor's /proc magic link,
+// as a reopen of /proc/self/fd/N does on Linux. An open whose name another
+// object took is caught off the opened descriptor and never kept.
 func (fs *LinuxFS) openH(h *hostHandle, flags int) (*os.File, error) {
 	var st unix.Stat_t
 	if err := unix.Fstat(h.fd, &st); err != nil {
 		return nil, err
 	}
 	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
-		return nil, &os.PathError{Op: "open", Path: "", Err: unix.ELOOP}
+		return nil, &os.PathError{Op: "open", Path: h.name, Err: unix.ELOOP}
 	}
-	fd, err := unix.Openat(unix.AT_FDCWD, procFdPath(h.fd), flags&^(unix.O_NOFOLLOW|unix.O_CREAT|unix.O_EXCL)|unix.O_CLOEXEC, 0)
+	flags = flags&^(unix.O_NOFOLLOW|unix.O_CREAT|unix.O_EXCL) | unix.O_CLOEXEC | unix.O_NOCTTY
+	if h.parent == nil {
+		fd, err := openBeneath(h.fd, ".", flags)
+		if err != nil {
+			return nil, &os.PathError{Op: "open", Path: "", Err: err}
+		}
+		return os.NewFile(uintptr(fd), ""), nil
+	}
+	fd, err := fs.openNamed(h, flags, st.Mode&unix.S_IFMT == unix.S_IFIFO)
+	if err == unix.ENOENT || err == unix.ELOOP {
+		fd, err = openProc(h.fd, flags)
+	}
 	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: "", Err: err}
+		return nil, &os.PathError{Op: "open", Path: h.name, Err: err}
 	}
-	return os.NewFile(uintptr(fd), ""), nil
+	return os.NewFile(uintptr(fd), h.name), nil
 }
 
+// openNamed opens h's name in its directory, ENOENT when the name reaches
+// another object. Anything but a fifo opens nonblocking first, so an
+// impostor fifo cannot hold the open, and gets its own flags back after.
+func (fs *LinuxFS) openNamed(h *hostHandle, flags int, fifo bool) (int, error) {
+	of := flags
+	if !fifo {
+		of |= unix.O_NONBLOCK
+	}
+	fd, err := openBeneath(h.parent.fd, h.name, of)
+	if err != nil {
+		return -1, err
+	}
+	fi := &HostInfo{}
+	if err := unix.Fstat(fd, (*unix.Stat_t)(unsafe.Pointer(&fi.st))); err != nil {
+		unix.Close(fd)
+		return -1, err
+	}
+	if fileID(fi) != h.id {
+		unix.Close(fd)
+		return -1, unix.ENOENT
+	}
+	if of != flags {
+		fl, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
+		if err == nil {
+			_, err = unix.FcntlInt(uintptr(fd), unix.F_SETFL, fl&^unix.O_NONBLOCK)
+		}
+		if err != nil {
+			unix.Close(fd)
+			return -1, err
+		}
+	}
+	return fd, nil
+}
+
+// openProc reopens fd through its magic link; a host without that /proc
+// fails ENOENT, as the name the object had is gone.
+func openProc(fd, flags int) (int, error) {
+	nfd, err := unix.Openat(unix.AT_FDCWD, procFd+strconv.Itoa(fd), flags, 0)
+	if err == unix.ENOTDIR || err == unix.ELOOP {
+		err = unix.ENOENT
+	}
+	return nfd, err
+}
+
+// chmodH changes the object's mode through its own descriptor: fchmodat2
+// with AT_EMPTY_PATH where the kernel has it, the /proc magic link where the
+// host mounts one, and last its name in its directory, checked to still name
+// it.
 func (fs *LinuxFS) chmodH(h *hostHandle, mode uint32) error {
 	var st unix.Stat_t
 	if err := unix.Fstat(h.fd, &st); err != nil {
@@ -86,7 +180,39 @@ func (fs *LinuxFS) chmodH(h *hostHandle, mode uint32) error {
 	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
 		return nil
 	}
-	return unix.Fchmodat(unix.AT_FDCWD, procFdPath(h.fd), mode, 0)
+	if h.parent == nil {
+		return unix.Fchmodat(h.fd, ".", mode, 0)
+	}
+	if err := fchmodat2(h.fd, "", mode, unix.AT_EMPTY_PATH); err != unix.ENOSYS && err != unix.EINVAL && err != unix.EOPNOTSUPP {
+		return err
+	}
+	if err := unix.Fchmodat(unix.AT_FDCWD, procFd+strconv.Itoa(h.fd), mode, 0); err != unix.ENOENT && err != unix.ENOTDIR {
+		return err
+	}
+	if id, ok := fs.idAt(h.parent, h.name); !ok || id != h.id {
+		return unix.ENOENT
+	}
+	return unix.Fchmodat(h.parent.fd, h.name, mode, 0)
+}
+
+var noFchmodat2 atomic.Bool
+
+func fchmodat2(dir int, name string, mode uint32, flags int) error {
+	if noFchmodat2.Load() {
+		return unix.ENOSYS
+	}
+	p, err := unix.BytePtrFromString(name)
+	if err != nil {
+		return err
+	}
+	_, _, e := unix.Syscall6(unix.SYS_FCHMODAT2, uintptr(dir), uintptr(unsafe.Pointer(p)), uintptr(mode), uintptr(flags), 0, 0)
+	if e == 0 {
+		return nil
+	}
+	if e == unix.ENOSYS {
+		noFchmodat2.Store(true)
+	}
+	return e
 }
 
 func (fs *LinuxFS) utimesH(h *hostHandle, atime, mtime syscall.Timespec) error {
@@ -140,7 +266,23 @@ func (fs *LinuxFS) renameAt(from *hostHandle, fname string, to *hostHandle, tnam
 
 // linkAt links the object itself through its descriptor's /proc magic link,
 // which an unprivileged process may follow where AT_EMPTY_PATH needs
-// CAP_DAC_READ_SEARCH.
+// CAP_DAC_READ_SEARCH. Without that /proc it links its name in its directory
+// and undoes a link that reached another object.
 func (fs *LinuxFS) linkAt(target, dir *hostHandle, name string) error {
-	return unix.Linkat(unix.AT_FDCWD, procFdPath(target.fd), dir.fd, name, unix.AT_SYMLINK_FOLLOW)
+	err := unix.Linkat(unix.AT_FDCWD, procFd+strconv.Itoa(target.fd), dir.fd, name, unix.AT_SYMLINK_FOLLOW)
+	if (err != unix.ENOENT && err != unix.ENOTDIR) || target.parent == nil {
+		return err
+	}
+	if id, ok := fs.idAt(target.parent, target.name); !ok || id != target.id {
+		return unix.ENOENT
+	}
+	if err := unix.Linkat(target.parent.fd, target.name, dir.fd, name, 0); err != nil {
+		return err
+	}
+	if id, ok := fs.idAt(dir, name); !ok || id != target.id {
+		unix.Unlinkat(dir.fd, name, 0)
+		return unix.ENOENT
+	}
+	return nil
 }
+
