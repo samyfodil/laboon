@@ -309,6 +309,9 @@ func (n *diskNode) SetAttr(u core.AttrUpdate) error {
 			if err != nil {
 				return err
 			}
+			if n.kind == core.Symlink {
+				return lchtimesIn(r, name, at, mt)
+			}
 			return r.Chtimes(name, at, mt)
 		}); err != nil {
 			return err
@@ -338,6 +341,17 @@ func (n *diskNode) Open(flags int) (core.File, error) {
 		return nil, err
 	}
 	return hostFile{File: f}, nil
+}
+
+// lchtimesIn sets the times of the symlink name itself, opened relative to its
+// parent inside r.
+func lchtimesIn(r *os.Root, name string, at, mt time.Time) error {
+	d, err := r.Open(filepath.Dir(name))
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return lutimesAt(d, filepath.Base(name), at, mt)
 }
 
 func statTimes(r *os.Root, name string, u core.AttrUpdate) (time.Time, time.Time, error) {

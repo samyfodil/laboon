@@ -124,11 +124,13 @@ func NewHostFS(rootAbs, upperAbs, workAbs string) HostFS {
 	}
 	if rootAbs != "" {
 		fs.lowerExact = !CaseSensitive(rootAbs)
-		loadLowerMeta(rootAbs)
 	}
 	fs.addAnchor(rootAbs, fs.lowerExact)
 	fs.addAnchor(upperAbs, fs.upperExact)
 	fs.addAnchor(workAbs, fs.upperExact)
+	if rootAbs != "" {
+		fs.loadLowerMeta()
+	}
 	return fs
 }
 
@@ -143,15 +145,10 @@ const fileFlagsReparseBackup = windows.FILE_FLAG_BACKUP_SEMANTICS | windows.FILE
 
 var extPath = ExtPath
 
-func openAttr(p string, access uint32) (windows.Handle, error) {
-	return windows.CreateFile(extPath(p), access,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-		nil, windows.OPEN_EXISTING, fileFlagsReparseBackup, 0)
-}
-
 // loadLowerMeta reads <root>.lcmeta (winfs.go): each entry's mode, and
 // its owner when it is not root's.
-func loadLowerMeta(root string) {
+func (fs *WinFS) loadLowerMeta() {
+	root := fs.rootAbs
 	winMeta.mu.Lock()
 	done := winMeta.loaded[root]
 	if winMeta.loaded == nil {
@@ -167,14 +164,17 @@ func loadLowerMeta(root string) {
 		return
 	}
 	defer f.Close()
-	rk, _, err := keyOf(root)
-	if err != nil {
+	var rk fileKey
+	if fs.openObj(root, 0, shareAll, windows.FILE_DIRECTORY_FILE, func(_ windows.Handle, fi *windows.ByHandleFileInformation, _ winPlace) error {
+		rk = handleKey(fi)
+		return nil
+	}) != nil {
 		return
 	}
 	cache := lowerMetaCache(root, f, rk)
 	ents, ok := readMetaCache(cache)
 	if !ok {
-		ents = scanLowerMeta(root, f)
+		ents = fs.scanLowerMeta(f)
 		writeMetaCache(cache, ents)
 	}
 	for _, e := range ents {
@@ -200,7 +200,7 @@ type metaEnt struct {
 // scanLowerMeta resolves the .lcmeta entries to file ids. One directory
 // listing per directory gives every entry's file id, far cheaper than
 // opening each file.
-func scanLowerMeta(root string, f *os.File) []metaEnt {
+func (fs *WinFS) scanLowerMeta(f *os.File) []metaEnt {
 	var out []metaEnt
 	dirs := map[string]map[string]dirEnt{}
 	sc := bufio.NewScanner(f)
@@ -212,7 +212,7 @@ func scanLowerMeta(root string, f *os.File) []metaEnt {
 		dir, name := path.Split("/" + e.Path)
 		ents, ok := dirs[dir]
 		if !ok {
-			_, ents = dirList(HostPath(root, dir))
+			ents = fs.dirList(HostPath(fs.rootAbs, dir))
 			dirs[dir] = ents
 		}
 		if de, ok := ents[EscapeName(name)]; ok {
@@ -283,25 +283,32 @@ type dirEnt struct {
 }
 
 // dirList maps the names in host directory dir to their file ids and
-// attributes, with dir's volume serial, which they share unless they are
-// reparse points.
-func dirList(dir string) (uint32, map[string]dirEnt) {
-	h, err := openAttr(dir, windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE)
-	if err != nil {
-		return 0, map[string]dirEnt{}
-	}
-	defer windows.CloseHandle(h)
-	var fi windows.ByHandleFileInformation
-	if windows.GetFileInformationByHandle(h, &fi) != nil {
-		return 0, map[string]dirEnt{}
-	}
-	ents, _ := listHandle(h)
-	return fi.VolumeSerialNumber, ents
+// attributes; an unreadable directory lists nothing.
+func (fs *WinFS) dirList(dir string) map[string]dirEnt {
+	ents := map[string]dirEnt{}
+	fs.openObj(dir, windows.FILE_LIST_DIRECTORY, shareAll, windows.FILE_DIRECTORY_FILE, func(h windows.Handle, fi *windows.ByHandleFileInformation, _ winPlace) error {
+		if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+			return lxELOOP
+		}
+		var err error
+		ents, err = listHandle(h)
+		return err
+	})
+	return ents
 }
 
 // listHandle maps the names in the directory h is open on to their file ids
 // and attributes.
 func listHandle(h windows.Handle) (map[string]dirEnt, error) {
+	return listDir(func(class uint32, buf []byte) error {
+		return windows.GetFileInformationByHandleEx(h, class, &buf[0], uint32(len(buf)))
+	})
+}
+
+// listDir runs a directory listing through query. A directory with no
+// entries at all, not even . and .., answers the first query with
+// ERROR_FILE_NOT_FOUND: that is an empty listing, as is the end of one.
+func listDir(query func(class uint32, buf []byte) error) (map[string]dirEnt, error) {
 	ents := map[string]dirEnt{}
 	// The entries are 8-byte aligned records, and a misaligned buffer fails
 	// the call (STATUS_DATATYPE_MISALIGNMENT): a []byte the compiler keeps on
@@ -310,8 +317,8 @@ func listHandle(h windows.Handle) (map[string]dirEnt, error) {
 	buf := unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), 8*len(words))
 	class := uint32(windows.FileIdBothDirectoryRestartInfo)
 	for {
-		if err := windows.GetFileInformationByHandleEx(h, class, &buf[0], uint32(len(buf))); err != nil {
-			if err == windows.ERROR_NO_MORE_FILES {
+		if err := query(class, buf); err != nil {
+			if err == windows.ERROR_NO_MORE_FILES || err == windows.ERROR_FILE_NOT_FOUND {
 				return ents, nil
 			}
 			return ents, err
@@ -337,19 +344,6 @@ func listHandle(h windows.Handle) (map[string]dirEnt, error) {
 			off += next
 		}
 	}
-}
-
-func keyOf(p string) (fileKey, *windows.ByHandleFileInformation, error) {
-	h, err := openAttr(p, windows.FILE_READ_ATTRIBUTES)
-	if err != nil {
-		return fileKey{}, nil, &os.PathError{Op: "lstat", Path: p, Err: err}
-	}
-	defer windows.CloseHandle(h)
-	var fi windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
-		return fileKey{}, nil, &os.PathError{Op: "lstat", Path: p, Err: err}
-	}
-	return handleKey(&fi), &fi, nil
 }
 
 func handleKey(fi *windows.ByHandleFileInformation) fileKey {

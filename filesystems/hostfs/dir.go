@@ -59,6 +59,8 @@ func (l *Layer) ApplyTo(root string) error {
 	}
 	defer r.Close()
 	links := map[uint64]string{} // layer inode -> first target materialized, to relink
+	ids := newLayerIdents(l.dir)
+	defer ids.close()
 	err = filepath.WalkDir(l.dir, func(hp string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -116,7 +118,7 @@ func (l *Layer) ApplyTo(root string) error {
 			// Names that shared an inode in the layer stay hardlinks in root, so a
 			// later build step sees the same link group, not independent copies.
 			linked := false
-			if id, nlink, ok := fileIdent(hp, fi); ok && nlink > 1 {
+			if id, nlink, ok := ids.fileIdent(hp, fi); ok && nlink > 1 {
 				if first, seen := links[id]; seen {
 					r.Remove(target)
 					if r.Link(first, target) == nil {

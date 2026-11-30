@@ -4,19 +4,63 @@ package hostfs
 
 import (
 	"os"
+	"path/filepath"
 
 	"golang.org/x/sys/windows"
 )
 
-// fileIdent is a file's NTFS file id and link count, for spotting the names that
-// share an inode (a hardlink group). The os.FileInfo of a walk or lstat carries
-// neither, so it is read from a handle; the FileInfo is unused.
-func fileIdent(hp string, _ os.FileInfo) (id uint64, nlink uint64, ok bool) {
-	k, fi, err := keyOf(hp)
-	if err != nil {
+// layerIdents reads the identity of the files under a layer directory from
+// handles opened relative to a held handle on it, never by a whole path
+// (winwalk_windows.go), so a reparse point swapped in on the way stops the
+// read. The os.FileInfo of a walk carries no file id, link count or side-table
+// key, which is why a handle is needed at all.
+type layerIdents struct{ fs *WinFS }
+
+func newLayerIdents(dir string) layerIdents {
+	fs := &WinFS{rootAbs: filepath.Clean(dir)}
+	fs.addAnchor(fs.rootAbs, false)
+	return layerIdents{fs}
+}
+
+func (l layerIdents) close() { l.fs.closeAnchors() }
+
+func (l layerIdents) key(hp string) (fileKey, windows.ByHandleFileInformation, bool) {
+	var out windows.ByHandleFileInformation
+	err := l.fs.openObj(hp, 0, shareAll, 0, func(_ windows.Handle, fi *windows.ByHandleFileInformation, _ winPlace) error {
+		out = *fi
+		return nil
+	})
+	return handleKey(&out), out, err == nil
+}
+
+// fileIdent is a file's NTFS file id and link count, for spotting the names
+// that share an inode (a hardlink group).
+func (l layerIdents) fileIdent(hp string, _ os.FileInfo) (id uint64, nlink uint64, ok bool) {
+	k, fi, ok := l.key(hp)
+	if !ok {
 		return 0, 0, false
 	}
 	return k.id, uint64(fi.NumberOfLinks), true
+}
+
+// pathDevIno is the identity a node of the file at hp reports: its volume
+// serial and file id.
+func (l layerIdents) pathDevIno(hp string, _ os.FileInfo) (dev, ino uint64) {
+	k, _, ok := l.key(hp)
+	if !ok {
+		return 0, 0
+	}
+	return uint64(k.vol), k.id
+}
+
+// hostTyped is the guest mode, type bits included, WinFS keeps for hp in its
+// side table: a symlink, fifo or socket it made, or a mode it was given.
+func (l layerIdents) hostTyped(hp string) (uint32, bool) {
+	k, _, ok := l.key(hp)
+	if !ok {
+		return 0, false
+	}
+	return metaGet(k)
 }
 
 // fileIdentOf is fileIdent for an open file, read from its handle.
@@ -26,16 +70,6 @@ func fileIdentOf(f *os.File) (id uint64, nlink uint64, ok bool) {
 		return 0, 0, false
 	}
 	return handleKey(&fi).id, uint64(fi.NumberOfLinks), true
-}
-
-// pathDevIno is the identity a node of the file at hp reports: its volume serial
-// and file id, read from a handle as the walk's os.FileInfo carries neither.
-func pathDevIno(hp string, _ os.FileInfo) (dev, ino uint64) {
-	k, _, err := keyOf(hp)
-	if err != nil {
-		return 0, 0
-	}
-	return uint64(k.vol), k.id
 }
 
 // hostSymlinks reports that a layer holds a symlink as a host symlink, and
@@ -52,13 +86,3 @@ const (
 // holds and back (winfs.go).
 func hostLink(t string) string  { return HostLink(t) }
 func guestLink(t string) string { return GuestLink(t) }
-
-// hostTyped is the guest mode, type bits included, WinFS keeps for hp in its
-// side table: a symlink, fifo or socket it made, or a mode it was given.
-func hostTyped(hp string) (uint32, bool) {
-	k, _, err := keyOf(hp)
-	if err != nil {
-		return 0, false
-	}
-	return metaGet(k)
-}
