@@ -15,11 +15,14 @@ import (
 // anonOps is what every anonymous-inode file (eventfd, timerfd, signalfd,
 // pidfd, inotify, epoll) shares: Linux's anon_inodefs inode, no positional
 // I/O, and noop_llseek's lseek, which reports position 0.
-type anonOps struct{}
+type anonOps struct {
+	noXattrs
+	noMap
+}
 
-// anonInode marks an implementation as anonOps': an open of the file through
-// /proc/<pid>/fd fails as it does for anon_inodefs's inode (EACCES).
-func (anonOps) anonInode() {}
+// reopen of an anonymous file through /proc/<pid>/fd fails as it does for
+// anon_inodefs's inode (EACCES).
+func (anonOps) reopen(*dguest, *dfile, int64) (*dfile, lxErrno) { return nil, lxEACCES }
 
 // anonIno is the one anon_inodefs inode every anonymous file shares, as on
 // Linux.

@@ -40,8 +40,57 @@ type fileOps interface {
 	// setFlags applies a change of the F_SETFL status flags, after the
 	// description's own copy (fx.oflags) is checked and before it is updated.
 	setFlags(g *dguest, d *dfile, flags int64)
+	// xattrs is what an fd-level xattr call acts on, the file's inode: false
+	// for an object of no filesystem (a pipe, a socket, an anonymous file),
+	// which keeps none.
+	xattrs(g *dguest, d *dfile) (core.XattrFile, bool)
+	// mapObject lends fn the host object a mapping of the file is made from,
+	// with the file's bytes for the code a mapping must rewrite, for that one
+	// mapping only (core.Mapper). ok is false for a file with no host object
+	// to map: a non-host regular file (mapped from its bytes instead) or a
+	// kind that cannot be mapped at all.
+	mapObject(d *dfile, write bool, fn func(fd int, r io.ReaderAt) error) (ok bool, err error)
+	// reopen is open(2) of the magic link /proc/<pid>/fd/<n> naming the
+	// description's object, with flags: a new description of the object.
+	reopen(g *dguest, d *dfile, flags int64) (*dfile, lxErrno)
 	release(d *dfile)
 }
+
+// noMap is mapObject of a kind with nothing to map: mmap answers ENODEV.
+type noMap struct{}
+
+func (noMap) mapObject(*dfile, bool, func(int, io.ReaderAt) error) (bool, error) {
+	return false, nil
+}
+
+// fsXattrs is the xattrs of a filesystem object: its open handle's, else the
+// node of a directory or a special.
+type fsXattrs struct{}
+
+func (fsXattrs) xattrs(g *dguest, d *dfile) (core.XattrFile, bool) {
+	if h := d.metaFile(); h != nil {
+		x, ok := h.(core.XattrFile)
+		return x, ok
+	}
+	if d.vf != nil {
+		x, ok := d.vf.(core.XattrFile)
+		return x, ok
+	}
+	if _, n, ok := g.dirAt(d); ok {
+		x, ok := n.(core.XattrNode)
+		return x, ok
+	}
+	if d.sn != nil {
+		x, ok := d.sn.(core.XattrNode)
+		return x, ok
+	}
+	return nil, false
+}
+
+// noXattrs is the xattrs of an object of no filesystem.
+type noXattrs struct{}
+
+func (noXattrs) xattrs(*dguest, *dfile) (core.XattrFile, bool) { return nil, false }
 
 // pollKind says how a poll result was made.
 type pollKind uint8
@@ -180,7 +229,11 @@ func badLen(v [][2]uint64) bool { return len(v) == 1 && int64(v[0][1]) < 0 }
 
 // regOps is a regular file, whatever backs it: its bytes go through its
 // core.File at laboon's offset (regfile.go).
-type regOps struct{}
+type regOps struct{ fsXattrs }
+
+func (regOps) mapObject(d *dfile, write bool, fn func(int, io.ReaderAt) error) (bool, error) {
+	return withMapObject(d.vf, write, func(fd int) error { return fn(fd, d.vf) })
+}
 
 func (regOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 {
 	if badLen(v) {
@@ -230,7 +283,7 @@ func (regOps) ioctl(g *dguest, d *dfile, req, arg uint64) int64 {
 	if err != nil {
 		return sErr(osErrno(err))
 	}
-	pos, err := d.tell()
+	pos, err := d.vfSeek(0, io.SeekCurrent)
 	if err != nil {
 		return sErr(osErrno(err))
 	}
@@ -288,8 +341,6 @@ func (regOps) setFlags(g *dguest, d *dfile, flags int64) {
 	}
 	if a, ok := d.fsFile().(core.AppendSetter); ok {
 		a.SetAppend(flags&lxOAppend != 0)
-	} else if d.f != nil {
-		setHostAppend(hostFd(d.f), flags&lxOAppend != 0)
 	}
 }
 
@@ -297,7 +348,10 @@ func (regOps) release(d *dfile) { d.releaseAll() }
 
 // dirOps is a directory opened by openat: its stream is the merged listing of
 // the directory it opened (dirID), and its metadata that directory's.
-type dirOps struct{}
+type dirOps struct {
+	fsXattrs
+	noMap
+}
 
 func (dirOps) read(*dguest, *dfile, [][2]uint64, int64) int64          { return sErr(lxEISDIR) }
 func (dirOps) write(*dguest, *dfile, [][2]uint64) int64                { return sErr(lxEBADF) }
@@ -421,4 +475,32 @@ func (d *dfile) memDir() core.Node {
 		return nil
 	}
 	return d.mem.vn
+}
+
+// reopen of a regular file: a new description of the same open file, with an
+// offset of its own, through a second handle on it.
+func (regOps) reopen(g *dguest, d *dfile, flags int64) (*dfile, lxErrno) {
+	acc := flags & lxOAccmod
+	// A regular file: a new description of the same open file, with an offset
+	// of its own, through a second handle on it.
+	if own := d.fx.oflags & lxOAccmod; d.fx.hasFlags && own != lxORdwr && own != acc {
+		return nil, lxEACCES
+	}
+	du, ok := d.vf.(interface{ Dup() (core.File, error) })
+	if !ok {
+		return d, 0 // a backing with no second handle: the description itself
+	}
+	nf, err := du.Dup()
+	if err != nil {
+		return nil, osErrno(err)
+	}
+	nd := &dfile{gp: d.gp, stub: -1, vf: nf, vn: d.vn, fs: d.fs}
+	if d.hf != nil {
+		nd.hf = nf
+	}
+	return nd, 0
+}
+
+func (dirOps) reopen(g *dguest, d *dfile, flags int64) (*dfile, lxErrno) {
+	return g.reopenHost(d, flags)
 }

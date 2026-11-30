@@ -84,7 +84,7 @@ func (g *dguest) lockKey(d *dfile) (lkey, lxErrno) {
 		id := info.ID()
 		return lkey{g.dfs, g.ov.originOf(ikey{id.Dev, id.Ino})}, 0
 	}
-	if d.f == nil && d.sn != nil { // a device the supervisor serves: its guest object
+	if d.sn != nil { // a device: its guest object
 		id := d.sn.ID()
 		return lkey{g.dfs, g.ov.originOf(ikey{id.Dev, id.Ino})}, 0
 	}
@@ -234,17 +234,13 @@ func (g *dguest) fcntlLock(d *dfile, cmd int64, addr uint64) int64 {
 	switch whence {
 	case io.SeekStart:
 	case io.SeekCurrent:
-		p, err := d.tell()
-		if err != nil {
-			return sErr(osErrno(err))
-		}
-		base = p
+		base = max(d.ops.seek(g, d, 0, io.SeekCurrent), 0) // a stream's f_pos stays 0
 	case io.SeekEnd:
-		_, size, err := d.hostStat()
-		if err != nil {
-			return sErr(osErrno(err))
+		st, e := d.ops.stat(g, d)
+		if e != 0 {
+			return sErr(e)
 		}
-		base = size
+		base = st.size
 	default:
 		return sErr(lxEINVAL)
 	}

@@ -37,7 +37,7 @@ func memDevOf(rdev uint64) (memDev, bool) {
 // n (a synthetic /dev node or one made by mknod), which answers its fstat and
 // attribute changes.
 func (g *dguest) openMemDev(m memDev, n core.Node, gp string) *dfile {
-	d := &dfile{gp: gp, stub: -1, ops: devOps{m}}
+	d := &dfile{gp: gp, stub: -1, ops: devOps{m: m}}
 	d.holdNode(n)
 	return d
 }
@@ -50,7 +50,11 @@ func (d *dfile) isZeroDev() bool {
 
 // devOps is an open memory device, Linux's null_fops, zero_fops, full_fops and
 // the random devices' fops.
-type devOps struct{ m memDev }
+type devOps struct {
+	fsXattrs
+	noMap
+	m memDev
+}
 
 func (o devOps) fill(b []byte) {
 	switch o.m {
@@ -246,4 +250,19 @@ func (g *dguest) openTTY(gp string, flags int64) (int64, bool) {
 		return 0, false
 	}
 	return g.openTermDev(n.rdev, flags)
+}
+
+// reopen of a device: a new description of the same device and guest object,
+// with a handle of its own on the object, which still reaches it unlinked.
+func (o devOps) reopen(g *dguest, d *dfile, _ int64) (*dfile, lxErrno) {
+	nd := &dfile{gp: d.gp, stub: -1, ops: o, sn: d.sn}
+	if du, ok := d.metaFile().(interface{ Dup() (core.File, error) }); ok {
+		nf, err := du.Dup()
+		if err != nil {
+			return nil, osErrno(err)
+		}
+		nd.hf = nf
+		g.ov.trackFile(nd)
+	}
+	return nd, 0
 }

@@ -7,7 +7,10 @@ import "github.com/samyfodil/laboon/core"
 // memOps is an open synthetic /proc, /sys or cgroup file (d.mem): Linux's
 // seq_file and simple_attr files, whose bytes are generated on demand from
 // the node, and /proc/<pid>/mem, which reads and writes the process's memory.
-type memOps struct{}
+type memOps struct {
+	fsXattrs
+	noMap
+}
 
 func (memOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 {
 	m := d.mem
@@ -190,3 +193,5 @@ func (memOps) fallocate(*dguest, *dfile, int64, int64, int64) int64 { return sEr
 func (memOps) fsync(*dguest, *dfile, bool) int64                    { return sErr(lxEINVAL) }
 func (memOps) setFlags(*dguest, *dfile, int64)                      {}
 func (memOps) release(d *dfile)                                     { d.releaseAll() }
+
+func (memOps) reopen(_ *dguest, d *dfile, _ int64) (*dfile, lxErrno) { return d, 0 }

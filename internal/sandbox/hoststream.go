@@ -6,8 +6,10 @@ import (
 	"errors"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/samyfodil/laboon/core"
+	"github.com/samyfodil/laboon/filesystems/hostfs"
 )
 
 // hostStreamOps is a host stream the guest was handed from outside its
@@ -62,6 +64,15 @@ func (hostStreamOps) release(d *dfile) { d.releaseAll() }
 // device the run was given. Its bytes are the descriptor's, its identity and
 // attributes its node's (d.sn) and handle's (d.hf).
 type specialOps struct{ hostStreamOps }
+
+func (specialOps) xattrs(g *dguest, d *dfile) (core.XattrFile, bool) {
+	return fsXattrs{}.xattrs(g, d)
+}
+
+// mapObject of a special is its own host descriptor's (an attached device's).
+func (specialOps) mapObject(d *dfile, _ bool, fn func(int, io.ReaderAt) error) (bool, error) {
+	return true, fn(hostFd(d.f), d.f)
+}
 
 func (specialOps) stat(g *dguest, d *dfile) (lxStat, lxErrno) { return g.specialStat(d) }
 
@@ -207,4 +218,87 @@ func hostKWrite(d *dfile, b []byte, off int64, nonblock bool) (int, error) {
 		return writeNonblock(d.f, b)
 	}
 	return d.f.Write(b)
+}
+
+func (hostStreamOps) hostMode(d *dfile) os.FileMode {
+	fi, err := d.f.Stat()
+	if err != nil {
+		return 0
+	}
+	return fi.Mode()
+}
+
+// regular reports a regular file handed in as a stream (stdio redirected from
+// a file), which has an offset and a size as any regular file.
+func (o hostStreamOps) regular(d *dfile) bool { return o.hostMode(d).IsRegular() }
+
+// isPipe of a host stream: a host pipe or FIFO the guest was handed.
+func (o hostStreamOps) isPipe(d *dfile) bool { return o.hostMode(d)&os.ModeNamedPipe != 0 }
+
+func (hostStreamOps) setPipeSize(d *dfile, n int64) lxErrno {
+	return setHostPipeSize(hostFd(d.f), int(n))
+}
+
+// seek moves a regular file's offset, which the host descriptor keeps;
+// a pipe, socket or terminal has none.
+func (o hostStreamOps) seek(_ *dguest, d *dfile, off, whence int64) int64 {
+	if !o.regular(d) {
+		return sErr(lxESPIPE)
+	}
+	if whence > 4 { // SEEK_DATA and SEEK_HOLE are the host's too
+		return sErr(lxEINVAL)
+	}
+	p, err := d.f.Seek(off, int(whence))
+	if err != nil {
+		return sErr(osErrno(err))
+	}
+	return p
+}
+
+// reopen of a host stream: a new host descriptor on the same object, with the
+// access asked for.
+func (hostStreamOps) reopen(g *dguest, d *dfile, flags int64) (*dfile, lxErrno) {
+	return g.reopenHost(d, flags)
+}
+
+// reopenHost is a new description of what d's own host descriptor reaches;
+// d itself where it holds none.
+func (g *dguest) reopenHost(d *dfile, flags int64) (*dfile, lxErrno) {
+	if d.f == nil {
+		return d, 0
+	}
+	acc := flags & lxOAccmod
+	st, err := hostfs.FstatOf(d.f)
+	if err != nil {
+		return nil, lxEBADF
+	}
+	if st.Mode()&lxSIFMT == lxSIFSCK {
+		return nil, lxENXIO
+	}
+	f, e := dupMode(d.f, acc)
+	if e != 0 {
+		return nil, e
+	}
+	nd := &dfile{f: f, gp: d.name(), isDir: d.isDir, stub: -1, dinfo: d.dinfo, dirID: d.dirID, dirIDok: d.dirIDok, ops: d.ops}
+	if d.dirIDok && strings.HasPrefix(nd.gp, "/") {
+		g.ov.trackFile(nd)
+	}
+	if d.sn != nil {
+		// A special (a device served by a host one): the new description is of
+		// the same guest object, so it keeps its node and a handle of its own on
+		// it.
+		nd.sn = d.sn
+		if du, ok := d.metaFile().(interface{ Dup() (core.File, error) }); ok {
+			nf, err := du.Dup()
+			if err != nil {
+				f.Close()
+				return nil, osErrno(err)
+			}
+			nd.hf = nf
+		}
+		if strings.HasPrefix(nd.gp, "/") {
+			g.ov.trackFile(nd)
+		}
+	}
+	return nd, 0
 }

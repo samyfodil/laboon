@@ -298,8 +298,42 @@ static void fdinfos(void) {
 	close(ev), close(sf), close(tf), close(in), close(pf), close(p[0]), close(p[1]);
 }
 
+/* A pipe's or socket's /proc/self/fd link names its inode as fstat reports
+   it; a socket cannot be opened through it; a lock on a stream is relative to
+   an offset of 0 and a size of 0. */
+static void streams(void) {
+	const char *what = "streams";
+	int p[2], s[2];
+	CHECK(pipe(p) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, s) == 0);
+	struct stat st;
+	char path[64], link[64], want[64];
+	CHECK(fstat(p[0], &st) == 0);
+	snprintf(path, sizeof path, "/proc/self/fd/%d", p[0]);
+	snprintf(want, sizeof want, "pipe:[%lu]", (unsigned long)st.st_ino);
+	ssize_t n = readlink(path, link, sizeof link - 1);
+	CHECK(n > 0 && (link[n] = 0, strcmp(link, want) == 0));
+	CHECK(fstat(s[0], &st) == 0);
+	snprintf(path, sizeof path, "/proc/self/fd/%d", s[0]);
+	snprintf(want, sizeof want, "socket:[%lu]", (unsigned long)st.st_ino);
+	n = readlink(path, link, sizeof link - 1);
+	CHECK(n > 0 && (link[n] = 0, strcmp(link, want) == 0));
+	CHECK(open(path, O_RDWR) == -1 && errno == ENXIO);
+	snprintf(path, sizeof path, "/proc/self/fd/%d", p[1]);
+	int w = open(path, O_WRONLY);
+	CHECK(w >= 0 && write(w, "ab", 2) == 2);
+	int q = -1;
+	CHECK(ioctl(p[0], FIONREAD, &q) == 0 && q == 2);
+	struct flock fl = {.l_type = F_RDLCK, .l_whence = SEEK_CUR, .l_start = 0, .l_len = 1};
+	CHECK(fcntl(p[0], F_SETLK, &fl) == 0);
+	fl = (struct flock){.l_type = F_WRLCK, .l_whence = SEEK_END, .l_start = 0, .l_len = 1};
+	CHECK(fcntl(w, F_GETLK, &fl) == 0 && fl.l_type == F_UNLCK);
+	CHECK(lseek(p[0], 0, SEEK_CUR) == -1 && errno == ESPIPE);
+	close(w), close(p[0]), close(p[1]), close(s[0]), close(s[1]);
+}
+
 int main(void) {
 	synth();
+	streams();
 	procdir();
 	pty();
 	unnamed();

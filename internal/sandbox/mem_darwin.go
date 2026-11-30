@@ -8,7 +8,6 @@ import (
 	"os"
 	"sync"
 
-	"github.com/samyfodil/laboon/filesystems/hostfs"
 	"golang.org/x/sys/unix"
 )
 
@@ -188,13 +187,10 @@ func (g *dguest) mmapFd(fd int64, shared, wshared, code bool) int64 {
 	if !d.held() || d.ev != nil || d.ep != nil || d.kio() != nil {
 		return sErr(lxENODEV)
 	}
-	var fi os.FileInfo
-	var err error
-	if d.f != nil {
-		fi, err = hostfs.FileStat(d.f)
-	} else {
-		fi, err = d.vf.Stat()
+	if d.vf == nil {
+		return sErr(lxENODEV)
 	}
+	fi, err := d.vf.Stat()
 	if err != nil {
 		return sErr(osErrno(err))
 	}
@@ -471,10 +467,7 @@ func (m *memProc) stubFdOf(g *dguest, d *dfile, obj *os.File, write bool) (int, 
 	defer m.mu.Unlock()
 	id := stubFiles.id(d, m)
 	if obj == nil {
-		switch {
-		case d.f != nil:
-			obj = d.f
-		case d.mapf != nil && d.nonHost():
+		if d.mapf != nil && d.nonHost() {
 			obj = d.mapf
 		}
 	}
@@ -490,17 +483,12 @@ func (m *memProc) stubFdOf(g *dguest, d *dfile, obj *os.File, write bool) (int, 
 		// What the stub maps: a non-host file's shared backing (writable
 		// MAP_SHARED) or materialized private copy, else the file's own
 		// object, lent by its File for the send alone.
-		var fi os.FileInfo
-		var err error
-		switch {
-		case obj != nil:
-			fi, err = hostfs.FileStat(obj)
+		if obj != nil {
 			if err := m.send(fdOpInstall, id, hostFd(obj)); err != nil {
 				return 0, osErrno(err)
 			}
-		default:
-			fi, err = d.vf.Stat()
-			ok, serr := withMapObject(d.vf, write, func(fd int) error { return m.send(fdOpInstall, id, fd) })
+		} else {
+			ok, serr := d.withMapObject(write, func(fd int) error { return m.send(fdOpInstall, id, fd) })
 			if !ok {
 				return 0, lxENODEV
 			}
@@ -510,9 +498,7 @@ func (m *memProc) stubFdOf(g *dguest, d *dfile, obj *os.File, write bool) (int, 
 		}
 		nrecv = 1
 		fn := fileName{path: d.name()}
-		if err == nil {
-			fn.dev, fn.ino = HostDevIno(fi)
-		}
+		fn.dev, fn.ino = g.ident(d)
 		m.names[id] = fn
 	}
 	r := m.sync(g, nrecv, id)
@@ -656,7 +642,7 @@ func init() {
 		id := stubFiles.id(d, m)
 		if _, ok := m.names[id]; !ok {
 			fn := fileName{path: d.name()}
-			fn.dev, fn.ino = d.hostDevIno()
+			fn.dev, fn.ino = g.ident(d)
 			m.names[id] = fn
 		}
 		return int64(id)

@@ -3,17 +3,22 @@
 package sandbox
 
 import (
+	"os"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/samyfodil/laboon/core"
+	"github.com/samyfodil/laboon/filesystems/hostfs"
 )
 
 // streamOps is what pipes and sockets share: no file offset (lseek, pread and
 // pwrite fail with ESPIPE, as without FMODE_PREAD), no directory listing, no
 // truncate, allocation or flush, and a stat and statfs of their own inode.
-type streamOps struct{}
+type streamOps struct {
+	noXattrs
+	noMap
+}
 
 func (streamOps) pread(_ *dguest, _ *dfile, _ [][2]uint64, off int64) int64 {
 	if off < 0 {
@@ -55,6 +60,11 @@ func (streamOps) ioctl(g *dguest, d *dfile, req, arg uint64) int64 {
 // semantics. A vector is one pipe operation, so a writev of at most PIPE_BUF
 // is indivisible and a readv fills from one read.
 type pipeOps struct{ streamOps }
+
+// xattrs of a FIFO is its node's; an anonymous pipe has none.
+func (pipeOps) xattrs(g *dguest, d *dfile) (core.XattrFile, bool) {
+	return fsXattrs{}.xattrs(g, d)
+}
 
 func (pipeOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 {
 	if badLen(v) {
@@ -189,4 +199,22 @@ func (a *nodeAttrs) over(st *lxStat) {
 	if a.has&attrCtime != 0 {
 		st.ctime = syscall.NsecToTimespec(a.ctime)
 	}
+}
+
+// reopen of a stream with no inode to open anew keeps the description.
+func (streamOps) reopen(_ *dguest, d *dfile, _ int64) (*dfile, lxErrno) { return d, 0 }
+
+// reopen of a socket: Linux's sockfs has no open.
+func (sockOps) reopen(*dguest, *dfile, int64) (*dfile, lxErrno) { return nil, lxENXIO }
+
+// fileInfo is fstat's view of an open file: a pseudo file reports its node
+// (procfs files are size 0, devices are character devices), anything else the
+// host file.
+func (g *dguest) fileInfo(d *dfile) (os.FileInfo, error) {
+	if d.pty == nil && g.pseudoMount(d.gp) {
+		if fi, e, ok := g.pseudoStat(d.gp); ok && e == 0 {
+			return fi, nil
+		}
+	}
+	return hostfs.FileStat(d.f)
 }

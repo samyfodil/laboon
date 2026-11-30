@@ -280,6 +280,10 @@ func (g *dguest) acquireCtty(d *ttyDev, steal bool) lxErrno {
 // terminal ioctls, and the side's readiness.
 type ptyOps struct{ streamOps }
 
+func (ptyOps) xattrs(g *dguest, d *dfile) (core.XattrFile, bool) {
+	return fsXattrs{}.xattrs(g, d)
+}
+
 func (ptyOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 {
 	if badLen(v) {
 		return sErr(lxEINVAL)

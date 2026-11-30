@@ -171,11 +171,8 @@ func (d *dfile) isRegular() bool {
 	if d.vf != nil {
 		return true
 	}
-	if d.f == nil || d.isDir || d.fx.opath {
-		return false
-	}
-	mode, _, err := d.hostStat()
-	return err == nil && mode.IsRegular()
+	r, ok := d.ops.(interface{ regular(*dfile) bool })
+	return ok && r.regular(d)
 }
 
 func (d *dfile) isPipe() bool {
@@ -189,27 +186,6 @@ type pipeKind interface {
 	isPipe(d *dfile) bool
 	// setPipeSize sets the capacity of the pipe behind d to n bytes.
 	setPipeSize(d *dfile, n int64) lxErrno
-}
-
-func (pipeOps) isPipe(*dfile) bool { return true }
-
-func (pipeOps) setPipeSize(d *dfile, n int64) lxErrno {
-	if d.pipe != nil && d.pipe.io != nil {
-		d.pipe.mu.Lock()
-		defer d.pipe.mu.Unlock()
-		return d.pipe.io.resize(int32(n))
-	}
-	return setHostPipeSize(hostFd(d.f), int(n))
-}
-
-// isPipe of a host stream: a host pipe or FIFO the guest was handed.
-func (hostStreamOps) isPipe(d *dfile) bool {
-	mode, _, err := d.hostStat()
-	return err == nil && mode&os.ModeNamedPipe != 0
-}
-
-func (hostStreamOps) setPipeSize(d *dfile, n int64) lxErrno {
-	return setHostPipeSize(hostFd(d.f), int(n))
 }
 
 func (g *dguest) readOff(addr uint64) (int64, lxErrno) {
@@ -327,9 +303,9 @@ func (g *dguest) copyFileRange(inFd int64, offInAddr uint64, outFd int64, offOut
 		if addr != 0 {
 			return g.readOff(addr)
 		}
-		p, err := d.tell()
-		if err != nil {
-			return 0, osErrno(err)
+		p := d.ops.seek(g, d, 0, io.SeekCurrent)
+		if p < 0 {
+			return 0, lxErrno(-p)
 		}
 		return p, 0
 	}
@@ -341,9 +317,15 @@ func (g *dguest) copyFileRange(inFd int64, offInAddr uint64, outFd int64, offOut
 	if e != 0 {
 		return sErr(e)
 	}
-	idev, iino := in.hostDevIno()
-	odev, oino := out.hostDevIno()
-	if (idev != 0 || iino != 0) && idev == odev && iino == oino && ioff < ooff+n && ooff < ioff+n {
+	ist, e := in.ops.stat(g, in)
+	if e != 0 {
+		return sErr(e)
+	}
+	ost, e := out.ops.stat(g, out)
+	if e != 0 {
+		return sErr(e)
+	}
+	if ist.dev == ost.dev && ist.ino == ost.ino && ioff < ooff+n && ooff < ioff+n {
 		return sErr(lxEINVAL)
 	}
 	if e := out.sealCheckWrite(ooff, int(n)); e != 0 {
@@ -376,9 +358,8 @@ func (g *dguest) copyFileRange(inFd int64, offInAddr uint64, outFd int64, offOut
 		if addr != 0 {
 			return g.writeOff(addr, base+total)
 		}
-		_, err := d.seek(base+total, io.SeekStart)
-		if err != nil {
-			return osErrno(err)
+		if r := d.ops.seek(g, d, base+total, io.SeekStart); r < 0 {
+			return lxErrno(-r)
 		}
 		return 0
 	}

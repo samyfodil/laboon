@@ -267,7 +267,7 @@ func (g *dguest) noteMmap(ret int64, length, prot, flags uint64, d *dfile) {
 	if d != nil {
 		v.path = d.gp
 		if d.held() {
-			_, v.ino = d.guestDevIno()
+			_, v.ino = g.ident(d)
 		}
 	}
 	pi := g.pi
@@ -466,18 +466,6 @@ func (g *dguest) pseudoStat(gp string) (os.FileInfo, lxErrno, bool) {
 	return pfi{name: path.Base(gp), n: n}, 0, true
 }
 
-// fileInfo is fstat's view of an open file: a pseudo file reports its node
-// (procfs files are size 0, devices are character devices), anything else the
-// host file.
-func (g *dguest) fileInfo(d *dfile) (os.FileInfo, error) {
-	if d.pty == nil && g.pseudoMount(d.gp) {
-		if fi, e, ok := g.pseudoStat(d.gp); ok && e == 0 {
-			return fi, nil
-		}
-	}
-	return hostfs.FileStat(d.f)
-}
-
 // pseudoChange answers mkdir (create) or unlink of a synthetic path, which
 // procfs and sysfs refuse; handled is false for overlay paths.
 func (g *dguest) pseudoChange(gp string, create bool) (int64, bool) {
@@ -634,110 +622,7 @@ func (g *dguest) reopen(d *dfile, flags int64) (*dfile, lxErrno) {
 		}
 		return reopenedFile(rf, d.gp), 0
 	}
-	if d.vf != nil {
-		// A regular file: a new description of the same open file, with an offset
-		// of its own, through a second handle on it.
-		if own := d.fx.oflags & lxOAccmod; d.fx.hasFlags && own != lxORdwr && own != acc {
-			return nil, lxEACCES
-		}
-		du, ok := d.vf.(interface{ Dup() (core.File, error) })
-		if !ok {
-			return d, 0 // a backing with no second handle: the description itself
-		}
-		nf, err := du.Dup()
-		if err != nil {
-			return nil, osErrno(err)
-		}
-		nd := &dfile{gp: d.gp, stub: -1, vf: nf, vn: d.vn, fs: d.fs}
-		if d.hf != nil {
-			nd.hf = nf
-		}
-		return nd, 0
-	}
-	if dv, ok := d.ops.(devOps); ok {
-		// A new description of the same device and guest object, with a
-		// handle of its own on the object, which still reaches it unlinked.
-		nd := &dfile{gp: d.gp, stub: -1, ops: dv, sn: d.sn}
-		if du, ok := d.metaFile().(interface{ Dup() (core.File, error) }); ok {
-			nf, err := du.Dup()
-			if err != nil {
-				return nil, osErrno(err)
-			}
-			nd.hf = nf
-			g.ov.trackFile(nd)
-		}
-		return nd, 0
-	}
-	if _, ok := d.ops.(interface{ anonInode() }); ok {
-		return nil, lxEACCES
-	}
-	if d.f == nil {
-		return d, 0
-	}
-	if p := d.pipe; p != nil {
-		if p.io != nil {
-			f, e := pipeIOFile(p.io, d, acc)
-			if e != 0 {
-				return nil, e
-			}
-			p.io.open(acc)
-			nd := &dfile{f: f, gp: d.gp, stub: -1, pipe: p}
-			nd.fx.oflags, nd.fx.hasFlags = acc, true
-			return nd, 0
-		}
-		w, src := 0, d
-		switch acc {
-		case lxORdonly:
-			src = p.end(0)
-		case lxOWronly:
-			w, src = 1, p.end(1)
-		}
-		if src == nil {
-			return nil, lxENXIO
-		}
-		f, e := dupFile(src.f)
-		if e != 0 {
-			return nil, lxENXIO
-		}
-		nd := &dfile{f: f, gp: "pipe:", stub: -1, pipe: p}
-		if acc != lxORdwr {
-			p.keep(w, nd)
-		}
-		return nd, 0
-	}
-	st, err := hostfs.FstatOf(d.f)
-	if err != nil {
-		return nil, lxEBADF
-	}
-	if st.Mode()&lxSIFMT == lxSIFSCK {
-		return nil, lxENXIO
-	}
-	f, e := dupMode(d.f, acc)
-	if e != 0 {
-		return nil, e
-	}
-	nd := &dfile{f: f, gp: d.name(), isDir: d.isDir, stub: -1, dinfo: d.dinfo, dirID: d.dirID, dirIDok: d.dirIDok, ops: d.ops}
-	if d.dirIDok && strings.HasPrefix(nd.gp, "/") {
-		g.ov.trackFile(nd)
-	}
-	if d.sn != nil {
-		// A special (a device served by a host one): the new description is of
-		// the same guest object, so it keeps its node and a handle of its own on
-		// it.
-		nd.sn = d.sn
-		if du, ok := d.metaFile().(interface{ Dup() (core.File, error) }); ok {
-			nf, err := du.Dup()
-			if err != nil {
-				f.Close()
-				return nil, osErrno(err)
-			}
-			nd.hf = nf
-		}
-		if strings.HasPrefix(nd.gp, "/") {
-			g.ov.trackFile(nd)
-		}
-	}
-	return nd, 0
+	return d.ops.reopen(g, d, flags)
 }
 
 // dupMode is dupFile when f's host access mode allows acc, EACCES otherwise.
@@ -1117,35 +1002,29 @@ func (g *dguest) fdLinkStat(gp string) (lxStat, lxErrno, bool) {
 	return s, se, true
 }
 
-func (fs *dfs) fdTarget(d *dfile) string {
-	var f *os.File
-	switch {
-	case d.f != nil:
-		f = d.f
-	case d.stub >= 0 && d.stub < 3:
-		f = fs.pst.stdio[d.stub]
-	}
+func (g *dguest) fdTarget(d *dfile) string {
 	if strings.HasPrefix(d.gp, "anon_inode:") || d.pty != nil && strings.HasPrefix(d.gp, "/dev/") {
 		return d.gp
 	}
-	if f == nil && d.vf == nil {
+	if d.ops == nil && d.vf == nil {
 		return "/dev/null"
 	}
-	if f != nil {
-		st, err := hostfs.FstatOf(f)
-		if err != nil {
+	if d.vf == nil {
+		st, e := d.ops.stat(g, d)
+		if e != 0 {
 			return "/dev/null"
 		}
-		switch st.Mode() & lxSIFMT {
+		switch st.mode & lxSIFMT {
 		case lxSIFIFO:
-			return "pipe:[" + strconv.FormatUint(st.Ino()&0xffffffff, 10) + "]"
-		case lxSIFSCK:
-			return "socket:[" + strconv.FormatUint(st.Ino()&0xffffffff, 10) + "]"
-		case lxSIFCHR:
-			if hostIsTTY(f) {
-				return "/dev/pts/0"
+			if !strings.HasPrefix(d.gp, "/") {
+				return "pipe:[" + strconv.FormatUint(st.ino, 10) + "]"
 			}
-			return "/dev/null"
+		case lxSIFSCK:
+			return "socket:[" + strconv.FormatUint(st.ino, 10) + "]"
+		case lxSIFCHR:
+			if !strings.HasPrefix(d.gp, "/") {
+				return "/dev/null"
+			}
 		}
 	}
 	if d.gp != "" && !strings.HasSuffix(d.gp, ":") {

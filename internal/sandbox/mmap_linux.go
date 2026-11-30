@@ -581,18 +581,14 @@ func (g *dguest) mmapFile(a [6]uint64) int64 {
 	if d.nonHost() {
 		return g.mmapVF(d, a) // a non-host regular file (in-memory, user-defined, network)
 	}
-	if d.ev != nil || d.ep != nil || d.sk != nil {
-		return sErr(lxENODEV)
+	if d.ops == nil {
+		return sErr(lxEBADF)
 	}
-	if d.f != nil {
-		return g.mmapHostFd(hostFd(d.f), d.f, a) // a supervisor-owned file or device
-	}
-	// A file the host maps itself (core.Mapper): the backend's own object, for
-	// this mapping only.
+	// The kind's own host object (core.Mapper), for this mapping only.
 	var r int64
 	write := a[3]&unix.MAP_SHARED != 0 && a[2]&unix.PROT_WRITE != 0
-	ok, err := withMapObject(d.vf, write, func(fd int) error {
-		r = g.mmapHostFd(fd, d.vf, a)
+	ok, err := d.ops.mapObject(d, write, func(fd int, src io.ReaderAt) error {
+		r = g.mmapHostFd(fd, src, a)
 		return nil
 	})
 	switch {

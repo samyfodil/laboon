@@ -2,8 +2,6 @@
 
 package sandbox
 
-import "golang.org/x/sys/unix"
-
 // ttyIoctl serves the terminal (and generic FIONREAD) requests ioctl does not
 // handle itself. Every guest terminal is a supervisor one (tty.go), so a
 // terminal request on anything else is ENOTTY, which is what isatty relies
@@ -13,16 +11,11 @@ func (g *dguest) ttyIoctl(d *dfile, req, arg uint64) int64 {
 	if d.pty != nil {
 		return g.ptyIoctl(d, req, arg)
 	}
-	if req != lxFIONREAD || d.f == nil || d.ev != nil || d.ep != nil || d.tfd != nil {
+	q, ok := d.ops.(interface{ fionread(*dfile) (int, error) })
+	if req != lxFIONREAD || !ok {
 		return sErr(lxENOTTY)
 	}
-	n, err := unix.IoctlGetInt(hostFd(d.f), hostFIONREAD)
-	if err != nil {
-		if mode, size, serr := d.hostStat(); serr == nil && mode.IsRegular() {
-			off, _ := d.tell()
-			n, err = int(max(size-off, 0)), nil
-		}
-	}
+	n, err := q.fionread(d)
 	if err != nil {
 		return sErr(osErrno(err))
 	}

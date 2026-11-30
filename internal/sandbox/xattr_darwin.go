@@ -103,23 +103,10 @@ func (g *dguest) xattr(op, kind uint64, a [6]uint64) int64 {
 // handle, or the node of a directory or a special; false for an object of no
 // filesystem (a pipe, a socket, stub-served stdio).
 func (g *dguest) xattrFile(d *dfile) (core.XattrFile, bool) {
-	if h := d.metaFile(); h != nil {
-		x, ok := h.(core.XattrFile)
-		return x, ok
+	if d.ops == nil {
+		return nil, false
 	}
-	if d.vf != nil {
-		x, ok := d.vf.(core.XattrFile)
-		return x, ok
-	}
-	if _, n, ok := g.dirAt(d); ok {
-		x, ok := n.(core.XattrNode)
-		return x, ok
-	}
-	if d.sn != nil {
-		x, ok := d.sn.(core.XattrNode)
-		return x, ok
-	}
-	return nil, false
+	return d.ops.xattrs(g, d)
 }
 
 // inPlaceXattr is xattrFile when a change belongs on the open object itself

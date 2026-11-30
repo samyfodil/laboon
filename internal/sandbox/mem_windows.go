@@ -68,7 +68,7 @@ func (g *wguest) mapFile(dg *dguest, fd uint64) (*dfile, lxErrno) {
 	if !d.held() {
 		return nil, lxEBADF
 	}
-	if d.isDir || d.pipe != nil || !d.isRegular() {
+	if d.vf == nil {
 		return nil, lxENODEV
 	}
 	return d, 0
@@ -412,9 +412,6 @@ func sectionSize(sec windows.Handle) (uint64, error) {
 // host file keeps its identity so the plan cache finds it again; a non-host
 // file has none and is analyzed by its content instead.
 func (g *wguest) codeImage(d *dfile) (imageSrc, error) {
-	if d.f != nil {
-		return imageSrc{f: d.f}, nil
-	}
 	if !d.nonHost() {
 		info, err := d.vf.Stat()
 		if err != nil {

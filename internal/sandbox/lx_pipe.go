@@ -77,3 +77,53 @@ func holdPipe(d *dfile) bool {
 		}
 	}
 }
+
+func (pipeOps) isPipe(*dfile) bool { return true }
+
+func (pipeOps) setPipeSize(d *dfile, n int64) lxErrno {
+	if d.pipe != nil && d.pipe.io != nil {
+		d.pipe.mu.Lock()
+		defer d.pipe.mu.Unlock()
+		return d.pipe.io.resize(int32(n))
+	}
+	return setHostPipeSize(hostFd(d.f), int(n))
+}
+
+// reopen of a pipe end opens the pipe anew with the access asked for, as
+// Linux's fifo_open on the pipe's inode; a FIFO's is its host descriptor's.
+func (pipeOps) reopen(g *dguest, d *dfile, flags int64) (*dfile, lxErrno) {
+	p := d.pipe
+	if p == nil {
+		return g.reopenHost(d, flags)
+	}
+	acc := flags & lxOAccmod
+	if p.io != nil {
+		f, e := pipeIOFile(p.io, d, acc)
+		if e != 0 {
+			return nil, e
+		}
+		p.io.open(acc)
+		nd := &dfile{f: f, gp: d.gp, stub: -1, pipe: p}
+		nd.fx.oflags, nd.fx.hasFlags = acc, true
+		return nd, 0
+	}
+	w, src := 0, d
+	switch acc {
+	case lxORdonly:
+		src = p.end(0)
+	case lxOWronly:
+		w, src = 1, p.end(1)
+	}
+	if src == nil {
+		return nil, lxENXIO
+	}
+	f, e := dupFile(src.f)
+	if e != 0 {
+		return nil, lxENXIO
+	}
+	nd := &dfile{f: f, gp: "pipe:", stub: -1, pipe: p}
+	if acc != lxORdwr {
+		p.keep(w, nd)
+	}
+	return nd, 0
+}
