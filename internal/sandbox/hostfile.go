@@ -32,6 +32,17 @@ func hostBacked(f core.File) bool {
 	return ok
 }
 
+// reopenedFile is the description for f, a fresh host open of the object an
+// O_PATH descriptor pins: a regular file is a host-backed File on it, at its
+// own offset; anything else is a host stream.
+func reopenedFile(f *os.File, gp string) *dfile {
+	if fi, err := f.Stat(); err == nil && fi.Mode().IsRegular() {
+		vf := hostfs.Inherited(f)
+		return &dfile{vf: vf, hf: vf, gp: gp, stub: -1}
+	}
+	return &dfile{f: f, gp: gp, stub: -1, ops: hostStreamOps{}}
+}
+
 // withMapObject runs fn with the host object f maps from (core.Mapper),
 // lent for fn's length only. ok is false for a File the host cannot map
 // itself, which is mapped from its ReadAt instead.

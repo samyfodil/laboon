@@ -1245,7 +1245,7 @@ func (g *dguest) truncate(pathAddr uint64, length int64) int64 {
 
 func (g *dguest) ftruncate(fd int64, length int64) int64 {
 	d, ok := g.ft.get(int(fd))
-	if !ok || d.fx.opath {
+	if !ok || d.ops == nil {
 		return sErr(lxEBADF)
 	}
 	if length < 0 {
@@ -1254,34 +1254,7 @@ func (g *dguest) ftruncate(fd int64, length int64) int64 {
 	if d.isDir || !d.writable() {
 		return sErr(lxEINVAL)
 	}
-	if d.ops != nil {
-		return d.ops.truncate(g, d, length)
-	}
-	if d.f == nil {
-		return sErr(lxEINVAL)
-	}
-	mode, size, err := d.hostStat()
-	if err != nil {
-		return sErr(osErrno(err))
-	}
-	if !mode.IsRegular() {
-		return sErr(lxEINVAL)
-	}
-	if e := d.checkSeals(size, length, false); e != 0 {
-		return sErr(e)
-	}
-	// A backend file is truncated through its vfs handle (ftruncate needs a
-	// writable fd, so the overlay has already copied it up); a supervisor-owned
-	// anonymous file (O_TMPFILE, memfd) has no handle, so its host temp directly.
-	truncate := d.f.Truncate
-	if d.hf != nil {
-		truncate = d.hf.Truncate
-	}
-	if err := g.truncated(d.mapObj, func() error { return truncate(length) }); err != nil {
-		return sErr(osErrno(err))
-	}
-	g.modified(d)
-	return 0
+	return d.ops.truncate(g, d, length)
 }
 
 // statfs fills a Linux struct statfs (arm64: 120 bytes, 64-bit words).

@@ -146,7 +146,8 @@ func (q *waitQueue) wakeAll(key uint16) {
 }
 
 // opsFor is the implementation a new description runs through, fixed when it
-// is first installed.
+// is first installed. Every kind has one, except an O_PATH descriptor, which
+// does no I/O; a description of no known kind is a supervisor bug.
 func opsFor(d *dfile) fileOps {
 	switch {
 	case d.fx.opath:
@@ -164,7 +165,10 @@ func opsFor(d *dfile) fileOps {
 	case d.sk != nil:
 		return sockOps{}
 	}
-	return eventOpsFor(d)
+	if o := eventOpsFor(d); o != nil {
+		return o
+	}
+	panic("sandbox: an open file of no kind: " + d.gp)
 }
 
 // oneVec is a single buffer as an iovec list; a negative n stays negative in it.

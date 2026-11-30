@@ -82,19 +82,6 @@ func init() {
 	}
 }
 
-// ioFile returns fd's open file for data I/O: EBADF for unknown fds, O_PATH
-// descriptions and stub-served stdio, EISDIR for a directory.
-func (g *dguest) ioFile(fd int64) (*dfile, lxErrno) {
-	d, ok := g.ft.get(int(fd))
-	if !ok || d.f == nil || d.fx.opath {
-		return nil, lxEBADF
-	}
-	if d.isDir {
-		return nil, lxEISDIR
-	}
-	return d, 0
-}
-
 func ioErrno(err error) lxErrno {
 	if err == errSigIntr {
 		return errRestart
@@ -197,85 +184,19 @@ func (d *dfile) sealCheckWrite(off int64, n int) lxErrno {
 }
 
 func (g *dguest) pread(fd int64, bufAddr uint64, n, off int64) int64 {
-	if d, ok := g.ft.get(int(fd)); ok && d.ops != nil {
-		return d.ops.pread(g, d, oneVec(bufAddr, n), off)
+	d, ok := g.ft.get(int(fd))
+	if !ok || d.ops == nil {
+		return sErr(lxEBADF)
 	}
-	d, e := g.ioFile(fd)
-	if e != 0 {
-		return sErr(e)
-	}
-	if d.served() {
-		return sErr(lxESPIPE)
-	}
-	if n < 0 || off < 0 {
-		return sErr(lxEINVAL)
-	}
-	if n > ioChunk && d.fillsReads() {
-		return g.readFull(d, bufAddr, n, off)
-	}
-	buf := g.ioBuf(int(min(n, ioChunk)))
-	m, err := d.readAt(buf, off)
-	if err != nil && m == 0 {
-		return sErr(ioErrno(err))
-	}
-	// A positional read takes nothing from the file: the guest gets what fits
-	// before its buffer stops being writable, as Linux's copy stops there.
-	if p := int(g.writablePrefix(bufAddr, uint64(m))); p < m {
-		if p == 0 {
-			return sErr(lxEFAULT)
-		}
-		m = p
-	}
-	if err := g.putOut(bufAddr, buf[:m]); err != nil {
-		return sErr(lxEFAULT)
-	}
-	if m > 0 {
-		g.notifyFd(d, inAccess)
-	}
-	return int64(m)
+	return d.ops.pread(g, d, oneVec(bufAddr, n), off)
 }
 
 func (g *dguest) pwrite(fd int64, bufAddr uint64, n, off int64) int64 {
-	if d, ok := g.ft.get(int(fd)); ok && d.ops != nil {
-		return d.ops.pwrite(g, d, oneVec(bufAddr, n), off)
+	d, ok := g.ft.get(int(fd))
+	if !ok || d.ops == nil {
+		return sErr(lxEBADF)
 	}
-	d, e := g.ioFile(fd)
-	if e != 0 {
-		return sErr(e)
-	}
-	if d.served() {
-		return sErr(lxESPIPE)
-	}
-	if n < 0 || off < 0 {
-		return sErr(lxEINVAL)
-	}
-	if e := d.sealCheckWrite(off, int(n)); e != 0 {
-		return sErr(e)
-	}
-	// A chunk at a time, so a large write does not stage all of it here.
-	var total int64
-	for total < n || n == 0 {
-		buf := g.ioBuf(int(min(n-total, ioChunk)))
-		if err := g.argGet(bufAddr+uint64(total), buf); err != nil {
-			if total == 0 {
-				return sErr(lxEFAULT)
-			}
-			break
-		}
-		m, err := d.writeAt(buf, off+total)
-		if err != nil && m <= 0 {
-			if total == 0 {
-				return sErr(ioErrno(err))
-			}
-			break
-		}
-		total += int64(m)
-		if m < len(buf) || n == 0 {
-			break
-		}
-	}
-	g.modified(d)
-	return total
+	return d.ops.pwrite(g, d, oneVec(bufAddr, n), off)
 }
 
 // rwfKnown are the RWF_* flags preadv2/pwritev2 accept (all advisory here).
@@ -292,27 +213,11 @@ func (g *dguest) preadv(fd int64, iov uint64, cnt, off int64, rwf uint64) int64 
 	if e != 0 {
 		return sErr(e)
 	}
-	if d, ok := g.ft.get(int(fd)); ok && d.ops != nil {
-		return d.ops.pread(g, d, v, off)
+	d, ok := g.ft.get(int(fd))
+	if !ok || d.ops == nil {
+		return sErr(lxEBADF)
 	}
-	var total int64
-	for _, x := range v {
-		if x[1] == 0 {
-			continue
-		}
-		r := g.pread(fd, x[0], int64(x[1]), off+total)
-		if r < 0 {
-			if total > 0 {
-				return total
-			}
-			return r
-		}
-		total += r
-		if r < int64(x[1]) {
-			break
-		}
-	}
-	return total
+	return d.ops.pread(g, d, v, off)
 }
 
 func (g *dguest) pwritev(fd int64, iov uint64, cnt, off int64, rwf uint64) int64 {
@@ -326,30 +231,14 @@ func (g *dguest) pwritev(fd int64, iov uint64, cnt, off int64, rwf uint64) int64
 	if e != 0 {
 		return sErr(e)
 	}
-	if d, ok := g.ft.get(int(fd)); ok && d.ops != nil {
-		if off >= 0 && iovTotal(v) == 0 && d.accessOK(true) {
-			return 0
-		}
-		return d.ops.pwrite(g, d, v, off)
+	d, ok := g.ft.get(int(fd))
+	if !ok || d.ops == nil {
+		return sErr(lxEBADF)
 	}
-	var total int64
-	for _, x := range v {
-		if x[1] == 0 {
-			continue
-		}
-		r := g.pwrite(fd, x[0], int64(x[1]), off+total)
-		if r < 0 {
-			if total > 0 {
-				return total
-			}
-			return r
-		}
-		total += r
-		if r < int64(x[1]) {
-			break
-		}
+	if off >= 0 && iovTotal(v) == 0 && d.accessOK(true) {
+		return 0
 	}
-	return total
+	return d.ops.pwrite(g, d, v, off)
 }
 
 func (d *dfile) isRegular() bool {
@@ -652,31 +541,13 @@ func (g *dguest) vmsplice(fd int64, iov uint64, cnt int64) int64 {
 
 func (g *dguest) fallocate(fd, mode, off, n int64) int64 {
 	d, ok := g.ft.get(int(fd))
-	if !ok || d.fx.opath || !d.writable() {
+	if !ok || d.ops == nil || !d.writable() {
 		return sErr(lxEBADF)
 	}
 	if off < 0 || n <= 0 {
 		return sErr(lxEINVAL)
 	}
-	if d.ops != nil {
-		return d.ops.fallocate(g, d, mode, off, n)
-	}
-	if d.isDir {
-		return sErr(lxEISDIR)
-	}
-	if d.isPipe() {
-		return sErr(lxESPIPE)
-	}
-	if d.nonHost() {
-		return g.vfFallocate(d, mode, off, n)
-	}
-	if !d.held() {
-		return sErr(lxEBADF)
-	}
-	if !d.isRegular() {
-		return sErr(lxENODEV)
-	}
-	return g.fallocateFile(d, mode, off, n)
+	return d.ops.fallocate(g, d, mode, off, n)
 }
 
 // editable is a host-backed regular file's content for in-place edits: its
@@ -786,19 +657,10 @@ func (d *dfile) zeroRange(off, end int64) lxErrno {
 // fsync flushes fd's file, its data alone for fdatasync.
 func (g *dguest) fsync(fd int64, data bool) int64 {
 	d, ok := g.ft.get(int(fd))
-	if !ok || d.fx.opath {
+	if !ok || d.ops == nil {
 		return sErr(lxEBADF)
 	}
-	if d.ops != nil {
-		return d.ops.fsync(g, d, data)
-	}
-	if d.f == nil || d.ev != nil || d.ep != nil || d.fx.in != nil || d.isPipe() {
-		return sErr(lxEINVAL)
-	}
-	if err := d.f.Sync(); err != nil && !d.isDir {
-		return sErr(osErrno(err))
-	}
-	return 0
+	return d.ops.fsync(g, d, data)
 }
 
 // fadvise checks a posix_fadvise as Linux does; the advice itself is only a

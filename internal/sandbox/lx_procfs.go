@@ -632,7 +632,7 @@ func (g *dguest) reopen(d *dfile, flags int64) (*dfile, lxErrno) {
 		if e != 0 {
 			return nil, e
 		}
-		return &dfile{f: rf, gp: d.gp, stub: -1}, 0
+		return reopenedFile(rf, d.gp), 0
 	}
 	if d.vf != nil {
 		// A regular file: a new description of the same open file, with an offset
