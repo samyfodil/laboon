@@ -308,6 +308,47 @@ static int sigbus(void) {
 	return 0;
 }
 
+// otrunc: open(O_TRUNC) of a mapped file truncates it as ftruncate(0) does:
+// every descriptor sees it empty, the mapping's pages fault, and the old
+// content is not written back over the truncation when it is unmapped.
+static int otrunc(void) {
+	struct sigaction sa;
+	memset(&sa, 0, sizeof sa);
+	sa.sa_handler = onbus;
+	sigaction(SIGBUS, &sa, 0);
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0) {
+		return 1;
+	}
+	char *p = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED) {
+		return 2;
+	}
+	memcpy(p, "OLD", 3);
+	int t = open("/data/f", O_RDWR | O_TRUNC);
+	if (t < 0) {
+		return 3;
+	}
+	if (lseek(fd, 0, SEEK_END) != 0) {
+		say("SIZE-NOT-ZERO\n");
+		return 4;
+	}
+	char b[4];
+	if (pread(fd, b, sizeof b, 0) != 0) {
+		say("READ-OLD\n");
+		return 5;
+	}
+	if (!faults(p, 0)) {
+		say("TRUNCATED-NO-SIGBUS\n");
+		return 6;
+	}
+	munmap(p, 4096);
+	close(fd);
+	close(t);
+	say("MMAP-OK\n");
+	return 0;
+}
+
 int main(int argc, char **argv) {
 	const char *mode = argc > 1 ? argv[1] : "coherence";
 	if (strcmp(mode, "closefd") == 0) {
@@ -321,6 +362,9 @@ int main(int argc, char **argv) {
 	}
 	if (strcmp(mode, "msyncerr") == 0) {
 		_exit(msyncerr());
+	}
+	if (strcmp(mode, "otrunc") == 0) {
+		_exit(otrunc());
 	}
 	if (strcmp(mode, "sigbus") == 0) {
 		_exit(sigbus());

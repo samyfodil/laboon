@@ -123,6 +123,27 @@ func TestMmapSharedSigbus(t *testing.T) {
 	}
 }
 
+// open(O_TRUNC) of a file mapped shared truncates through its backing: the
+// mapping faults and the old content does not come back when it is unmapped.
+func TestMmapSharedOTrunc(t *testing.T) {
+	mem := memfs.NewMemFS()
+	if _, err := mem.(core.WriteFileSystem).WriteFile(mem.Root(), "f", core.CreateSpec{Kind: core.Reg, Mode: 0o644}, []byte("CONTENT")); err != nil {
+		t.Fatal(err)
+	}
+	runMmapGuest(t, mmapGuestBin(t), mem, "MMAP-OK", "otrunc")
+	node, err := mem.Lookup(mem.Root(), "f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := node.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Size != 0 {
+		t.Fatalf("file is %d bytes after open(O_TRUNC) and munmap, want 0", a.Size)
+	}
+}
+
 func wbData(c *wbFS, off, n int) string {
 	c.file.mu.Lock()
 	defer c.file.mu.Unlock()

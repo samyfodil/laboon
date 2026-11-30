@@ -376,14 +376,24 @@ func (fs *dfs) sharedOf(n core.Node, f core.File) func() (int, bool) {
 // truncateLive truncates node, opened as f, through its live shared backing if
 // it has one, so its mappings and the backing's size follow the file.
 func (fs *dfs) truncateLive(n core.Node, f core.File, size int64) error {
-	if _, ok := hostFdOf(f); !ok {
-		for sb := fs.backing(n.ID()); sb != nil; sb = fs.backing(n.ID()) {
-			if err := sb.truncate(size); err != errEvicted {
-				return err
-			}
-		}
+	if done, err := fs.truncateShared(n, f, size); done {
+		return err
 	}
 	return f.Truncate(size)
+}
+
+// truncateShared truncates node, opened as f, through its live shared backing,
+// reporting whether it had one.
+func (fs *dfs) truncateShared(n core.Node, f core.File, size int64) (bool, error) {
+	if _, ok := hostFdOf(f); ok {
+		return false, nil
+	}
+	for sb := fs.backing(n.ID()); sb != nil; sb = fs.backing(n.ID()) {
+		if err := sb.truncate(size); err != errEvicted {
+			return true, err
+		}
+	}
+	return false, nil
 }
 
 // flushSharedMem writes every backing out to its file and releases them, at
