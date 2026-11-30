@@ -102,9 +102,7 @@ func (sfOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 {
 
 func (sfOps) poll(g *dguest, d *dfile, w *waiter) (uint16, pollKind) {
 	sf := d.sf
-	sf.mu.Lock()
 	queue(&sf.wq, w)
-	sf.mu.Unlock()
 	if g == nil {
 		return 0, pollQueue
 	}

@@ -564,7 +564,6 @@ func (g *dguest) sigFork(child *dguest) {
 	sr.threads[child.pid] = t
 	sr.countProcs()
 	sr.mu.Unlock()
-	sr.sigFileFork(child)
 }
 
 // clearAltstack disables a child's sigaltstack. A CLONE_VM child does not
