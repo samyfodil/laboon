@@ -91,8 +91,9 @@ if has musl; then
 	# reaches.
 	if [ $arch = arm64 ]; then
 		zcc -pthread -DHI -static -no-pie -fno-pie -Wl,--image-base=0x7000000000 -Wl,-z,max-page-size=4096 -o "$out/page4khi" testdata/page4k.c || failed="$failed page4khi"
-		# mmaplazy linked for 4 KiB pages, which the HVF stub runs.
+		# mmaplazy and futexq linked for 4 KiB pages, which the HVF stub runs.
 		zcc -pthread -static-pie -fPIE -Wl,-z,max-page-size=4096 -o "$out/mmaplazy4k" testdata/mmaplazy.c || failed="$failed mmaplazy4k"
+		zcc -pthread -static-pie -fPIE -Wl,-z,max-page-size=4096 -o "$out/futexq4k" testdata/futexq.c || failed="$failed futexq4k"
 	fi
 fi
 has go && for src in testdata/*.go testdata/*/main.go; do
