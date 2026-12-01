@@ -24,6 +24,7 @@ func TestMmapLazyHvf(t *testing.T) {
 		{"fixedfill", 64, "LAZY-OK"},
 		{"fork", 4, "LAZY-OK"},
 		{"msyncfork", 4, "LAZY-OK"},
+		{"stubmem", 16, "LAZY-OK"},
 	} {
 		t.Run(m.mode, func(t *testing.T) {
 			c := patternFS(m.pages)

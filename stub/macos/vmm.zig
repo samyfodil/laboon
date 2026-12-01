@@ -879,7 +879,7 @@ pub const Vmm = struct {
                 if (want >= g_brk_start and want < g_mmap_cur) g_brk_cur = want;
                 return g_brk_cur;
             },
-            NR_FUTEX, NR_FUTEX_TIME64 => return futexOp(v, sc),
+            NR_FUTEX, NR_FUTEX_TIME64 => return futexOp(v, ch, sc),
             NR_CLOCK_GETTIME => {
                 const clk = darwinClock(sc.args[0]) orelse return null;
                 var ts: Timespec = undefined;
@@ -1148,7 +1148,7 @@ pub const Vmm = struct {
         if (ctid != 0) {
             const w: *u32 = @ptrFromInt(@intFromPtr(v.ram) + ctid);
             @atomicStore(u32, w, 0, .seq_cst);
-            futexWake(v.ram, ctid);
+            _ = futexWake(v.ram, ctid, std.math.maxInt(u32), FUTEX_ANY);
         }
         ch.kind = chan.MSG_SYSCALL;
         ch.nr = NR_THREAD_GONE;
@@ -1624,13 +1624,15 @@ fn deliverable(thr: *SigThread) u64 {
 }
 
 // kickRunning stops the vcpus running guest code for threads a signal waits
-// for, for their run loops to deliver it (the supervisor's kick).
+// for, for their run loops to deliver it, and ends their futex waits (the
+// supervisor's kick).
 pub fn kickRunning() void {
     for (g_running[0..@atomicLoad(usize, &g_running_hi, .seq_cst)], 0..) |*r, i| {
-        const vc = @atomicLoad(u64, r, .seq_cst);
-        if (vc == 0) continue;
         const thr: *SigThread = @ptrFromInt(@intFromPtr(g_chan_base) + TRACE_AREA_OFF + i * TRACE_SIG_STRIDE);
         if (deliverable(thr) == 0) continue;
+        futexKick(i);
+        const vc = @atomicLoad(u64, r, .seq_cst);
+        if (vc == 0) continue;
         const one = [1]u64{vc - 1};
         _ = hv_vcpus_exit(&one, 1);
     }
@@ -3215,117 +3217,250 @@ extern "c" fn pthread_exit(value: ?*anyopaque) noreturn;
 extern "c" fn malloc(n: usize) ?*anyopaque;
 extern "c" fn free(p: ?*anyopaque) void;
 
-// Guest futexes (and the CLONE_CHILD_CLEARTID join wake) are served by a
-// stub-side bucket lock -- a hashed array of pthread mutex+cond -- not by
-// os_sync_wait_on_address. os_sync compares the futex word itself, but that word
-// is written by the guest vcpu and value-checked by a host thread, and the
-// compare-and-enqueue is not serialized with the wake across that boundary, so a
-// wake landing between a waiter's read of the word and its enqueue is lost (an
-// intermittent hang in multi-threaded guests). The bucket lock closes the
-// window: a waiter reads the word and blocks under the lock (pthread_cond_wait
-// releases it atomically), and a waker bumps the bucket generation and
-// broadcasts under the same lock. A thread's vcpu and its syscall handler are
-// the same OS thread, so a waker takes the lock after the guest's word write; a
-// waiter that locks afterwards reads the new word and does not block, and one
-// already blocked is reached by the broadcast. Spurious wakes are fine -- the
-// guest re-checks the word and re-waits. Every guest thread shares one VM (one
-// process), so all futexes are intra-process; buckets key on the host address,
-// identical across threads for a given guest word.
-const PthreadMutex = extern struct { b: [64]u8 align(8) }; // _opaque_pthread_mutex_t
-const PthreadCond = extern struct { b: [48]u8 align(8) }; // _opaque_pthread_cond_t
-extern "c" fn pthread_mutex_init(m: *PthreadMutex, a: ?*anyopaque) c_int;
-extern "c" fn pthread_mutex_lock(m: *PthreadMutex) c_int;
-extern "c" fn pthread_mutex_unlock(m: *PthreadMutex) c_int;
-extern "c" fn pthread_cond_init(c: *PthreadCond, a: ?*anyopaque) c_int;
-extern "c" fn pthread_cond_wait(c: *PthreadCond, m: *PthreadMutex) c_int;
-extern "c" fn pthread_cond_timedwait(c: *PthreadCond, m: *PthreadMutex, abstime: *const Timespec) c_int;
-extern "c" fn pthread_cond_broadcast(c: *PthreadCond) c_int;
+// Guest futexes (and the CLONE_CHILD_CLEARTID join wake) are queued here, as
+// Linux queues them and as the native stub does (futex.zig): a waiter checks
+// the guest's word and joins its bucket's queue under the bucket lock, which a
+// waker takes too, and sleeps on its own entry, a word on its stack that only
+// host threads write. A wake takes up to n of the waiters queued then, oldest
+// first, and returns how many; requeue moves waiters to another word without
+// waking them, and a bitset wake passes over waiters it shares no bit with.
+// Every guest thread shares one VM (one process), so buckets key on the host
+// address of the guest word. A signal for a waiting thread ends its wait: the
+// kicker marks its entry (FUTEX_KICKED) and wakes it (kickRunning).
+const FutexWaiter = struct {
+    word: u64 = 0, // the key it waits on, FUTEX_KICKED or-ed in; 0 once taken off
+    mask: u32 = 0,
+    prev: ?*FutexWaiter = null,
+    next: ?*FutexWaiter = null,
+};
 
-const FUTEX_BUCKETS = 64;
-const FutexBucket = struct { mu: PthreadMutex, cv: PthreadCond, gen: u64 };
-var g_futex: [FUTEX_BUCKETS]FutexBucket = undefined;
+const FutexBucket = struct {
+    lock: std.Thread.Mutex = .{},
+    head: ?*FutexWaiter = null,
+    tail: ?*FutexWaiter = null,
 
-fn futexBucket(host_addr: usize) *FutexBucket {
-    const h = (host_addr >> 2) *% 0x9E3779B97F4A7C15;
-    return &g_futex[(h >> 58) & (FUTEX_BUCKETS - 1)];
-}
-
-// futexWait blocks while the guest word at ram+addr still equals val.
-fn futexWait(ram: [*]u8, addr: u64, val: u32, deadline: ?*const Timespec) u64 {
-    const ua: *const u32 = @ptrFromInt(@intFromPtr(ram) + addr);
-    const bk = futexBucket(@intFromPtr(ua));
-    _ = pthread_mutex_lock(&bk.mu);
-    defer _ = pthread_mutex_unlock(&bk.mu);
-    if (@atomicLoad(u32, ua, .acquire) != val) return neg(EAGAIN);
-    const g = bk.gen;
-    while (bk.gen == g) {
-        if (deadline) |d| {
-            if (pthread_cond_timedwait(&bk.cv, &bk.mu, d) == DARWIN_ETIMEDOUT and bk.gen == g) return neg(ETIMEDOUT);
-        } else _ = pthread_cond_wait(&bk.cv, &bk.mu);
+    fn push(b: *FutexBucket, w: *FutexWaiter) void {
+        w.prev = b.tail;
+        w.next = null;
+        if (b.tail) |t| t.next = w else b.head = w;
+        b.tail = w;
     }
-    return 0;
+
+    fn unlink(b: *FutexBucket, w: *FutexWaiter) void {
+        if (w.prev) |p| p.next = w.next else b.head = w.next;
+        if (w.next) |n| n.prev = w.prev else b.tail = w.prev;
+    }
+};
+
+var g_futex = [_]FutexBucket{.{}} ** 256;
+const FUTEX_KICKED: u64 = 2;
+const FUTEX_ANY: u32 = 0xffffffff;
+const UL_COMPARE_AND_WAIT64: u32 = 5;
+const ULF_WAKE_ALL: u32 = 0x100;
+const ULF_NO_ERRNO: u32 = 0x01000000;
+extern "c" fn __ulock_wait2(op: u32, addr: *anyopaque, value: u64, timeout_ns: u64, value2: u64) c_int;
+extern "c" fn __ulock_wake(op: u32, addr: *anyopaque, wake_value: u64) c_int;
+
+// g_futex_wait holds, per channel slot, the entry its thread waits on (0:
+// none), set and cleared under g_futex_wait_mu, which the kicker holds while
+// it marks the entry, so it never touches one whose wait has ended.
+var g_futex_wait = [_]u64{0} ** chan.MAX_SLOTS;
+var g_futex_wait_mu: std.Thread.Mutex = .{};
+
+fn futexBucket(key: u64) *FutexBucket {
+    return &g_futex[@intCast(((key >> 2) *% 0x9E3779B97F4A7C15) >> 56)];
 }
 
-// futexWake wakes everything in the word's bucket; woken guests re-check.
-fn futexWake(ram: [*]u8, addr: u64) void {
-    const bk = futexBucket(@intFromPtr(ram) + addr);
-    _ = pthread_mutex_lock(&bk.mu);
-    bk.gen +%= 1;
-    _ = pthread_cond_broadcast(&bk.cv);
-    _ = pthread_mutex_unlock(&bk.mu);
+fn futexLock2(a: u64, b: u64) void {
+    const x = futexBucket(a);
+    const y = futexBucket(b);
+    if (x == y) return x.lock.lock();
+    if (@intFromPtr(x) < @intFromPtr(y)) {
+        x.lock.lock();
+        y.lock.lock();
+    } else {
+        y.lock.lock();
+        x.lock.lock();
+    }
 }
 
-// initThreads records the channel base (sibling slots live at base + slotOff)
-// and initialises the futex buckets; call once after chan.init.
+fn futexUnlock2(a: u64, b: u64) void {
+    const x = futexBucket(a);
+    const y = futexBucket(b);
+    x.lock.unlock();
+    if (x != y) y.lock.unlock();
+}
+
+// futexTake takes up to n waiters on key whose bitset meets mask off its
+// bucket's queue, oldest first, and wakes them; it returns how many. The
+// bucket lock is held, which a waiter needs to leave the queue, so an entry
+// lives until its turn here; once its word is 0 its thread may return, so its
+// next is read first and the wake is the last touch.
+fn futexTake(key: u64, n: u32, mask: u32) u32 {
+    const b = futexBucket(key);
+    var woke: u32 = 0;
+    var it = b.head;
+    while (it) |w| {
+        if (woke >= n) break;
+        it = w.next;
+        if (@atomicLoad(u64, &w.word, .seq_cst) & ~FUTEX_KICKED != key or w.mask & mask == 0) continue;
+        b.unlink(w);
+        @atomicStore(u64, &w.word, 0, .seq_cst);
+        _ = __ulock_wake(UL_COMPARE_AND_WAIT64 | ULF_NO_ERRNO, &w.word, 0);
+        woke += 1;
+    }
+    return woke;
+}
+
+// futexCount is how many waiters a wake of val takes: Linux takes the count
+// as a signed int and wakes one for any count below one.
+fn futexCount(val: u32) u32 {
+    return if (@as(i32, @bitCast(val)) < 1) 1 else val;
+}
+
+// futexWake wakes up to n waiters on the guest word at ram+addr and returns
+// how many it woke.
+fn futexWake(ram: [*]u8, addr: u64, n: u32, mask: u32) u32 {
+    const key = @intFromPtr(ram) + addr;
+    const b = futexBucket(key);
+    b.lock.lock();
+    defer b.lock.unlock();
+    return futexTake(key, n, mask);
+}
+
+// futexWait blocks while the guest word at v.ram+addr equals val, queued until
+// a wake takes it off, until deadline (monotonic ns), or until a signal it can
+// take is pending (ERESTARTSYS).
+fn futexWait(v: *Vmm, ch: *chan.Chan, addr: u64, val: u32, deadline: ?i64, mask: u32) u64 {
+    const key = @intFromPtr(v.ram) + addr;
+    var me = FutexWaiter{ .mask = mask };
+    const b = futexBucket(key);
+    b.lock.lock();
+    if (@atomicLoad(u32, @as(*const u32, @ptrFromInt(key)), .seq_cst) != val) {
+        b.lock.unlock();
+        return neg(EAGAIN);
+    }
+    @atomicStore(u64, &me.word, key, .seq_cst);
+    b.push(&me);
+    b.lock.unlock();
+    const slot = slotIndex(ch);
+    g_futex_wait_mu.lock();
+    g_futex_wait[slot] = @intFromPtr(&me.word);
+    g_futex_wait_mu.unlock();
+    defer {
+        g_futex_wait_mu.lock();
+        g_futex_wait[slot] = 0;
+        g_futex_wait_mu.unlock();
+    }
+    const thr = sigThreadRec(ch);
+    while (true) {
+        const cur = @atomicLoad(u64, &me.word, .seq_cst);
+        if (cur & ~FUTEX_KICKED == 0) return 0;
+        if (deliverable(thr) != 0) return futexLeave(&me, @bitCast(ERESTARTSYS));
+        var ns: u64 = 0;
+        if (deadline) |d| {
+            const left = d - monoNs();
+            if (left <= 0) return futexLeave(&me, neg(ETIMEDOUT));
+            ns = @intCast(@min(left, 3600 * 1_000_000_000));
+        }
+        _ = __ulock_wait2(UL_COMPARE_AND_WAIT64 | ULF_NO_ERRNO, &me.word, cur, ns, 0);
+    }
+}
+
+// futexLeave takes me off its queue and returns ret, or 0 if a wake took it
+// off first: that wake counted it.
+fn futexLeave(me: *FutexWaiter, ret: u64) u64 {
+    while (true) {
+        const cur = @atomicLoad(u64, &me.word, .seq_cst) & ~FUTEX_KICKED;
+        if (cur == 0) return 0;
+        const b = futexBucket(cur);
+        b.lock.lock();
+        defer b.lock.unlock();
+        if (@atomicLoad(u64, &me.word, .seq_cst) & ~FUTEX_KICKED == cur) { // not requeued meanwhile
+            b.unlink(me);
+            @atomicStore(u64, &me.word, 0, .seq_cst);
+            return ret;
+        }
+    }
+}
+
+// futexKick ends the futex wait of slot i's thread, if it waits: a signal for
+// it is pending.
+fn futexKick(i: usize) void {
+    g_futex_wait_mu.lock();
+    defer g_futex_wait_mu.unlock();
+    const w = g_futex_wait[i];
+    if (w == 0) return;
+    const p: *u64 = @ptrFromInt(w);
+    _ = @atomicRmw(u64, p, .Or, FUTEX_KICKED, .seq_cst);
+    _ = __ulock_wake(UL_COMPARE_AND_WAIT64 | ULF_WAKE_ALL | ULF_NO_ERRNO, p, 0);
+}
+
+// initThreads records the channel base (sibling slots live at base + slotOff);
+// call once after chan.init.
 pub fn initThreads(chan_base: [*]u8) bool {
     g_chan_base = chan_base;
-    for (&g_futex) |*bk| {
-        _ = pthread_mutex_init(&bk.mu, null);
-        _ = pthread_cond_init(&bk.cv, null);
-        bk.gen = 0;
-    }
     return true;
 }
 
-// futexOp serves the futex operations on guest words (at v.ram + addr) through
-// the stub-side buckets (see futexWait/futexWake). A wake reaches every waiter
-// in the word's bucket, which re-checks its word; a bitset narrows nothing, and
-// a requeue wakes the waiters it would move, each to wait again on its own.
-fn futexOp(v: *Vmm, sc: Syscall) u64 {
+// futexOp serves the futex operations on guest words (at v.ram + addr).
+fn futexOp(v: *Vmm, ch: *chan.Chan, sc: Syscall) u64 {
     const op = sc.args[1] & ~@as(u64, FUTEX_PRIVATE | FUTEX_CLOCK_REALTIME);
     const uaddr = sc.args[0];
     const val: u32 = @truncate(sc.args[2]);
+    const val2: u32 = @truncate(sc.args[3]);
+    const val3: u32 = @truncate(sc.args[5]);
     if (!wordOk(v, uaddr)) return neg(EFAULT);
     switch (op) {
         FUTEX_WAIT, FUTEX_WAIT_BITSET => {
-            if (op == FUTEX_WAIT_BITSET and @as(u32, @truncate(sc.args[5])) == 0) return neg(EINVAL);
-            if (sc.args[3] == 0) return futexWait(v.ram, uaddr, val, null);
+            const mask = if (op == FUTEX_WAIT_BITSET) val3 else FUTEX_ANY;
+            if (mask == 0) return neg(EINVAL);
+            if (sc.args[3] == 0) return futexWait(v, ch, uaddr, val, null, mask);
             if (sc.args[3] > v.ram_len -| 16) return neg(EFAULT);
             const d = futexDeadline(readTs(v.ram, sc.args[3]), op == FUTEX_WAIT_BITSET, sc.args[1] & FUTEX_CLOCK_REALTIME != 0) orelse return neg(EINVAL);
-            return futexWait(v.ram, uaddr, val, &d);
+            return futexWait(v, ch, uaddr, val, d, mask);
         },
         FUTEX_WAKE, FUTEX_WAKE_BITSET => {
-            if (op == FUTEX_WAKE_BITSET and @as(u32, @truncate(sc.args[5])) == 0) return neg(EINVAL);
-            futexWake(v.ram, uaddr);
-            return val;
+            const mask = if (op == FUTEX_WAKE_BITSET) val3 else FUTEX_ANY;
+            if (mask == 0) return neg(EINVAL);
+            return futexWake(v.ram, uaddr, futexCount(val), mask);
         },
         FUTEX_REQUEUE, FUTEX_CMP_REQUEUE => {
             const uaddr2 = sc.args[4];
             if (!wordOk(v, uaddr2)) return neg(EFAULT);
-            if (op == FUTEX_CMP_REQUEUE and @atomicLoad(u32, guestWord(v, uaddr), .acquire) != @as(u32, @truncate(sc.args[5]))) return neg(EAGAIN);
-            futexWake(v.ram, uaddr);
-            futexWake(v.ram, uaddr2);
-            return val;
+            if (@as(i32, @bitCast(val)) < 0 or @as(i32, @bitCast(val2)) < 0) return neg(EINVAL);
+            const k1 = @intFromPtr(v.ram) + uaddr;
+            const k2 = @intFromPtr(v.ram) + uaddr2;
+            futexLock2(k1, k2);
+            defer futexUnlock2(k1, k2);
+            if (op == FUTEX_CMP_REQUEUE and @atomicLoad(u32, guestWord(v, uaddr), .seq_cst) != val3) return neg(EAGAIN);
+            const woke = futexTake(k1, val, FUTEX_ANY);
+            const from = futexBucket(k1);
+            const to = futexBucket(k2);
+            var moved: u32 = 0;
+            var it = from.head;
+            while (it) |w| {
+                if (moved >= val2) break;
+                it = w.next;
+                if (@atomicLoad(u64, &w.word, .seq_cst) & ~FUTEX_KICKED != k1) continue;
+                from.unlink(w);
+                @atomicStore(u64, &w.word, k2, .seq_cst);
+                to.push(w);
+                moved += 1;
+            }
+            return woke + moved;
         },
         FUTEX_WAKE_OP => {
             const uaddr2 = sc.args[4];
             if (!wordOk(v, uaddr2)) return neg(EFAULT);
-            const enc: u32 = @truncate(sc.args[5]);
-            const old = wakeOpApply(guestWord(v, uaddr2), enc) orelse return neg(ENOSYS);
-            futexWake(v.ram, uaddr);
-            if (!wakeOpCmp(old, enc)) return val;
-            futexWake(v.ram, uaddr2);
-            return val + @as(u32, @truncate(sc.args[3]));
+            const k1 = @intFromPtr(v.ram) + uaddr;
+            const k2 = @intFromPtr(v.ram) + uaddr2;
+            futexLock2(k1, k2);
+            defer futexUnlock2(k1, k2);
+            const old = wakeOpApply(guestWord(v, uaddr2), val3) orelse return neg(ENOSYS);
+            var woke = futexTake(k1, futexCount(val), FUTEX_ANY);
+            if (wakeOpCmp(old, val3)) woke += futexTake(k2, futexCount(val2), FUTEX_ANY);
+            return woke;
         },
         else => return neg(ENOSYS),
     }
@@ -3340,24 +3475,17 @@ fn guestWord(v: *Vmm, a: u64) *u32 {
     return @ptrFromInt(@intFromPtr(v.ram) + a);
 }
 
-// futexDeadline is the realtime moment a futex timeout t ends: relative for
-// FUTEX_WAIT, absolute for FUTEX_WAIT_BITSET on the monotonic clock, or the
-// realtime one with FUTEX_CLOCK_REALTIME. Null for a malformed timespec.
-fn futexDeadline(t: Timespec, absolute: bool, realtime: bool) ?Timespec {
+// futexDeadline is the monotonic moment (ns) a futex timeout t ends: relative
+// for FUTEX_WAIT, absolute for FUTEX_WAIT_BITSET on the monotonic clock, or
+// the realtime one with FUTEX_CLOCK_REALTIME. Null for a malformed timespec.
+fn futexDeadline(t: Timespec, absolute: bool, realtime: bool) ?i64 {
     if (t.sec < 0 or t.nsec < 0 or t.nsec >= 1_000_000_000) return null;
+    const tn = t.sec *| 1_000_000_000 +| t.nsec;
+    if (!absolute) return monoNs() +| tn;
+    if (!realtime) return tn;
     var rt: Timespec = undefined;
     _ = clock_gettime(DW_CLOCK_REALTIME, &rt);
-    const tn = t.sec *| 1_000_000_000 +| t.nsec;
-    const rtn = rt.sec *| 1_000_000_000 +| rt.nsec;
-    var at: i64 = undefined;
-    if (!absolute) {
-        at = rtn +| tn;
-    } else if (realtime) {
-        at = tn;
-    } else {
-        at = rtn +| (tn - monoNs());
-    }
-    return .{ .sec = @divFloor(at, 1_000_000_000), .nsec = @mod(at, 1_000_000_000) };
+    return monoNs() +| (tn -| (rt.sec *| 1_000_000_000 +| rt.nsec));
 }
 
 // wakeOpApply applies FUTEX_WAKE_OP's operation to w atomically and returns the
