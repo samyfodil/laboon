@@ -3241,7 +3241,10 @@ fn unexecute(a: u64, n: u64) bool {
 // its sites are found, so a write meanwhile faults and waits; one landing in
 // the moment it is writable for the patches changes what was analyzed, which
 // the comparison after catches: its traps are taken back and it is done
-// again. The lock is held.
+// again. A stack's page stays writable throughout, without the comparison:
+// the fault's own frames may be on it, and it stays writable after, where a
+// syscall written meanwhile meets the backstop as one written later does.
+// The lock is held.
 // snap is a page being rewritten as analyzed, then as patched (the lock
 // guards it).
 var snap: [PAGE]u8 = undefined;
@@ -3249,8 +3252,9 @@ var snap: [PAGE]u8 = undefined;
 fn rewritePage(page: u64, pc: u64) bool {
     const j = find(page);
     if (j == nreg or !emulated(j)) return false;
+    const stack = regs[j].stack;
     while (true) {
-        if (!setProt(page, PAGE_READONLY)) return false;
+        if (!stack and !setProt(page, PAGE_READONLY)) return false;
         const src: [*]const u8 = @ptrFromInt(page);
         @memcpy(&snap, src[0..PAGE]);
         const ta = trampArea(page, false);
@@ -3262,12 +3266,12 @@ fn rewritePage(page: u64, pc: u64) bool {
         }
         const r: usize = @intCast(rr & (ANON_STACK - 1));
         const sc: [*]const u32 = @ptrFromInt(@intFromPtr(root.scratch()));
-        if (!setProt(page, PAGE_READWRITE)) return false;
+        if (!stack and !setProt(page, PAGE_READWRITE)) return false;
         var any = false;
         for (sc[0..r]) |off| any = trapSite(page, off, &snap) or any;
         if (ta) |a| any = applyStolen(a, page, page, sc, r, &snap) or any;
-        if (!setProt(page, if (rr & ANON_STACK != 0 or regs[j].stack) PAGE_EXECUTE_READWRITE else PAGE_EXECUTE_READ)) return false;
-        if (std.mem.eql(u8, snap[0..], src[0..PAGE])) {
+        if (!setProt(page, if (rr & ANON_STACK != 0 or stack) PAGE_EXECUTE_READWRITE else PAGE_EXECUTE_READ)) return false;
+        if (stack or std.mem.eql(u8, snap[0..], src[0..PAGE])) {
             _ = NtFlushInstructionCache(SELF, page, PAGE);
             stopMore(sc, r, page);
             return true;
