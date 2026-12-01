@@ -154,20 +154,14 @@ func (sr *sigRun) codeStop(p *sigProc) {
 	}
 }
 
-// codeGo lets p's stub go on: what it owes cools before cont lets the host
-// run it, and it heats again after.
+// codeGo lets p's stub go on through cont (codeReg.goOn).
 func (sr *sigRun) codeGo(p *sigProc, cont func()) {
 	pid := sr.ospid(p)
 	if pid <= 0 || sr.fs.run == nil {
 		cont()
 		return
 	}
-	r := &sr.fs.run.broker.code
-	going := r.going(pid)
-	cont()
-	if going {
-		r.gone(pid)
-	}
+	sr.fs.run.broker.code.goOn(pid, cont)
 }
 
 // codeFile records that g's stub maps the file fi shared and executable.

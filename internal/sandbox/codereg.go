@@ -21,6 +21,8 @@ import (
 //   - A stopped stub cannot answer: one being stopped cools its hot pages and
 //     heats none until it goes on (codeStop, codeGo), so it holds none; the
 //     freezes it misses are owed, and the pages owed cool before it goes on.
+//     A stop waits for the requests it is already serving; a cut of its lazy
+//     pages it misses (a truncate) is owed too, and served as it goes on.
 //   - The supervisor's own writes to a file a stub maps shared and executable
 //     cool its hot pages of the file (codeCoolFile).
 // Each request is served on the goroutine of the stub asking, one page's at
@@ -68,6 +70,9 @@ type codeReg struct {
 	live    map[int]codeLink           // the stubs that answer, by pid
 	pages   map[objPage]*codePage      // pages some stub holds or held
 	stopped map[int]map[objPage]bool   // stopped stubs, with the pages they owe a freeze
+	cuts    map[int][][]byte           // stopped stubs' owed lazy cuts (codeLazy bodies)
+	asking  map[int]int                // asks a stub is serving, which its stop waits for
+	asked   *sync.Cond                 // an ask ended
 	marks   map[[2]uint64]map[int]bool // files mapped shared and executable, by stub
 }
 
@@ -110,6 +115,7 @@ func (r *codeReg) leave(pid int) {
 		delete(p.holders, pid)
 	}
 	delete(r.stopped, pid)
+	delete(r.cuts, pid)
 	for k, m := range r.marks {
 		if delete(m, pid); len(m) == 0 {
 			delete(r.marks, k)
@@ -176,6 +182,9 @@ func (r *codeReg) stop(pid int) {
 	if !already {
 		r.stopped[pid] = map[objPage]bool{}
 	}
+	for r.asking[pid] > 0 {
+		r.asked.Wait()
+	}
 	r.mu.Unlock()
 	if already {
 		return
@@ -186,6 +195,31 @@ func (r *codeReg) stop(pid int) {
 		delete(p.holders, pid)
 	}
 	r.mu.Unlock()
+}
+
+// goOn lets stub pid go on through cont, which has the host run it. If it
+// was stopped, what it owes cools first; the cuts it owes are asked of it as
+// cont runs, served before its threads run if it can answer stopped, else as
+// it goes on; and it heats again after.
+func (r *codeReg) goOn(pid int, cont func()) {
+	if !r.going(pid) {
+		cont()
+		return
+	}
+	r.mu.Lock()
+	cuts := r.cuts[pid]
+	delete(r.cuts, pid)
+	r.mu.Unlock()
+	cut := make(chan struct{})
+	go func() {
+		defer close(cut)
+		for _, b := range cuts {
+			r.tell(pid, codeLazy, b)
+		}
+	}()
+	cont()
+	<-cut
+	r.tell(pid, codeGo, nil)
 }
 
 // going readies stub pid to go on, before the host lets it: the pages it owes
@@ -211,9 +245,6 @@ func (r *codeReg) going(pid int) bool {
 		}
 	}
 }
-
-// gone lets stub pid, gone on, heat again.
-func (r *codeReg) gone(pid int) { r.tell(pid, codeGo, nil) }
 
 // mark records that stub pid maps file k shared and executable.
 func (r *codeReg) mark(pid int, k [2]uint64) {
@@ -309,19 +340,39 @@ func (r *codeReg) tell(pid int, op codeOp, body []byte) bool {
 
 // ask has stub pid serve op with body and returns its answer, 0 if the stub
 // has ended or never answered (it holds nothing); false if it is stopped and
-// cannot answer.
+// cannot answer. A lazy cut a stopped stub cannot serve is owed: it is served
+// as the stub goes on (goOn).
 func (r *codeReg) ask(pid int, op codeOp, body []byte) (uint64, bool) {
 	r.mu.Lock()
 	_, stopped := r.stopped[pid]
 	l := r.live[pid]
-	r.mu.Unlock()
 	if stopped {
+		if op == codeLazy && l != nil && binary.LittleEndian.Uint64(body[24:]) == lazyCut {
+			if r.cuts == nil {
+				r.cuts = map[int][][]byte{}
+			}
+			r.cuts[pid] = append(r.cuts[pid], append([]byte(nil), body...))
+		}
+		r.mu.Unlock()
 		return 0, false
 	}
 	if l == nil {
+		r.mu.Unlock()
 		return 0, true
 	}
+	if r.asking == nil {
+		r.asking = map[int]int{}
+		r.asked = sync.NewCond(&r.mu)
+	}
+	r.asking[pid]++
+	r.mu.Unlock()
 	v, ok := l.tell(op, body)
+	r.mu.Lock()
+	if r.asking[pid]--; r.asking[pid] == 0 {
+		delete(r.asking, pid)
+	}
+	r.asked.Broadcast()
+	r.mu.Unlock()
 	if !ok {
 		return 0, true
 	}

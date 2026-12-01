@@ -150,8 +150,10 @@ type errLazy struct{ page, id, off, op, n uint64 }
 func (e *errLazy) Error() string { return "guest range waits on a lazy page" }
 
 // Reclaim (pagecache.go) and msync reach the pages the stubs hold open through
-// each stub's service (codeLazy), which answers with its lock held: a stub's
-// thread never waits on the supervisor for one with its lock held.
+// each stub's service (codeLazy), which answers with its lock held, so nothing
+// waits on a stub while holding what a stub's call made under its lock needs:
+// the pager's fill, hold and let take only the backing's and the address
+// space's locks, and no caller asks a stub with either held.
 const reclaims = true
 
 const (
@@ -273,17 +275,30 @@ func (g *dguest) pinLazy(lz *errLazy) {
 // hold writable read-only again, as msync's write-back does in the caller's:
 // a later store there asks to hold its page again, marking it dirty. Each
 // lets its holds go first, so a store that races the re-arm holds its page
-// anew. sb.mu not held.
+// anew; one that cannot re-arm (stopped) takes them back, its pages still
+// writable. sb.mu not held.
 func (sb *shBacking) rearmAcross(skip *memProc, lo, hi int64) {
 	for _, u := range sb.stubUsers(skip) {
+		let := map[int64]int32{}
 		u.m.mu.Lock()
 		for p, c := range u.m.held[u.id] {
 			if p >= lo/bpage && p < pagesOf(hi) {
 				sb.openWritable(p, -c)
 				delete(u.m.held[u.id], p)
+				let[p] = c
 			}
 		}
 		u.m.mu.Unlock()
-		sb.askStubs([]stubUser{u}, lo, hi, lazyRearm)
+		if !sb.askStubs([]stubUser{u}, lo, hi, lazyRearm) || len(let) == 0 {
+			continue
+		}
+		u.m.mu.Lock()
+		if h := u.m.held[u.id]; h != nil {
+			for p, c := range let {
+				h[p] += c
+				sb.openWritable(p, c)
+			}
+		}
+		u.m.mu.Unlock()
 	}
 }

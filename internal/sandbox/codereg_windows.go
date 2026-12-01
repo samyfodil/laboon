@@ -176,19 +176,14 @@ func (sr *sigRun) codeStop(p *sigProc) {
 	}
 }
 
-// codeGo lets p's stub go on: what it owes cools before cont lets the host
-// run it, and it heats again after.
+// codeGo lets p's stub go on through cont (codeReg.goOn).
 func (sr *sigRun) codeGo(p *sigProc, cont func()) {
 	r, pid := sr.procCode(p), sr.ospid(p)
 	if r == nil || pid <= 0 {
 		cont()
 		return
 	}
-	going := r.going(pid)
-	cont()
-	if going {
-		r.gone(pid)
-	}
+	r.goOn(pid, cont)
 }
 
 // codeKey marks the file with section key key as mapped shared and

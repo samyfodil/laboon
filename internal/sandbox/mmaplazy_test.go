@@ -194,3 +194,16 @@ func checkWrittenOnce(t *testing.T, c *wbFS) {
 		t.Fatalf("stores not written back")
 	}
 }
+
+// TestMmapLazyStopSync msyncs a file while a fork child that stores through
+// a shared mapping of it is stopped: the msync does not wait for the child,
+// and the store the child makes once continued is written back.
+func TestMmapLazyStopSync(t *testing.T) {
+	c := patternFS(8)
+	runMmapGuest(t, guestPath(t, "mmaplazy"), c, "LAZY-OK", "stopsync")
+	c.file.mu.Lock()
+	defer c.file.mu.Unlock()
+	if c.file.data[0] != 't' {
+		t.Fatalf("store not written back: %q", c.file.data[0])
+	}
+}
