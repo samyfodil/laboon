@@ -574,6 +574,7 @@ const Vma = struct {
     fence: u8 = 0, // FENCED with the guest's protection, for a page past the file's end (fenceFile)
     lazy: u8 = 0, // LAZY with the guest's protection, for a mapping filled on demand (mapLazy)
     backed: bool = false, // maps a non-host file's backing, which its last unmap releases
+    held: bool = false, // a lazy shared mapping made plain (unlazyLocked): the supervisor holds its pages writable until they go
 };
 const gpa = std.heap.page_allocator;
 var vmas: std.ArrayListUnmanaged(Vma) = .{};
@@ -595,8 +596,9 @@ fn vmaDel(i: usize) Vma {
 }
 
 // vmaPunch forgets [lo, hi) (only entries of kind `only`, if given): entries
-// inside go, overlapping ones are trimmed or split. An attachment left with no
-// range is queued for flushGone.
+// inside go, overlapping ones are trimmed or split, and a held one lets the
+// pages punched out go. An attachment left with no range is queued for
+// flushGone.
 fn vmaPunch(lo: u64, hi: u64, only: ?Kind) void {
     const gone = shm_gone.items.len;
     var i: usize = 0;
@@ -618,6 +620,10 @@ fn vmaPunch(lo: u64, hi: u64, only: ?Kind) void {
             _ = vmaAdd(r);
         }
         const v = vmaDel(i);
+        if (v.held) {
+            const a = @max(lo, v.lo);
+            _ = root.hostCall(LC_PAGER, .{ v.id, v.off + (a - v.lo), PG_LET, @min(hi, v.hi) - a, 0, 0 });
+        }
         if (v.shm != 0 and std.mem.indexOfScalar(u64, shm_gone.items, v.shm) == null) shm_gone.append(gpa, v.shm) catch {};
     }
     var j = gone;
@@ -1060,7 +1066,10 @@ fn unlazyLocked(lo: u64, hi: u64) void {
         const n = e.hi - e.lo;
         if (isErr(root.hostCall(LC_PAGER, .{ e.id, e.off, PG_FILL, n, 0, 0 }))) continue;
         if (e.shared) {
-            if (e.lazy & LAZY_RO == 0) _ = root.hostCall(LC_PAGER, .{ e.id, e.off, PG_HOLD, n, 0, 0 });
+            if (e.lazy & LAZY_RO == 0) {
+                _ = root.hostCall(LC_PAGER, .{ e.id, e.off, PG_HOLD, n, 0, 0 });
+                e.held = true;
+            }
         } else {
             _ = sys(SYS_mprotect, e.lo, n, PROT_READ, 0, 0, 0);
             if (!privCopy(e.lo, n, PROT_RW)) continue;

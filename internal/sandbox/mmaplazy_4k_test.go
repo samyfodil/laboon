@@ -19,3 +19,12 @@ func TestMmapLazyFixedFill(t *testing.T) {
 func TestMmapLazyRemap(t *testing.T) {
 	runMmapGuest(t, guestPath(t, "mmaplazy"), patternFS(64), "LAZY-OK", "remap")
 }
+
+// TestMmapLazyExecHeld lets go of a shared mapping made executable and
+// writable piece by piece: no page stays held writable, so a later msync
+// writes each page back once, not again on the next.
+func TestMmapLazyExecHeld(t *testing.T) {
+	c := patternFS(8)
+	runMmapGuest(t, guestPath(t, "mmaplazy"), c, "LAZY-OK", "execheld")
+	checkWrittenOnce(t, c)
+}

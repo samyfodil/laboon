@@ -176,3 +176,21 @@ func TestMmapLazyFixed(t *testing.T) {
 		t.Fatalf("stores %q, want SG", got)
 	}
 }
+
+// checkWrittenOnce fails when a page of c's file was written back twice.
+func checkWrittenOnce(t *testing.T, c *wbFS) {
+	t.Helper()
+	c.file.mu.Lock()
+	defer c.file.mu.Unlock()
+	n := map[int64]int{}
+	for _, w := range c.file.wrote {
+		for o := w[0] &^ 4095; o < w[0]+w[1]; o += 4096 {
+			if n[o]++; n[o] > 1 {
+				t.Fatalf("page at %d written back twice: %v", o, c.file.wrote)
+			}
+		}
+	}
+	if string(c.file.data[0:1]) != "h" || string(c.file.data[8192:8193]) != "i" {
+		t.Fatalf("stores not written back")
+	}
+}

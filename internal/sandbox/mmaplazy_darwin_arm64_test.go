@@ -23,6 +23,7 @@ func TestMmapLazyHvf(t *testing.T) {
 		{"fixed", 16, "LAZY-OK"},
 		{"fixedfill", 64, "LAZY-OK"},
 		{"remap", 64, "LAZY-OK"},
+		{"execheld", 8, "LAZY-OK"},
 		{"fork", 4, "LAZY-OK"},
 		{"msyncfork", 4, "LAZY-OK"},
 		{"stubmem", 16, "LAZY-OK"},
@@ -52,6 +53,8 @@ func TestMmapLazyHvf(t *testing.T) {
 				if got := wbData(c, 50*4096, 8); got != "PIPEDATA" {
 					t.Fatalf("file = %q, want PIPEDATA written back", got)
 				}
+			case "execheld":
+				checkWrittenOnce(t, c)
 			case "regrow":
 				if got := wbData(c, 3*4096, 1); got != "y" {
 					t.Fatalf("file page 3 = %q, want the store after the regrow", got)

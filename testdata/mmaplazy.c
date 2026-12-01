@@ -30,6 +30,11 @@
 //            and to a fixed address, the latter also out of step with 16 KiB:
 //            stores, private copies and file offsets go with them, a growth
 //            maps more of the file, and pages not copied still see write()
+//   execheld: a shared mapping made executable and writable, stored to and
+//            then let go of piece by piece (MAP_FIXED over, mremap shrink,
+//            munmap) while another mapping keeps the file mapped, leaves no
+//            page held: a later msync writes each back once, not again on
+//            the next (the test counts)
 // build: -static-pie -pthread
 #define _GNU_SOURCE
 #include <fcntl.h>
@@ -574,6 +579,34 @@ static int fixed(void) {
 	return 0;
 }
 
+static int execheld(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0)
+		return bad("open");
+	char *q = mmap(0, 4 * PG, PROT_READ, MAP_SHARED, fd, 0);
+	char *p = mmap(0, 4 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED || q == MAP_FAILED)
+		return bad("mmap");
+	if (mprotect(p, 4 * PG, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
+		return badErr("mprotect");
+	p[0] = 'h';
+	p[2 * PG] = 'i';
+	if (mmap(p + 2 * PG, 2 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != p + 2 * PG)
+		return bad("map over");
+	if (mremap(p, 2 * PG, PG, 0) != p)
+		return badErr("mremap shrink");
+	if (munmap(p, PG) != 0)
+		return bad("munmap");
+	if (q[0] != 'h' || q[2 * PG] != 'i') {
+		printf("FAIL stores: %c %c\n", q[0], q[2 * PG]);
+		return 1;
+	}
+	if (msync(q, 4 * PG, MS_SYNC) != 0 || msync(q, 4 * PG, MS_SYNC) != 0)
+		return bad("msync");
+	printf("LAZY-OK\n");
+	return 0;
+}
+
 static int remap(void) {
 	int fd = open("/data/f", O_RDWR);
 	if (fd < 0)
@@ -731,6 +764,8 @@ int main(int argc, char **argv) {
 		return stubmem();
 	if (!strcmp(m, "fixed"))
 		return fixed();
+	if (!strcmp(m, "execheld"))
+		return execheld();
 	if (!strcmp(m, "remap"))
 		return remap();
 	if (!strcmp(m, "fixedfill"))

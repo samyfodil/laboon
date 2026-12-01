@@ -291,7 +291,7 @@ func (g *dguest) mprotect(addr, length, prot uint64) (r int64) {
 	}
 	lazy := g.mp.hasLazy(addr, end)
 	if lazy {
-		if r := g.reprotLazy(addr, end, prot, sh); r < 0 || prot&unix.PROT_EXEC == 0 {
+		if r := g.reprotLazy(addr, end, prot, sh); r < 0 || prot&unix.PROT_EXEC == 0 || prot&unix.PROT_WRITE != 0 {
 			return r
 		}
 	}

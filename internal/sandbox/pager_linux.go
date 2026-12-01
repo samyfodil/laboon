@@ -300,7 +300,9 @@ func (g *dguest) reprotLazy(lo, hi, prot uint64, sh runSet) int64 {
 				if i < len(sh) && sh[i].lo <= x {
 					y = min(sh[i].hi, next)
 				} else {
-					p &^= unix.PROT_EXEC
+					if prot&unix.PROT_WRITE == 0 {
+						p &^= unix.PROT_EXEC
+					}
 					if i < len(sh) {
 						y = min(sh[i].lo, next)
 					}
@@ -337,10 +339,11 @@ func (g *dguest) reprotLazy(lo, hi, prot uint64, sh runSet) int64 {
 		if r := g.host(unix.SYS_MPROTECT, at, end-at, unix.PROT_NONE); r < 0 {
 			return r
 		}
-		// Made executable, the range is filled and opened without execute:
-		// the caller rewrites it before any of it runs.
+		// Made executable and not writable, the range is filled and opened
+		// without execute: the caller rewrites it before any of it runs.
+		// Writable code is not rewritten, so its pages open on touch.
 		p.prot = prot &^ unix.PROT_EXEC
-		if prot&unix.PROT_EXEC != 0 && p.priv {
+		if prot&unix.PROT_EXEC != 0 && prot&unix.PROT_WRITE == 0 && p.priv {
 			g.fillOpen(p, 0, len(p.st), -1)
 			for x := range p.st {
 				if p.st[x] == mpRead {
