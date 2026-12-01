@@ -1214,12 +1214,9 @@ fn mremap(old: u64, oldlen0: u64, newlen0: u64, flags: u64, newaddr: u64) u64 {
     // An old range that is not all mapped is EFAULT, as Linux's vma lookup.
     if (!inArea(old, old + oldlen)) return neg(EFAULT);
     coolIn(old, old + oldlen);
-    var i = find(old);
+    const i = find(old);
     if (i == nreg or regs[i].kind == .free) return neg(EFAULT);
-    if (regs[i].kind == .view and regs[i].lazy & LAZY_PRIV != 0) {
-        if (!snapView(i)) return neg(ENOMEM);
-        i = find(old);
-    }
+    if ((regs[i].kind == .view or regs[i].kind == .eof) and !regs[i].image) return moveView(old, oldlen, newlen, flags, newaddr);
     if (regs[i].kind != .anon or regs[i].image) return neg(EINVAL);
     if (regs[i].vdso) return moveVdso(i, old, oldlen, newlen, flags, newaddr);
     const prot = regs[i].prot;
@@ -1259,6 +1256,105 @@ fn mremap(old: u64, oldlen0: u64, newlen0: u64, flags: u64, newaddr: u64) u64 {
     _ = unmapRange(old, old + oldlen);
     if (prot != PROT_READ | PROT_WRITE) _ = protect(dst, dst + newlen, prot);
     return dst;
+}
+
+// moveView is mremap of a file's or shared memory's mapping, [old,
+// old+oldlen) of views of it and the part past the file's end: the same file
+// mapped from the same offset in the new place, a growth reaching further
+// into it, in place when the pages after it are free. A private one's pages
+// holding their own copies carry them (carryCopies).
+fn moveView(old: u64, oldlen: u64, newlen: u64, flags: u64, newaddr: u64) u64 {
+    const i = find(old);
+    const r = regs[i];
+    const off = r.off + (old - r.lo);
+    var sec: HANDLE = 0;
+    var size: u64 = 0;
+    var a = old;
+    while (a < old + oldlen) {
+        const j = find(a);
+        if (j == nreg) return neg(EFAULT);
+        const q = regs[j];
+        if ((q.kind != .view and q.kind != .eof) or q.image or q.key != r.key or q.prot != r.prot or q.lazy != r.lazy or q.file != r.file or q.off + (a - q.lo) != off + (a - old))
+            return neg(EINVAL);
+        if (q.kind == .view and q.size > size) {
+            sec = q.sec;
+            size = q.size;
+        }
+        a = q.hi;
+    }
+    if (flags & MREMAP_FIXED == 0) {
+        if (newlen <= oldlen) {
+            if (newlen < oldlen and !unmapRange(old + newlen, old + oldlen)) return neg(ENOMEM);
+            return old;
+        }
+        if (inArea(old + oldlen, old + newlen) and !anyMapped(old + oldlen, old + newlen)) {
+            if (carve(old + oldlen, old + newlen)) |k| {
+                if (placeView(k, old + oldlen, newlen - oldlen, sec, size, off + oldlen, &r)) return old;
+                _ = unmapRange(old + oldlen, old + newlen);
+            }
+        }
+        if (flags & MREMAP_MAYMOVE == 0) return neg(ENOMEM);
+    } else if (flags & MREMAP_MAYMOVE == 0 or newaddr & (PAGE - 1) != 0) return neg(EINVAL);
+    var lo: u64 = undefined;
+    if (flags & MREMAP_FIXED != 0) {
+        if (newaddr < old + oldlen and old < newaddr + newlen) return neg(EINVAL);
+        lo = newaddr;
+        if (!inArea(lo, lo + newlen) and !reserveAt(lo, lo + newlen)) return neg(ENOMEM);
+        if (anyMapped(lo, lo + newlen) and !unmapRange(lo, lo + newlen)) return neg(ENOMEM);
+    } else {
+        lo = freeSpan(newlen + guard(newlen), PAGE) orelse newArea(newlen + guard(newlen)) orelse return neg(ENOMEM);
+    }
+    const k = carve(lo, lo + newlen) orelse return neg(ENOMEM);
+    if (!placeView(k, lo, newlen, sec, size, off, &r) or (r.lazy & LAZY_PRIV != 0 and !carryCopies(old, @min(oldlen, newlen), lo))) {
+        _ = unmapRange(lo, lo + newlen);
+        return neg(ENOMEM);
+    }
+    _ = unmapRange(old, old + oldlen);
+    return lo;
+}
+
+// carryCopies gives the pages of the private view at dst the copies of
+// their own the pages of [old, old+n) hold.
+fn carryCopies(old: u64, n: u64, dst: u64) bool {
+    var a = old;
+    while (a < old + n) : (a += PAGE) {
+        const i = find(a);
+        if (i == nreg or regs[i].kind != .view or !regs[i].dirtied or !ownCopy(a)) continue;
+        const hp = lazyProt(a) orelse continue;
+        if (!lets(hp, false)) continue;
+        const d = a - old + dst;
+        if (!setProt(d, PAGE_READWRITE)) return false;
+        @memcpy(@as([*]u8, @ptrFromInt(d))[0..PAGE], @as([*]const u8, @ptrFromInt(a))[0..PAGE]);
+        if (hp != PAGE_READWRITE and !setProt(d, hp)) return false;
+        regs[find(d)].dirtied = true;
+    }
+    return true;
+}
+
+// ownCopy reports whether the view page at a holds a copy of its own, not
+// the section's page: the working set's Shared bit is clear.
+fn ownCopy(a: u64) bool {
+    var ws = [2]usize{ a, 0 };
+    if (NtQueryVirtualMemory(SELF, 0, 4, @ptrCast(&ws), @sizeOf(@TypeOf(ws)), null) < 0) return true;
+    return ws[1] & (1 << 15) == 0;
+}
+
+// placeView makes free region k, [lo, lo+len), a view of section sec (size
+// bytes, 0: none) from voff with the fields of r's mapping, the part past
+// the section's end a past-the-end region.
+fn placeView(k: usize, lo: u64, len: u64, sec: HANDLE, size: u64, voff: u64, r: *const Region) bool {
+    const vlen = if (sec == 0) 0 else @min(len, up(size -| voff));
+    if (vlen < len) {
+        if (vlen != 0 and !splitFree(k, lo + vlen)) return false;
+        if (!toEof(if (vlen != 0) k + 1 else k, r.*, voff + vlen)) return false;
+    }
+    if (vlen == 0) return true;
+    if (!mapView(k, sec, voff, r.prot, r.key, size, r.wmax, r.lazy)) return false;
+    regs[k].file = r.file;
+    regs[k].fh = r.fh;
+    regs[k].shm = r.shm;
+    bornFrozen(k);
+    return true;
 }
 
 // moveVdso moves the vDSO, as Linux lets CRIU do, whole and to its own size:
