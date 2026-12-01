@@ -91,6 +91,21 @@ func (a *winAnchor) handle() (*os.File, error) {
 	return f, nil
 }
 
+// rootHeld reports whether the root is reached through its anchor's held
+// handle, so it is one object for the WinFS's life.
+func (fs *WinFS) rootHeld() bool {
+	if fs.rootAbs == "" {
+		return false
+	}
+	for _, a := range fs.anchors {
+		if a.path == strings.TrimSuffix(fs.rootAbs, `\`) {
+			_, err := a.handle()
+			return err == nil
+		}
+	}
+	return false
+}
+
 // closeAnchors closes the anchors' held handles.
 func (fs *WinFS) closeAnchors() {
 	for _, a := range fs.anchors {
@@ -236,7 +251,38 @@ func (fs *WinFS) at(p string, parent bool, op func(pl winPlace) error) error {
 			return err
 		}
 		defer windows.CloseHandle(h)
-		start, rel, exact = h, p[len(vol)+1:], fs.upperExact
+		return below(h, p[len(vol)+1:], fs.upperExact, parent, op)
+	}
+	return inLayer(start, rel, exact, parent, op)
+}
+
+// inLayer is below for rel within a layer directory. A name there shaped
+// like an 8.3 short name may be another name's alias, so it is checked as a
+// case-insensitive layer's names are, on every layer: each object in a
+// layer is then reached by its one name.
+func inLayer(start windows.Handle, rel string, exact, parent bool, op func(pl winPlace) error) error {
+	if strings.HasSuffix(rel, `\`) || strings.Contains(rel, `\\`) {
+		return windows.ERROR_INVALID_NAME
+	}
+	for {
+		j := shortDir(rel)
+		if j < 0 {
+			break
+		}
+		var d windows.Handle
+		err := below(start, rel[:j], true, false, func(pl winPlace) error {
+			h, err := openExactDir(pl)
+			d = h
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		defer windows.CloseHandle(d)
+		start, rel = d, rel[j+1:]
+	}
+	if shortLike(rel[strings.LastIndexByte(rel, '\\')+1:]) {
+		exact = true
 	}
 	return below(start, rel, exact, parent, op)
 }
@@ -265,6 +311,51 @@ func below(start windows.Handle, rel string, exact, parent bool, op func(pl winP
 		return err
 	}
 	return op(winPlace{dir: dir, base: rel[i+1:], exact: exact, owned: true})
+}
+
+// shortLike reports whether name could be a generated 8.3 short name: at
+// most 12 characters with a "~" and a digit after it.
+func shortLike(name string) bool {
+	i := strings.IndexByte(name, '~')
+	return len(name) <= 12 && i >= 0 && i+1 < len(name) && name[i+1] >= '0' && name[i+1] <= '9'
+}
+
+// shortDir is the end of the first name of rel shaped like a short name
+// that has names after it, or -1.
+func shortDir(rel string) int {
+	for i := 0; ; {
+		j := strings.IndexByte(rel[i:], '\\')
+		if j < 0 {
+			return -1
+		}
+		if shortLike(rel[i : i+j]) {
+			return i + j
+		}
+		i += j + 1
+	}
+}
+
+// openExactDir opens the directory at pl, refusing a reparse point and,
+// where pl.exact, a name the directory does not list for it.
+func openExactDir(pl winPlace) (windows.Handle, error) {
+	h, _, err := ntCreate(pl.dir, pl.base, dirAccess, shareAll, 0, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE)
+	if err != nil {
+		return windows.InvalidHandle, err
+	}
+	var fi windows.ByHandleFileInformation
+	if err = windows.GetFileInformationByHandle(h, &fi); err == nil {
+		switch {
+		case fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0:
+			err = lxELOOP
+		case pl.exact && !exactName(pl, handleKey(&fi).id):
+			err = windows.ERROR_PATH_NOT_FOUND
+		}
+	}
+	if err != nil {
+		windows.CloseHandle(h)
+		return windows.InvalidHandle, err
+	}
+	return h, nil
 }
 
 // idMark begins the component of an idPath that names a directory by its
@@ -332,7 +423,7 @@ func (fs *WinFS) atID(base, tok string, parent bool, op func(pl winPlace) error)
 	if rest == "" {
 		return op(winPlace{dir: d})
 	}
-	return below(d, rest, exact, parent, op)
+	return inLayer(d, rest, exact, parent, op)
 }
 
 // openObj opens the object at p with access and create options opts, checks

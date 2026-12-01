@@ -352,3 +352,59 @@ func TestExchangeKeepsTempName(t *testing.T) {
 		}
 	}
 }
+
+// TestWalkRefusesShortName proves a case-sensitive layer's names are its only
+// ones: the 8.3 short name NTFS gives a long name reaches nothing, as a last
+// name or on the way, while a long name shaped like one still works.
+func TestWalkRefusesShortName(t *testing.T) {
+	root := t.TempDir()
+	if !SetCaseSensitive(root) {
+		t.Fatal("the volume refused a case-sensitive directory")
+	}
+	long := filepath.Join(root, "longdirectoryname")
+	if err := os.MkdirAll(filepath.Join(long, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "real~1"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !namesExact(root) {
+		t.Fatal("a case-sensitive directory's names are not exact")
+	}
+	short := shortName(t, long)
+	fs := &WinFS{rootAbs: root}
+	fs.addAnchor(root, false)
+	if _, err := fs.hLstat(filepath.Join(root, "longdirectoryname", "sub")); err != nil {
+		t.Fatalf("long name: %v", err)
+	}
+	if _, err := fs.hLstat(filepath.Join(root, "real~1")); err != nil {
+		t.Fatalf("a long name shaped like a short one: %v", err)
+	}
+	if short == "" {
+		return
+	}
+	for _, p := range []string{filepath.Join(root, short), filepath.Join(root, short, "sub")} {
+		if _, err := fs.hLstat(p); err == nil {
+			t.Errorf("%s reached through the short name %s", p, short)
+		}
+	}
+}
+
+// shortName is the 8.3 short name NTFS gave the last name of p, or "" if it
+// gave none (8.3 names off on the volume).
+func shortName(t *testing.T, p string) string {
+	in, err := syscall.UTF16PtrFromString(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]uint16, 1024)
+	n, err := syscall.GetShortPathName(in, &buf[0], uint32(len(buf)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := filepath.Base(syscall.UTF16ToString(buf[:n]))
+	if s == filepath.Base(p) {
+		return ""
+	}
+	return s
+}
