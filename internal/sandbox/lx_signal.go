@@ -5,6 +5,7 @@ package sandbox
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math/bits"
 	"os"
 	"slices"
@@ -273,7 +274,7 @@ func (sr *sigRun) close() {
 	sr.mu.Lock()
 	sr.closed = true
 	close(sr.quit)
-	for _, p := range sr.procs {
+	for _, p := range slices.Collect(maps.Values(sr.procs)) {
 		sr.reapLocked(p)
 	}
 	for _, t := range sr.threads {
@@ -618,9 +619,8 @@ func (g *dguest) sigExec() {
 	sr.st(o+stSsSize, 0)
 	atomic.StoreUint32(sr.p32(o+stSsFlags), 0)
 	sr.mu.Lock()
-	for id, pt := range p.timers {
-		pt.disarm()
-		delete(p.timers, id)
+	for _, pt := range slices.Collect(maps.Values(p.timers)) {
+		pt.remove()
 	}
 	sr.mu.Unlock()
 }
@@ -683,15 +683,18 @@ func (fs *dfs) sigThreadExit(tid int) {
 	t.closeWake()
 }
 
+// reapLocked stops p's timers and waits for any expiry still sending: its
+// signal would land in p's slot, which another process may take next.
 func (sr *sigRun) reapLocked(p *sigProc) {
 	p.dead = true
-	for _, pt := range p.timers {
-		pt.disarm()
-	}
+	ts := slices.Collect(maps.Values(p.timers))
 	for _, pt := range p.itimers {
 		if pt != nil {
-			pt.disarm()
+			ts = append(ts, pt)
 		}
+	}
+	for _, pt := range ts {
+		pt.stop()
 	}
 }
 
