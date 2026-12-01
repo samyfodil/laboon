@@ -198,9 +198,9 @@ func (r *codeReg) stop(pid int) {
 }
 
 // goOn lets stub pid go on through cont, which has the host run it. If it
-// was stopped, what it owes cools first; the cuts it owes are asked of it as
-// cont runs, served before its threads run if it can answer stopped, else as
-// it goes on; and it heats again after.
+// was stopped, what it owes cools first; the cuts it owes are served before
+// cont where its service runs while it is stopped (servesStopped), else as
+// cont lets it go on; and it heats again after.
 func (r *codeReg) goOn(pid int, cont func()) {
 	if !r.going(pid) {
 		cont()
@@ -210,6 +210,14 @@ func (r *codeReg) goOn(pid int, cont func()) {
 	cuts := r.cuts[pid]
 	delete(r.cuts, pid)
 	r.mu.Unlock()
+	if servesStopped {
+		for _, b := range cuts {
+			r.tell(pid, codeLazy, b)
+		}
+		cont()
+		r.tell(pid, codeGo, nil)
+		return
+	}
 	cut := make(chan struct{})
 	go func() {
 		defer close(cut)
