@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -137,6 +138,17 @@ func TestMmapLazyMsyncFork(t *testing.T) {
 	if string(c.file.data[4096:4096+5]) != "CHILD" {
 		t.Fatalf("child's store not written back")
 	}
+}
+
+// A fork child's store through a shared mapping works while another process
+// msyncs the file: a write-back between the child's copy of the page states
+// and the host fork leaves the page writable in both.
+func TestMmapLazyForkSync(t *testing.T) {
+	n := "200"
+	if runtime.GOOS == "linux" {
+		n = "4000"
+	}
+	runMmapGuest(t, guestPath(t, "mmaplazy"), patternFS(4), "LAZY-OK", "forksync", n)
 }
 
 // Code written to a non-host file runs from a mapping of it made executable

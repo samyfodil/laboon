@@ -98,7 +98,7 @@ func (g *dguest) onOwnStack(addr, n uint64) bool {
 func (h *hop) call(c *channel, nr uintptr, args ...uint64) int64 {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if c != nil && atomic.LoadUint32(&c.page.state) == stDead {
+	if h.dead.Load() || c != nil && atomic.LoadUint32(&c.page.state) == stDead {
 		return sErr(lxEIO)
 	}
 	req, rep := h.req, h.rep
@@ -156,6 +156,9 @@ func (h *hop) kill() {
 func (h *hop) exitGroup() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.dead.Load() {
+		return
+	}
 	h.req.nr = unix.SYS_EXIT_GROUP
 	h.req.args = [6]uint64{}
 	atomic.AddUint32(&h.req.seq, 1)
@@ -222,17 +225,24 @@ func (fs *dfs) freeHop(h *hop) {
 
 // hopGone ends stub process ospid's hop, so waits on it return. Once the
 // process is reaped its entry is free again: only then can no thread of it
-// still answer a request meant for the entry's next owner.
+// still answer a request meant for the entry's next owner. A caller still
+// holding the hop writes no request there either: the entry is freed only
+// after the hop is dead and the call in flight has left.
 func (fs *dfs) hopGone(ospid int, reaped bool) {
 	fs.mu.Lock()
 	h := fs.hops.byPid[ospid]
 	if reaped && h != nil {
 		delete(fs.hops.byPid, ospid)
-		fs.hops.pool.put(h.idx)
 	}
 	fs.mu.Unlock()
-	if h != nil {
-		h.kill()
+	if h == nil {
+		return
+	}
+	h.kill()
+	if reaped {
+		h.mu.Lock()
+		h.mu.Unlock()
+		fs.freeHop(h)
 	}
 }
 
