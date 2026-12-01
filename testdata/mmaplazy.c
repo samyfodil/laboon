@@ -3,6 +3,7 @@
 //   sparse:  a shared mapping touched at a few pages, one stored to, msync
 //   private: a private mapping sees write() until its page is copied
 //   sigbus:  a page wholly past the end faults SIGBUS, also after a truncate
+//            and once the last page before it opened
 //   copy:    write() from a mapped page never touched yet
 //   threads: threads touching the same untouched pages at once
 //   regrow:  a store after a truncate shrinks and grows the file stays
@@ -141,6 +142,8 @@ static int sigbus(void) {
 		return bad("no SIGBUS after truncate");
 	if (touch(p) || p[99] != 'A' || p[100] != 0)
 		return bad("first page");
+	if (!touch(p + ps) || !touch(p + 2 * ps))
+		return bad("no SIGBUS past the end once the page before it opened");
 	printf("LAZY-OK\n");
 	return 0;
 }

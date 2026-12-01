@@ -51,6 +51,30 @@ func TestPageCachePin(t *testing.T) {
 	}
 }
 
+// The pages of a backing past the end of its file hold nothing to keep, so
+// they do not count against the cache: a Windows backing keeps its size
+// after a shrink, and a count of them would never come down, as reclaim
+// leaves pages past the end alone.
+func TestPageCachePastEOF(t *testing.T) {
+	f, err := os.Create(filepath.Join(t.TempDir(), "obj"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	fs := &dfs{}
+	sb := &shBacking{f: f, lazy: true, size: 16 * bpage, eof: 16 * bpage, pc: &fs.pc}
+	sb.mu.Lock()
+	sb.growPagesLocked(sb.size)
+	sb.markDirtyLocked(0, 16*bpage)
+	sb.truncPagesLocked(2 * bpage)
+	sb.eof = 2 * bpage
+	sb.growPagesLocked(sb.size)
+	sb.mu.Unlock()
+	if sb.nready != 2 || fs.pc.used.Load() != 2 {
+		t.Fatalf("ready %d, cache use %d, want the 2 pages within the file", sb.nready, fs.pc.used.Load())
+	}
+}
+
 // No reclaim runs while a fork window is open: the child holds the parent's
 // open pages, and its stub cannot be asked to close them yet. A truncate's
 // cut waits for the window to close; then the next settle drops clean pages
