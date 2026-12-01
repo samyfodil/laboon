@@ -714,7 +714,10 @@ fn serveSyscall(frame: [*]u64) u64 {
         return 0;
     }
     switch (gen) {
-        NR_FUTEX => return localTraced(frame, futex.handle(frame[0..6].*)),
+        NR_FUTEX => {
+            g_frame = frame; // a futex on shared memory is the supervisor's
+            return localTraced(frame, futex.handle(frame[0..6].*));
+        },
         NR_EXIT => if (g_is_thread or g_threads.load(.seq_cst) > 1) threadExit(frame[0]),
         else => {
             if (stdio.handle(g_chan, gen, frame)) |r| return localTraced(frame, r);
@@ -771,6 +774,12 @@ pub fn hostCall(nr: u64, args: [6]u64) u64 {
     ch.guest_rip = g_frame[33] -% 4;
     ch.args = args;
     return serveReplies(ch, g_frame, false);
+}
+
+// hostScratch is the scratch of the slot hostCall posts on, for a call that
+// takes more than its arguments.
+pub fn hostScratch() [*]u8 {
+    return @ptrFromInt(@intFromPtr(g_chan) + chan.SCRATCH_OFF);
 }
 
 // serveReplies exchanges the posted request and services the supervisor's
@@ -1308,12 +1317,14 @@ fn deadThreadFinish() callconv(.C) noreturn {
 }
 
 fn threadExitFinish(ctid: u64, code: u64) callconv(.C) noreturn {
+    // The munmap and the wake below may reach the supervisor, outside any
+    // guest syscall.
+    var f = std.mem.zeroes([proc.FRAME_BYTES / 8]u64);
+    g_frame = &f;
     if (g_unmap[1] != 0) {
-        var f = std.mem.zeroes([proc.FRAME_BYTES / 8]u64);
         f[0] = g_unmap[0];
         f[1] = g_unmap[1];
         f[8] = NR_MUNMAP;
-        g_frame = &f;
         _ = mem.handle(NR_MUNMAP, &f);
         g_unmap = .{ 0, 0 };
     }

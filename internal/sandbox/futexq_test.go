@@ -14,9 +14,15 @@ func TestFutexQueue(t *testing.T) {
 	runFutexq(t, "futexq")
 }
 
-func runFutexq(t *testing.T, name string) {
+// TestFutexQueueShared runs futexq on MAP_SHARED memory without
+// FUTEX_PRIVATE_FLAG, where a futex is keyed by the memory, not the process.
+func TestFutexQueueShared(t *testing.T) {
+	runFutexq(t, "futexq", "shared")
+}
+
+func runFutexq(t *testing.T, name string, args ...string) {
 	root, prog := guestRoot(t, name)
-	cfg := Config{Args: []string{name}, RootFS: HostRoot(root)}
+	cfg := Config{Args: append([]string{name}, args...), RootFS: HostRoot(root)}
 	var o bytes.Buffer
 	cfg.Stdout, cfg.Stderr = &o, &o
 	code, err := Run(context.Background(), prog, cfg)

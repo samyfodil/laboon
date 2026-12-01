@@ -232,6 +232,8 @@ extern "c" fn mach_vm_remap(task: c_uint, dst: *u64, size: u64, mask: u64, flags
 extern "c" fn mach_port_deallocate(task: c_uint, name: c_uint) c_int;
 
 const VM_REGION_BASIC_INFO_64: c_int = 9;
+const VM_REGION_TOP_INFO: c_int = 12;
+const TopInfo = extern struct { obj_id: u32, ref_count: u32, private_resident: u32, shared_resident: u32, share_mode: u8, pad: [3]u8 };
 const VM_FLAGS_FIXED: c_int = 0;
 const VM_FLAGS_ANYWHERE: c_int = 1;
 const VM_FLAGS_OVERWRITE: c_int = 0x4000;
@@ -2170,6 +2172,24 @@ pub fn isShared(addr: u64) bool {
     lock.lock();
     defer lock.unlock();
     return noforkAt(addr);
+}
+
+// sharedKey names the memory a shared mapping maps at addr, the same in every
+// process that maps it: its VM object (bit 32 set, so never 0) and the offset
+// in it. A region with no object yet (never touched) has no name.
+pub fn sharedKey(addr: u64) ?[2]u64 {
+    if (!isShared(addr)) return null;
+    const r = regionAt(addr) orelse return null;
+    var a = r.lo;
+    var size: u64 = 0;
+    var ti: TopInfo = undefined;
+    var count: c_uint = @sizeOf(TopInfo) / 4;
+    var obj: c_uint = 0;
+    if (mach_vm_region(task, &a, &size, VM_REGION_TOP_INFO, &ti, &count, &obj) != 0) return null;
+    if (obj != 0) _ = mach_port_deallocate(task, obj);
+    if (a != r.lo or ti.obj_id == 0) return null;
+    const off = @as(u64, r.info.offset[1]) << 32 | r.info.offset[0];
+    return .{ @as(u64, ti.obj_id) | 1 << 32, off + (addr - r.lo) };
 }
 
 // isJit reports whether addr is in a MAP_JIT region, the only kind that can

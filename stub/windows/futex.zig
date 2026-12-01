@@ -12,8 +12,9 @@ const sig = @import("sig.zig");
 const stub = @import("stub.zig");
 
 // LC_FUTEX hands a futex call on shared memory to the supervisor, which keys
-// its waiters by the view's section and offset across processes: (uaddr, op,
-// val, timeout, key, offset).
+// its waiters by the view's section and offset across processes. It takes the
+// call's arguments, and the scratch holds the key and offset of uaddr, then of
+// uaddr2 (key 0 when uaddr2 is not shared memory).
 const LC_FUTEX: u64 = 0x4c430026;
 
 const EAGAIN: i64 = 11;
@@ -75,7 +76,7 @@ fn wait(addr: u64, val: u32, timeout: u64, absolute: bool, mask: u32) u64 {
 
 // wakeOp implements FUTEX_WAKE_OP: apply the encoded op to *uaddr2, wake n on
 // uaddr, and wake n2 on uaddr2 if the old *uaddr2 passes the compare.
-fn wakeOp(uaddr: u64, n: u32, n2: u32, uaddr2: u64, enc: u32) u64 {
+fn wakeOp(uaddr: u64, n: u32, n2: u32, uaddr2: u64, enc: u32, shared: bool) u64 {
     const op = (enc >> 28) & 7;
     const cmp = (enc >> 24) & 15;
     var oparg: u32 = (enc >> 12) & 0xfff;
@@ -97,7 +98,7 @@ fn wakeOp(uaddr: u64, n: u32, n2: u32, uaddr2: u64, enc: u32) u64 {
         };
         old = @cmpxchgWeak(u32, p, old, new, .seq_cst, .seq_cst) orelse break;
     }
-    var woke = sig.futexWake(uaddr, wakeCount(n), FUTEX_BITSET_ANY);
+    var woke = wakeAny(uaddr, wakeCount(n), shared);
     const o: i32 = @bitCast(old);
     const hit = switch (cmp) {
         0 => o == cmparg,
@@ -108,8 +109,25 @@ fn wakeOp(uaddr: u64, n: u32, n2: u32, uaddr2: u64, enc: u32) u64 {
         5 => o >= cmparg,
         else => return neg(ENOSYS),
     };
-    if (hit) woke += sig.futexWake(uaddr2, wakeCount(n2), FUTEX_BITSET_ANY);
+    if (hit) woke += wakeAny(uaddr2, wakeCount(n2), shared);
     return woke;
+}
+
+// wakeAny wakes up to n waiters on addr, the supervisor's for a shared call
+// on shared memory.
+fn wakeAny(addr: u64, n: u32, shared: bool) u64 {
+    const k = (if (shared) stub.mem.sharedKey(addr) else null) orelse return sig.futexWake(addr, n, FUTEX_BITSET_ANY);
+    const r = toSupervisor(.{ addr, FUTEX_WAKE, n, 0, 0, 0 }, k, null);
+    return if (@as(i64, @bitCast(r)) < 0) 0 else r;
+}
+
+fn toSupervisor(a: [6]u64, k: [2]u64, k2: ?[2]u64) u64 {
+    const sc: [*]u64 = @ptrFromInt(@intFromPtr(stub.slot()) + stub.SCRATCH_OFF);
+    sc[0] = k[0];
+    sc[1] = k[1];
+    sc[2] = if (k2) |x| x[0] else 0;
+    sc[3] = if (k2) |x| x[1] else 0;
+    return stub.request(LC_FUTEX, a);
 }
 
 // wakeCount is how many a wake of n takes at most: Linux's wake takes one
@@ -131,10 +149,15 @@ pub fn handle(a: [6]u64) u64 {
     const val: u32 = @truncate(a[2]);
     const val2: u32 = @truncate(a[3]);
     const bits: u32 = @truncate(a[5]);
-    if (op & FUTEX_PRIVATE_FLAG == 0) {
-        if (stub.mem.sharedKey(uaddr)) |k| return stub.request(LC_FUTEX, .{ uaddr, a[1], a[2], a[3], k[0], k[1] });
+    const shared = op & FUTEX_PRIVATE_FLAG == 0;
+    const cmd = op & ~@as(u32, FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
+    if (shared and cmd != FUTEX_WAKE_OP) {
+        if (stub.mem.sharedKey(uaddr)) |k| {
+            const two = cmd == FUTEX_REQUEUE or cmd == FUTEX_CMP_REQUEUE;
+            return toSupervisor(a, k, if (two) stub.mem.sharedKey(a[4]) else null);
+        }
     }
-    return switch (op & ~@as(u32, FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME)) {
+    return switch (cmd) {
         FUTEX_WAIT => wait(uaddr, val, a[3], false, FUTEX_BITSET_ANY),
         FUTEX_WAIT_BITSET => if (bits == 0) neg(EINVAL) else wait(uaddr, val, a[3], true, bits),
         FUTEX_WAKE => sig.futexWake(uaddr, wakeCount(val), FUTEX_BITSET_ANY),
@@ -144,7 +167,7 @@ pub fn handle(a: [6]u64) u64 {
             neg(EAGAIN)
         else
             requeue(uaddr, val, val2, a[4]),
-        FUTEX_WAKE_OP => wakeOp(uaddr, val, val2, a[4], @truncate(a[5])),
+        FUTEX_WAKE_OP => wakeOp(uaddr, val, val2, a[4], @truncate(a[5]), shared),
         else => neg(ENOSYS),
     };
 }

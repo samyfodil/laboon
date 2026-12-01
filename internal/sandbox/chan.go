@@ -15,12 +15,6 @@ import (
 // handshake (a shared futex on page.state) and the Linux stub's fixed address
 // layout.
 
-const (
-	// Shared (not FUTEX_PRIVATE) futex ops: the word lives in two processes.
-	futexWait = 0
-	futexWake = 1
-)
-
 // Stub layout; see stub/zig/stub.zig and stub/build.sh. Guest mappings may not
 // touch this window. It defaults to the primary window; a nested laboon's stub
 // is a PIE the outer places at a free high window, and adoptWindow sets these

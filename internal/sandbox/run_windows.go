@@ -227,7 +227,6 @@ type procRun struct {
 	cache *rewrite.Cache
 	chans *chanMap
 	job   windows.Handle
-	futex futexTable // futexes on shared memory, across the run's stubs
 	pool  stubPool
 	code  codeReg // code in shared memory, across the run's stubs (codereg.go)
 }
@@ -1010,7 +1009,7 @@ func (g *wguest) syscall(dg *dguest, nr uint64, a [6]uint64) int64 {
 	case lcDropBacking:
 		return dg.dropBacking(a[0])
 	case lcFutex:
-		return g.run.futex.serve(dg, a[0], a[1], a[2], a[3], a[4], a[5])
+		return dg.futex.serve(dg, a)
 	case lcCodeSize:
 		return g.codeSize(dg, a[0], a[1], a[2], a[3])
 	case lcMapCode:

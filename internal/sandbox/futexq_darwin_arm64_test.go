@@ -7,3 +7,7 @@ import "testing"
 func TestFutexQueueHvf(t *testing.T) {
 	runFutexq(t, "futexq4k")
 }
+
+func TestFutexQueueSharedHvf(t *testing.T) {
+	runFutexq(t, "futexq4k", "shared")
+}
