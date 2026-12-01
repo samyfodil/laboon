@@ -530,7 +530,8 @@ func (sb *shBacking) eachLazy(skip *memProc, fn func(m *memProc, s *shMap)) {
 }
 
 // closeAcross closes pages ps (sorted) of sb in every mapping of it. A page
-// an executable mapping holds open stays: its code was rewritten in place.
+// an executable mapping holds open stays: its code was rewritten in place; so
+// does one a stopped process holds open, its host-op thread stopped too.
 func (sb *shBacking) closeAcross(ps []int64) {
 	sb.eachLazy(nil, func(m *memProc, s *shMap) {
 		lo, hi := s.filePage(0), s.filePage(len(s.st))
@@ -551,7 +552,7 @@ func (sb *shBacking) closeAcross(ps []int64) {
 			if s.st[x] == mpClosed {
 				continue
 			}
-			if s.prot&unix.PROT_EXEC != 0 || pinned[p] || m.forking() {
+			if s.prot&unix.PROT_EXEC != 0 || pinned[p] || m.forking() || m.stopped {
 				keep = append(keep, p)
 				continue
 			}
@@ -575,10 +576,11 @@ func (sb *shBacking) punchLocked(off, n int64) error {
 
 // rearmAcross makes the pages of [lo, hi) of sb that other address spaces
 // hold writable read-only again, as msync's write-back does in the caller's:
-// a later store there faults and marks its page dirty. sb.mu not held.
+// a later store there faults and marks its page dirty. A stopped process's
+// pages stay writable, held so, and dirty. sb.mu not held.
 func (sb *shBacking) rearmAcross(skip *memProc, lo, hi int64) {
 	sb.eachLazy(skip, func(m *memProc, s *shMap) {
-		if !s.writableShared() {
+		if !s.writableShared() || m.stopped {
 			return
 		}
 		for x := range s.st {

@@ -66,7 +66,7 @@ func (sr *sigRun) hostContThread(p *sigProc, t *sigThread) bool {
 		sr.wake(u)
 	}
 	if pid := sr.ospid(p); pid > 0 {
-		unix.Kill(pid, unix.SIGCONT)
+		sr.codeGo(p, func() { unix.Kill(pid, unix.SIGCONT) })
 	}
 	return true
 }

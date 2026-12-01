@@ -35,6 +35,10 @@
 //            munmap) while another mapping keeps the file mapped, leaves no
 //            page held: a later msync writes each back once, not again on
 //            the next (the test counts)
+//   stopsync: a fork child that stores through a shared mapping stops
+//            itself; the parent's msync of the file returns while it is
+//            stopped, and the store the child makes once continued reaches
+//            the file (the test checks it)
 // build: -static-pie -pthread
 #define _GNU_SOURCE
 #include <fcntl.h>
@@ -607,6 +611,35 @@ static int execheld(void) {
 	return 0;
 }
 
+static int stopsync(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0)
+		return bad("open");
+	pid_t c = fork();
+	if (c == 0) {
+		char *p = mmap(0, PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		if (p == MAP_FAILED)
+			_exit(2);
+		p[0] = 's';
+		raise(SIGSTOP);
+		p[0] = 't';
+		_exit(msync(p, PG, MS_SYNC) != 0 ? 3 : 0);
+	}
+	int st;
+	if (waitpid(c, &st, WUNTRACED) != c || !WIFSTOPPED(st))
+		return bad("child did not stop");
+	char *q = mmap(0, PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (q == MAP_FAILED || msync(q, PG, MS_SYNC) != 0)
+		return bad("msync while stopped");
+	kill(c, SIGCONT);
+	if (waitpid(c, &st, 0) != c || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+		return bad("child");
+	if (q[0] != 't')
+		return bad("store");
+	printf("LAZY-OK\n");
+	return 0;
+}
+
 static int remap(void) {
 	int fd = open("/data/f", O_RDWR);
 	if (fd < 0)
@@ -768,6 +801,8 @@ int main(int argc, char **argv) {
 		return execheld();
 	if (!strcmp(m, "remap"))
 		return remap();
+	if (!strcmp(m, "stopsync"))
+		return stopsync();
 	if (!strcmp(m, "fixedfill"))
 		return fixedfill();
 	return bad("mode");
