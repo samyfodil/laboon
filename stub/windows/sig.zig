@@ -224,6 +224,7 @@ pub const Tls = struct {
     ready: bool = false,
     is_thread: bool = false,
     futex: u64 = 0,
+    futex_mask: u32 = 0,
     event: HANDLE = 0,
     os_tid: u32 = 0,
     ctid: u64 = 0,
@@ -1110,7 +1111,8 @@ pub fn settle() bool {
     return stub.request(LC_SIGSETTLE, .{ ~ld(&thr().mask), 0, 0, 0, 0, 0 }) != 0;
 }
 
-pub fn beginFutexWait(addr: u64) void {
+pub fn beginFutexWait(addr: u64, mask: u32) void {
+    @atomicStore(u32, &tl().futex_mask, mask, .seq_cst);
     @atomicStore(u64, &tl().futex, addr, .seq_cst);
 }
 
@@ -1118,10 +1120,10 @@ pub fn endFutexWait() void {
     @atomicStore(u64, &tl().futex, 0, .seq_cst);
 }
 
-// futexQueued reports whether this thread still waits on its futex: a wake
-// takes the thread off, as Linux dequeues a waiter it wakes.
-pub fn futexQueued() bool {
-    return @atomicLoad(u64, &tl().futex, .seq_cst) != 0;
+// futexKey is the word this thread waits on: a requeue moves it, a wake
+// takes the thread off (0), as Linux dequeues a waiter it wakes.
+pub fn futexKey() u64 {
+    return @atomicLoad(u64, &tl().futex, .seq_cst);
 }
 
 // park sleeps alertably until a wake, an APC, or the deadline; the futex module
@@ -1131,25 +1133,40 @@ pub fn park(deadline: i64) void {
 }
 
 // futexWake releases up to n guest threads parked on addr (other than the
-// caller) and returns how many it woke. Intra-guest futex wakes stay in-stub;
-// each waiter owns an auto-reset event. A waiter is taken off addr as it is
-// woken, so a second wake before it runs goes to another waiter, not to it
-// again.
-pub fn futexWake(addr: u64, n: u32) u32 {
-    var woke: u32 = 0;
+// caller) whose bitset shares a bit with mask, and returns how many it woke.
+// Intra-guest futex wakes stay in-stub; each waiter owns an auto-reset event.
+// A waiter is taken off addr as it is woken, so a second wake before it runs
+// goes to another waiter, not to it again.
+pub fn futexWake(addr: u64, n: u32, mask: u32) u32 {
+    return futexMove(addr, n, mask, 0);
+}
+
+// futexRequeue wakes up to n threads parked on addr and moves up to m more to
+// addr2, where a wake of addr2 finds them; it returns how many it woke and
+// moved.
+pub fn futexRequeue(addr: u64, n: u32, addr2: u64, m: u32) u32 {
+    const woke = futexMove(addr, n, 0xffffffff, 0);
+    return woke + futexMove(addr, m, 0xffffffff, addr2);
+}
+
+// futexMove takes up to n threads parked on addr whose bitset meets mask off
+// it: to addr2 (a requeue), or woken when addr2 is 0.
+fn futexMove(addr: u64, n: u32, mask: u32, addr2: u64) u32 {
+    var took: u32 = 0;
     const self = tl();
     for (0..blocks.count()) |c| {
         const k = blocks.chunk(c) orelse continue;
         for (k[0..blocks.CHUNK]) |*b| {
-            if (woke == n) return woke;
+            if (took == n) return took;
             const w = &b.tls;
             if (w == self or !w.ready or w.event == 0) continue;
-            if (@cmpxchgStrong(u64, &w.futex, addr, 0, .seq_cst, .seq_cst) != null) continue;
-            _ = NtSetEvent(w.event, null);
-            woke += 1;
+            if (@atomicLoad(u64, &w.futex, .seq_cst) != addr or @atomicLoad(u32, &w.futex_mask, .seq_cst) & mask == 0) continue;
+            if (@cmpxchgStrong(u64, &w.futex, addr, addr2, .seq_cst, .seq_cst) != null) continue;
+            if (addr2 == 0) _ = NtSetEvent(w.event, null);
+            took += 1;
         }
     }
-    return woke;
+    return took;
 }
 
 // sysSigsuspend installs a temporary mask and blocks until a signal deliverable
