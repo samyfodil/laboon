@@ -174,6 +174,7 @@ const Region = struct {
     wmax: bool = false, // a view (or eof) the guest may make writable: its section is, and so was the descriptor it was mapped through
     lazy: u8 = 0, // LAZY_SH or LAZY_PRIV: a view (or eof) of a non-host file's backing, filled on demand (see "lazy mappings")
     dirtied: bool = false, // LAZY_PRIV: a page holds its own copy, which mapping the view again would lose
+    paged: bool = false, // a lazy shared view made executable (protect): while writable, the supervisor holds its pages writable (holdPaged)
 };
 
 var regs: [MAXREG]Region = undefined;
@@ -568,6 +569,7 @@ fn release(i: usize, lo: u64, hi: u64) bool {
                     regs[k].file = r.file;
                     regs[k].shm = r.shm;
                     regs[k].fh = r.fh;
+                    regs[k].paged = r.paged;
                 } else ok = false;
             }
             if (hi < r.hi) {
@@ -576,8 +578,10 @@ fn release(i: usize, lo: u64, hi: u64) bool {
                     regs[k].file = r.file;
                     regs[k].shm = r.shm;
                     regs[k].fh = r.fh;
+                    regs[k].paged = r.paged;
                 } else ok = false;
             }
+            holdPaged(r, r.prot, 0, lo, hi);
             closeIfUnused(r.sec);
             return ok;
         },
@@ -627,6 +631,7 @@ fn toEof(k: usize, r: Region, off: u64) bool {
     regs[k].fh = r.fh;
     regs[k].lazy = r.lazy;
     regs[k].cow = r.cow;
+    regs[k].paged = r.paged;
     return true;
 }
 
@@ -662,8 +667,20 @@ fn eofGrow(i: usize, page: u64) bool {
     }
     regs[k].file = true;
     regs[k].fh = r.fh;
+    regs[k].paged = r.paged;
+    holdPaged(regs[k], 0, r.prot, r.lo, hi);
     bornFrozen(k);
     return true;
+}
+
+// holdPaged has the supervisor hold the pages of [lo, hi) of paged view r
+// writable, or let them go, as its protection goes from was to now.
+fn holdPaged(r: Region, was: u64, now: u64, lo: u64, hi: u64) void {
+    if (!r.paged or lo >= hi) return;
+    const w0 = was & PROT_WRITE != 0;
+    const w1 = now & PROT_WRITE != 0;
+    if (w0 == w1) return;
+    _ = root.request(LC_PAGER, .{ r.key, r.off + (lo - r.lo), if (w1) PG_HOLD else PG_LET, hi - lo, 0, 0 });
 }
 
 // detachFile lets the views of the file with key go, for the supervisor to
@@ -1144,12 +1161,13 @@ fn protect(lo: u64, hi: u64, prot: u64) bool {
             }
             if (lz != 0) {
                 // A lazy shared view made executable is filled, held
-                // writable if it may be written, and mapped as any view from
-                // now on: its code runs as shared code does.
+                // writable while it may be written, and mapped as any view
+                // from now on: its code runs as shared code does.
                 if (@as(i64, @bitCast(root.request(LC_PAGER, .{ regs[k].key, regs[k].off, PG_FILL, end - a, 0, 0 }))) < 0) return false;
-                if (prot & PROT_WRITE != 0) _ = root.request(LC_PAGER, .{ regs[k].key, regs[k].off, PG_HOLD, end - a, 0, 0 });
                 regs[k].lazy = 0;
-            }
+                regs[k].paged = true;
+                holdPaged(regs[k], 0, prot, a, end);
+            } else holdPaged(regs[k], regs[k].prot, prot, a, end);
             b = a;
             s = end - a;
             if (NtProtectVirtualMemory(SELF, &b, &s, viewProt(prot), &old) < 0) return false;
@@ -1353,6 +1371,8 @@ fn placeView(k: usize, lo: u64, len: u64, sec: HANDLE, size: u64, voff: u64, r: 
     regs[k].file = r.file;
     regs[k].fh = r.fh;
     regs[k].shm = r.shm;
+    regs[k].paged = r.paged;
+    holdPaged(regs[k], 0, r.prot, lo, lo + vlen);
     bornFrozen(k);
     return true;
 }
@@ -2149,6 +2169,7 @@ fn mapPiece(k: usize, r: Region, off: u64) bool {
     regs[k].file = r.file;
     regs[k].shm = r.shm;
     regs[k].fh = r.fh;
+    regs[k].paged = r.paged;
     bornFrozen(k);
     return true;
 }
