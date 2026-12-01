@@ -227,7 +227,7 @@ func (g *dguest) sharedBackingDarwin(d *dfile) (*shBacking, lxErrno) {
 	id := d.vn.ID()
 	fs.shMu.Lock()
 	defer fs.shMu.Unlock()
-	if sb := fs.shared[id]; sb != nil {
+	if sb := fs.mapBackingLocked(d.vn); sb != nil {
 		if err := sb.mapFor(d); err != nil {
 			return nil, osErrno(err)
 		}

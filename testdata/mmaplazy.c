@@ -709,6 +709,46 @@ static int remap(void) {
 	return 0;
 }
 
+static int reuseCheck(const char *p, long pages) {
+	for (long k = 0; k < pages; k++) {
+		char want = k == 3 ? 'W' : k == 5 ? 'X' : 'A' + k % 26;
+		if (p[k * PG] != want || !restOK(p + k * PG, 1, k))
+			return 0;
+	}
+	return 1;
+}
+
+// reuse maps the file again after its last mapping went, with a write made
+// in between: the second and third mappings see both stores.
+static int reuse(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0)
+		return bad("open");
+	long pages = lseek(fd, 0, SEEK_END) / PG;
+	char *p = mmap(0, pages * PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED)
+		return bad("mmap");
+	for (long k = 0; k < pages; k++)
+		if (!pageOK(p + k * PG, k))
+			return bad("content");
+	p[3 * PG] = 'W';
+	if (munmap(p, pages * PG) != 0)
+		return bad("munmap");
+	if (pwrite(fd, "X", 1, 5 * PG) != 1)
+		return bad("pwrite");
+	for (int r = 0; r < 2; r++) {
+		p = mmap(0, pages * PG, PROT_READ, MAP_SHARED, fd, 0);
+		if (p == MAP_FAILED)
+			return bad("mmap again");
+		if (!reuseCheck(p, pages))
+			return bad("content again");
+		if (munmap(p, pages * PG) != 0)
+			return bad("munmap again");
+	}
+	printf("LAZY-OK\n");
+	return 0;
+}
+
 static int fixedfill(void) {
 	int fd = open("/data/f", O_RDWR);
 	if (fd < 0)
@@ -854,6 +894,8 @@ int main(int argc, char **argv) {
 		return stopsync();
 	if (!strcmp(m, "forksync"))
 		return forksync(argc > 2 ? atoi(argv[2]) : 200);
+	if (!strcmp(m, "reuse"))
+		return reuse();
 	if (!strcmp(m, "fixedfill"))
 		return fixedfill();
 	return bad("mode");

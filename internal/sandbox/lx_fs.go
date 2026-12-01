@@ -84,6 +84,7 @@ type dfs struct {
 	shMu    sync.Mutex                 // guards shared
 	shared  map[core.NodeID]*shBacking // the one MAP_SHARED backing per non-host file, keyed by vnode (sharedback.go)
 	sharedN atomic.Int64               // number of live backings; zero makes every read/write skip the lookup
+	idle    []*shBacking               // the backings nothing maps, oldest first; on shMu (sharedback.go)
 	pc      pageCache                  // what the lazy backings may hold (pagecache.go)
 
 	slots    indexPool
