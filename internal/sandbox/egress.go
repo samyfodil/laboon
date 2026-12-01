@@ -278,22 +278,25 @@ func (e *egress) answer(query []byte, lookup func(network, name string) ([]net.I
 }
 
 // answerAsync answers the query datagram q with lookup off the caller's thread
-// and hands the reply to deliver. With dnsInflight lookups already in flight the
-// query is dropped, as a saturated resolver drops a datagram; the guest's
-// resolver retries.
-func (e *egress) answerAsync(q []byte, lookup func(network, name string) ([]net.IP, dnsmessage.RCode), deliver func(reply []byte)) {
+// and hands the reply to deliver, reporting whether it took the query. With
+// dnsInflight lookups already in flight the query is dropped, as a saturated
+// resolver drops a datagram; the guest's resolver retries. The slot is free
+// again before the reply is delivered.
+func (e *egress) answerAsync(q []byte, lookup func(network, name string) ([]net.IP, dnsmessage.RCode), deliver func(reply []byte)) bool {
 	select {
 	case e.inflight <- struct{}{}:
 	default:
-		return
+		return false
 	}
 	q = append([]byte(nil), q...) // the guest thread's next send reuses q's buffer
 	go func() {
-		defer func() { <-e.inflight }()
-		if reply := e.answer(q, lookup); reply != nil {
+		reply := e.answer(q, lookup)
+		<-e.inflight
+		if reply != nil {
 			deliver(reply)
 		}
 	}()
+	return true
 }
 
 // serveStream answers DNS over a stream connection: 2-byte length-framed
