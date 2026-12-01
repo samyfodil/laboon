@@ -749,6 +749,39 @@ static int reuse(void) {
 	return 0;
 }
 
+// stoptrunc truncates a file a stopped child maps: the child, continued,
+// faults SIGBUS past the new end from its first access. The end is on a
+// 16 KiB boundary, the HVF stub's host page.
+static int stoptrunc(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0)
+		return bad("open");
+	long ps = sysconf(_SC_PAGESIZE);
+	if (ps < 16384)
+		ps = 16384;
+	pid_t c = fork();
+	if (c == 0) {
+		signal(SIGBUS, onbus);
+		char *p = mmap(0, 2 * ps, PROT_READ, MAP_SHARED, fd, 0);
+		if (p == MAP_FAILED || touch(p + ps) || p[ps] != 'A' + ps / PG % 26)
+			_exit(2);
+		raise(SIGSTOP);
+		_exit(touch(p + ps) ? 0 : 3);
+	}
+	int st;
+	if (waitpid(c, &st, WUNTRACED) != c || !WIFSTOPPED(st))
+		return bad("child did not stop");
+	if (ftruncate(fd, ps) != 0)
+		return bad("ftruncate");
+	kill(c, SIGCONT);
+	if (waitpid(c, &st, 0) != c || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+		printf("FAIL child status %d\n", st);
+		return 1;
+	}
+	printf("LAZY-OK\n");
+	return 0;
+}
+
 static int fixedfill(void) {
 	int fd = open("/data/f", O_RDWR);
 	if (fd < 0)
@@ -896,6 +929,8 @@ int main(int argc, char **argv) {
 		return forksync(argc > 2 ? atoi(argv[2]) : 200);
 	if (!strcmp(m, "reuse"))
 		return reuse();
+	if (!strcmp(m, "stoptrunc"))
+		return stoptrunc();
 	if (!strcmp(m, "fixedfill"))
 		return fixedfill();
 	return bad("mode");
