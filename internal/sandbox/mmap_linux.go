@@ -93,6 +93,7 @@ func (g *dguest) sysBrk(want uint64) int64 {
 	m := g.mp
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	g.awaitFork()
 	if want < m.brkLo {
 		return int64(m.brk)
 	}
@@ -133,6 +134,7 @@ func (g *dguest) mmap(a [6]uint64) (r int64) {
 	}
 	g.mp.mu.Lock()
 	defer g.mp.mu.Unlock()
+	g.awaitFork()
 	defer func() {
 		if r >= 0 {
 			g.notePerm(uint64(r), length, prot)
@@ -199,6 +201,7 @@ func (g *dguest) notReserved(r int64, length uint64) int64 {
 func (g *dguest) munmap(addr, length uint64) int64 {
 	g.mp.mu.Lock()
 	defer g.mp.mu.Unlock()
+	g.awaitFork()
 	if g.isReserved(addr, length) {
 		return sErr(lxEINVAL)
 	}
@@ -273,6 +276,7 @@ func (g *dguest) unmapOwnStackLocked(unmap func(a, n uint64)) {
 func (g *dguest) mprotect(addr, length, prot uint64) (r int64) {
 	g.mp.mu.Lock()
 	defer g.mp.mu.Unlock()
+	g.awaitFork()
 	defer func() {
 		if r == 0 {
 			g.notePerm(addr, length, prot)
@@ -497,6 +501,7 @@ func (g *dguest) mremap(a [6]uint64) int64 {
 	old, oldLen, newLen, flags := a[0], a[1], a[2], a[3]
 	g.mp.mu.Lock()
 	defer g.mp.mu.Unlock()
+	g.awaitFork()
 	if g.isReserved(old, oldLen) || flags&unix.MREMAP_FIXED != 0 && g.isReserved(a[4], newLen) {
 		return sErr(lxEINVAL)
 	}

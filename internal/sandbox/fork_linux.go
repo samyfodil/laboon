@@ -45,12 +45,13 @@ func holdCloneChild(mem []byte, idx int) {
 }
 
 // forkCopy is a fork child's memory state: a copy of m's, for a stub not yet
-// known by pid. Until the host fork (forkEnd), m's lazy pages open only for
-// g, the forking thread: the child's copy of their states is the host's.
+// known by pid. Until the host fork (forkEnd), only g, the forking thread,
+// changes m's mappings and opens its lazy pages: the child's copy of them is
+// the host's.
 func (m *memProc) forkCopy(fs *dfs, g *dguest) *memProc {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if g != nil && m.hadLazy.Load() {
+	if g != nil {
 		m.forker = g
 	}
 	c := newMemProc(0)

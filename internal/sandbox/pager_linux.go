@@ -577,10 +577,12 @@ func (sb *shBacking) punchLocked(off, n int64) error {
 // rearmAcross makes the pages of [lo, hi) of sb that other address spaces
 // hold writable read-only again, as msync's write-back does in the caller's:
 // a later store there faults and marks its page dirty. A stopped process's
-// pages stay writable, held so, and dirty. sb.mu not held.
+// pages stay writable, held so, and dirty, as do those of one mid-fork, whose
+// child's copy of the page states the host fork is yet to match. sb.mu not
+// held.
 func (sb *shBacking) rearmAcross(skip *memProc, lo, hi int64) {
 	sb.eachLazy(skip, func(m *memProc, s *shMap) {
-		if !s.writableShared() || m.stopped {
+		if !s.writableShared() || m.stopped || m.forking() {
 			return
 		}
 		for x := range s.st {
@@ -591,9 +593,9 @@ func (sb *shBacking) rearmAcross(skip *memProc, lo, hi int64) {
 	})
 }
 
-// awaitFork waits, m.mu held, while another thread forks m: a page opened
-// between the child's copy of the page states and the host fork would be
-// open in the child unbeknownst to it.
+// awaitFork waits, m.mu held, while another thread forks m: a mapping or
+// page changed between the child's copy of m and the host fork would be
+// changed in the child unbeknownst to it.
 func (g *dguest) awaitFork() {
 	m := g.mp
 	for m.forker != nil && m.forker != g {
