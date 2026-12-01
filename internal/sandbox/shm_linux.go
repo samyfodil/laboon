@@ -55,6 +55,7 @@ func (g *dguest) shmat(id int, addr uint64, flg int64) int64 {
 	size := alignUp(s.size)
 	g.mp.mu.Lock()
 	defer g.mp.mu.Unlock()
+	g.awaitFork()
 	if addr != 0 && g.isReserved(addr, size) {
 		return sErr(lxEINVAL)
 	}
@@ -81,6 +82,7 @@ func (g *dguest) shmat(id int, addr uint64, flg int64) int64 {
 // shmdt detaches the segment attached at addr, all of it.
 func (g *dguest) shmdt(addr uint64) int64 {
 	g.mp.mu.Lock()
+	g.awaitFork()
 	at := g.mp.shm[addr]
 	if at == nil {
 		g.mp.mu.Unlock()
