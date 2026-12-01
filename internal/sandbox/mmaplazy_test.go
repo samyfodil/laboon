@@ -39,6 +39,31 @@ func TestMmapLazySparse(t *testing.T) {
 	}
 }
 
+// A file mapped again after its last mapping went is not read again: its
+// pages stay cached, as Linux's page cache keeps them, and a write made
+// while nothing maps it reaches the file at once.
+func TestMmapLazyReuse(t *testing.T) {
+	c := patternFS(64)
+	runMmapGuest(t, guestPath(t, "mmaplazy"), c, "LAZY-OK", "reuse")
+	checkReuse(t, c)
+}
+
+func checkReuse(t *testing.T, c *wbFS) {
+	t.Helper()
+	if got := wbData(c, 3*4096, 1) + wbData(c, 5*4096, 1); got != "WX" {
+		t.Fatalf("stores %q, want WX", got)
+	}
+	c.file.mu.Lock()
+	defer c.file.mu.Unlock()
+	var read int64
+	for _, r := range c.file.reads {
+		read += r[1]
+	}
+	if size := int64(len(c.file.data)); read != size {
+		t.Fatalf("read %d bytes of a %d-byte file mapped three times", read, size)
+	}
+}
+
 // A private mapping sees the file's writes until its page is copied, and its
 // stores never reach the file.
 func TestMmapLazyPrivate(t *testing.T) {

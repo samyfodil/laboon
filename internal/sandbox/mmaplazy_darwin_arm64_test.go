@@ -27,11 +27,14 @@ func TestMmapLazyHvf(t *testing.T) {
 		{"fork", 4, "LAZY-OK"},
 		{"msyncfork", 4, "LAZY-OK"},
 		{"stubmem", 16, "LAZY-OK"},
+		{"reuse", 64, "LAZY-OK"},
 	} {
 		t.Run(m.mode, func(t *testing.T) {
 			c := patternFS(m.pages)
 			runMmapGuest(t, exe, c, m.want, m.mode)
 			switch m.mode {
+			case "reuse":
+				checkReuse(t, c)
 			case "sparse":
 				if got := wbData(c, 3000*4096, 6); got != "STORED" {
 					t.Fatalf("store not written back: %q", got)

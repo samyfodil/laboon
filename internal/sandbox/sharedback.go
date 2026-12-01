@@ -32,6 +32,8 @@ type shBacking struct {
 	size  int64     // the object's allocated length (>= eof)
 	eof   int64     // the file's logical size: reads stop here, write-back covers [0,eof)
 	gone  bool      // evicted: its content is in the file, which callers use instead
+	idle  bool      // nothing maps it; kept as a cache of the file (fs.shMu and mu)
+	stamp nodeStamp // the file as it was when the backing went idle
 	dirty atomic.Bool
 	maps  atomic.Int64 // live mapped pages across all address spaces; evicted at zero
 	path  string       // the backing file to delete on release (Windows, which cannot unlink an open file); empty when already unlinked
@@ -172,7 +174,21 @@ func (sb *shBacking) writeAtLocked(p []byte, off int64) (int, error) {
 	if off+int64(n) > sb.eof {
 		sb.eof = off + int64(n)
 	}
+	if err == nil && sb.idle {
+		err = sb.writeThroughLocked(off, off+int64(n))
+	}
 	return n, err
+}
+
+// writeThroughLocked writes [lo, hi) of an idle backing to the file at once:
+// with no mapping left, the file is as current as it would be without the
+// cache. sb.mu held.
+func (sb *shBacking) writeThroughLocked(lo, hi int64) error {
+	if err := sb.writeBackLocked(lo, hi); err != nil {
+		return err
+	}
+	sb.stamp, _ = stampOf(sb.vn)
+	return nil
 }
 
 // truncate resizes the logical file: the backend is truncated now, the backing
@@ -205,6 +221,9 @@ func (sb *shBacking) truncateLocked(size int64) (cut bool, err error) {
 	}
 	sb.truncPagesLocked(size)
 	sb.eof = size
+	if sb.idle {
+		sb.stamp, _ = stampOf(sb.vn)
+	}
 	return cut, nil
 }
 
@@ -337,7 +356,10 @@ func (fs *dfs) release(sb *shBacking, pages int64) {
 // the meantime goes through it, and it is dropped only if nothing mapped or
 // changed it since (else it is written back again, or a new mapping keeps it).
 // A failed write-back keeps the backing and its data in place, for a later sync
-// or the teardown to retry, rather than losing the stores.
+// or the teardown to retry, rather than losing the stores. A lazy backing is
+// not dropped but kept idle, its pages a cache of the file as Linux's page
+// cache keeps a file's pages after its last mapping goes, so mapping the file
+// again does not read it again.
 func (fs *dfs) evict(sb *shBacking) {
 	for sb.maps.Load() <= 0 {
 		if sb.writeBack() != nil {
@@ -345,12 +367,29 @@ func (fs *dfs) evict(sb *shBacking) {
 		}
 		fs.shMu.Lock()
 		sb.mu.Lock()
-		if sb.gone || sb.maps.Load() > 0 || fs.shared[sb.id] != sb {
+		if sb.gone || sb.idle || sb.maps.Load() > 0 || fs.shared[sb.id] != sb {
 			sb.mu.Unlock()
 			fs.shMu.Unlock()
 			return
 		}
 		if !sb.dirty.Load() {
+			if sb.lazy {
+				if st, ok := stampOf(sb.vn); ok {
+					sb.idle, sb.stamp = true, st
+					sb.mu.Unlock()
+					fs.idle = append(fs.idle, sb)
+					var old *shBacking
+					if len(fs.idle) > maxIdle {
+						old = fs.idle[0]
+						fs.dropIdleLocked(old)
+					}
+					fs.shMu.Unlock()
+					if old != nil {
+						old.closeFile()
+					}
+					return
+				}
+			}
 			sb.goneLocked()
 			delete(fs.shared, sb.id)
 			fs.sharedN.Add(-1)
@@ -362,6 +401,103 @@ func (fs *dfs) evict(sb *shBacking) {
 		sb.mu.Unlock()
 		fs.shMu.Unlock()
 	}
+}
+
+// maxIdle bounds the backings kept idle, each of which holds host descriptors.
+const maxIdle = 64
+
+// nodeStamp is what a file's attributes say of its content: an idle backing
+// whose file no longer matches it was changed past the backing, and is
+// dropped rather than mapped again.
+type nodeStamp struct{ size, mtime, ctime int64 }
+
+func stampOf(n core.Node) (nodeStamp, bool) {
+	a, err := n.Stat()
+	if err != nil {
+		return nodeStamp{}, false
+	}
+	return nodeStamp{a.Size, a.Mtime, a.Ctime}, true
+}
+
+// mapBackingLocked returns vnode n's backing for a new mapping, or nil: an
+// idle one is mapped again only if its file is as it left it, and stops
+// being idle. fs.shMu held.
+func (fs *dfs) mapBackingLocked(n core.Node) *shBacking {
+	sb := fs.shared[n.ID()]
+	if sb == nil || !sb.idle {
+		return sb
+	}
+	if st, ok := stampOf(n); !ok || st != sb.stamp {
+		fs.dropIdleLocked(sb)
+		sb.closeFile()
+		return nil
+	}
+	sb.mu.Lock()
+	sb.idle = false
+	sb.mu.Unlock()
+	fs.unlistIdleLocked(sb)
+	return sb
+}
+
+// dropIdleLocked releases idle backing sb. Its content is the file's, so
+// nothing is written back; the caller closes it. fs.shMu held.
+func (fs *dfs) dropIdleLocked(sb *shBacking) {
+	sb.mu.Lock()
+	sb.idle = false
+	sb.goneLocked()
+	sb.mu.Unlock()
+	delete(fs.shared, sb.id)
+	fs.sharedN.Add(-1)
+	fs.unlistIdleLocked(sb)
+}
+
+func (fs *dfs) unlistIdleLocked(sb *shBacking) {
+	for i, q := range fs.idle {
+		if q == sb {
+			fs.idle = append(fs.idle[:i], fs.idle[i+1:]...)
+			return
+		}
+	}
+}
+
+// unlinked drops the idle backing of n once its last name is gone, so it
+// does not keep a deleted file's content alive.
+func (fs *dfs) unlinked(n core.Node) {
+	if n == nil || fs.sharedN.Load() == 0 {
+		return
+	}
+	fs.shMu.Lock()
+	defer fs.shMu.Unlock()
+	sb := fs.shared[n.ID()]
+	if sb == nil || !sb.idle {
+		return
+	}
+	if a, err := n.Stat(); err == nil && a.Nlink > 0 {
+		return
+	}
+	fs.dropIdleLocked(sb)
+	sb.closeFile()
+}
+
+// dropIdle releases idle backings, oldest first, until need pages are
+// freed, and reports how many were.
+func (fs *dfs) dropIdle(need int64) int64 {
+	var sbs []*shBacking
+	freed := int64(0)
+	fs.shMu.Lock()
+	for len(fs.idle) > 0 && freed < need {
+		sb := fs.idle[0]
+		sb.mu.Lock()
+		freed += sb.nready
+		sb.mu.Unlock()
+		fs.dropIdleLocked(sb)
+		sbs = append(sbs, sb)
+	}
+	fs.shMu.Unlock()
+	for _, sb := range sbs {
+		sb.closeFile()
+	}
+	return freed
 }
 
 // backing returns the live shared backing of vnode id, or nil. The atomic count
@@ -448,7 +584,7 @@ func (fs *dfs) truncateShared(n core.Node, f core.File, size int64) (bool, error
 func (fs *dfs) flushSharedMem() {
 	fs.shMu.Lock()
 	sbs := fs.shared
-	fs.shared = nil
+	fs.shared, fs.idle = nil, nil
 	fs.sharedN.Store(0)
 	fs.shMu.Unlock()
 	for _, sb := range sbs {

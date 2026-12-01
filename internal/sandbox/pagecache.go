@@ -109,10 +109,13 @@ func (fs *dfs) settle() {
 	if pc.used.Load() <= pc.budget {
 		return
 	}
+	if need -= fs.dropIdle(need); need <= 0 {
+		return
+	}
 	fs.shMu.Lock()
 	sbs := make([]*shBacking, 0, len(fs.shared))
 	for _, sb := range fs.shared {
-		if sb.lazy {
+		if sb.lazy && !sb.idle {
 			sbs = append(sbs, sb)
 		}
 	}
