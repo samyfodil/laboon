@@ -2018,6 +2018,8 @@ fn rd64(d: []const u8, o: usize) u64 {
     return std.mem.readInt(u64, d[o..][0..8], .little);
 }
 
+const PT_GNU_STACK: u32 = 0x6474e551;
+
 // Image is one mapped ELF: its load bias (base), runtime entry, and the
 // runtime address + shape of its program headers (for AT_PHDR of the main
 // program; unused for the interpreter).
@@ -2030,6 +2032,7 @@ const Image = struct {
     lo: u64 = 0, // the mapped image (without its island area)
     hi: u64 = 0,
     exec: bool = false, // ET_EXEC: at its link address
+    xstack: bool = false, // PT_GNU_STACK asks for an executable stack
 };
 
 // ElfSrc is where mapElf reads an image from: a file, or memory (the vDSO).
@@ -2235,7 +2238,14 @@ fn loadElf(src: ElfSrc, sites: []const u32, hint: u64, fixed: bool, isl: *Island
         }
     }
 
-    return .{ .base = bias, .entry = entry, .phdr = phdrAddr, .phent = e_phentsize, .phnum = e_phnum, .lo = rb, .hi = rb + imageLen, .exec = exec };
+    var xstack = false;
+    i = 0;
+    while (i < e_phnum) : (i += 1) {
+        const ph = e_phoff + @as(u64, i) * e_phentsize;
+        if (rd32(d, @intCast(ph)) == PT_GNU_STACK) xstack = rd32(d, @intCast(ph + 4)) & 1 != 0;
+    }
+
+    return .{ .base = bias, .entry = entry, .phdr = phdrAddr, .phent = e_phentsize, .phnum = e_phnum, .lo = rb, .hi = rb + imageLen, .exec = exec, .xstack = xstack };
 }
 
 // loadAndEnter maps the main guest ELF and, when interpPath is given (the ELF
@@ -2313,6 +2323,12 @@ fn loadAndEnter(path: [*:0]const u8, interpPath: ?[*:0]const u8, mainSites: [*:0
 
     const stk_at = mem.mapStack(GUEST_STACK);
     if (stk_at >= std.math.maxInt(u64) - 4095) _exit(7);
+    if (main_img.xstack and mem.imageRwx()) {
+        // An executable stack is writable code, as an image's RWX segment is.
+        if (tstate.arm64) {
+            if (wx.protect(stk_at, GUEST_STACK, 7, true, false) != 0) _exit(7);
+        } else if (mprotect(@ptrFromInt(stk_at), GUEST_STACK, 7) != 0) _exit(7);
+    }
     const stk: *anyopaque = @ptrFromInt(stk_at);
     const sp = buildInitStack(@intFromPtr(stk), GUEST_STACK, argv, envp, main_img.phdr, main_img.phent, main_img.phnum, main_img.entry, atBase, vdso);
     procinfo.info.sp = sp;
