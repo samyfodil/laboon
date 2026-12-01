@@ -13,3 +13,9 @@ import "testing"
 func TestMmapLazyFixedFill(t *testing.T) {
 	runMmapGuest(t, guestPath(t, "mmaplazy"), patternFS(64), "LAZY-OK", "fixedfill")
 }
+
+// TestMmapLazyRemap moves mappings of a non-host file with mremap: shared
+// and private, grown, and to a fixed address out of step with 16 KiB pages.
+func TestMmapLazyRemap(t *testing.T) {
+	runMmapGuest(t, guestPath(t, "mmaplazy"), patternFS(64), "LAZY-OK", "remap")
+}

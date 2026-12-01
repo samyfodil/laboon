@@ -25,7 +25,12 @@
 //            with the address, or whose 16 KiB pages they share, see a write
 //            made before their first touch, in this process, a fork child
 //            and a read() into them; one past the end reads the file's part
+//   remap:   mremap moves shared and private mappings, by the kernel's choice
+//            and to a fixed address, the latter also out of step with 16 KiB:
+//            stores, private copies and file offsets go with them, a growth
+//            maps more of the file, and pages not copied still see write()
 // build: -static-pie -pthread
+#define _GNU_SOURCE
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/wait.h>
@@ -566,6 +571,72 @@ static int fixed(void) {
 	return 0;
 }
 
+static int remap(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0)
+		return bad("open");
+	char b[8];
+	char *s = mmap(0, 8 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 4 * PG);
+	if (s == MAP_FAILED || !pageOK(s + PG, 5))
+		return bad("shared mmap");
+	s[2 * PG] = 'S';
+	char *s2 = mremap(s, 8 * PG, 16 * PG, MREMAP_MAYMOVE);
+	if (s2 == MAP_FAILED)
+		return badErr("shared mremap");
+	if (s2[2 * PG] != 'S' || !restOK(s2 + 2 * PG, 1, 6) || !pageOK(s2, 4) || !pageOK(s2 + 7 * PG, 11) || !pageOK(s2 + 12 * PG, 16))
+		return bad("shared moved");
+	s2[13 * PG] = 'T';
+	if (msync(s2, 16 * PG, MS_SYNC) != 0 || pread(fd, b, 1, 17 * PG) != 1 || b[0] != 'T' || pread(fd, b, 1, 6 * PG) != 1 || b[0] != 'S')
+		return bad("shared stores after the move");
+	if (munmap(s2, 16 * PG) != 0)
+		return bad("munmap shared");
+
+	char *p = mmap(0, 8 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 20 * PG);
+	if (p == MAP_FAILED)
+		return bad("private mmap");
+	p[PG] = 'P';
+	char *p2 = mremap(p, 8 * PG, 12 * PG, MREMAP_MAYMOVE);
+	if (p2 == MAP_FAILED)
+		return badErr("private mremap");
+	if (p2[PG] != 'P' || !restOK(p2 + PG, 1, 21) || !pageOK(p2, 20) || !pageOK(p2 + 11 * PG, 31))
+		return bad("private moved");
+	if (pwrite(fd, "LATE", 4, 25 * PG) != 4 || memcmp(p2 + 5 * PG, "LATE", 4) != 0)
+		return bad("private page not copied misses a write");
+
+	char *r = mmap(0, 64 * PG, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (r == MAP_FAILED)
+		return bad("reserve");
+	char *at = (char *)(((unsigned long)r + 4 * PG - 1) & ~(4UL * PG - 1)) + PG;
+	char *p3 = mremap(p2, 12 * PG, 12 * PG, MREMAP_MAYMOVE | MREMAP_FIXED, at);
+	if (p3 != at)
+		return badErr("private mremap out of step");
+	if (pwrite(fd, "LATER", 5, 29 * PG) != 5 || memcmp(p3 + 9 * PG, "LATER", 5) != 0)
+		return bad("out of step: a page not copied misses a write");
+	if (p3[PG] != 'P' || !restOK(p3 + PG, 1, 21) || !pageOK(p3, 20) || memcmp(p3 + 5 * PG, "LATE", 4) != 0 || !pageOK(p3 + 7 * PG, 27) || !pageOK(p3 + 11 * PG, 31))
+		return bad("private moved out of step");
+	p3[10 * PG] = 'Q';
+	if (pread(fd, b, 1, 30 * PG) != 1 || b[0] != 'A' + 30 % 26)
+		return bad("private store reached the file");
+	if (munmap(p3, 12 * PG) != 0)
+		return bad("munmap private");
+
+	char *t = mmap(0, 4 * PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 40 * PG);
+	if (t == MAP_FAILED)
+		return bad("shared mmap 2");
+	t[0] = 'U';
+	char *at2 = (char *)(((unsigned long)r + 36 * PG) & ~(4UL * PG - 1));
+	char *t2 = mremap(t, 4 * PG, 8 * PG, MREMAP_MAYMOVE | MREMAP_FIXED, at2);
+	if (t2 != at2)
+		return badErr("shared mremap fixed");
+	if (t2[0] != 'U' || !restOK(t2, 1, 40) || !pageOK(t2 + 5 * PG, 45))
+		return bad("shared moved fixed");
+	t2[6 * PG] = 'V';
+	if (msync(t2, 8 * PG, MS_SYNC) != 0 || pread(fd, b, 1, 46 * PG) != 1 || b[0] != 'V' || pread(fd, b, 1, 40 * PG) != 1 || b[0] != 'U')
+		return bad("shared stores after the fixed move");
+	printf("LAZY-OK\n");
+	return 0;
+}
+
 static int fixedfill(void) {
 	int fd = open("/data/f", O_RDWR);
 	if (fd < 0)
@@ -657,6 +728,8 @@ int main(int argc, char **argv) {
 		return stubmem();
 	if (!strcmp(m, "fixed"))
 		return fixed();
+	if (!strcmp(m, "remap"))
+		return remap();
 	if (!strcmp(m, "fixedfill"))
 		return fixedfill();
 	return bad("mode");
