@@ -89,6 +89,8 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.13.0
+      - name: Host
+        run: lscpu | grep -E '^(Model name|Flags)'
       - name: Test
         env:
           ZIG: zig
@@ -179,6 +181,13 @@ jobs:
       - name: Install Rosetta
         if: matrix.os == 'darwin'
         run: softwareupdate --install-rosetta --agree-to-license
+      - name: Host
+        run: |
+          if [ "${{ matrix.os }}" = darwin ]; then
+            sysctl machdep.cpu.brand_string kern.hv_support
+          else
+            powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name"
+          fi
       - name: Test
         env:
           LC_GUEST_DIR: ${{ github.workspace }}/guests

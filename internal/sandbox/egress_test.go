@@ -120,7 +120,7 @@ func TestEgressStream(t *testing.T) {
 }
 
 // A name with an A record but no AAAA is NODATA (NOERROR, no answer) for an
-// AAAA query, not NXDOMAIN; a name with neither stays NXDOMAIN.
+// AAAA query, not NXDOMAIN or SERVFAIL; a name with neither stays NXDOMAIN.
 func TestEgressLookupNoData(t *testing.T) {
 	srv, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
@@ -144,15 +144,19 @@ func TestEgressLookupNoData(t *testing.T) {
 				continue
 			}
 			rh := dnsmessage.Header{ID: h.ID, Response: true, Authoritative: true}
-			v4only := q.Name.String() == "v4only.test."
-			if !v4only {
+			name := q.Name.String()
+			v4 := name == "v4only.test." || name == "v6fails.test."
+			switch {
+			case name == "fails.test.", name == "v6fails.test." && q.Type == dnsmessage.TypeAAAA:
+				rh.RCode = dnsmessage.RCodeServerFailure
+			case !v4:
 				rh.RCode = dnsmessage.RCodeNameError
 			}
 			b := dnsmessage.NewBuilder(nil, rh)
 			b.StartQuestions()
 			b.Question(q)
 			b.StartAnswers()
-			if v4only && q.Type == dnsmessage.TypeA {
+			if v4 && rh.RCode == dnsmessage.RCodeSuccess && q.Type == dnsmessage.TypeA {
 				b.AResource(dnsmessage.ResourceHeader{Name: q.Name, Class: dnsmessage.ClassINET, TTL: 30}, dnsmessage.AResource{A: [4]byte{192, 0, 2, 1}})
 			}
 			out, _ := b.Finish()
@@ -172,6 +176,10 @@ func TestEgressLookupNoData(t *testing.T) {
 		{"ip6", "v4only.test.", dnsmessage.RCodeSuccess, 0},
 		{"ip4", "missing.test.", dnsmessage.RCodeNameError, 0},
 		{"ip6", "missing.test.", dnsmessage.RCodeNameError, 0},
+		// The asked family fails otherwise than not found (Windows' WSANO_DATA
+		// on a host without IPv6): the name still exists.
+		{"ip6", "v6fails.test.", dnsmessage.RCodeSuccess, 0},
+		{"ip4", "fails.test.", dnsmessage.RCodeServerFailure, 0},
 	}
 	for _, c := range cases {
 		ips, rc := resolverLookup(r, c.network, c.name)
