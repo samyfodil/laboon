@@ -378,7 +378,7 @@ fn threadExit(code: u64) noreturn {
     const ctid = sig.ctidWord();
     if (ctid != 0) {
         @atomicStore(u32, @as(*u32, @ptrFromInt(ctid)), 0, .seq_cst);
-        _ = sig.futexWake(ctid, 0x7fffffff);
+        _ = sig.futexWake(ctid, 0x7fffffff, 0xffffffff);
     }
     sig.endThread();
     const ch = stub.slot();
