@@ -70,7 +70,7 @@ func TestExecImageSource(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(host, "prog"), img, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	hs, err := openExecSrc(tmp, open(hostfs.NewHostDirFS(host, hostfs.NewRawHostFS(host))), nil)
+	hs, err := openExecSrc(tmp, open(hostfs.Dir(host)), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
