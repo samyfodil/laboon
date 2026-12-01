@@ -35,3 +35,15 @@ func TestOwnSyscall(t *testing.T) {
 		t.Fatalf("code=%d err=%v\n%s", code, err, o.String())
 	}
 }
+
+// TestOwnCall: code in writable and executable memory calls into its own
+// page with its stack there, so the call's push is a store into the page
+// that runs it.
+func TestOwnCall(t *testing.T) {
+	root, prog := guestRoot(t, "owncall")
+	var o bytes.Buffer
+	code, err := Run(context.Background(), prog, Config{RootFS: HostRoot(root), Args: []string{"owncall"}, Stdout: &o, Stderr: &o})
+	if err != nil || code != 0 || o.String() != "own call ok\n" {
+		t.Fatalf("code=%d err=%v\n%s", code, err, o.String())
+	}
+}

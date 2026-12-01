@@ -40,6 +40,8 @@ func TestX86DecodeMatchesDisasm(t *testing.T) {
 			bad = "movable (claimed movable, oracle says not)"
 		} else if got.fsMem != (fsMem(ref) != nil) {
 			bad = "fsMem"
+		} else if got.setsSP != setsSP(ref) {
+			bad = "setsSP"
 		} else {
 			rt, rok := branchTarget(ref, off)
 			if got.relOK != rok || (rok && off+got.len+got.rel != rt) {
@@ -91,6 +93,9 @@ func FuzzX86Decode(f *testing.F) {
 		}
 		if got.syscall != (ref.Op == x86asm.SYSCALL) {
 			t.Fatalf("% x (%s): syscall got=%v", b[:min(len(b), 15)], ref.Op, got.syscall)
+		}
+		if got.setsSP != setsSP(ref) {
+			t.Fatalf("% x (%s): setsSP got=%v", b[:min(len(b), 15)], ref, got.setsSP)
 		}
 		if rt, rok := branchTarget(ref, 0); got.relOK != rok || (rok && got.len+got.rel != rt) {
 			t.Fatalf("% x (%s): branch got rel=%d ok=%v ref target=%d ok=%v", b[:min(len(b), 15)], ref.Op, got.rel, got.relOK, rt, rok)

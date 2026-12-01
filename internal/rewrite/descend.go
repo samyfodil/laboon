@@ -29,6 +29,7 @@ type Descender struct {
 	axAt    map[int]bool
 	stealAt map[int]uint8 // the run before a syscall a sweep accepted, as the sweep decoded it
 	exits   []int         // targets of direct branches out of code, as offsets from its start
+	setsSP  bool          // an instruction decoded moves the stack somewhere new (x86inst.setsSP)
 	// cut, when set, has trace keep in past the starts of the instructions it
 	// decodes at or beyond it, and where it runs off the end of code.
 	cut  int
@@ -113,6 +114,7 @@ func (d *Descender) trace(off int) {
 			}
 			d.sites = append(d.sites, Site{Off: uint32(off), Steal: steal})
 		}
+		d.setsSP = d.setsSP || in.setsSP
 		if d.FS && in.fsMem {
 			d.fsSites = append(d.fsSites, fsSite(off, in, &ft))
 		}
@@ -151,19 +153,21 @@ func AnalyzeEntries(code []byte, entries []int, scav [][2]int) Plan {
 // targets of the direct branches the code it decoded makes out of it, as
 // offsets from its start: roots of the pages they land in.
 func AnonSites(code []byte, roots []int) (sites, exits []int) {
-	plan, exits := AnonPlan(code, roots)
+	plan, exits, _ := AnonPlan(code, roots)
 	for _, s := range plan {
 		sites = append(sites, int(s.Off))
 	}
 	return sites, exits
 }
 
-// AnonPlan is AnonSites with each site's run to steal, sorted by offset.
-func AnonPlan(code []byte, roots []int) (sites []Site, exits []int) {
+// AnonPlan is AnonSites with each site's run to steal, sorted by offset, and
+// whether the code decoded moves the stack somewhere new: loads the stack
+// pointer from neither itself nor the frame pointer.
+func AnonPlan(code []byte, roots []int) (sites []Site, exits []int, setsSP bool) {
 	d := descendAll(code, roots, [][2]int{{0, len(code)}}, false)
 	sites = slices.Clone(d.sites)
 	slices.SortFunc(sites, func(a, b Site) int { return int(a.Off) - int(b.Off) })
-	return sites, d.exits
+	return sites, d.exits, d.setsSP
 }
 
 // AnalyzeWindow finds the syscall sites in code, a window of a larger range

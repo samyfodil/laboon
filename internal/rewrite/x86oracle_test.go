@@ -79,6 +79,40 @@ func fsMem(inst x86asm.Inst) *x86asm.Mem {
 	return nil
 }
 
+// setsSP is x86inst.setsSP by the disassembler: the instruction loads the
+// stack pointer (at any width) from a register other than it and the frame
+// pointer, from memory, or from an address based on neither.
+func setsSP(inst x86asm.Inst) bool {
+	sp := func(a x86asm.Arg) bool { return a == x86asm.RSP || a == x86asm.ESP || a == x86asm.SP }
+	fp := func(a x86asm.Arg) bool { return a == x86asm.RBP || a == x86asm.EBP || a == x86asm.BP }
+	src := func(a x86asm.Arg) bool {
+		switch a := a.(type) {
+		case x86asm.Reg:
+			return !sp(a) && !fp(a)
+		case x86asm.Mem:
+			return true
+		case x86asm.Imm:
+			return true
+		}
+		return false
+	}
+	a0, a1 := inst.Args[0], inst.Args[1]
+	switch inst.Op {
+	case x86asm.MOV, x86asm.CMOVA, x86asm.CMOVAE, x86asm.CMOVB, x86asm.CMOVBE, x86asm.CMOVE, x86asm.CMOVG,
+		x86asm.CMOVGE, x86asm.CMOVL, x86asm.CMOVLE, x86asm.CMOVNE, x86asm.CMOVNO, x86asm.CMOVNP, x86asm.CMOVNS,
+		x86asm.CMOVO, x86asm.CMOVP, x86asm.CMOVS:
+		return sp(a0) && src(a1)
+	case x86asm.XCHG:
+		return sp(a0) && src(a1) || sp(a1) && src(a0)
+	case x86asm.POP:
+		return sp(a0)
+	case x86asm.LEA:
+		m, ok := a1.(x86asm.Mem)
+		return sp(a0) && ok && !sp(m.Base) && !fp(m.Base)
+	}
+	return false
+}
+
 // x86decodeOracle decodes with the disassembler into the x86inst the descent
 // consumes, so trace() can run on the reference decoder.
 func x86decodeOracle(code []byte) x86inst {
@@ -93,6 +127,7 @@ func x86decodeOracle(code []byte) x86inst {
 	in.terminates = terminates(ref.Op)
 	in.movable = movable(ref)
 	in.fsMem = fsMem(ref) != nil
+	in.setsSP = setsSP(ref)
 	if rt, ok := branchTarget(ref, 0); ok { // target at off 0 is len+rel
 		in.relOK = true
 		in.rel = rt - ref.Len

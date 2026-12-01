@@ -27,6 +27,7 @@ type x86inst struct {
 	dispAt     int  // where its 32-bit displacement starts, ripMem
 	relocRip   bool // not movable only for its RIP-relative operand, in a legacy encoding
 	destAX     bool // destination is the AX/EAX/RAX accumulator (scavenge heuristic)
+	setsSP     bool // loads the stack pointer from neither itself nor the frame pointer
 }
 
 // immediate-size codes in the opcode tables.
@@ -288,7 +289,10 @@ prefixes:
 		in.ripMem = rip
 		in.dispAt = i + 1 // a RIP-relative operand has no SIB: disp32 follows the ModRM
 		in.fsMem = fs && mem
+		in.setsSP = x86setsSP(op, is0F || is3A, code[i:], rexR, rexB)
 		i += m
+	} else if !is0F && !is3A && !rexB {
+		in.setsSP = op == 0x5c || op == 0x94 || op == 0xbc // pop rsp, xchg rax,rsp, mov rsp,imm
 	}
 	if fs && !is0F && !is3A && x86fsImplicit(op) {
 		in.fsMem = true
@@ -452,6 +456,66 @@ func x86destAX(op byte, is0F, is3A bool, reg, rm int, modIsReg, opsize16, rexR, 
 		return true
 	}
 	_ = opsize16
+	return false
+}
+
+// x86setsSP reports whether the instruction with ModRM at b moves the stack
+// somewhere new: it loads rsp from a register other than rsp and rbp, from
+// memory, or from an address not based on either (lea).
+func x86setsSP(op byte, multi bool, b []byte, rexR, rexB bool) bool {
+	mod, reg, rm := b[0]>>6, int(b[0]>>3&7), int(b[0]&7)
+	ext := reg // the opcode extension, which REX.R does not widen
+	if rexR {
+		reg += 8
+	}
+	other := func(r int) bool { return r != 4 && r != 5 }
+	rmReg := rm
+	if rexB {
+		rmReg += 8
+	}
+	if multi {
+		switch {
+		case op >= 0x40 && op <= 0x4f: // cmovcc rsp, r/m
+			return reg == 4 && (mod != 3 || other(rmReg))
+		case op == 0x20 || op == 0x21: // mov rsp, cr/dr
+			return rmReg == 4
+		}
+		return false
+	}
+	switch op {
+	case 0x8b: // mov rsp, r/m
+		return reg == 4 && (mod != 3 || other(rmReg))
+	case 0x89: // mov r/m, rsp
+		return mod == 3 && rmReg == 4 && other(reg)
+	case 0x8c: // mov r/m, sreg
+		return mod == 3 && rmReg == 4
+	case 0x87: // xchg
+		if mod != 3 {
+			return reg == 4
+		}
+		return reg == 4 && other(rmReg) || rmReg == 4 && other(reg)
+	case 0x8f: // pop r/m
+		return mod == 3 && rmReg == 4 && ext == 0
+	case 0xc7: // mov rsp, imm
+		return mod == 3 && rmReg == 4 && ext == 0
+	case 0x8d: // lea rsp, [base+...]
+		if reg != 4 {
+			return false
+		}
+		base := rmReg
+		if rm == 4 && len(b) > 1 {
+			base = int(b[1] & 7)
+			if rexB {
+				base += 8
+			}
+			if b[1]&7 == 5 && mod == 0 {
+				return true // no base
+			}
+		} else if rm == 5 && mod == 0 {
+			return true // rip-relative
+		}
+		return other(base)
+	}
 	return false
 }
 
