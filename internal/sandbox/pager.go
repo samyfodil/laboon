@@ -37,21 +37,17 @@ var bpage = int64(os.Getpagesize())
 
 func pagesOf(n int64) int64 { return (n + bpage - 1) / bpage }
 
-// growPagesLocked keeps a state for every page up to n bytes; pages past the
-// file's end are created ready (the object holds their zeros). sb.mu held.
+// growPagesLocked keeps a state for every page up to n bytes. A new page is
+// not ready: one in the file is read on its first touch, and one past the
+// file's end holds nothing a mapping may reach, so it counts against no
+// budget, until a write or a grow makes it part of the file. sb.mu held.
 func (sb *shBacking) growPagesLocked(n int64) {
 	for p := int64(len(sb.pg)); p < pagesOf(n); p++ {
-		st := pgReady
-		if p < pagesOf(sb.eof) {
-			st = 0
-		}
+		var st uint8
 		if sb.wopen[p] > 0 {
-			st |= pgDirty
+			st = pgDirty
 		}
 		sb.pg = append(sb.pg, st)
-		if st&pgReady != 0 {
-			sb.readyLocked(1)
-		}
 	}
 }
 
@@ -178,13 +174,17 @@ func (sb *shBacking) truncPagesLocked(size int64) {
 		}
 		sb.pg = sb.pg[:n]
 	}
-	for p := int64(len(sb.pg)); p < pagesOf(size); p++ {
-		st := pgReady
-		if sb.wopen[p] > 0 {
-			st |= pgDirty
+	for p := pagesOf(sb.eof); p < pagesOf(size); p++ {
+		for int64(len(sb.pg)) <= p {
+			sb.pg = append(sb.pg, 0)
 		}
-		sb.pg = append(sb.pg, st)
-		sb.readyLocked(1)
+		if sb.pg[p]&pgReady == 0 {
+			sb.readyLocked(1)
+		}
+		sb.pg[p] |= pgReady
+		if sb.wopen[p] > 0 {
+			sb.pg[p] |= pgDirty
+		}
 	}
 }
 
