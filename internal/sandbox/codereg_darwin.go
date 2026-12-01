@@ -17,6 +17,10 @@ import (
 // named to it by inode (the stub knows Darwin's device numbers, the
 // supervisor the guest's; a clash across devices only cools a page more).
 
+// servesStopped: a host stop stops the stub's service thread too, so what
+// it owes is served as it goes on.
+const servesStopped = false
+
 const (
 	brokerHot     = 0x4c430120 // stub -> broker: page; acked by brokerCodeAck
 	brokerCool    = 0x4c430121

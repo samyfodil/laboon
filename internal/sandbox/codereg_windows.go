@@ -17,6 +17,10 @@ import (
 // lcCool), and a service thread of its own, on a slot of its own, serves the
 // registry's requests (repCode), a file named to it by its key.
 
+// servesStopped: a stopped stub's service thread still runs (only the
+// guest threads are suspended), so what it owes is served before they go on.
+const servesStopped = true
+
 const (
 	// lcServiceSlot -> the slot offset a service thread takes; the stub has
 	// joined the registry, and the pages held as of then are in the
