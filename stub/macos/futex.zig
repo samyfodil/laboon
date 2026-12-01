@@ -14,9 +14,11 @@
 //
 // A futex without FUTEX_PRIVATE_FLAG on a MAP_SHARED page (a process-shared
 // mutex in memory a forked child shares) may have waiters in other processes,
-// which this table does not hold: it waits and wakes on the guest's word in
-// os_sync's shared mode, which matches waiters across processes, with a
-// requeue folded into a wake and the bitset not looked at.
+// which this table does not hold: the supervisor queues those
+// (sandbox/futex_shared.go), keyed by the VM object the word is in and its
+// offset there, the same in every process. LC_FUTEX takes the call's
+// arguments, and the scratch holds the key and offset of uaddr, then of uaddr2
+// (key 0 when uaddr2 is not shared memory).
 
 const std = @import("std");
 const chan = @import("chan.zig");
@@ -37,7 +39,6 @@ const WakeFn = *const fn (addr: *anyopaque, size: usize, flags: u32) callconv(.C
 
 var wait_timeout: WaitFn = undefined;
 var wait_forever: WaitNoTimeoutFn = undefined;
-var wake_any: WakeFn = undefined;
 var wake_all: WakeFn = undefined;
 
 const OS_CLOCK_MACH_ABSOLUTE_TIME: u32 = 32;
@@ -69,7 +70,6 @@ const FUTEX_BITSET_MATCH_ANY: u32 = 0xffffffff;
 pub fn init() bool {
     wait_timeout = @ptrCast(@alignCast(dlsym(RTLD_DEFAULT, "os_sync_wait_on_address_with_timeout") orelse return false));
     wait_forever = @ptrCast(@alignCast(dlsym(RTLD_DEFAULT, "os_sync_wait_on_address") orelse return false));
-    wake_any = @ptrCast(@alignCast(dlsym(RTLD_DEFAULT, "os_sync_wake_by_address_any") orelse return false));
     wake_all = @ptrCast(@alignCast(dlsym(RTLD_DEFAULT, "os_sync_wake_by_address_all") orelse return false));
     return true;
 }
@@ -82,12 +82,10 @@ fn word(addr: u64) *u32 {
     return @ptrFromInt(addr);
 }
 
-const OS_SYNC_SHARED: u32 = 1;
+const LC_FUTEX: u64 = 0x4c430026;
 // The ulock wait under os_sync_wait_on_address: ulock_wait2(op, addr, value,
 // timeout ns or 0, 0), with ULF_NO_ERRNO returning the negated errno.
 const SYS_ULOCK_WAIT2: u64 = 544;
-const UL_COMPARE_AND_WAIT: u64 = 1;
-const UL_COMPARE_AND_WAIT_SHARED: u64 = 3;
 const UL_COMPARE_AND_WAIT64: u64 = 5;
 const ULF_WAKE_ALL: u64 = 0x100;
 const ULF_NO_ERRNO: u64 = 0x01000000;
@@ -181,18 +179,38 @@ fn count(val: u32) u32 {
     return if (@as(i32, @bitCast(val)) < 1) 1 else val;
 }
 
-// mode is the os_sync flag for a futex op on addr: shared for a non-private
-// op on a MAP_SHARED page, else private (address-keyed, like Linux's private
-// futexes and any futex on private memory).
-fn mode(op: u32, addr: u64) u32 {
-    if (op & FUTEX_PRIVATE_FLAG != 0) return 0;
-    return if (mem.isShared(addr)) OS_SYNC_SHARED else 0;
+// keyOf is the supervisor's key for a futex op on addr: a non-private op on
+// a MAP_SHARED page is keyed by its memory; any other is the address's, queued
+// here like Linux's private futexes and any futex on private memory.
+fn keyOf(op: u32, addr: u64) ?[2]u64 {
+    if (op & FUTEX_PRIVATE_FLAG != 0) return null;
+    // A page nothing touched yet has no VM object to name: the read makes
+    // one.
+    _ = sig.load32(addr);
+    return mem.sharedKey(addr);
 }
 
 // wake releases up to n waiters on addr and returns how many it woke.
 pub fn wake(addr: u64, n: u32) u32 {
-    if (mem.isShared(addr)) return wakeShared(addr, n);
-    return wakeQueued(addr, n, FUTEX_BITSET_MATCH_ANY);
+    return @truncate(wakeAny(addr, n, keyOf(0, addr)));
+}
+
+// wakeAny wakes up to n waiters on addr: the supervisor's when the op is
+// keyed k, else this process's.
+fn wakeAny(addr: u64, n: u32, k: ?[2]u64) u64 {
+    const key = k orelse return wakeQueued(addr, n, FUTEX_BITSET_MATCH_ANY);
+    const r = toSupervisor(.{ addr, FUTEX_WAKE, n, 0, 0, 0 }, key, null);
+    return if (@as(i64, @bitCast(r)) < 0) 0 else r;
+}
+
+fn toSupervisor(a: [6]u64, k: [2]u64, k2: ?[2]u64) u64 {
+    const root = @import("root");
+    const sc: [*]align(1) u64 = @ptrCast(root.hostScratch());
+    sc[0] = k[0];
+    sc[1] = k[1];
+    sc[2] = if (k2) |x| x[0] else 0;
+    sc[3] = if (k2) |x| x[1] else 0;
+    return root.hostCall(LC_FUTEX, a);
 }
 
 fn wakeQueued(addr: u64, n: u32, mask: u32) u32 {
@@ -202,25 +220,14 @@ fn wakeQueued(addr: u64, n: u32, mask: u32) u32 {
     return take(addr, n, mask);
 }
 
-fn wakeShared(addr: u64, n: u32) u32 {
-    var woke: u32 = 0;
-    while (woke < n) : (woke += 1) {
-        if (wake_any(@ptrFromInt(addr), 4, OS_SYNC_SHARED) != 0) break; // ENOENT: no waiters left
-    }
-    return woke;
-}
-
 // wakeAll ends the wait of a thread sleeping on addr: its table entry, or the
-// guest's word of a shared futex or the private word of a local wait. It runs
-// in a signal handler, so it cannot ask mem whether addr is shared and wakes
-// waiters of both modes.
+// private word of a local wait. It runs in a signal handler.
 pub fn wakeAll(addr: u64) void {
     if (addr & QUEUED != 0) {
         _ = __ulock_wake(@truncate(UL_COMPARE_AND_WAIT64 | ULF_WAKE_ALL | ULF_NO_ERRNO), @ptrFromInt(addr & ~QUEUED), 0);
         return;
     }
     _ = wake_all(@ptrFromInt(addr), 4, 0);
-    _ = wake_all(@ptrFromInt(addr), 4, OS_SYNC_SHARED);
 }
 
 // waitWord sleeps while *w == val, for at most ns (0 = no limit).
@@ -309,37 +316,12 @@ fn leave(me: *Waiter, ret: u64) u64 {
     }
 }
 
-// waitShared blocks while the shared futex word *addr == val, sleeping on the
-// word in os_sync's shared mode.
-fn waitShared(addr: u64, val: u32, deadline: i64) u64 {
-    if ((sig.load32(addr) orelse return neg(EFAULT)) != val) return neg(EAGAIN);
-    sig.beginFutexWait(addr);
-    defer sig.endFutexWait();
-    while (true) {
-        sig.clearKick();
-        if (sig.interrupted() and sig.settle()) return neg(ERESTARTSYS);
-        // A word unmapped meanwhile reads as unchanged: the waiter stays,
-        // as Linux's does, until a wake or the deadline.
-        if ((sig.load32(addr) orelse val) != val) return 0;
-        var ns: u64 = 0;
-        if (deadline != 0) {
-            const left = deadline - nowNs();
-            if (left <= 0) return neg(ETIMEDOUT);
-            ns = @intCast(@min(left, 3600 * std.time.ns_per_s));
-        }
-        const r = sig.cpSys(SYS_ULOCK_WAIT2, .{ UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO, addr, val, ns, 0, 0 });
-        if (r >= 0) return 0;
-        if (-r != DARWIN_ETIMEDOUT and -r != DARWIN_EINTR) return neg(EFAULT);
-    }
-}
-
-fn wait(addr: u64, val: u32, timeout: u64, absolute: bool, clk: c_int, mask: u32, shared: bool) u64 {
+fn wait(addr: u64, val: u32, timeout: u64, absolute: bool, clk: c_int, mask: u32) u64 {
     if (addr & 3 != 0 or mask == 0) return neg(EINVAL);
     const deadline = switch (deadlineOf(timeout, absolute, clk)) {
         .at => |at| at,
         .err => |e| return e,
     };
-    if (shared) return waitShared(addr, val, deadline);
     return waitQueued(addr, val, deadline, mask);
 }
 
@@ -387,6 +369,8 @@ pub fn sleepNs(ns: u64) void {
 // wakeOp implements FUTEX_WAKE_OP: atomically apply the encoded op to *uaddr2,
 // wake n on uaddr, and wake n2 on uaddr2 if the old *uaddr2 passes the compare.
 fn wakeOp(uaddr: u64, n: u32, n2: u32, uaddr2: u64, enc: u32, shared: bool) u64 {
+    // On shared memory each word's waiters are where its key says: the
+    // supervisor's or this process's, woken after the op.
     const op = (enc >> 28) & 7;
     const cmp = (enc >> 24) & 15;
     var oparg: u32 = (enc >> 12) & 0xfff;
@@ -419,8 +403,8 @@ fn wakeOp(uaddr: u64, n: u32, n2: u32, uaddr2: u64, enc: u32, shared: bool) u64 
         else => o >= cmparg,
     };
     if (shared) {
-        var woke = wakeShared(uaddr, count(n));
-        if (hit) woke += wakeShared(uaddr2, count(n2));
+        var woke = wakeAny(uaddr, count(n), keyOf(0, uaddr));
+        if (hit) woke += wakeAny(uaddr2, count(n2), keyOf(0, uaddr2));
         return woke;
     }
     defer unlock2(uaddr, uaddr2);
@@ -438,24 +422,27 @@ pub fn handle(a: [6]u64) u64 {
     const val2: u32 = @truncate(a[3]);
     const val3: u32 = @truncate(a[5]);
     const clk = if (op & FUTEX_CLOCK_REALTIME != 0) DARWIN_CLOCK_REALTIME else DARWIN_CLOCK_MONOTONIC;
-    const shared = mode(op, uaddr) != 0;
-    return switch (op & ~@as(u32, FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME)) {
-        FUTEX_WAIT => wait(uaddr, val, a[3], false, clk, FUTEX_BITSET_MATCH_ANY, shared),
-        FUTEX_WAIT_BITSET => wait(uaddr, val, a[3], true, clk, val3, shared),
-        FUTEX_WAKE => if (shared) wakeShared(uaddr, count(val)) else wakeQueued(uaddr, count(val), FUTEX_BITSET_MATCH_ANY),
-        FUTEX_WAKE_BITSET => if (val3 == 0)
-            neg(EINVAL)
-        else if (shared)
-            wakeShared(uaddr, count(val))
-        else
-            wakeQueued(uaddr, count(val), val3),
+    const cmd = op & ~@as(u32, FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
+    if (cmd != FUTEX_WAKE_OP) {
+        if (keyOf(op, uaddr)) |k| {
+            const two = cmd == FUTEX_REQUEUE or cmd == FUTEX_CMP_REQUEUE;
+            return toSupervisor(a, k, if (two) keyOf(op, a[4]) else null);
+        }
+    }
+    return switch (cmd) {
+        FUTEX_WAIT => wait(uaddr, val, a[3], false, clk, FUTEX_BITSET_MATCH_ANY),
+        FUTEX_WAIT_BITSET => wait(uaddr, val, a[3], true, clk, val3),
+        FUTEX_WAKE => wakeQueued(uaddr, count(val), FUTEX_BITSET_MATCH_ANY),
+        FUTEX_WAKE_BITSET => if (val3 == 0) neg(EINVAL) else wakeQueued(uaddr, count(val), val3),
         FUTEX_REQUEUE, FUTEX_CMP_REQUEUE => blk: {
-            const cmp: ?u32 = if ((op & 0x7f) == FUTEX_CMP_REQUEUE) val3 else null;
-            if (!shared and mode(op, a[4]) == 0) break :blk requeue(uaddr, val, val2, a[4], cmp);
+            const cmp: ?u32 = if (cmd == FUTEX_CMP_REQUEUE) val3 else null;
+            if (keyOf(op, a[4]) == null) break :blk requeue(uaddr, val, val2, a[4], cmp);
+            // uaddr2's waiters are the supervisor's, out of reach of a move:
+            // the waiters a requeue would move are woken instead, to wait again.
             if (cmp) |c| if ((sig.load32(uaddr) orelse break :blk neg(EFAULT)) != c) break :blk neg(EAGAIN);
-            break :blk wakeShared(uaddr, val +| val2);
+            break :blk wakeQueued(uaddr, count(val) +| val2, FUTEX_BITSET_MATCH_ANY);
         },
-        FUTEX_WAKE_OP => wakeOp(uaddr, val, val2, a[4], val3, shared),
+        FUTEX_WAKE_OP => wakeOp(uaddr, val, val2, a[4], val3, op & FUTEX_PRIVATE_FLAG == 0),
         else => neg(ENOSYS),
     };
 }

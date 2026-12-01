@@ -37,6 +37,7 @@ import (
 // its status. The one mutex guards all of it — both are low-frequency.
 type dfs struct {
 	vcpus     vcpuSet         // darwin, windows: the CPUs threads' rseq areas name (lx_rseq.go)
+	futex     futexTable      // darwin, windows: futexes on shared memory, across the run's stubs (futex_shared.go)
 	hostFS    hostfs.HostFS   // platform host ops the overlay's HostDirFS layers run on
 	rootFS    core.FileSystem // Config.RootFS: the guest root as a backend, "" rootAbs — any FileSystem, no host path behind it
 	rootAbs   string          // cleaned absolute Config.Root (lower layer), "" if none
