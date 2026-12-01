@@ -27,6 +27,16 @@ pub const NR = struct {
 // arm64 has no red zone.
 pub const RED_ZONE: u64 = 0;
 
+// The syscall frame keeps every vector register whole, so no state is left
+// live across ntdll calls (x86_64's saveExt).
+pub const ext_max = 0;
+
+pub fn saveExt(_: *align(64) [ext_max]u8) bool {
+    return false;
+}
+
+pub fn restoreExt(_: *align(64) const [ext_max]u8) void {}
+
 // The restorer for a handler without SA_RESTORER (Go's): `mov x8, #139;
 // udf #0`, the udf trapping rt_sigreturn.
 pub const restorer_code = [_]u8{ 0x68, 0x11, 0x80, 0xd2, 0, 0, 0, 0 };

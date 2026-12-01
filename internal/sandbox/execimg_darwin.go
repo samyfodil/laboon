@@ -5,10 +5,12 @@ package sandbox
 import (
 	"bytes"
 	"debug/elf"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
+	"sync"
 
 	"golang.org/x/sys/unix"
 )
@@ -245,6 +247,16 @@ func needsHvf(s *execSrc) bool {
 	}
 	return false
 }
+
+// errNoHvf is a run whose guest needsHvf on a host without Hypervisor.framework,
+// such as a virtual machine that does not nest it.
+var errNoHvf = errors.New("the guest needs Hypervisor.framework (a non-PIE or 4 KiB-page arm64 binary), which this host does not offer")
+
+// hvfAvailable reports whether this host offers Hypervisor.framework.
+var hvfAvailable = sync.OnceValue(func() bool {
+	v, err := unix.SysctlUint32("kern.hv_support")
+	return err == nil && v != 0
+})
 
 // guestIsX64 reports whether the guest ELF s is x86-64 (so it runs in the
 // x86-64 stub, under Rosetta on an arm64 host), rather than the native machine.

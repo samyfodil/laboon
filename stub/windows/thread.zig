@@ -262,6 +262,10 @@ fn lc_vfork_wait(c: *sig.Ctx) callconv(.C) noreturn {
     sig.resumeCtx(c, v.nr, v.tid);
 }
 
+// fork_ext holds the forking thread's extended FP state across the clone; the
+// region lock (mem.lockAll) makes forks take turns, and the child has its copy.
+var fork_ext: [sig.ext_max]u8 align(64) = undefined;
+
 // doFork clones the stub with RtlCloneUserProcess. The child has only the
 // calling thread, the parent's memory (private pages copied on write, the
 // channel and MAP_SHARED views shared) and its inheritable handles, among
@@ -294,7 +298,9 @@ fn doFork(t: *sig.Trap, ch: *stub.Chan) u64 {
     // ntdll's vectored-handler list lock, which the child would otherwise
     // find taken for good; it resumes them once LC_FORKED reports.
     _ = stub.request(LC_FORK_QUIESCE, .{ 0, 0, 0, 0, 0, 0 });
+    const kept = sig.saveExt(&fork_ext);
     const st = RtlCloneUserProcess(0x2, null, null, 0, &info); // RTL_CLONE_PROCESS_FLAGS_INHERIT_HANDLES
+    if (kept) sig.restoreExt(&fork_ext);
     if (st == 0x129) stub.mem.cloned();
     stub.mem.unlockAll();
     if (st == 0x129) { // STATUS_PROCESS_CLONED: the child

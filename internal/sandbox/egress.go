@@ -331,25 +331,29 @@ func hostLookup(network, name string) ([]net.IP, dnsmessage.RCode) {
 	return resolverLookup(net.DefaultResolver, network, name)
 }
 
-// resolverLookup is hostLookup through r. Go reports a name that exists but
-// has no address of the asked family (NODATA) as not found too, so the name is
-// NXDOMAIN only if it has no address of either family: a guest resolver such as
-// musl's drops the whole name when its AAAA query gets NXDOMAIN.
+// resolverLookup is hostLookup through r. A name that has an address of some
+// family is NODATA when the asked family fails, however the host reports that:
+// Go says not found on Linux, and on Windows passes on getaddrinfo's
+// WSANO_DATA, which a host without IPv6 gives every AAAA query. A guest
+// resolver such as musl's drops the whole name when its AAAA query gets
+// NXDOMAIN or SERVFAIL.
 func resolverLookup(r *net.Resolver, network, name string) ([]net.IP, dnsmessage.RCode) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	ips, err := r.LookupIP(ctx, network, name)
-	if err != nil {
-		var de *net.DNSError
-		if errors.As(err, &de) && de.IsNotFound {
-			if _, err := r.LookupIP(ctx, "ip", name); err == nil {
-				return nil, dnsmessage.RCodeSuccess // NODATA
-			}
-			return nil, dnsmessage.RCodeNameError // NXDOMAIN
-		}
-		return nil, dnsmessage.RCodeServerFailure // SERVFAIL (timeout, refused, ...)
+	if err == nil {
+		return ips, dnsmessage.RCodeSuccess
 	}
-	return ips, dnsmessage.RCodeSuccess
+	if network != "ip" {
+		if _, err := r.LookupIP(ctx, "ip", name); err == nil {
+			return nil, dnsmessage.RCodeSuccess // NODATA
+		}
+	}
+	var de *net.DNSError
+	if errors.As(err, &de) && de.IsNotFound {
+		return nil, dnsmessage.RCodeNameError // NXDOMAIN
+	}
+	return nil, dnsmessage.RCodeServerFailure // SERVFAIL (timeout, refused, ...)
 }
 
 // Linux address families, as the guest writes them in a sockaddr.

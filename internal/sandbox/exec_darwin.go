@@ -71,6 +71,9 @@ func (g *dguest) execve(dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	// native-stub operation, so such a target always forces a fresh stub of the
 	// right kind -- the per-exec backend handoff.
 	targetHvf := needsHvf(main)
+	if targetHvf && !hvfAvailable() {
+		return fail(lxENOEXEC)
+	}
 	fs.mu.Lock()
 	// In-place reload is a native-stub operation, so it is only for a native
 	// process execing a native target; any other combination (either side HVF)

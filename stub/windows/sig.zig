@@ -40,6 +40,9 @@ pub const Frame = A.Frame;
 pub const ctxFromTrap = A.ctxFromTrap;
 pub const ctxFromWin = A.ctxFromWin;
 pub const args = A.args;
+pub const ext_max = A.ext_max;
+pub const saveExt = A.saveExt;
+pub const restoreExt = A.restoreExt;
 // continueWith resumes a context; it ends any fault-handler hold (in_handler),
 // so a thread back in guest code is never read as building a frame.
 pub fn continueWith(c: *const Ctx) noreturn {

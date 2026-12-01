@@ -400,6 +400,9 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 		return 0, err
 	}
 	entryHvf := needsHvf(&prog) // false for an x86-64 guest: it maps+rewrites, no HVF VM
+	if entryHvf && !hvfAvailable() {
+		return 0, errNoHvf
+	}
 	stubPath := guestStub
 	if entryHvf {
 		stubPath = hvfStub

@@ -400,6 +400,23 @@ fn xrstor(p: u64, mask: u64) void {
     );
 }
 
+// saveExt keeps the guest's extended components (AVX and later) at p across a
+// call into ntdll code, which Win64 lets clobber them: RtlCloneUserProcess's
+// copies end in vzeroupper on some CPUs. restoreExt puts them back.
+pub const ext_max = 4096;
+
+pub fn saveExt(p: *align(64) [ext_max]u8) bool {
+    const ext = xfeat & ~@as(u64, 3);
+    if (ext == 0 or xsize > ext_max) return false;
+    @memset(p[512..576], 0);
+    xsave(@intFromPtr(p), ext);
+    return true;
+}
+
+pub fn restoreExt(p: *align(64) const [ext_max]u8) void {
+    xrstor(@intFromPtr(p), xfeat & ~@as(u64, 3));
+}
+
 // saveX writes the guest's XSAVE image at fp (64-byte aligned, xsize + 4 bytes)
 // as Linux lays it out: the components, the software bytes that describe them
 // and the trailing magic.
