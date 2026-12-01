@@ -35,6 +35,8 @@
 //            munmap) while another mapping keeps the file mapped, leaves no
 //            page held: a later msync writes each back once, not again on
 //            the next (the test counts)
+//   forksync [n]: n fork children store through a shared mapping the parent
+//            stored to, while another process msyncs the file over and over
 //   stopsync: a fork child that stores through a shared mapping stops
 //            itself; the parent's msync of the file returns while it is
 //            stopped, and the store the child makes once continued reaches
@@ -47,6 +49,7 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -766,6 +769,52 @@ static int fixedfill(void) {
 	return 0;
 }
 
+static int forksync(int n) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0)
+		return bad("open");
+	char *p = mmap(0, PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED)
+		return bad("mmap");
+	int stop[2];
+	if (pipe(stop))
+		return bad("pipe");
+	pid_t s = fork();
+	if (s == 0) {
+		close(stop[1]);
+		fcntl(stop[0], F_SETFL, O_NONBLOCK);
+		char *q = mmap(0, PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		if (q == MAP_FAILED)
+			_exit(2);
+		char x;
+		while (read(stop[0], &x, 1) < 0)
+			if (msync(q, PG, MS_SYNC) != 0)
+				_exit(3);
+		_exit(0);
+	}
+	close(stop[0]);
+	for (int i = 0; i < n; i++) {
+		p[0] = 'a' + i % 26;
+		pid_t c = fork();
+		if (c == 0) {
+			p[1] = 'c';
+			_exit(0);
+		}
+		int st;
+		if (c < 0 || waitpid(c, &st, 0) != c)
+			return bad("fork");
+		if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+			printf("FAIL child %d status %#x\n", i, st);
+			return 1;
+		}
+	}
+	int st;
+	if (write(stop[1], "x", 1) != 1 || waitpid(s, &st, 0) != s || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+		return bad("syncer");
+	printf("LAZY-OK\n");
+	return 0;
+}
+
 int main(int argc, char **argv) {
 	setvbuf(stdout, 0, _IONBF, 0);
 	const char *m = argc > 1 ? argv[1] : "sparse";
@@ -803,6 +852,8 @@ int main(int argc, char **argv) {
 		return remap();
 	if (!strcmp(m, "stopsync"))
 		return stopsync();
+	if (!strcmp(m, "forksync"))
+		return forksync(argc > 2 ? atoi(argv[2]) : 200);
 	if (!strcmp(m, "fixedfill"))
 		return fixedfill();
 	return bad("mode");
