@@ -28,12 +28,13 @@ platforms and the container sweeps, and reran the design audit.
   - Probe change: testdata/cwdident.c `outside-fd` now covers directory
     descriptions only. Its O_PATH and read-description checks moved to
     the new mode `outside-file`, run by TestFileFollowsOutsideRename in
-    internal/sandbox/cwdident_unix_test.go (darwin, linux). NTFS refuses
-    to rename a directory above any open file or directory, whatever its
-    share mode, even with POSIX rename semantics. I checked this on the
-    x64 VM with MoveFileEx and with FileRenameInformationEx
-    POSIX|REPLACE. So that host rename cannot happen on Windows, for any
-    program.
+    internal/sandbox/cwdident_test.go (all hosts since the follow-up
+    below). The claim that NTFS refuses to rename a directory above an
+    open file was wrong for laboon's handles: the host's rename succeeds,
+    and the guest's own rename of a directory above its open files works
+    too (cwdident `files_follow_rename`). What failed was the file's name
+    afterwards: Windows Locate covered directories only. It now finds a
+    held regular file through its pin's final path.
   - Checked natively on Linux: cwdident outside, outside-fd and
     outside-file, 0 fails each.
 - 02d0a04, hostfs: a held Windows directory that another program destroyed
@@ -180,10 +181,8 @@ None. The dotnet pull reset on windows/amd64 is network-side (see above).
 ## Next steps
 
 1. The track items above, in each handover's order.
-2. Windows: a held regular file (an O_PATH, a read description) still keeps
-   a host handle, so the host cannot rename a directory above it. NTFS
-   imposes this; only a file kept by identity until laboon itself removes
-   it would lift it for O_PATH. That is a decision for the user.
+2. DONE: Windows held regular files follow a rename above them, the
+   host's or the guest's (TestFileFollowsOutsideRename, TestCwdIdentity).
 3. Windows walks from a held directory still Locate it on each walk
    (namespace walkFrom), for the names. Only a namespace-level name tree
    for held nodes would remove that cost (handles-rev 3).

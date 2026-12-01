@@ -9,17 +9,23 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Locate is where the held directory n is now below f's root, whoever moved
-// it: the host's own name for the directory, reached by its file id, below
-// the root's. false when n was removed, is not held, or is no longer below
-// the root.
+// Locate is where the held object n is now below f's root, whoever moved
+// it: the host's own name for it below the root's, reached through its pin
+// for a regular file, by its file id for a directory. false when n was
+// removed, is not held, or is no longer below the root.
 func (f *HostDirFS) Locate(n core.Node) (string, bool) {
 	hn, ok := n.(*HostNode)
-	if !ok || hn.fs != f || hn.kind != core.Dir || !f.held.holds(hn.id) {
+	if !ok || hn.fs != f || !f.held.holds(hn.id) {
 		return "", false
 	}
+	var at string
 	var gone bool
-	if f.held.file(hn.id, func(pf *os.File) { gone = unlinkedPin(pf) }) && gone {
+	pinned := f.held.file(hn.id, func(pf *os.File) {
+		if gone = unlinkedPin(pf); !gone && hn.kind != core.Dir {
+			at, ok = finalPath(windows.Handle(pf.Fd()))
+		}
+	})
+	if gone || hn.kind != core.Dir && (!pinned || !ok) {
 		return "", false
 	}
 	p, err := windows.UTF16PtrFromString(f.root)
@@ -35,19 +41,10 @@ func (f *HostDirFS) Locate(n core.Node) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	d, err := openByID(r, hn.id.Ino, windows.FILE_READ_ATTRIBUTES)
-	if err != nil {
-		return "", false
-	}
-	var fi windows.ByHandleFileInformation
-	if windows.GetFileInformationByHandle(d, &fi) != nil || handleKey(&fi) != (fileKey{vol: uint32(hn.id.Dev), id: hn.id.Ino}) {
-		windows.CloseHandle(d)
-		return "", false
-	}
-	at, ok := finalPath(d)
-	windows.CloseHandle(d)
-	if !ok {
-		return "", false
+	if hn.kind == core.Dir {
+		if at, ok = dirPath(r, hn.id); !ok {
+			return "", false
+		}
 	}
 	if strings.EqualFold(at, root) {
 		return "", true
@@ -61,6 +58,21 @@ func (f *HostDirFS) Locate(n core.Node) (string, bool) {
 		names[i] = UnescapeName(c)
 	}
 	return strings.Join(names, "/"), true
+}
+
+// dirPath is the host's current name for the directory id on r's volume,
+// reached by its file id.
+func dirPath(r windows.Handle, id core.NodeID) (string, bool) {
+	d, err := openByID(r, id.Ino, windows.FILE_READ_ATTRIBUTES)
+	if err != nil {
+		return "", false
+	}
+	defer windows.CloseHandle(d)
+	var fi windows.ByHandleFileInformation
+	if windows.GetFileInformationByHandle(d, &fi) != nil || handleKey(&fi) != (fileKey{vol: uint32(id.Dev), id: id.Ino}) {
+		return "", false
+	}
+	return finalPath(d)
 }
 
 // finalPath is the host's current name for the object h, on its volume's

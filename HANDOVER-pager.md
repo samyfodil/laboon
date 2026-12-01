@@ -120,13 +120,11 @@ one sb.mu round per opened copy range); round 5 numbers stand.
 
 ## Open (in order)
 
-1. darwin and Windows refuse a shared executable mapping of a non-host
-   file (ENODEV, mem_darwin.go mmapFd `code`, mem_windows.go
-   `backingSection` path); Linux allows it. Needs the code registry's hot
-   page shadows (codereg_darwin.go `codeFile`/`infoModified`, Windows
-   `handleModified`) keyed by the backing (sb.f's host dev/ino or the
-   futex file key) and the lazy fault path to serve exec faults through it;
-   writes through sb (writeAt/msync) must cool the shadows.
+1. DONE (d1cda51): a shared executable mapping of a non-host file works on
+   every host. Linux maps the live backing unrewritten (its syscalls meet
+   seccomp); darwin and Windows map the backing as shared code, the lazy
+   pager keeping frozen pages frozen, and supervisor writes cool the hot
+   pages (`liveBacking`, `markBacking`). Test: TestMmapLazySharedExec.
 2. HVF fault cost: ~90 us per stage-2 fault (exit, lcCall round trip,
    hv_vm_protect). Profile: the exit path, whether the pager's answered
    run could be larger, batching LET/hv_vm_protect.
@@ -135,10 +133,15 @@ one sb.mu round per opened copy range); round 5 numbers stand.
 4. HVF futex FUTEX_WAKE returns the requested count, not the number woken
    (bucket broadcast, no waiter count): mode stubmem not in the HVF test.
    Pre-existing.
-5. HVF mremap moving a lazy mapping returns ENOMEM; an incongruent or
-   non-exclusive MAP_FIXED file mapping still preads its range eagerly
-   (vmm.zig NR_MMAP fixed path; ld.so segments): a range fill, so the
-   "no eager fill" criterion is not met for that case.
+5. HVF mremap moving a lazy mapping returns ENOMEM. The eager fill is
+   gone (ad906ef): a MAP_FIXED file mapping that does not own its host
+   pages, or whose offset is out of step with them, is lazy in the host
+   pages wholly inside it (private RAM copied from the backing on a touch,
+   with fault-around, vmm.zig `fillApply`; the backing itself when in
+   step), and only the at most two partial end pages are read in. A shared
+   mapping out of step still reads in whole: 16 KiB host pages cannot hold
+   it coherently. Tests: TestMmapLazyHvf/fixedfill, TestPage4KDynamicLazy,
+   TestMmapLazyFixedFill.
 6. A stopped stub (ptrace/SIGSTOP) holds a reclaim or truncate cut already
    sent until it resumes (others skip via TryLock). A fork child stopped
    before it checks in likewise holds a truncate's cut (pc.noForks).

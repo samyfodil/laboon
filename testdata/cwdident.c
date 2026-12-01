@@ -57,6 +57,52 @@ static void follows_rename(void) {
 	CHECK(chdir(base) == 0, "chdir base");
 }
 
+// files_follow_rename checks that the process's own rename of a directory
+// above files it holds open moves them along: an O_PATH, a read and a write
+// description and a shared mapping of files below it keep working there.
+static void files_follow_rename(void) {
+	char buf[PATH_MAX], link[64];
+	struct stat st, w;
+	CHECK(mkdir(at("h"), 0755) == 0, "mkdir h");
+	CHECK(mkdir(at("h/i"), 0755) == 0, "mkdir h/i");
+	int c = open(at("h/i/g"), O_CREAT | O_WRONLY, 0644);
+	CHECK(c >= 0 && write(c, "before", 6) == 6, "create h/i/g");
+	close(c);
+	c = open(at("h/i/m"), O_CREAT | O_RDWR, 0644);
+	CHECK(c >= 0 && ftruncate(c, 4096) == 0, "create h/i/m");
+	char *m = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, c, 0);
+	CHECK(m != MAP_FAILED, "map h/i/m");
+	close(c);
+	int pfd = open(at("h/i/g"), O_PATH);
+	int rfd = open(at("h/i/g"), O_RDONLY);
+	int wfd = open(at("h/i/g"), O_WRONLY | O_APPEND);
+	CHECK(pfd >= 0 && rfd >= 0 && wfd >= 0, "open h/i/g");
+	CHECK(rename(at("h"), at("k")) == 0, "rename h k above open files");
+	snprintf(link, sizeof link, "/proc/self/fd/%d", pfd);
+	ssize_t n = readlink(link, buf, sizeof buf - 1);
+	buf[n > 0 ? n : 0] = 0;
+	CHECK(strcmp(buf, at("k/i/g")) == 0, "O_PATH fd link after the rename: %s", buf);
+	CHECK(fstat(pfd, &st) == 0 && stat(at("k/i/g"), &w) == 0 && st.st_ino == w.st_ino, "fstat O_PATH after the rename");
+	CHECK(pread(rfd, buf, 6, 0) == 6 && memcmp(buf, "before", 6) == 0, "read after the rename");
+	CHECK(write(wfd, "after", 5) == 5, "write after the rename");
+	c = open(at("k/i/g"), O_RDONLY);
+	CHECK(c >= 0 && pread(c, buf, 11, 0) == 11 && memcmp(buf, "beforeafter", 11) == 0, "the write landed in k/i/g");
+	close(c);
+	if (m != MAP_FAILED) {
+		memcpy(m, "mapped", 6);
+		c = open(at("k/i/m"), O_RDONLY);
+		CHECK(c >= 0 && pread(c, buf, 6, 0) == 6 && memcmp(buf, "mapped", 6) == 0, "a store to the mapping lands in k/i/m");
+		close(c);
+	}
+	CHECK(rename(at("k"), at("h")) == 0, "rename k back to h above open files");
+	CHECK(pread(rfd, buf, 6, 0) == 6 && memcmp(buf, "before", 6) == 0, "read after renaming back");
+	close(pfd);
+	close(rfd);
+	close(wfd);
+	if (m != MAP_FAILED)
+		munmap(m, 4096);
+}
+
 // dead_dot checks that "." and an empty path name the removed working
 // directory itself: it stats with no links, opens, and lists nothing.
 static void dead_dot(ino_t ino, const char *when) {
@@ -236,6 +282,7 @@ int main(int argc, char **argv) {
 		return fails != 0;
 	}
 	follows_rename();
+	files_follow_rename();
 	removed_cwd();
 	replaced_cwd();
 	unshared_fds();

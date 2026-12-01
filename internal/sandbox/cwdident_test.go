@@ -68,6 +68,11 @@ func TestCwdFollowsOutsideRename(t *testing.T) { outsideRename(t, "outside") }
 // does not stop the host's rename.
 func TestDirFdFollowsOutsideRename(t *testing.T) { outsideRename(t, "outside-fd") }
 
+// TestFileFollowsOutsideRename is TestCwdFollowsOutsideRename with an O_PATH
+// and a read description of o/p/g open across the rename: their links follow
+// the file, and a linkat through the read one links it.
+func TestFileFollowsOutsideRename(t *testing.T) { outsideRename(t, "outside-file") }
+
 func outsideRename(t *testing.T, mode string) {
 	root, prog := guestRoot(t, "cwdident")
 	host := t.TempDir()
