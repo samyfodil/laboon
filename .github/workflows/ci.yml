@@ -42,12 +42,8 @@ jobs:
           out=$(gofmt -l .)
           [ -z "$out" ] || { echo "These files need gofmt:"; echo "$out"; exit 1; }
 
-  # The full suite runs on linux/amd64, the primary platform. Cross-platform
-  # runtime is validated separately on real hardware by the gates (macos/gate
-  # and windows/m*/run.sh); GitHub's macOS/Windows/arm64 runners differ enough
-  # (no arm64 BTI, Windows path handling, runner images) that running the whole
-  # suite there is not meaningful. Every target is still compiled by the build
-  # job below.
+  # The unit tests: no guest runs, so they are fast and hermetic. The guest
+  # suites run in the suite jobs below.
   test:
     runs-on: ubuntu-latest
     steps:
@@ -69,13 +65,138 @@ jobs:
           sh stub/macos/build.sh
           sh stub/windows/build.sh
       - name: Test
-        # The rewriter, namespace, filesystem and oci unit tests run no guest
-        # and are fast and hermetic. The guest-execution suites (sandbox, build,
-        # the root package) are validated on real hardware by the gates
-        # (macos/gate, windows/m*/run.sh); on GitHub's shared runners they are
-        # slow and can hang, so CI relies on the build job to compile every
-        # target instead.
         run: go test -timeout 15m ./internal/rewrite/... ./internal/namespace/... ./core/... ./filesystems/... ./oci/...
+
+  # Every guest suite on Linux, where the tests build their own guests.
+  linux:
+    name: suite (linux/${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-latest }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            cmd/*/go.sum
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+      - name: Test
+        env:
+          ZIG: zig
+        run: go test -timeout 100m ./...
+
+  # macOS and Windows cannot build Linux guests: a Linux runner of each arch
+  # stages them (scripts/guests.sh) for the hosts of that arch.
+  guests:
+    name: guests (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-latest }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            cmd/*/go.sum
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+      - name: Stage the guests
+        env:
+          ZIG: zig
+        run: sh scripts/guests.sh guests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: guests-${{ matrix.arch }}
+          path: guests
+          retention-days: 3
+
+  # The sandbox suite's test binaries for the hosts that run staged guests.
+  testbins:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            cmd/*/go.sum
+      - name: Build the test binaries
+        run: |
+          set -e
+          for t in darwin/arm64 windows/amd64 windows/arm64; do
+            os=${t%/*}; arch=${t#*/}
+            ext=""; [ "$os" = windows ] && ext=.exe
+            GOOS=$os GOARCH=$arch go test -c -o "bins/sandbox-$os-$arch$ext" ./internal/sandbox/
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: testbins
+          path: bins
+          retention-days: 3
+
+  hosts:
+    name: suite (${{ matrix.os }}/${{ matrix.arch }})
+    needs: [guests, testbins]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: darwin, arch: arm64, runner: macos-15 }
+          - { os: windows, arch: amd64, runner: windows-latest, ext: .exe }
+          - { os: windows, arch: arm64, runner: windows-11-arm, ext: .exe }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: guests-${{ matrix.arch }}
+          path: guests
+      - uses: actions/download-artifact@v5
+        with:
+          name: testbins
+          path: bins
+      # The x86-64 guests an arm64 Mac runs beside its own go through Rosetta.
+      - name: Install Rosetta
+        if: matrix.os == 'darwin'
+        run: softwareupdate --install-rosetta --agree-to-license
+      - name: Test
+        env:
+          LC_GUEST_DIR: ${{ github.workspace }}/guests
+        working-directory: internal/sandbox
+        run: |
+          bin=../../bins/sandbox-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.ext }}
+          chmod +x "$bin"
+          code=0
+          "$bin" -test.v -test.timeout=170m > test.log 2>&1 || code=$?
+          grep -E '^(--- FAIL|FAIL|ok|PASS|panic)|^\s+\S+_test\.go:[0-9]+:' test.log | head -200
+          echo "passed: $(grep -c '^--- PASS' test.log)"
+          exit $code
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: log-${{ matrix.os }}-${{ matrix.arch }}
+          path: internal/sandbox/test.log
+          retention-days: 7
 
   build:
     name: build all targets
