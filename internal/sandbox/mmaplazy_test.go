@@ -235,6 +235,12 @@ func checkWrittenOnce(t *testing.T, c *wbFS) {
 // TestMmapLazyStopSync msyncs a file while a fork child that stores through
 // a shared mapping of it is stopped: the msync does not wait for the child,
 // and the store the child makes once continued is written back.
+// A truncate of a file a stopped process maps cuts its pages before it runs
+// again: continued, it faults SIGBUS past the new end.
+func TestMmapLazyStopTrunc(t *testing.T) {
+	runMmapGuest(t, guestPath(t, "mmaplazy"), patternFS(16), "LAZY-OK", "stoptrunc")
+}
+
 func TestMmapLazyStopSync(t *testing.T) {
 	c := patternFS(8)
 	runMmapGuest(t, guestPath(t, "mmaplazy"), c, "LAZY-OK", "stopsync")

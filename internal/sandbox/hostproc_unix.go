@@ -18,9 +18,12 @@ func osKill(pid int) { unix.Kill(pid, unix.SIGKILL) }
 
 // hostStop and hostCont stop and resume process p's stub, all its threads.
 // A stopped stub cannot cool the shared code it runs: it cools it first,
-// and heats again only once it goes on (codeStop, codeGo).
+// and heats again only once it goes on (codeStop, codeGo). Where one host
+// thread cannot be kicked (threadKicks), p's threads hold the stop instead
+// (parkStop): a host stop would stop the stub's service thread too, which
+// must still serve a truncate's cut of its lazy pages.
 func (sr *sigRun) hostStop(p *sigProc) {
-	if ts := sr.threadsOf(p); !threadKicks && len(ts) > 1 {
+	if ts := sr.threadsOf(p); !threadKicks && len(ts) > 0 {
 		sr.parkStop(p, ts)
 		return
 	}
@@ -82,8 +85,8 @@ func (sr *sigRun) hostStopThread(p *sigProc, t *sigThread) {
 	sr.hostStop(p)
 }
 
-// parkStop stops a process of several threads where the host cannot let one
-// of them go on alone (threadKicks): its threads hold the stop instead. Each
+// parkStop stops a process where the host cannot let one of its threads go
+// on alone (threadKicks): its threads hold the stop instead. Each
 // is asked to park and kicked, and the stop holds once none runs guest code:
 // each is parked, or in a call after which it looks for signals and parks.
 func (sr *sigRun) parkStop(p *sigProc, ts []*sigThread) {
