@@ -45,6 +45,7 @@ type anonCode struct {
 
 type anonPage struct {
 	hash    uint64  // the page as analyzed; 0 before
+	setsSP  bool    // its code moves the stack somewhere new (rewrite.AnonPlan)
 	patched []int   // its trap sites
 	steal   []uint8 // each one's run a trampoline can take (x86-64), else 0
 	stolen  []anonStolen
@@ -69,15 +70,16 @@ type anonEntry struct {
 // sites finds the syscall sites of the ps-byte page at page, which the stub
 // has frozen, entered at pc (0: only where other pages enter it), writes them
 // and the executable pages it found new entries of to the slot scratch, and
-// returns how many sites. read reads guest memory; insnEnd is where the
-// instruction at a pc ends, or 0.
-func (a *anonCode) sites(dg *dguest, ps, page, pc uint64, read func(addr uint64, b []byte) error, insnEnd func(pc uint64) uint64) int64 {
+// returns how many sites, and whether the page's code moves the stack
+// somewhere new. read reads guest memory; insnEnd is where the instruction at
+// a pc ends, or 0.
+func (a *anonCode) sites(dg *dguest, ps, page, pc uint64, read func(addr uint64, b []byte) error, insnEnd func(pc uint64) uint64) (int64, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.x64 = dg.abi().x64
 	sites, gained, ok := a.analyze(ps, page, pc, read, insnEnd)
 	if !ok {
-		return sErr(lxEFAULT)
+		return sErr(lxEFAULT), false
 	}
 	var again []uint64
 	for _, q := range gained {
@@ -87,13 +89,13 @@ func (a *anonCode) sites(dg *dguest, ps, page, pc uint64, read func(addr uint64,
 	}
 	sc := dg.scratch()
 	if 4*(len(sites)+1)+8*len(again) > len(sc) {
-		return sErr(lxENOMEM)
+		return sErr(lxENOMEM), false
 	}
 	for i, off := range sites {
 		binary.LittleEndian.PutUint32(sc[4*i:], uint32(off))
 	}
 	putPages(sc[4*len(sites):], again)
-	return int64(len(sites))
+	return int64(len(sites)), a.pages[page].setsSP
 }
 
 // learn analyzes the n pages of the scratch's (page, pc) pairs, which run
@@ -183,8 +185,8 @@ func (a *anonCode) analyze(ps, page, pc uint64, read func(addr uint64, b []byte)
 	if a.x64 {
 		analyze = x64AnonAnalyze
 	}
-	sites, steal, exits := analyze(code, entries)
-	p.hash, p.patched, p.steal, p.stolen = a.hash(code), sites, steal, nil
+	sites, steal, exits, setsSP := analyze(code, entries)
+	p.hash, p.setsSP, p.patched, p.steal, p.stolen = a.hash(code), setsSP, sites, steal, nil
 	var gained []uint64
 	for _, x := range exits {
 		t := page + uint64(int64(x))

@@ -2043,7 +2043,13 @@ fn snapView(i: usize) bool {
 // it can never run so -- no one protection both runs that instruction and lets
 // it write -- so it becomes writable and executable at once, unrewritten:
 // self-modifying code, which gets the RWX it asked for.
-const LC_ANON_SITES: u64 = 0x4c430029; // (page, pc) -> n; the n u32 site offsets in the slot scratch, then a u32 count and the u64 pages to rewrite again
+//
+// A page whose code moves the stack somewhere new (ANON_STACK) stays writable
+// too, its traps kept: a stack there would leave the kernel no room for the
+// frame of the next fault, and the process would be ended instead. A syscall
+// written into it later meets the backstop (instrcb.zig).
+const LC_ANON_SITES: u64 = 0x4c430029; // (page, pc) -> n | ANON_STACK; the n u32 site offsets in the slot scratch, then a u32 count and the u64 pages to rewrite again
+const ANON_STACK: u64 = 1 << 32;
 const LC_IS_TRAP: u64 = 0x4c43002b; // (pc) -> 1 if a trap there is the rewriter's
 const PAGE_READONLY: u32 = 0x02;
 const PAGE_READWRITE: u32 = 0x04;
@@ -2501,7 +2507,7 @@ fn heat(i: usize, page: u64, pc: u64) bool {
     const aa = areaArgs(ta);
     const rr = root.request(LC_ANON_SITES, .{ page, pc, aside, aa[0], aa[1], 0 });
     if (@as(i64, @bitCast(rr)) < 0) return false;
-    const nsites: usize = @intCast(rr);
+    const nsites: usize = @intCast(rr & (ANON_STACK - 1));
     const sc: [*]const u32 = @ptrFromInt(@intFromPtr(root.scratch()));
     var nt: usize = 0;
     for (sc[0..nsites]) |off| {
@@ -3249,13 +3255,13 @@ fn rewritePage(page: u64, pc: u64) bool {
             _ = setProt(page, winProt(regs[j].prot & ~PROT_EXEC));
             return false;
         }
-        const r: usize = @intCast(rr);
+        const r: usize = @intCast(rr & (ANON_STACK - 1));
         const sc: [*]const u32 = @ptrFromInt(@intFromPtr(root.scratch()));
         if (!setProt(page, PAGE_READWRITE)) return false;
         var any = false;
         for (sc[0..r]) |off| any = trapSite(page, off, &snap) or any;
         if (ta) |a| any = applyStolen(a, page, page, sc, r, &snap) or any;
-        if (!setProt(page, PAGE_EXECUTE_READ)) return false;
+        if (!setProt(page, if (rr & ANON_STACK != 0) PAGE_EXECUTE_READWRITE else PAGE_EXECUTE_READ)) return false;
         if (std.mem.eql(u8, snap[0..], src[0..PAGE])) {
             _ = NtFlushInstructionCache(SELF, page, PAGE);
             stopMore(sc, r, page);

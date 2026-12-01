@@ -98,3 +98,58 @@ func FuzzA64FlowFast(f *testing.F) {
 		}
 	})
 }
+
+// a64SetsSPDecode is a64SetsSP by the disassembler.
+func a64SetsSPDecode(w uint32) bool {
+	var b [4]byte
+	putLE32(b[:], w)
+	inst, err := arm64asm.Decode(b[:])
+	if err != nil {
+		return false
+	}
+	sp := func(a arm64asm.Arg) bool {
+		r, ok := a.(arm64asm.RegSP)
+		return ok && (arm64asm.Reg(r) == arm64asm.SP || arm64asm.Reg(r) == arm64asm.WSP)
+	}
+	if !sp(inst.Args[0]) {
+		return false
+	}
+	switch inst.Op {
+	case arm64asm.ADD, arm64asm.SUB, arm64asm.MOV, arm64asm.AND, arm64asm.ORR, arm64asm.EOR:
+	default:
+		return false
+	}
+	switch a := inst.Args[1].(type) {
+	case arm64asm.RegSP:
+		r := arm64asm.Reg(a)
+		return r != arm64asm.SP && r != arm64asm.WSP && r != arm64asm.X29 && r != arm64asm.W29
+	case arm64asm.Reg:
+		return a != arm64asm.X29 && a != arm64asm.W29
+	}
+	return true // an immediate
+}
+
+// a64SetsSP must agree with the disassembler on real code and on words
+// writing sp across the encoding space.
+func TestA64SetsSPMatchesDisasm(t *testing.T) {
+	code, _ := buildA64Text(t)
+	words := make([]uint32, 0, len(code)/4+1<<20)
+	for off := 0; off+4 <= len(code); off += 4 {
+		words = append(words, le32(code[off:]))
+	}
+	x := uint32(2463534242)
+	for range 1 << 20 {
+		x ^= x << 13
+		x ^= x >> 17
+		x ^= x << 5
+		words = append(words, x|31) // rd = sp
+	}
+	bad := 0
+	for _, w := range words {
+		if got, want := a64SetsSP(w), a64SetsSPDecode(w); got != want {
+			if bad++; bad <= 20 {
+				t.Errorf("%08x: a64SetsSP %v, disassembler %v", w, got, want)
+			}
+		}
+	}
+}

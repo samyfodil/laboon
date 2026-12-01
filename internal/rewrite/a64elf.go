@@ -136,6 +136,13 @@ func a64SegmentSites(code []byte, vaddr uint64, funcs []uint64, textLo, textHi u
 // the svc words descent did not reach. exits are the targets of the direct
 // branches out of it, as offsets from its start.
 func A64AnonSites(code []byte, roots []int) (sites, exits []int) {
+	sites, exits, _ = A64AnonPlan(code, roots)
+	return sites, exits
+}
+
+// A64AnonPlan is A64AnonSites and whether the code descent decoded moves the
+// stack somewhere new (a64SetsSP).
+func A64AnonPlan(code []byte, roots []int) (sites, exits []int, setsSP bool) {
 	funcs := make([]uint64, 0, len(roots))
 	for _, r := range roots {
 		if r >= 0 {
@@ -144,7 +151,36 @@ func A64AnonSites(code []byte, roots []int) (sites, exits []int) {
 	}
 	a64Mu.Lock()
 	defer a64Mu.Unlock()
-	return a64SegmentSites(code, 0, funcs, 0, uint64(len(code)))
+	sites, exits = a64SegmentSites(code, 0, funcs, 0, uint64(len(code)))
+	for i, seen := range a64SeenBuf[:len(code)/4] {
+		if seen && a64SetsSP(le32(code[4*i:])) {
+			return sites, exits, true
+		}
+	}
+	return sites, exits, false
+}
+
+// a64SetsSP reports whether w loads the stack pointer from neither itself nor
+// the frame pointer: an add or subtract (immediate or extended register) or a
+// logical immediate into sp from another register, or from zero.
+func a64SetsSP(w uint32) bool {
+	rd, rn := w&31, w>>5&31
+	if rd != 31 || rn == 29 {
+		return false
+	}
+	switch {
+	case w&0x3f800000 == 0x11000000, w&0x3fe00000 == 0x0b200000: // add/sub, its source sp at 31
+		return rn != 31
+	case w&0x1f800000 == 0x12000000 && w>>29&3 != 3: // and/orr/eor immediate, its source xzr at 31
+		return a64BitmaskOK(w>>31, w>>22&1, w>>10&63)
+	}
+	return false
+}
+
+// a64BitmaskOK reports whether a logical immediate's N and imms fields give
+// an element size (sf: the 64-bit form), as the disassembler takes them.
+func a64BitmaskOK(sf, n, imms uint32) bool {
+	return (sf == 1 || n == 0) && n<<6|^imms&63 >= 2
 }
 
 // a64CodeBefore reports whether the svc word at off is code by what runs
