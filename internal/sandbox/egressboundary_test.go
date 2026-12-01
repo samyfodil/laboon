@@ -110,7 +110,7 @@ func TestEgressInternalLiteral(t *testing.T) {
 	eh := newEgress(Config{})
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
-		t.Skip(err)
+		t.Fatal(err)
 	}
 	for _, a := range addrs {
 		if n, ok := a.(*net.IPNet); ok && eh.connectAllowed(n.IP, 80) {

@@ -47,7 +47,7 @@ func newEgress(cfg Config) *egress {
 		}
 		e.allowCIDRs = append(e.allowCIDRs, n)
 	}
-	// shortcut: the host's addresses are read once per run, an address it gains later is not internal; read per connect if that matters.
+	// Read once per run: an address the host gains later is not internal.
 	if addrs, err := net.InterfaceAddrs(); err == nil {
 		for _, a := range addrs {
 			if n, ok := a.(*net.IPNet); ok {
