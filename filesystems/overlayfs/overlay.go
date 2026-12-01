@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -253,10 +254,12 @@ func (f *overlay) Lookup(dir Node, name string) (Node, error) {
 		}
 		L := f.layers[i]
 		// The whiteout/opaque probes only matter to stop the descent to lower
-		// layers, so they are pointless on the bottom layer.
+		// layers, so they are pointless where no lower layer holds the
+		// directory, the bottom layer's included.
+		lower := slices.ContainsFunc(d.nodes[:i], func(n Node) bool { return n != nil })
 		var whited, opaque bool
 		var err error
-		if i > 0 {
+		if lower {
 			if whited, err = probe(L, dn, WhiteoutPrefix+name); err != nil {
 				doubt = err
 			}
@@ -269,7 +272,7 @@ func (f *overlay) Lookup(dir Node, name string) (Node, error) {
 		} else if !DefinitelyNotExist(err) {
 			doubt = err
 		}
-		if !whited && i > 0 {
+		if !whited && lower {
 			if opaque, err = probe(L, dn, OpaqueMarker); err != nil {
 				doubt = err
 			}
