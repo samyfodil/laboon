@@ -26,6 +26,13 @@ func (g *dguest) hostMaps() ([]mapEnt, bool) {
 	if img == nil || w == nil {
 		return es, true
 	}
+	for _, e := range es {
+		if e.lo < img.stackHi && e.hi > img.stackLo {
+			// The stub's table holds the stack (an executable one).
+			sort.Slice(es, func(i, j int) bool { return es[i].lo < es[j].lo })
+			return es, true
+		}
+	}
 	for a := img.stackLo; a < img.stackHi; {
 		var mbi windows.MemoryBasicInformation
 		if windows.VirtualQueryEx(w.sp.proc, uintptr(a), &mbi, unsafe.Sizeof(mbi)) != nil {

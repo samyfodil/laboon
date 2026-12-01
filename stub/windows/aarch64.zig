@@ -842,7 +842,7 @@ fn faultHandle(ep: *win.EXCEPTION_POINTERS) i32 {
     if (rec.ExceptionCode == STATUS_ACCESS_VIOLATION and rec.NumberParameters >= 2) {
         if (!stub.ownCode(c.Pc) and stub.mem.lazyFault(addr, rec.ExceptionInformation[0]) == .handled) return -1;
         const page = addr & ~@as(u64, 0xfff);
-        var st: stub.mem.Step = .{ .from_slot = ool.inSlot(stub.curSlot(), c.Pc), .lost = ool.lost(stub.curSlot(), c.Pc, page) };
+        var st: stub.mem.Step = .{ .from_slot = ool.inSlot(stub.curSlot(), c.Pc), .lost = ool.lost(stub.curSlot(), c.Pc, page), .sp = c.Sp };
         switch (stub.mem.wxFault(addr, rec.ExceptionInformation[0], c.Pc, &st)) {
             .handled => return -1,
             .retry => {

@@ -21,6 +21,7 @@ type image struct {
 	phdr   uint64
 	phnum  uint64
 	interp string // PT_INTERP, if any
+	xstack bool   // PT_GNU_STACK asks for an executable stack
 	lo, hi uint64 // page-aligned span: all PT_LOAD segments and the trampolines
 	prots  []run  // final protections
 
@@ -321,6 +322,8 @@ func (g *dguest) prepareELF(pf *progFile, dynBias uint64) (img *image, err error
 			img.interp = string(bytes.TrimRight(data[p.Off:p.Off+p.Filesz], "\x00"))
 		case elf.PT_PHDR:
 			img.phdr = img.bias + p.Vaddr
+		case elf.PT_GNU_STACK:
+			img.xstack = p.Flags&elf.PF_X != 0
 		case elf.PT_LOAD:
 			img.lo = min(img.lo, img.bias+p.Vaddr&^(pageSize-1))
 			img.hi = max(img.hi, alignUp(img.bias+p.Vaddr+p.Memsz))

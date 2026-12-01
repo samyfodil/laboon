@@ -406,6 +406,11 @@ func (r *procRun) boot(dg *dguest, src imageSrc, argv, env []string, ready func(
 	if interp != nil {
 		regions = append(regions, interp.regions(mapInterp)...)
 	}
+	if img.xstack && !w.cfg.RejectRWX {
+		// The stub's region table takes an executable stack, which then runs
+		// as other code made executable at run time does.
+		regions = append(regions, imgRegion{lo: stack, hi: top, attr: 7 | mapStack<<16})
+	}
 	if err := putImgRegions(dg.scratch(), regions); err != nil {
 		return w, err
 	}
@@ -580,6 +585,7 @@ type wimage struct {
 	lo, hi             uint64
 	base               uint64 // load bias
 	interp             string // PT_INTERP
+	xstack             bool   // PT_GNU_STACK asks for an executable stack
 	bytes              []byte
 	prots              []wrun
 	segs               []mapEnt // its PT_LOADs for /proc/<pid>/maps: range and file offset
@@ -825,6 +831,8 @@ func (g *wguest) loadELF(src imageSrc, dynBias uint64) (*wimage, error) {
 			img.interp = string(bytes.TrimRight(data[p.Off:p.Off+p.Filesz], "\x00"))
 		case elf.PT_PHDR:
 			img.phdr = bias + p.Vaddr
+		case elf.PT_GNU_STACK:
+			img.xstack = p.Flags&elf.PF_X != 0
 		case elf.PT_LOAD:
 			if p.Memsz == 0 {
 				continue
