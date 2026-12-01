@@ -223,10 +223,15 @@ func (dg *dguest) setupImages(exe, interp *image, argv, env []string, lay layout
 	dg.mp.brk, dg.mp.brkLo = brk, brk
 	// The stack where the layout drew it; one of the stub process's own
 	// mappings up there (its host stack, the vDSO) is taken space, and the top
-	// is drawn again, as get_unmapped_area passes over a mapping.
+	// is drawn again, as get_unmapped_area passes over a mapping. It is
+	// executable when the program asks (PT_GNU_STACK) and the run allows it.
+	prot := uint64(unix.PROT_READ | unix.PROT_WRITE)
+	if exe.xstack && !dg.cfg.RejectRWX {
+		prot |= unix.PROT_EXEC
+	}
 	var r int64
 	for top, tries := lay.stack, 0; ; tries++ {
-		r = dg.host(unix.SYS_MMAP, top-stackSize, stackSize, unix.PROT_READ|unix.PROT_WRITE,
+		r = dg.host(unix.SYS_MMAP, top-stackSize, stackSize, prot,
 			unix.MAP_PRIVATE|unix.MAP_ANONYMOUS|unix.MAP_FIXED_NOREPLACE, ^uint64(0), 0)
 		if r >= 0 && uint64(r) != top-stackSize { // a host that took NOREPLACE as a hint
 			dg.host(unix.SYS_MUNMAP, uint64(r), stackSize)
@@ -238,7 +243,7 @@ func (dg *dguest) setupImages(exe, interp *image, argv, env []string, lay layout
 		top = vmTaskSize - randPages(1<<stackRndBits)
 	}
 	if r < 0 { // the band is taken (a nested run's outer holds it): the host chooses
-		r = dg.host(unix.SYS_MMAP, 0, stackSize, unix.PROT_READ|unix.PROT_WRITE,
+		r = dg.host(unix.SYS_MMAP, 0, stackSize, prot,
 			unix.MAP_PRIVATE|unix.MAP_ANONYMOUS, ^uint64(0), 0)
 	}
 	if r >= 0 {

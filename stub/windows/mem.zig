@@ -175,6 +175,7 @@ const Region = struct {
     lazy: u8 = 0, // LAZY_SH or LAZY_PRIV: a view (or eof) of a non-host file's backing, filled on demand (see "lazy mappings")
     dirtied: bool = false, // LAZY_PRIV: a page holds its own copy, which mapping the view again would lose
     paged: bool = false, // a lazy shared view made executable (protect): while writable, the supervisor holds its pages writable (holdPaged)
+    stack: bool = false, // anon: a thread ran its code with its stack here, so its pages stay writable when they run (rewritePage)
 };
 
 var regs: [MAXREG]Region = undefined;
@@ -2044,10 +2045,12 @@ fn snapView(i: usize) bool {
 // it write -- so it becomes writable and executable at once, unrewritten:
 // self-modifying code, which gets the RWX it asked for.
 //
-// A page whose code moves the stack somewhere new (ANON_STACK) stays writable
-// too, its traps kept: a stack there would leave the kernel no room for the
-// frame of the next fault, and the process would be ended instead. A syscall
-// written into it later meets the backstop (instrcb.zig).
+// A page of a stack (a region a thread ran code in with its stack there: an
+// executable stack's trampolines) and a page whose code moves the stack
+// somewhere new (ANON_STACK) stay writable too, their traps kept: a stack
+// there would leave the kernel no room for the frame of the next fault, and
+// the process would be ended instead. A syscall written into one later meets
+// the backstop (instrcb.zig).
 const LC_ANON_SITES: u64 = 0x4c430029; // (page, pc) -> n | ANON_STACK; the n u32 site offsets in the slot scratch, then a u32 count and the u64 pages to rewrite again
 const ANON_STACK: u64 = 1 << 32;
 const LC_IS_TRAP: u64 = 0x4c43002b; // (pc) -> 1 if a trap there is the rewriter's
@@ -2117,6 +2120,7 @@ pub fn wxFault(addr: u64, kind: u64, pc: u64, st: *Step) Verdict {
                     st.gen = @atomicLoad(u32, &wake_gen, .acquire);
                     return .wait;
                 }
+                if (st.sp >= regs[i].lo and st.sp < regs[i].hi) regs[i].stack = true;
                 return done(rewritePage(page, pc));
             }
             if (regs[i].prot & PROT_WRITE == 0) return .none;
@@ -2332,6 +2336,7 @@ pub const Step = struct {
     call: bool = false, // .step: the store is a near call's push (ool.runCall)
     rs: u5 = 0, // .fail: the store exclusive's status register, which takes 1
     from_slot: bool = false, // in: the access is the thread's run out of line
+    sp: u64 = 0, // in: the thread's stack pointer
     lost: bool = false, // in: the store ran again in place and lost (ool.lost)
 };
 
@@ -3261,7 +3266,7 @@ fn rewritePage(page: u64, pc: u64) bool {
         var any = false;
         for (sc[0..r]) |off| any = trapSite(page, off, &snap) or any;
         if (ta) |a| any = applyStolen(a, page, page, sc, r, &snap) or any;
-        if (!setProt(page, if (rr & ANON_STACK != 0) PAGE_EXECUTE_READWRITE else PAGE_EXECUTE_READ)) return false;
+        if (!setProt(page, if (rr & ANON_STACK != 0 or regs[j].stack) PAGE_EXECUTE_READWRITE else PAGE_EXECUTE_READ)) return false;
         if (std.mem.eql(u8, snap[0..], src[0..PAGE])) {
             _ = NtFlushInstructionCache(SELF, page, PAGE);
             stopMore(sc, r, page);

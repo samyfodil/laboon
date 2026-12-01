@@ -43,6 +43,7 @@ type imgView struct {
 type imgMeta struct {
 	Entry, Phdr, Phnum, Lo, Hi, Base uint64
 	Interp                           string
+	XStack                           bool
 	View, Tail                       uint64
 	Prots                            [][3]uint64
 	Segs                             [][5]uint64
@@ -76,7 +77,7 @@ var buildKey = sync.OnceValue(func() []byte {
 })
 
 // imgCacheVersion changes when what an entry holds does.
-const imgCacheVersion = 3
+const imgCacheVersion = 4
 
 func idBytes(id rewrite.FileID) []byte {
 	b := binary.LittleEndian.AppendUint64(nil, id.Dev)
@@ -145,7 +146,7 @@ func cachedImage(st *imgStore, name string) *wimage {
 	if err != nil {
 		return nil
 	}
-	img := &wimage{entry: m.Entry, phdr: m.Phdr, phnum: m.Phnum, lo: m.Lo, hi: m.Hi, base: m.Base, interp: m.Interp,
+	img := &wimage{entry: m.Entry, phdr: m.Phdr, phnum: m.Phnum, lo: m.Lo, hi: m.Hi, base: m.Base, interp: m.Interp, xstack: m.XStack,
 		bytes: tail, view: &imgView{sec: sec, size: m.View}, traps: m.Traps}
 	for _, p := range m.Prots {
 		img.prots = append(img.prots, wrun{p[0], p[1], uint32(p[2])})
@@ -172,7 +173,7 @@ func saveImage(st *imgStore, name string, img *wimage, view uint64) {
 		tail = tail[:len(tail)-1]
 	}
 	m := imgMeta{Entry: img.entry, Phdr: img.phdr, Phnum: img.phnum, Lo: img.lo, Hi: img.hi, Base: img.base,
-		Interp: img.interp, View: view, Tail: uint64(len(tail)), Traps: img.traps}
+		Interp: img.interp, XStack: img.xstack, View: view, Tail: uint64(len(tail)), Traps: img.traps}
 	for _, p := range img.prots {
 		m.Prots = append(m.Prots, [3]uint64{p.lo, p.hi, uint64(p.prot)})
 	}
