@@ -80,6 +80,9 @@ pub const SPIN: usize = 4000;
 // LAYOUT_NORAND in Chan.flags: the exec places the program unrandomized
 // (personality ADDR_NO_RANDOMIZE).
 pub const LAYOUT_NORAND: u32 = 1;
+// LAYOUT_REJECT_RWX: the run refuses writable+executable memory
+// (sandbox/exec_darwin.go layoutRejectRWX).
+pub const LAYOUT_REJECT_RWX: u32 = 4;
 
 pub const Chan = extern struct {
     self: u64, // slot address; the stub finds its own slot through this

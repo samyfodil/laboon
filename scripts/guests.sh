@@ -76,6 +76,11 @@ if has glibc; then
 	else
 		failed="$failed dynroot"
 	fi
+	# execstack linked for 4 KiB pages, which the HVF stub runs (GCC's nested
+	# functions: glibc, not zig).
+	if [ $arch = arm64 ]; then
+		$cc -O2 -pthread -w -static-pie -Wl,-z,execstack -Wl,-z,max-page-size=4096 -o "$out/execstack4k" testdata/execstack.c || failed="$failed execstack4k"
+	fi
 fi
 # Dynamic musl programs and their libraries, for Alpine's ld-musl.
 zcc() { "${ZIG:-zig}" cc -target "$bb-linux-musl" -O2 "$@"; }

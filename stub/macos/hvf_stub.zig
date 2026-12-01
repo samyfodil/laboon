@@ -89,6 +89,7 @@ const Phdr = extern struct {
     alignv: u64,
 };
 const PT_LOAD: u32 = 1;
+const PT_GNU_STACK: u32 = 0x6474e551;
 // ET_DYN (the interpreter, and any PIE) is position-independent: load it at the
 // requested base. A non-PIE ET_EXEC carries absolute p_vaddr and loads there.
 const ET_DYN: u16 = 3;
@@ -98,7 +99,7 @@ const ET_DYN: u16 = 3;
 // cannot map. It is the image base lld links an arm64 non-PIE at.
 const PIE_BASE: u64 = 0x100_0000;
 
-const Loaded = struct { entry: u64, brk: u64, phdr: u64, phnum: u64, phent: u64 };
+const Loaded = struct { entry: u64, brk: u64, phdr: u64, phnum: u64, phent: u64, xstack: bool };
 
 // loadGuestAt reads the ELF at path and copies each PT_LOAD into the guest RAM
 // at its p_vaddr, plus base for a PIE (the interpreter's base is above the
@@ -144,9 +145,11 @@ fn loadGuestAt(ram: []u8, path: [*:0]const u8, base: u64, slide: u64, limit: u64
     }
     var brk: u64 = 0;
     var phdr: u64 = 0;
+    var xstack = false;
     i = 0;
     while (i < eh.phnum) : (i += 1) {
         const ph: *const Phdr = @ptrCast(@alignCast(bytes.ptr + eh.phoff + i * @sizeOf(Phdr)));
+        if (ph.ptype == PT_GNU_STACK) xstack = ph.flags & 1 != 0;
         if (ph.ptype != PT_LOAD) continue;
         const at = std.math.add(u64, b, ph.vaddr) catch return error.BadElf;
         const end = std.math.add(u64, at, ph.memsz) catch return error.BadElf;
@@ -162,7 +165,7 @@ fn loadGuestAt(ram: []u8, path: [*:0]const u8, base: u64, slide: u64, limit: u64
         if (eh.phoff >= ph.offset and eh.phoff + @as(u64, eh.phnum) * eh.phentsize <= ph.offset + ph.filesz)
             phdr = b + ph.vaddr + (eh.phoff - ph.offset);
     }
-    return .{ .entry = b + eh.entry, .brk = (brk + 0xfff) & ~@as(u64, 0xfff), .phdr = phdr, .phnum = eh.phnum, .phent = eh.phentsize };
+    return .{ .entry = b + eh.entry, .brk = (brk + 0xfff) & ~@as(u64, 0xfff), .phdr = phdr, .phnum = eh.phnum, .phent = eh.phentsize, .xstack = xstack };
 }
 
 var heap = std.heap.c_allocator;
@@ -461,7 +464,8 @@ pub fn main() void {
     };
     const vdso = vmm.placeVdso(ram.ptr, base);
     const sp = buildStack(ram, lay.stack_top, gargv, genv, ld, at_base, vdso);
-    vmm.addMap(lay.stack_top - STACK_LEN, lay.stack_top, 3, vmm.M_STACK, false, 0, 0);
+    const xstack = ld.xstack and ch.flags & chan.LAYOUT_REJECT_RWX == 0;
+    vmm.addMap(lay.stack_top - STACK_LEN, lay.stack_top, if (xstack) 7 else 3, vmm.M_STACK, false, 0, 0);
     vm.start(enter, sp);
 
     vmm.g_chan_path = chan_path; // so a forked child maps the same channel
