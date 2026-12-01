@@ -142,6 +142,29 @@ static void t_sigsuspend_child(void) {
 	signal(SIGCHLD, SIG_DFL);
 }
 
+/* A child's SIGCHLD is queued before wait can report it: a shell's write
+   after waitpid must not meet it as EINTR. */
+static void t_sigchld_before_wait(void) {
+	handle(SIGCHLD, on_sig, 0);
+	block(SIGCHLD, SIG_BLOCK);
+	int ok = 1;
+	for (int i = 0; i < 100 && ok; i++) {
+		pid_t c = fork();
+		if (c == 0)
+			_exit(0);
+		int st;
+		pid_t w = waitpid(c, &st, 0);
+		sigset_t p;
+		sigpending(&p);
+		ok = w == c && sigismember(&p, SIGCHLD);
+		block(SIGCHLD, SIG_UNBLOCK);
+		block(SIGCHLD, SIG_BLOCK);
+	}
+	check("sigchld-before-wait", ok);
+	block(SIGCHLD, SIG_UNBLOCK);
+	signal(SIGCHLD, SIG_DFL);
+}
+
 static void t_alarm(void) {
 	reset();
 	handle(SIGALRM, on_sig, 0);
@@ -437,6 +460,7 @@ int main(void) {
 	t_nested();
 	t_ppoll();
 	t_sigsuspend_child();
+	t_sigchld_before_wait();
 	t_kill_pgrp();
 	t_alarm();
 	t_altstack();

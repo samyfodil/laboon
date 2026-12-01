@@ -74,6 +74,7 @@ type pstate struct {
 	exitCode int
 	killSig  int // host-side kill cause, reported as WIFSIGNALED
 	zombie   bool
+	told     bool   // the parent has been sent the exit signal: as on Linux, wait reports no zombie before it
 	status   int    // Linux wait status, valid once zombie
 	mask     []byte // the leader's CPU affinity as last set or inherited, for a zombie (Linux)
 
@@ -472,6 +473,10 @@ func (fs *dfs) processExit(ps *pstate, code int, clean bool) {
 	if parent != 0 {
 		childExited(fs, parent, ps.tgid, sig, status)
 	}
+	fs.mu.Lock()
+	ps.told = true
+	fs.cond.Broadcast()
+	fs.mu.Unlock()
 	if tracing != nil {
 		tracing.notifyExit(ps)
 	}
@@ -716,7 +721,7 @@ func (g *dguest) waitChild(w waitSel, exited, stopped, continued bool) (waitEven
 			// computed before a reap drops its mapping.
 			rpid := me.ns.seen(c)
 			switch {
-			case c.zombie && exited:
+			case c.zombie && c.told && exited:
 				ev := waitEvent{pid: rpid, uid: c.cred.ruid, status: c.status}
 				ev.ru = c.ru.plus(c.cru)
 				switch {
