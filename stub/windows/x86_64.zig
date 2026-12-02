@@ -665,11 +665,22 @@ fn serveUd2(c: *win.CONTEXT) i32 {
     };
     const resume_rip = c.Rip + 2;
     const fx: [*]const u8 = @ptrCast(&c.DUMMYUNIONNAME.FltSave);
+    sigx.publishFrame(&f, resume_rip, c.Rsp, c.EFlags);
     var t = trap(&f, fx, c.Rsp, resume_rip, c.EFlags);
     const r = thread.serve(&t);
     c.Rax = sig.afterSyscall(&t, r); // may NtContinue; else returns the result
     c.Rsp = t.gsp;
     c.Rip += 2;
+    if (sigx.traceState().dirty != 0) {
+        c.Rax = sigx.traceRestore(&f, &t);
+        c.R15 = f.r15; c.R14 = f.r14; c.R13 = f.r13; c.R12 = f.r12;
+        c.Rbp = f.rbp; c.Rbx = f.rbx; c.R11 = f.r11; c.R10 = f.r10;
+        c.R9 = f.r9;   c.R8 = f.r8;   c.Rcx = f.rcx; c.Rdx = f.rdx;
+        c.Rsi = f.rsi; c.Rdi = f.rdi;
+        c.Rsp = t.gsp;
+        c.Rip = t.resume_at;
+        c.EFlags = @truncate(t.rflags);
+    }
     prepareGuestReturn(c);
     return -1; // EXCEPTION_CONTINUE_EXECUTION
 }
@@ -687,8 +698,19 @@ pub fn serveSite(c: *sig.Ctx) void {
     c.rip += 2;
     var f: Frame = undefined;
     var t = sigx.trapFromCtx(c, c.rax, &f);
+    sigx.publishFrame(&f, t.resume_at, t.gsp, t.rflags);
     c.rax = sig.afterSyscall(&t, thread.serve(&t));
     c.rsp = t.gsp;
+    if (sigx.traceState().dirty != 0) {
+        c.rax = sigx.traceRestore(&f, &t);
+        c.r15 = f.r15; c.r14 = f.r14; c.r13 = f.r13; c.r12 = f.r12;
+        c.rbp = f.rbp; c.rbx = f.rbx; c.r11 = f.r11; c.r10 = f.r10;
+        c.r9 = f.r9;   c.r8 = f.r8;   c.rcx = f.rcx; c.rdx = f.rdx;
+        c.rsi = f.rsi; c.rdi = f.rdi;
+        c.rsp = t.gsp;
+        c.rip = t.resume_at;
+        c.eflags = t.rflags;
+    }
 }
 
 // enter starts guest code at entry on stack sp, as the kernel does at exec.

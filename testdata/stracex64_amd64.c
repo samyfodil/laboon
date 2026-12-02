@@ -2,7 +2,10 @@
 // distinctive write(42) syscall and read its registers with
 // PTRACE_GETREGSET(NT_PRSTATUS), checking the syscall number (write = 1) and
 // the fd argument came through. Covers the syscall-entry stop, register
-// publishing and PTRACE_CONT without single-step. Prints STRACE-OK on success.
+// publishing and PTRACE_CONT without single-step. The child then writes to fd
+// 43 from trapwrite, whose syscall no trampoline can take (a branch lands on
+// it and no padding is in reach), so the trap path must publish the registers
+// too. Prints STRACE-OK on success.
 #define _GNU_SOURCE
 #include <sys/ptrace.h>
 #include <sys/wait.h>
@@ -22,6 +25,23 @@ struct x64regs {
 
 #define NR_write 1
 #define FD 42
+#define TRAP_FD 43
+
+long trapwrite(long nr, long fd, const void *buf, long n);
+asm(".text\n"
+    ".globl trapwrite\n"
+    ".type trapwrite, @function\n"
+    "trapwrite:\n"
+    "  mov %rdi, %rax\n"
+    "  mov %rsi, %rdi\n"
+    "  mov %rdx, %rsi\n"
+    "  mov %rcx, %rdx\n"
+    "  jmp 1f\n"
+    "  .rept 70\n  mov %eax, %eax\n  .endr\n"
+    "1: syscall\n"
+    "  ret\n"
+    "  .rept 70\n  mov %eax, %eax\n  .endr\n"
+    ".size trapwrite, .-trapwrite\n");
 
 int main(void) {
     pid_t c = fork();
@@ -29,27 +49,27 @@ int main(void) {
         ptrace(PTRACE_TRACEME, 0, 0, 0);
         kill(getpid(), SIGSTOP);
         write(FD, "x", 1);
+        trapwrite(NR_write, TRAP_FD, "y", 1);
         _exit(0);
     }
     int st;
     if (waitpid(c, &st, 0) < 0 || !WIFSTOPPED(st)) { printf("FAIL initial stop\n"); return 1; }
     ptrace(PTRACE_SETOPTIONS, c, 0, PTRACE_O_TRACESYSGOOD);
 
+    int seen = 0, seenTrap = 0;
     for (int i = 0; i < 200; i++) {
         if (ptrace(PTRACE_SYSCALL, c, 0, 0) != 0) { printf("FAIL cont\n"); return 1; }
         if (waitpid(c, &st, 0) < 0) { printf("FAIL wait\n"); return 1; }
-        if (WIFEXITED(st)) { printf("FAIL exited before write\n"); return 1; }
+        if (WIFEXITED(st)) break;
         if (!WIFSTOPPED(st)) continue;
         struct x64regs r;
         struct iovec iov = { &r, sizeof(r) };
         if (ptrace(PTRACE_GETREGSET, c, NT_PRSTATUS, &iov) != 0) { printf("FAIL getregset\n"); return 1; }
-        if (r.r[ORIG_RAX] == NR_write && r.r[RDI] == FD) {
-            printf("STRACE-OK nr=%llu fd=%llu\n", r.r[ORIG_RAX], r.r[RDI]);
-            ptrace(PTRACE_CONT, c, 0, 0);
-            waitpid(c, &st, 0);
-            return 0;
-        }
+        if (r.r[ORIG_RAX] == NR_write && r.r[RDI] == FD) seen = 1;
+        if (r.r[ORIG_RAX] == NR_write && r.r[RDI] == TRAP_FD) seenTrap = 1;
     }
-    printf("FAIL never saw write(42)\n");
-    return 1;
+    if (!seen) { printf("FAIL never saw write(%d)\n", FD); return 1; }
+    if (!seenTrap) { printf("FAIL never saw write(%d) at the trap site\n", TRAP_FD); return 1; }
+    printf("STRACE-OK\n");
+    return 0;
 }
