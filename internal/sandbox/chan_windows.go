@@ -136,6 +136,8 @@ func (c *hostChan) wokeSeen() {
 // ended reports whether the stub process has ended, which ends every wait a
 // thread of it has in the supervisor.
 func (c *hostChan) ended() bool {
+	c.ioMu.Lock()
+	defer c.ioMu.Unlock()
 	if c.proc == 0 {
 		return false
 	}
@@ -143,8 +145,16 @@ func (c *hostChan) ended() bool {
 	return err == nil && ev == windows.WAIT_OBJECT_0
 }
 
-// wake ends a supervisor wait on this slot, for teardown.
-func (c *hostChan) wake() { windows.SetEvent(c.evSup) }
+// wake ends a supervisor wait on this slot, for teardown. An exec retiring
+// the thread can come after its serve loop closed the event, whose handle
+// value the process may have reused.
+func (c *hostChan) wake() {
+	c.ioMu.Lock()
+	defer c.ioMu.Unlock()
+	if c.evSup != 0 {
+		windows.SetEvent(c.evSup)
+	}
+}
 
 // gone is Linux's (chan.go): only there does a slot carry its stub thread's
 // alive word.
@@ -374,5 +384,6 @@ func (g *dguest) winOffset(b []byte) (uint64, bool) {
 	return uint64(p - lo), true
 }
 
-// execPinsSlots: an exec here does not await its retired threads' slots.
-const execPinsSlots = false
+// execPinsSlots: an exec holds its retired threads' slots until their host
+// threads are gone with the old stub, so no new thread is given one of them.
+const execPinsSlots = true

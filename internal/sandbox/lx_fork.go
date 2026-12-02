@@ -195,6 +195,15 @@ func (g *dguest) endSharedThread() error {
 	}
 }
 
+// cloneRefused reports whether a new thread or CLONE_VM child of g must not be
+// registered: another thread's exec is retiring g's (execing), or g itself has
+// been told to end (its process is exiting, it was retired, or the run is
+// ending). Its serve loop can still be in clone then, and a child registered
+// after whatever ends the others (takeOverGroup, killAll) would never be ended,
+// holding up the exec or Run. Linux's clone fails once de_thread or an exit
+// has begun. The caller holds mu.
+func (g *dguest) cloneRefused() bool { return g.ps.execing || g.ch.dead() }
+
 const cloneFiles = 0x00000400 // share the open-file table (same fds)
 const cloneFs = 0x00000200    // share the fs state (root and cwd)
 

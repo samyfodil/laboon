@@ -229,18 +229,31 @@ func (c *hostChan) setProc(proc windows.Handle) error {
 	if err := windows.DuplicateHandle(cur, proc, cur, &h, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
 		return err
 	}
-	c.closeProc()
+	c.ioMu.Lock()
+	defer c.ioMu.Unlock()
+	c.closeProcLocked()
 	c.proc, c.ownProc = h, true
 	return nil
 }
 
+// closeEvents closes the channel's handles under ioMu, which the other
+// goroutines that reach them (wake, ended) take.
 func (c *hostChan) closeEvents() {
+	c.ioMu.Lock()
+	defer c.ioMu.Unlock()
 	windows.CloseHandle(c.evStub)
 	windows.CloseHandle(c.evSup)
-	c.closeProc()
+	c.evStub, c.evSup = 0, 0
+	c.closeProcLocked()
 }
 
 func (c *hostChan) closeProc() {
+	c.ioMu.Lock()
+	defer c.ioMu.Unlock()
+	c.closeProcLocked()
+}
+
+func (c *hostChan) closeProcLocked() {
 	if c.ownProc {
 		windows.CloseHandle(c.proc)
 		c.proc, c.ownProc = 0, false
@@ -281,6 +294,13 @@ func (g *dguest) cloneThread(r cloneReq, cfg Config) int {
 	child.ppid = g.ppid
 	child.ps = g.ps
 	fs.mu.Lock()
+	if g.cloneRefused() {
+		fs.mu.Unlock()
+		cch.closeEvents()
+		child.release()
+		fs.freeSlot(idx)
+		return fail(lxEINTR)
+	}
 	g.ps.threads++
 	g.ps.ns.register(tid)
 	nsTid := g.ps.ns.localOf(tid)
@@ -367,6 +387,13 @@ func (g *dguest) cloneVMProc(r cloneReq, cfg Config) int {
 	child.mp = g.mp.share()
 
 	fs.mu.Lock()
+	if g.cloneRefused() {
+		fs.mu.Unlock()
+		cch.closeEvents()
+		child.release()
+		fs.freeSlot(idx)
+		return fail(lxEINTR)
+	}
 	ppid, sig := g.ps.tgid, r.exitSignal
 	if r.flags&lxCloneParent != 0 {
 		ppid, sig = g.ps.ppid, g.ps.exitSignal
@@ -752,15 +779,22 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 			return true, err
 		}
 		dg.mp = newMemProc()
+		// The retired threads' host threads stay in the shared stub, so
+		// their slots stay held.
 		dg.takeOverGroup()
 	} else {
 		// The process passes to this thread before its old stub ends, so the
 		// old leader's serve loop, which sees that end, finds itself
 		// superseded rather than its process killed.
-		dg.takeOverGroup()
+		retired := dg.takeOverGroup()
 		ru := hostRusage(dg.ps.ospid)
 		windows.TerminateProcess(old.sp.proc, 0)
 		windows.WaitForSingleObject(old.sp.proc, windows.INFINITE)
+		for _, r := range retired {
+			if r.slot >= 0 {
+				fs.unpinSlot(r.slot)
+			}
+		}
 		dg.mp.detachAll(dg) // exec detaches every SysV segment; SEM_UNDO adjustments carry over
 		dg.mp.dropBackings(fs)
 		fs.mu.Lock()
@@ -768,7 +802,7 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 		fs.mu.Unlock()
 	}
 	fs.mu.Lock()
-	dg.ps.shared, dg.ps.forked = false, false
+	dg.ps.shared, dg.ps.forked, dg.ps.execing = false, false, false
 	fs.mu.Unlock()
 	dg.execDone(t.comm)
 	dg.noteExec(t.gp, t.comm, argv, dg.exePin(&t, namespace.Loc{}))

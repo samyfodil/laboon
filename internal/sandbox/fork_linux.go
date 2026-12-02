@@ -346,15 +346,6 @@ func (g *dguest) cloneThread(r cloneReq, cfg Config) int {
 	return tid
 }
 
-// cloneRefused reports whether a new thread or CLONE_VM child of g must not be
-// registered: another thread's exec is retiring g's (execing), or g itself has
-// been told to end (its process is exiting, it was retired, or the run is
-// ending). Its serve loop can still be in clone then, and a child registered
-// after whatever ends the others (takeOverGroup, killAll) would never be ended,
-// holding up the exec or Run. Linux's clone fails once de_thread or an exit
-// has begun. The caller holds mu.
-func (g *dguest) cloneRefused() bool { return g.ps.execing || g.ch.dead() }
-
 // procStop is the stop channel of process ps (nil for pid 1, whose waits end
 // with the run), kept in each of its entries so whatever finds one of them
 // gone or exiting ends the waits of all its threads. The caller holds mu.
