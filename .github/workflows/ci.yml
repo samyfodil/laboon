@@ -184,7 +184,8 @@ jobs:
       - name: Host
         run: |
           if [ "${{ matrix.os }}" = darwin ]; then
-            sysctl machdep.cpu.brand_string kern.hv_support
+            sysctl machdep.cpu.brand_string
+            sysctl kern.hv_support 2>/dev/null || echo "kern.hv_support: absent (no Hypervisor.framework)"
           else
             powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name"
           fi
