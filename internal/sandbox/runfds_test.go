@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"runtime/debug"
 	"testing"
 )
 
@@ -18,6 +19,9 @@ func TestRunsLeaveNoDescriptors(t *testing.T) {
 	}
 	run()
 	run()
+	// With the collector off, a descriptor only a finalizer would close stays
+	// open and counts.
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
 	before := hostDescriptors()
 	for range 30 {
 		run()

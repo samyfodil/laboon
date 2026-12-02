@@ -35,6 +35,12 @@ type CachedFS struct {
 	exact  bool                   // the upper layer reaches each object by one path only
 }
 
+func (c *CachedFS) closeRoot() {
+	if r, ok := c.HostFS.(rootCloser); ok {
+		r.closeRoot()
+	}
+}
+
 type lstatResult struct {
 	fi  os.FileInfo
 	err error

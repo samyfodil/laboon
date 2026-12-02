@@ -117,7 +117,7 @@ type dfs struct {
 	anonSeq  atomic.Uint64   // names the files while they are made
 
 	ownedMu sync.Mutex
-	owned   []*hostfs.HostDirFS // the run-private trees, released as the run ends
+	owned   []*hostfs.HostDirFS // the host trees the run made backends of, released as it ends
 
 	netReady atomic.Pointer[dnet] // net, for a reader outside netOnce
 	netRefMu sync.Mutex           // guards netRefs
@@ -246,6 +246,7 @@ func (fs *dfs) mountHostImage(root, upper string) error {
 	// triggers: one cache, not a second that would go stale.
 	fs.hostFS = hostfs.NewHostFS(fs.rootAbs, upperDir, workDir)
 	lower := hostfs.NewHostDirFS(fs.rootAbs, fs.hostFS)
+	fs.own(lower)
 	lower.SetMeta(fs.ov.store)
 	lower.LoadSidecar()
 	up, ud := fs.upperLayer(upperDir)

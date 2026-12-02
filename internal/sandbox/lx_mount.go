@@ -496,14 +496,14 @@ func (fs *dfs) tmpLayer() (hostfs.OwnedDir, error) {
 	return backing, nil
 }
 
-// own records d, a run-private tree, to be released as the run ends.
+// own records d, a backend this run made, to be released as the run ends.
 func (fs *dfs) own(d *hostfs.HostDirFS) {
 	fs.ownedMu.Lock()
 	fs.owned = append(fs.owned, d)
 	fs.ownedMu.Unlock()
 }
 
-// releaseOwned closes the descriptors the run-private trees hold.
+// releaseOwned closes the descriptors the run's backends hold.
 func (fs *dfs) releaseOwned() {
 	fs.ownedMu.Lock()
 	owned := fs.owned
