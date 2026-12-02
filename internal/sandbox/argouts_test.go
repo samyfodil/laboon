@@ -26,6 +26,9 @@ func TestArgOuts(t *testing.T) {
 		{[]string{"argouts"}, "argouts fails=0"},
 		{[]string{"argouts", "exec", "/argexec_nopie+musl"}, "argexec fails=0"},
 	} {
+		if len(c.args) > 1 {
+			needHvf(t)
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		var out bytes.Buffer
 		code, err := Run(ctx, exe, Config{Args: c.args, RootFS: HostRoot(root), Stdout: &out, Stderr: &out})

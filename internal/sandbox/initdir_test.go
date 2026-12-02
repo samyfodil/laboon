@@ -47,6 +47,7 @@ func initDirRoot(t *testing.T) string {
 // directory is followed as chdir follows it, and a missing directory or a file
 // fails the run as docker fails its --workdir.
 func TestInitDir(t *testing.T) {
+	needHvf(t)
 	root := initDirRoot(t)
 	for _, tc := range []struct{ dir, want string }{
 		{"", "/"},

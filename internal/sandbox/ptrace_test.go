@@ -10,6 +10,7 @@ import (
 )
 
 func TestPtrace(t *testing.T) {
+	needHvf(t)
 	root, exe := guestRoot(t, "ptrace")
 	t.Run("cancel", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)

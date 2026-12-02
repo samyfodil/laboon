@@ -7,6 +7,7 @@ import "testing"
 // demand page by page, and see the file, each other and the supervisor's
 // copies as on Linux.
 func TestMmapLazyHvf(t *testing.T) {
+	needHvf(t)
 	exe := guestPath(t, "mmaplazy4k")
 	for _, m := range []struct {
 		mode  string

@@ -97,6 +97,7 @@ func TestRunDynamic(t *testing.T) {
 }
 
 func TestRootIsReadOnly(t *testing.T) {
+	needHvf(t)
 	root := busyboxRoot(t)
 	var stderr bytes.Buffer
 	code, err := Run(context.Background(), "/bin/busybox", Config{
@@ -327,6 +328,9 @@ func TestSigSyscall(t *testing.T) {
 // position-independent and not.
 func TestASLR(t *testing.T) {
 	for _, mode := range []string{"aslr", "aslr_nopie"} {
+		if mode == "aslr_nopie" {
+			needHvf(t)
+		}
 		root, out := guestRoot(t, mode)
 		var o bytes.Buffer
 		code, err := Run(context.Background(), out, Config{Args: []string{"aslr"}, Stdout: &o, Stderr: &o, RootFS: HostRoot(root)})
@@ -600,6 +604,7 @@ func TestRWXDefaultAndRejectRWX(t *testing.T) {
 }
 
 func TestExecve(t *testing.T) {
+	needHvf(t)
 	root, out := guestRoot(t, "execer")
 	withBusybox(t, root)
 	var o bytes.Buffer
@@ -627,6 +632,7 @@ func TestForkWait(t *testing.T) {
 }
 
 func TestForkExec(t *testing.T) {
+	needHvf(t)
 	root, out := guestRoot(t, "forkexec")
 	withBusybox(t, root)
 	var o bytes.Buffer
@@ -753,6 +759,9 @@ func TestWaitReapsOnlyOwnChildren(t *testing.T) {
 func TestMemCap(t *testing.T) {
 	for _, name := range []string{"eatmem", "eatmem_nopie"} {
 		t.Run(name, func(t *testing.T) {
+			if name == "eatmem_nopie" {
+				needHvf(t)
+			}
 			root, out := guestRoot(t, name)
 			var o bytes.Buffer
 			code, err := Run(context.Background(), out, Config{RootFS: HostRoot(root),
@@ -774,6 +783,9 @@ func TestMemCap(t *testing.T) {
 func TestMemCapRunWide(t *testing.T) {
 	for _, name := range []string{"eatmem", "eatmem_nopie"} {
 		t.Run(name, func(t *testing.T) {
+			if name == "eatmem_nopie" {
+				needHvf(t)
+			}
 			root, out := guestRoot(t, name)
 			var o bytes.Buffer
 			code, err := Run(context.Background(), out, Config{RootFS: HostRoot(root),
@@ -790,6 +802,7 @@ func TestMemCapRunWide(t *testing.T) {
 }
 
 func TestWritableOverlayAndDevices(t *testing.T) {
+	needHvf(t)
 	var o bytes.Buffer
 	code, err := Run(context.Background(), "/bin/busybox", Config{
 		Args: []string{"sh", "-c", "/bin/busybox --install -s /bin; " +
@@ -810,19 +823,25 @@ func TestWritableOverlayAndDevices(t *testing.T) {
 // it) and as a PIE, which has an interpreter.
 func TestGoProgram(t *testing.T) {
 	for _, mode := range []string{"exe", "pie"} {
-		root := dynRoot(t) // the PIE's interpreter
-		out := putGuest(t, root, "gothreads", goGuest(t, "gothreads.go", mode))
-		var o bytes.Buffer
-		code, err := Run(context.Background(), out, Config{Args: []string{"gothreads"}, Stdout: &o, Stderr: &o, RootFS: HostRoot(root)})
-		if err != nil || code != 0 || !strings.Contains(o.String(), "go ok true") {
-			t.Fatalf("%s: code=%d err=%v out=%q", mode, code, err, o.String())
-		}
+		t.Run(mode, func(t *testing.T) {
+			if mode == "exe" {
+				needHvf(t)
+			}
+			root := dynRoot(t) // the PIE's interpreter
+			out := putGuest(t, root, "gothreads", goGuest(t, "gothreads.go", mode))
+			var o bytes.Buffer
+			code, err := Run(context.Background(), out, Config{Args: []string{"gothreads"}, Stdout: &o, Stderr: &o, RootFS: HostRoot(root)})
+			if err != nil || code != 0 || !strings.Contains(o.String(), "go ok true") {
+				t.Fatalf("code=%d err=%v out=%q", code, err, o.String())
+			}
+		})
 	}
 }
 
 // busybox ip reads the interfaces over netlink and checks each reply comes
 // from the kernel (a sender address).
 func TestIPAddr(t *testing.T) {
+	needHvf(t)
 	code, out := runBusybox(t, "busybox ip addr")
 	if code != 0 || !strings.Contains(out, "lo:") || !strings.Contains(out, "inet 127.0.0.1/8") {
 		t.Fatalf("code=%d out=%q", code, out)

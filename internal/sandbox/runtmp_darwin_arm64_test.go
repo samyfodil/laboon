@@ -16,6 +16,7 @@ import (
 // (testdata/sbescape_arm64.c): each run's stubs may read only their own temp
 // directory.
 func TestRunTmpIsolated(t *testing.T) {
+	needHvf(t)
 	root := busyboxRoot(t)
 	probe := addGuest(t, root, "sbescape_arm64")
 	ctx, cancel := context.WithCancel(context.Background())
