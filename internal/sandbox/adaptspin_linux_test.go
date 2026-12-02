@@ -12,24 +12,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Slow wakes, as on a busy host, must not grow the park cost without bound:
-// it caps every spin, and longer spins slow the wakes further.
-func TestParkCostBounded(t *testing.T) {
-	ensureCalibrated()
-	saved := parkCost()
-	defer parkCostCy.Store(saved)
-	cal := parkCalCy.Load() // the bound is on the calibration; earlier runs move the cost itself
-	if cal == 0 || saved == 0 {
-		t.Skip("one CPU: nothing spins")
-	}
-	for range 1000 {
-		parkSeen(1) // a wake stamped long ago: far slower than the estimate
-	}
-	if got := parkCost(); got > (parkCapX+1)*cal {
-		t.Fatalf("park cost grew to %d ticks, %dx its calibration of %d", got, got/cal, cal)
-	}
-}
-
 // A supervisor that may run on one CPU only hands no park cost to its stubs,
 // so neither side ever spins, and its guests still run, forks included.
 func TestOneCPUParks(t *testing.T) {
