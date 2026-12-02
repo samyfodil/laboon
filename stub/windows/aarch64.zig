@@ -949,6 +949,13 @@ fn serveUdf(c: *win.CONTEXT) i32 {
     c.DUMMYUNIONNAME.X[0] = sig.afterSyscall(&t, r);
     c.Sp = t.gsp;
     c.Pc += 4;
+    if (sigx.traceState().dirty != 0) {
+        c.DUMMYUNIONNAME.X[0] = sigx.traceRestore(&f, &t);
+        for (1..31) |i| c.DUMMYUNIONNAME.X[i] = f.x[i];
+        c.Sp = t.gsp;
+        c.Pc = t.resume_at;
+        c.Cpsr = @truncate(f.nzcv);
+    }
     resumeGuest(c);
     return -1;
 }
@@ -965,8 +972,16 @@ pub fn serveSite(c: *sig.Ctx) void {
     c.pc += 4;
     var f: Frame = undefined;
     var t = sigx.trapFromCtx(c, c.x[8], &f);
+    sigx.publishFrame(&f);
     c.x[0] = sig.afterSyscall(&t, thread.serve(&t));
     c.sp = t.gsp;
+    if (sigx.traceState().dirty != 0) {
+        c.x[0] = sigx.traceRestore(&f, &t);
+        for (1..31) |i| c.x[i] = f.x[i];
+        c.sp = t.gsp;
+        c.pc = t.resume_at;
+        c.pstate = f.nzcv;
+    }
 }
 
 // enter starts guest code at entry on stack sp, as the kernel does at exec:
