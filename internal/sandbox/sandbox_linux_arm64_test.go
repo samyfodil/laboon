@@ -11,13 +11,14 @@ import (
 	"testing"
 )
 
-// protBTI matches a traced mmap or mprotect whose prot is
-// PROT_READ|PROT_EXEC|PROT_BTI.
-var protBTI = regexp.MustCompile(`\] (mmap|mprotect)\(0x[0-9a-f]+, (0x[0-9a-f]+|\d+), 0x15[,)]`)
+// codeRemap matches btimain's traced MAP_PRIVATE|MAP_FIXED file mapping with
+// prot PROT_READ|PROT_EXEC, and PROT_BTI when the host has BTI.
+var codeRemap = regexp.MustCompile(`\] mmap\(0x[0-9a-f]+, (0x[0-9a-f]+|\d+), 0x(5|15), 0x12, `)
 
-// glibc maps each BTI library's code a second time with PROT_BTI added. The
-// code is already rewritten and unchanged, so it must not be rewritten again
-// (each rewrite also takes a new trampoline chunk).
+// glibc maps each BTI library's code a second time with PROT_BTI added, on a
+// host that has BTI; btimain remap does the same on any host. The code is
+// already rewritten and unchanged, so it must not be rewritten again (each
+// rewrite also takes a new trampoline chunk).
 func TestBTIRemapKeepsRewrittenCode(t *testing.T) {
 	rewrites := map[bool]int{}
 	for _, bti := range []bool{false, true} {
@@ -39,13 +40,17 @@ func TestBTIRemapKeepsRewrittenCode(t *testing.T) {
 			}
 		}
 		withLibs(t, root, exe)
+		args := []string{"btimain"}
+		if bti {
+			args = append(args, "remap")
+		}
 		var o, trace bytes.Buffer
-		code, err := Run(context.Background(), "/btimain", Config{Args: []string{"btimain"}, Stdout: &o, Stderr: &o, Trace: &trace, RootFS: HostRoot(root)})
+		code, err := Run(context.Background(), "/btimain", Config{Args: args, Stdout: &o, Stderr: &o, Trace: &trace, RootFS: HostRoot(root)})
 		if err != nil || code != 0 || o.String() != "bti_add=5\n" {
 			t.Fatalf("bti=%v: code=%d err=%v out=%q", bti, code, err, o.String())
 		}
-		if bti && !protBTI.MatchString(trace.String()) {
-			t.Fatalf("no PROT_BTI mapping in the trace")
+		if bti && !codeRemap.MatchString(trace.String()) {
+			t.Fatalf("no code remap in the trace")
 		}
 		rewrites[bti] = strings.Count(trace.String(), "rewriting code at")
 	}
