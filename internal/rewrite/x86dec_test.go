@@ -19,6 +19,9 @@ func TestX86DecodeMatchesDisasm(t *testing.T) {
 		if endbrLen(code[off:]) > 0 {
 			continue // handled specially by the descent, not the decoder
 		}
+		if ref.Op == x86asm.VZEROUPPER || ref.Op == x86asm.VZEROALL {
+			continue // the disassembler reads a ModRM they have not (TestX86VzeroNoModRM)
+		}
 		got := x86decode(code[off:])
 		if !got.ok {
 			continue // a conservative give-up stops the descent safely
@@ -74,7 +77,7 @@ func FuzzX86Decode(f *testing.F) {
 			return
 		}
 		ref, err := x86asm.Decode(b, 64)
-		if err != nil || ref.Len == 0 || ref.Op == 0 {
+		if err != nil || ref.Len == 0 || ref.Op == 0 || ref.Op == x86asm.VZEROUPPER || ref.Op == x86asm.VZEROALL {
 			return
 		}
 		got := x86decode(b)
@@ -120,6 +123,28 @@ func TestX86FsImplicit(t *testing.T) {
 			if got.ok && got.fsMem != (fsMem(ref) != nil) {
 				t.Errorf("% x: fsMem %v, oracle %v (%s)", code[:ref.Len], got.fsMem, fsMem(ref) != nil, ref.Op)
 			}
+		}
+	}
+}
+
+// vzeroupper and vzeroall have no ModRM, unlike every other VEX form, and code
+// built for x86-64-v3 runs vzeroupper after each use of AVX: the descent must
+// keep its framing through one to find the syscall after it. The disassembler
+// oracle reads a ModRM after both, so the lengths are checked here.
+func TestX86VzeroNoModRM(t *testing.T) {
+	for _, c := range [][]byte{
+		{0xc5, 0xf8, 0x77},       // vzeroupper
+		{0xc5, 0xfc, 0x77},       // vzeroall
+		{0xc4, 0xe1, 0x78, 0x77}, // vzeroupper, 3-byte VEX
+		{0xc4, 0xe1, 0x7c, 0x77}, // vzeroall, 3-byte VEX
+	} {
+		code := append(append([]byte{}, c...), 0xb8, 3, 0, 0, 0, 0x0f, 0x05, 0xc3) // mov $3,%eax; syscall; ret
+		if in := x86decode(code); !in.ok || in.len != len(c) {
+			t.Errorf("% x: ok=%v len=%d, want %d", c, in.ok, in.len, len(c))
+		}
+		p := AnalyzeEntries(code, []int{0}, nil)
+		if len(p.Sites) != 1 || int(p.Sites[0].Off) != len(c)+5 {
+			t.Errorf("% x: sites %+v, want one at %d", c, p.Sites, len(c)+5)
 		}
 	}
 }

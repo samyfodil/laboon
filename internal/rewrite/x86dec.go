@@ -598,12 +598,13 @@ func x86classify(in *x86inst, op byte, is0F, is3A bool, modReg int, code []byte,
 }
 
 // x86decodeVex decodes a VEX/EVEX instruction starting at code[p] (p past the
-// legacy prefixes). These are SSE/AVX forms: no control flow, always a ModRM,
-// movable unless RIP-relative.
+// legacy prefixes). These are SSE/AVX forms: no control flow, a ModRM except
+// for vzeroupper and vzeroall, movable unless RIP-relative.
 func x86decodeVex(code []byte, p int) x86inst {
 	var in x86inst
 	n := len(code)
 	var mapSel int // 1=0F, 2=0F38, 3=0F3A
+	vex := code[p] != 0x62
 	switch code[p] {
 	case 0xc5: // 2-byte VEX
 		if p+1 >= n {
@@ -629,6 +630,11 @@ func x86decodeVex(code []byte, p int) x86inst {
 	}
 	vop := code[p]
 	p++ // opcode byte
+	if vex && mapSel == 1 && vop == 0x77 {
+		// vzeroupper, vzeroall
+		in.len, in.ok, in.movable = p, true, true
+		return in
+	}
 	m, _, _, rip, _, ok := x86modrm(code[p:])
 	if !ok {
 		return in
