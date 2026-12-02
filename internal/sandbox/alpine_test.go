@@ -179,6 +179,9 @@ func TestAlpine(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(strings.Join(c.args, " "), func(t *testing.T) {
+			if strings.HasPrefix(c.prog, "/bin/m5d") {
+				needHvf(t) // zig links them position-dependent
+			}
 			code, out, errs := runIn(t, root, c.prog, c.args...)
 			ok := code == c.code
 			for _, w := range c.want {

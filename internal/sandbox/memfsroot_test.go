@@ -19,6 +19,7 @@ import (
 // map, so a dynamically-linked program runs with the vfs never handing out a
 // guest host path.
 func TestMemFSRootExec(t *testing.T) {
+	needHvf(t)
 	root := dynRoot(t)
 	withBusybox(t, root)
 	mem := memfs.NewMemFS()

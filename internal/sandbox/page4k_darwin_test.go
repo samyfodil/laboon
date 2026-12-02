@@ -20,6 +20,7 @@ import (
 // 4 KiB pages of its own. Either way the guest sees 4 KiB pages and their
 // protection.
 func TestPage4K(t *testing.T) {
+	needHvf(t)
 	root, exe := guestRoot(t, "page4k+musl")
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -35,6 +36,7 @@ func TestPage4K(t *testing.T) {
 // into it, and it execs back out into the shell's busybox, linked for the
 // host's pages.
 func TestPage4KDynamic(t *testing.T) {
+	needHvf(t)
 	root := alpineRoot(t)
 	copyGuest(t, filepath.Join(root, "usr/lib/libm5k.so"), "libm5k.so")
 	copyGuest(t, filepath.Join(root, "bin/page4kdyn"), "page4kdyn")
@@ -48,6 +50,7 @@ func TestPage4KDynamic(t *testing.T) {
 // file: ld-musl maps the library's 4 KiB segments, out of step with the arm64
 // host's 16 KiB pages, and they are filled on demand, its code too.
 func TestPage4KDynamicLazy(t *testing.T) {
+	needHvf(t)
 	root := alpineRoot(t)
 	copyGuest(t, filepath.Join(root, "bin/page4kdyn"), "page4kdyn")
 	lib, err := os.ReadFile(guestPath(t, "libm5k.so"))

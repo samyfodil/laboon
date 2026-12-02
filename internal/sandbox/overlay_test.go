@@ -29,6 +29,7 @@ func runBusybox(t *testing.T, script string) (int, string) {
 // The root of the overlay exists in the upper layer from the start, so a
 // listing must merge in the lower layer rather than show only the upper.
 func TestListMergesOverlayLayers(t *testing.T) {
+	needHvf(t)
 	code, out := runBusybox(t, "ls /; mkdir /lc-new; echo x > /tmp/lc-file; ls / /tmp; rmdir /lc-new; ls /")
 	if code != 0 {
 		t.Fatalf("code = %d, output %q", code, out)

@@ -39,6 +39,9 @@ func TestExecSources(t *testing.T) {
 		for _, p := range progs {
 			for _, mode := range []string{"path", "fd", "procfd", "memfd", "memfdmap", "livemap"} {
 				t.Run(r.name+p.path+"/"+mode, func(t *testing.T) {
+					if p.path == "/nhello" {
+						needHvf(t)
+					}
 					ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 					defer cancel()
 					var out bytes.Buffer

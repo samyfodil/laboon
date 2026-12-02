@@ -30,6 +30,7 @@ func TestSignals(t *testing.T) {
 // that lands before kill returns has it reaped silently after the builtin,
 // which native Linux does too now and then.
 func TestShellJobs(t *testing.T) {
+	needHvf(t)
 	code, out := runBusybox(t, `sleep 1 & wait; echo waited $?; sleep 5 & kill $!; wait $!; echo killed $?; trap "echo trapped" USR1; kill -USR1 $$; echo after`)
 	out = strings.Replace(out, "waited 0\nTerminated\n", "waited 0\n", 1)
 	if code != 0 || out != "waited 0\nkilled 143\ntrapped\nafter\n" {
@@ -40,6 +41,7 @@ func TestShellJobs(t *testing.T) {
 // Go needs SIGURG for preemption and SIGSEGV for nil checks, and os/signal
 // and os/exec rely on signals too.
 func TestGoSignals(t *testing.T) {
+	needHvf(t)
 	root := busyboxRoot(t)
 	prog := putGuest(t, root, "gosignals", goGuest(t, "gosignals", "exe"))
 	var o bytes.Buffer

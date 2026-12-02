@@ -88,6 +88,7 @@ func TestStubsDieWithSupervisor(t *testing.T) {
 // TestHvfStubsDieWithSupervisor is TestStubsDieWithSupervisor for a
 // position-dependent guest, whose stubs run it in the VM and have no pool.
 func TestHvfStubsDieWithSupervisor(t *testing.T) {
+	needHvf(t)
 	orphanCheck(t, 3, "orphans_nopie")
 }
 
