@@ -120,11 +120,15 @@ jobs:
       - name: Stage the guests
         env:
           ZIG: zig
-        run: sh scripts/guests.sh guests
+        run: |
+          sh scripts/guests.sh guests
+          tar -cf guests.tar -C guests .
+      # An artifact drops file modes, and a guest that is not executable fails
+      # exec with EACCES, so the guests travel as a tar.
       - uses: actions/upload-artifact@v4
         with:
           name: guests-${{ matrix.arch }}
-          path: guests
+          path: guests.tar
           retention-days: 3
 
   # The sandbox suite's test binaries for the hosts that run staged guests.
@@ -172,7 +176,8 @@ jobs:
       - uses: actions/download-artifact@v5
         with:
           name: guests-${{ matrix.arch }}
-          path: guests
+      - name: Unpack the guests
+        run: mkdir guests && tar -xf guests.tar -C guests
       - uses: actions/download-artifact@v5
         with:
           name: testbins
