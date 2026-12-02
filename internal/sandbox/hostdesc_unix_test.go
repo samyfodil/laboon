@@ -2,7 +2,20 @@
 
 package sandbox
 
-import "os"
+import (
+	"os"
+
+	"golang.org/x/sys/unix"
+)
+
+// hostNofileLimit is the test process's RLIMIT_NOFILE.
+func hostNofileLimit() uint64 {
+	var r unix.Rlimit
+	if unix.Getrlimit(unix.RLIMIT_NOFILE, &r) != nil {
+		return 0
+	}
+	return uint64(r.Cur)
+}
 
 // hostDescriptors is the number of descriptors the test process has open.
 func hostDescriptors() int {
