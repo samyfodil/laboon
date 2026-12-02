@@ -117,6 +117,8 @@ func (fs *WinFS) closeAnchors() {
 	}
 }
 
+func (fs *WinFS) closeRoot() { fs.closeAnchors() }
+
 // addAnchor adds the layer directory dir to fs's walk starts, keeping the
 // longest first so a path is walked from the innermost one it lies in.
 func (fs *WinFS) addAnchor(dir string, exact bool) {
