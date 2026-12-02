@@ -89,27 +89,42 @@ func TestWindowsConsole(t *testing.T) {
 		}
 	}()
 	mark := 0
-	expect := func(want string, d time.Duration) {
+	expectAny := func(d time.Duration, wants ...string) {
 		t.Helper()
 		end := time.Now().Add(d)
 		for {
 			mu.Lock()
-			i := strings.Index(string(screen[mark:]), want)
-			if i >= 0 {
-				mark += i + len(want)
-			}
 			s := string(screen[mark:])
+			at, n := -1, 0
+			for _, w := range wants {
+				if i := strings.Index(s, w); i >= 0 && (at < 0 || i < at) {
+					at, n = i, len(w)
+				}
+			}
+			if at >= 0 {
+				mark += at + n
+			}
 			mu.Unlock()
-			if i >= 0 {
+			if at >= 0 {
 				return
 			}
 			if time.Now().After(end) {
 				windows.TerminateProcess(pi.Process, 1)
 				windows.ClosePseudoConsole(hpc)
-				t.Fatalf("expected %q; console output since the last match:\n%q", want, s)
+				t.Fatalf("expected %q; console output since the last match:\n%q", wants, s)
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
+	}
+	expect := func(want string, d time.Duration) {
+		t.Helper()
+		expectAny(d, want)
+	}
+	// ConPTY repaints the screen, after a resize for one, drawing the prompt's
+	// trailing blank as an erase to the end of the line.
+	prompt := func(d time.Duration) {
+		t.Helper()
+		expectAny(d, "C1> ", "C1>\x1b[K")
 	}
 	typ := func(s string) {
 		var n uint32
@@ -118,39 +133,39 @@ func TestWindowsConsole(t *testing.T) {
 		}
 	}
 
-	expect("C1> ", 60*time.Second)
+	prompt(60 * time.Second)
 	typ("stty size; tty; echo $((6*7))z\r")
 	expect("25 80", 20*time.Second)
 	expect("/dev/pts/0", 10*time.Second)
 	expect("42z", 10*time.Second)
-	expect("C1> ", 10*time.Second)
+	prompt(10 * time.Second)
 	typ("sleep 20\r")
 	time.Sleep(1500 * time.Millisecond)
 	typ("\x03")
-	expect("C1> ", 10*time.Second)
+	prompt(10 * time.Second)
 	typ("echo rc=$?\r")
 	expect("rc=130", 10*time.Second)
-	expect("C1> ", 10*time.Second)
+	prompt(10 * time.Second)
 	typ("sleep 20\r")
 	time.Sleep(1500 * time.Millisecond)
 	typ("\x1a")
 	expect("Stopped", 10*time.Second)
-	expect("C1> ", 10*time.Second)
+	prompt(10 * time.Second)
 	typ("fg\r")
 	expect("sleep 20", 10*time.Second)
 	time.Sleep(500 * time.Millisecond)
 	typ("\x03")
-	expect("C1> ", 10*time.Second)
+	prompt(10 * time.Second)
 	typ("/bin/m7tty winch\r")
 	expect("waiting-winch", 20*time.Second)
 	if err := windows.ResizePseudoConsole(hpc, windows.Coord{X: 100, Y: 30}); err != nil {
 		t.Fatal(err)
 	}
 	expect("got-winch 30 100", 20*time.Second)
-	expect("C1> ", 20*time.Second)
-	typ("stty size\r")
-	expect("30 100", 20*time.Second)
-	expect("C1> ", 20*time.Second)
+	prompt(20 * time.Second)
+	typ("echo sz=$(stty size)\r")
+	expect("sz=30 100", 20*time.Second)
+	prompt(20 * time.Second)
 	typ("exit 3\r")
 	expect("console child: exit 3", 30*time.Second)
 	ev, err := windows.WaitForSingleObject(pi.Process, 30000)
