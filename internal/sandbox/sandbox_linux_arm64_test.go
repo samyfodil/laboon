@@ -13,7 +13,7 @@ import (
 
 // codeRemap matches btimain's traced MAP_PRIVATE|MAP_FIXED file mapping with
 // prot PROT_READ|PROT_EXEC, and PROT_BTI when the host has BTI.
-var codeRemap = regexp.MustCompile(`\] mmap\(0x[0-9a-f]+, (0x[0-9a-f]+|\d+), 0x(5|15), 0x12, `)
+var codeRemap = regexp.MustCompile(`\] mmap\(0x[0-9a-f]+, (0x[0-9a-f]+|\d+), (5|0x15), 0x12, `)
 
 // glibc maps each BTI library's code a second time with PROT_BTI added, on a
 // host that has BTI; btimain remap does the same on any host. The code is
