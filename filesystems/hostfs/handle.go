@@ -21,6 +21,8 @@ import (
 // redirect the operation to another object.
 type handleHost interface {
 	rootFd() (int, bool)
+	// closeRoot closes the root's descriptor; a later use opens it again.
+	closeRoot()
 	// openChild pins the object name names in dir: its descriptor, or -1 for
 	// an object the host pins no descriptor of (a darwin non-directory).
 	openChild(dir *hostHandle, name string) (int, os.FileInfo, error)
@@ -493,6 +495,29 @@ func (t *handleTable) forget(h *hostHandle) {
 	t.mu.Lock()
 	t.removeLocked(h)
 	t.mu.Unlock()
+}
+
+// release closes the descriptors of hh's idle handles and takes them out of
+// the table.
+func (t *handleTable) release(hh handleHost) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for i := 0; i < len(t.all); {
+		h := t.all[i]
+		if h.hh != hh || !h.mu.TryLock() {
+			i++
+			continue
+		}
+		if !h.refs.CompareAndSwap(0, -1) {
+			h.mu.Unlock()
+			i++
+			continue
+		}
+		closeHandleFd(h.fd)
+		h.fd = -1
+		t.removeLocked(h) // the last handle takes its place at i
+		h.mu.Unlock()
+	}
 }
 
 // open reports the number of descriptors the table pins.

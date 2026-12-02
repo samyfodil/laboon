@@ -179,6 +179,20 @@ func NewHostDirFS(root string, h HostFS) *HostDirFS {
 
 func (f *HostDirFS) LooseNames() bool { return !namesExact(f.root) }
 
+// Release closes the descriptors f holds of its tree: its root's and those of
+// the names it looked up, which the process-wide handle table would otherwise
+// keep until its budget evicts them. It is for a tree nothing reaches through
+// f again, such as a run's private directory once the run is over.
+func (f *HostDirFS) Release() {
+	if f.hh == nil {
+		return
+	}
+	handles.release(f.hh)
+	f.rootN.Store(nil)
+	f.rootH.Store(nil)
+	f.hh.closeRoot()
+}
+
 // Dir presents the host directory root as a confined, writable FileSystem backed
 // by the live sandbox host layer: symlink resolution stays inside the subtree
 // (a dir→symlink swap cannot escape it), guest owner/mode/special-node metadata

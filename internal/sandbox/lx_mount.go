@@ -492,7 +492,26 @@ func (fs *dfs) tmpLayer() (hostfs.OwnedDir, error) {
 	}
 	backing := hostfs.NewOwnedDir(dir)
 	backing.SetMeta(core.NewMetaStore()) // carry device-node kind/rdev the placeholder cannot
+	fs.own(backing.HostDirFS)
 	return backing, nil
+}
+
+// own records d, a run-private tree, to be released as the run ends.
+func (fs *dfs) own(d *hostfs.HostDirFS) {
+	fs.ownedMu.Lock()
+	fs.owned = append(fs.owned, d)
+	fs.ownedMu.Unlock()
+}
+
+// releaseOwned closes the descriptors the run-private trees hold.
+func (fs *dfs) releaseOwned() {
+	fs.ownedMu.Lock()
+	owned := fs.owned
+	fs.owned = nil
+	fs.ownedMu.Unlock()
+	for _, d := range owned {
+		d.Release()
+	}
 }
 
 // tmpfsFS is a tmpfs backed by a run-private host directory: volatile like the

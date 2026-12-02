@@ -69,6 +69,12 @@ func (fs *LinuxFS) rootFd() (int, bool) {
 	return fd, true
 }
 
+func (fs *LinuxFS) closeRoot() {
+	if r := fs.root.Swap(nil); r != nil {
+		r.f.Close()
+	}
+}
+
 func (fs *LinuxFS) rootHeld() bool {
 	if fs.rootAbs == "" {
 		return false
