@@ -116,6 +116,9 @@ type dfs struct {
 	anonErr  error           // anonFS could not be made
 	anonSeq  atomic.Uint64   // names the files while they are made
 
+	ownedMu sync.Mutex
+	owned   []*hostfs.HostDirFS // the run-private trees, released as the run ends
+
 	netReady atomic.Pointer[dnet] // net, for a reader outside netOnce
 	netRefMu sync.Mutex           // guards netRefs
 	netRefs  map[int32]int        // the holds on each live network namespace (netns_refs.go)
@@ -246,6 +249,7 @@ func (fs *dfs) mountHostImage(root, upper string) error {
 	lower.SetMeta(fs.ov.store)
 	lower.LoadSidecar()
 	up, ud := fs.upperLayer(upperDir)
+	fs.own(ud)
 	ud.SetMeta(fs.ov.store)
 	ud.LoadSidecar()
 	fs.upper = up
@@ -445,6 +449,7 @@ func (fs *dfs) close() {
 	if fs.net != nil {
 		fs.net.close()
 	}
+	fs.releaseOwned()
 }
 
 // addTmp registers a temp file to delete at end of run. execve writes site

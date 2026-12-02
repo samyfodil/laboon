@@ -147,6 +147,12 @@ func (fs *DarwinFS) rootFd() (int, bool) {
 	return fd, true
 }
 
+func (fs *DarwinFS) closeRoot() {
+	if r := fs.root.Swap(nil); r != nil {
+		r.f.Close()
+	}
+}
+
 func (fs *DarwinFS) rootHeld() bool {
 	if fs.rootAbs == "" {
 		return false
