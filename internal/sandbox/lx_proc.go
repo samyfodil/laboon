@@ -701,7 +701,7 @@ func (g *dguest) waitChild(w waitSel, exited, stopped, continued bool) (waitEven
 	defer fs.mu.Unlock()
 	me := g.ps
 	for {
-		found := false
+		found, telling := false, false
 		if fs.tracing != nil {
 			ev, exists, ready := fs.tracing.wait(g, w, exited)
 			if ready {
@@ -720,6 +720,7 @@ func (g *dguest) waitChild(w waitSel, exited, stopped, continued bool) (waitEven
 			// The reported pid is the child's in the waiter's namespace,
 			// computed before a reap drops its mapping.
 			rpid := me.ns.seen(c)
+			telling = telling || c.zombie && !c.told && exited
 			switch {
 			case c.zombie && c.told && exited:
 				ev := waitEvent{pid: rpid, uid: c.cred.ruid, status: c.status}
@@ -754,6 +755,14 @@ func (g *dguest) waitChild(w waitSel, exited, stopped, continued bool) (waitEven
 		}
 		if !found {
 			return waitEvent{}, lxECHILD
+		}
+		// A child whose exit signal is being sent is reported once it is,
+		// even by WNOHANG and with that signal pending, as Linux makes a
+		// zombie and queues its signal at once: the signal may already have
+		// woken the caller, which would otherwise wait for one more.
+		if telling && !g.ch.dead() {
+			fs.cond.Wait()
+			continue
 		}
 		if opts&wNohang != 0 {
 			return waitEvent{}, 0

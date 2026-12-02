@@ -165,6 +165,38 @@ static void t_sigchld_before_wait(void) {
 	signal(SIGCHLD, SIG_DFL);
 }
 
+/* ash's wait: a WNOHANG wait right after the SIGCHLD handler ran must report
+   the child, or the sigsuspend after it waits for a signal that never comes. */
+static void t_sigchld_then_wnohang(void) {
+	handle(SIGCHLD, on_sig, 0);
+	int ok = 1;
+	for (int i = 0; i < 300 && ok; i++) {
+		pid_t c = fork();
+		if (c == 0)
+			_exit(0);
+		for (;;) {
+			hits = 0;
+			int st;
+			pid_t w;
+			do
+				w = waitpid(c, &st, WNOHANG);
+			while (w < 0 && errno == EINTR);
+			if (w != 0) {
+				ok = w == c;
+				break;
+			}
+			sigset_t all, old;
+			sigfillset(&all);
+			sigprocmask(SIG_SETMASK, &all, &old);
+			while (!hits)
+				sigsuspend(&old);
+			sigprocmask(SIG_SETMASK, &old, NULL);
+		}
+	}
+	check("sigchld-then-wnohang", ok);
+	signal(SIGCHLD, SIG_DFL);
+}
+
 static void t_alarm(void) {
 	reset();
 	handle(SIGALRM, on_sig, 0);
@@ -461,6 +493,7 @@ int main(void) {
 	t_ppoll();
 	t_sigsuspend_child();
 	t_sigchld_before_wait();
+	t_sigchld_then_wnohang();
 	t_kill_pgrp();
 	t_alarm();
 	t_altstack();
