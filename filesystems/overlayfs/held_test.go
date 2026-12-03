@@ -82,3 +82,30 @@ func TestOverlayHeldFollowsRenamePathBound(t *testing.T) {
 		t.Fatalf("held node after rename: mode %o, %v", a.Mode&0o7777, err)
 	}
 }
+
+// TestOverlayHeldDirSurvivesFailedRename renames a directory onto a held,
+// non-empty one: the rename fails, and the held directory still reaches its
+// names.
+func TestOverlayHeldDirSurvivesFailedRename(t *testing.T) {
+	f := OverlayFS(memfs.NewMemFS(), memfs.NewMemFS())
+	root := f.Root()
+	for _, d := range []string{"a", "b"} {
+		if _, err := f.Create(root, d, CreateSpec{Kind: Dir, Mode: 0o755}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := f.Lookup(root, "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Hold(b)()
+	if _, err := f.Create(b, "y", CreateSpec{Kind: Reg, Mode: 0o644}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Rename(root, "a", root, "b"); err == nil {
+		t.Fatal("rename onto a non-empty directory succeeded")
+	}
+	if _, err := f.Lookup(b, "y"); err != nil {
+		t.Fatalf("held b/y after the failed rename: %v", err)
+	}
+}

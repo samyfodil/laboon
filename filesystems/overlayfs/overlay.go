@@ -647,7 +647,9 @@ func (f *overlay) Remove(dir Node, name string, isDir bool) (err error) {
 				// The merged dir is empty, but its top copy can still hold whiteout
 				// and opaque markers for lower entries now hidden, so a plain rmdir
 				// would fail; drop the top dir and everything in it (RemoveAll).
-				f.dropTopDir(topDir, name)
+				if err := f.dropTopDir(topDir, name); err != nil {
+					return err
+				}
 			} else {
 				f.top().Remove(topDir, name, false)
 			}
@@ -730,7 +732,7 @@ func (f *overlay) Rename(fromDir Node, from string, toDir Node, to string) (err 
 	if err := f.deepCopyUp(src.(*overlayNode)); err != nil {
 		return err
 	}
-	if dst, err := f.Lookup(toDir, to); err == nil && dst.Kind() == Dir && dst.ID() != src.ID() {
+	if dst, lerr := f.Lookup(toDir, to); lerr == nil && dst.Kind() == Dir && dst.ID() != src.ID() {
 		defer func() {
 			if err == nil {
 				f.removed(dst.(*overlayNode))
