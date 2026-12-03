@@ -72,39 +72,41 @@ type procFs struct {
 	users   atomic.Int32           // the guests sharing it
 }
 
-// dirRef is a directory a process keeps: the object, held, and where it was
-// last found, which a rename by anyone moves along (now finds it again by
-// identity). Once the directory is removed (gone), no name below it resolves,
-// "." is the dead directory itself, and ".." still leaves it for its parent as
-// the path last reached it.
+// dirRef is a directory a process keeps: the object, held, which walks begin
+// at wherever it is now, and the path it was last reached by, which a rename
+// through the sandbox moves along. Once the directory is removed, no name
+// below it resolves, "." is the dead directory itself and ".." still leaves
+// it for its parent, as on Linux.
 type dirRef struct {
-	loc  namespace.Loc
-	gone bool
-	pin  *dirPin
+	loc namespace.Loc
+	pin *dirPin
 }
 
-func (r *dirRef) path() string { return r.loc.Path }
+// held is the location walks from r begin at; without a node, the namespace
+// root.
+func (r *dirRef) held() namespace.Loc {
+	l := r.loc
+	if r.pin != nil {
+		l.Node = r.pin.node
+	}
+	return l
+}
 
-// now is r where it is now, and whether a path still reaches it.
-func (r *dirRef) now(g *dguest, at *atomic.Pointer[dirRef]) (*dirRef, bool) {
-	if r.gone {
-		return r, false
-	}
+// where is the path that reaches r now, for what shows it (getcwd,
+// /proc/<pid>/cwd), and whether any does; once none does, the path it was
+// last reached by.
+func (r *dirRef) where(g *dguest) (string, bool) {
 	if r.pin == nil {
-		return r, true
+		return r.loc.Path, true
 	}
-	l, ok := g.vns().Locate(r.loc)
+	if a, err := r.pin.node.Stat(); err == nil && a.Nlink == 0 {
+		return r.loc.Path, false
+	}
+	l, ok := g.vns().Locate(r.held())
 	if !ok {
-		return r, false
+		return r.loc.Path, false
 	}
-	if l.Path != r.loc.Path {
-		c := *r
-		c.loc.Path = l.Path
-		if at.CompareAndSwap(r, &c) {
-			return &c, true
-		}
-	}
-	return r, true
+	return l.Path, true
 }
 
 // dirLoc is the location a held directory d enters at path gp.
@@ -211,43 +213,15 @@ func (g *dguest) pinPath(gp string) core.Node {
 	return loc.Node
 }
 
-// chrootRoot is the overlay-absolute directory the process sees as "/", or ""
-// when it has not chrooted (the overlay root).
-func (g *dguest) chrootRoot() string {
-	if r, _ := g.rootNow(); r != nil && r.path() != "/" {
-		return r.path()
-	}
-	return ""
-}
-
-// rootNow is g's root where it is now, nil when it never chrooted, and
-// whether a path still reaches it.
-func (g *dguest) rootNow() (*dirRef, bool) {
-	if g.pfs == nil {
-		return nil, true
-	}
-	r := g.pfs.root.Load()
-	if r == nil {
-		return nil, true
-	}
-	return r.now(g, &g.pfs.root)
-}
-
-// deadRoot answers the absolute path p once no path reaches g's root (it was
-// removed): p is the root itself when it names nothing but it, as "/" and
-// "/.." do, and otherwise reaches nothing, as on Linux. handled is false while
-// the root is live.
-func (g *dguest) deadRoot(p string) (loc namespace.Loc, e lxErrno, handled bool) {
-	r, live := g.rootNow()
-	if live || !path.IsAbs(p) {
-		return namespace.Loc{}, 0, false
-	}
-	for _, c := range strings.Split(p, "/") {
-		if c != "" && c != "." && c != ".." {
-			return namespace.Loc{}, lxENOENT, true
+// rootLoc is the held directory g sees as "/", without a node for the
+// namespace root.
+func (g *dguest) rootLoc() namespace.Loc {
+	if g.pfs != nil {
+		if r := g.pfs.root.Load(); r != nil {
+			return r.held()
 		}
 	}
-	return r.loc, 0, true
+	return namespace.Loc{}
 }
 
 // chroot sets the process root. Like Linux it needs CAP_SYS_ADMIN and leaves
@@ -271,8 +245,15 @@ func (g *dguest) chroot(pathAddr uint64) int64 {
 // through its chroot: paths under the chroot lose the prefix, a chroot that the
 // cwd is no longer within reads as unreachable, as Linux reports.
 func (g *dguest) visibleCwd(cwd string) string {
-	root := g.chrootRoot()
-	if root == "" {
+	if g.pfs == nil {
+		return cwd
+	}
+	r := g.pfs.root.Load()
+	if r == nil {
+		return cwd
+	}
+	root, _ := r.where(g)
+	if root == "/" {
 		return cwd
 	}
 	if cwd == root {
@@ -291,13 +272,6 @@ func (g *dguest) capableFs(cap uint) bool {
 	return g.ps.cred.capable(cap)
 }
 
-// getCwd is the path of g's working directory, always rooted ("/"): where it
-// is now, or the path it was last reached by once none reaches it.
-func (g *dguest) getCwd() string {
-	c, _ := g.cwdNow()
-	return c.path()
-}
-
 func (g *dguest) cwdRef() *dirRef {
 	if g.pfs != nil {
 		if c := g.pfs.cwd.Load(); c != nil {
@@ -307,14 +281,13 @@ func (g *dguest) cwdRef() *dirRef {
 	return &dirRef{loc: namespace.Loc{Path: "/"}}
 }
 
-// cwdNow is g's working directory where it is now, and whether a path still
-// reaches it.
-func (g *dguest) cwdNow() (*dirRef, bool) {
-	c := g.cwdRef()
-	if g.pfs == nil {
-		return c, true
+// cwdLoc is the held working directory.
+func (g *dguest) cwdLoc() namespace.Loc {
+	l := g.cwdRef().held()
+	if l.Node == nil {
+		return g.vns().RootLoc()
 	}
-	return c.now(g, &g.pfs.cwd)
+	return l
 }
 
 // setCwd makes the directory at loc g's working directory.
@@ -350,25 +323,13 @@ func (fs *dfs) moveCwds(op, np string, exchange bool) {
 		if r == nil {
 			return
 		}
-		n, ok := movedPath(r.path(), op, np)
+		n, ok := movedPath(r.loc.Path, op, np)
 		if !ok && exchange {
-			n, ok = movedPath(r.path(), np, op)
+			n, ok = movedPath(r.loc.Path, np, op)
 		}
 		if ok {
 			c := *r
 			c.loc.Path = n
-			at.CompareAndSwap(r, &c)
-		}
-	})
-}
-
-// removedDir marks every working or root directory the removed directory gp
-// was as gone.
-func (fs *dfs) removedDir(gp string) {
-	fs.dirRefs(func(at *atomic.Pointer[dirRef]) {
-		if r := at.Load(); r != nil && r.path() == gp && !r.gone {
-			c := *r
-			c.gone = true
 			at.CompareAndSwap(r, &c)
 		}
 	})
@@ -422,35 +383,14 @@ func init() {
 // with AT_EMPTY_PATH (or a NULL path, where the syscall allows one) names
 // dirfd's own file; d is then that open file.
 func (g *dguest) pathArg(dirfd int64, addr uint64, follow bool, flags int64) (gp string, d *dfile, e lxErrno) {
-	p := ""
-	if addr != 0 {
-		s, err := g.readCStr(addr)
-		if err != nil {
-			return "", nil, lxEFAULT
-		}
-		p = s
-	}
-	dirfd = int64(int32(dirfd))
-	if p == "" {
-		if addr != 0 && flags&lxAtEmptyPath == 0 {
-			return "", nil, lxENOENT
-		}
-		if dirfd == lxAtFdcwd {
-			return g.getCwd(), nil, 0
-		}
-		d, ok := g.ft.get(int(dirfd))
-		if !ok {
-			return "", nil, lxEBADF
-		}
-		return d.name(), d, 0
-	}
-	gp, e = g.lookup(dirfd, addr, follow)
-	return gp, nil, e
+	loc, d, e := g.pathArgLoc(dirfd, addr, follow, flags)
+	return loc.Path, d, e
 }
 
 // pathArgLoc is pathArg with the location the walk found. An empty path
-// names dirfd's own file: an O_PATH description's held object, or the one
-// its name resolves to.
+// names dirfd's own file: the working directory, an O_PATH description's
+// held object or a directory description's directory, or, for another
+// description, its name.
 func (g *dguest) pathArgLoc(dirfd int64, addr uint64, follow bool, flags int64) (namespace.Loc, *dfile, lxErrno) {
 	if addr != 0 {
 		p, err := g.readCStr(addr)
@@ -461,18 +401,42 @@ func (g *dguest) pathArgLoc(dirfd int64, addr uint64, follow bool, flags int64) 
 			loc, e := g.lookupLoc(dirfd, addr, follow)
 			return loc, nil, e
 		}
+		if flags&lxAtEmptyPath == 0 {
+			return namespace.Loc{}, nil, lxENOENT
+		}
 	}
-	gp, d, e := g.pathArg(dirfd, addr, follow, flags)
-	if e != 0 {
-		return namespace.Loc{}, nil, e
+	if dirfd = int64(int32(dirfd)); dirfd == lxAtFdcwd {
+		return g.cwdLoc(), nil, 0
 	}
-	if d != nil && d.path.Node != nil {
-		return d.path, d, 0
+	d, ok := g.ft.get(int(dirfd))
+	switch {
+	case !ok:
+		return namespace.Loc{}, nil, lxEBADF
+	case d.path.Node != nil:
+		l := d.path
+		l.Path = d.name()
+		return l, d, 0
+	case d.dirNode != nil && d.dirFS != nil:
+		return namespace.Loc{FS: d.dirFS, Node: d.dirNode, Path: d.name()}, d, 0
 	}
-	if d != nil && d.dirNode != nil && d.dirFS != nil {
-		return namespace.Loc{FS: d.dirFS, Node: d.dirNode, Path: gp}, d, 0
+	return namespace.Loc{Path: d.name()}, d, 0
+}
+
+// nodeAt is the object at loc: the one the walk found or the description
+// holds, or for a description known only by its name, what the name reaches
+// now.
+func (g *dguest) nodeAt(loc namespace.Loc, follow bool) (namespace.Loc, lxErrno) {
+	switch {
+	case loc.Node != nil:
+		return loc, 0
+	case loc.Dir != nil || loc.Path == "":
+		return namespace.Loc{}, lxENOENT
 	}
-	return namespace.Loc{Path: gp}, d, 0
+	l, err := g.vns().Resolve(loc.Path, follow)
+	if err != nil {
+		return namespace.Loc{}, osErrno(err)
+	}
+	return l, 0
 }
 
 // lastName returns the final component of a raw path argument ("" for "/").
@@ -546,7 +510,6 @@ func (g *dguest) unlinkat(dirfd int64, pathAddr uint64, flags int64) int64 {
 		return sErr(osErrno(err))
 	}
 	if fi.IsDir() {
-		g.dfs.removedDir(gp)
 		g.dfs.detachMounts(loc)
 	} else {
 		g.dfs.unlinked(loc.Node)
@@ -668,7 +631,6 @@ func (g *dguest) renameat2(odfd int64, oaddr uint64, ndfd int64, naddr uint64, f
 		}
 		g.ov.retarget(op, np, false)
 		if dexists && dfi.IsDir() {
-			g.dfs.removedDir(np)
 			g.dfs.detachMounts(nloc)
 		} else if dexists {
 			g.dfs.unlinked(nloc.Node)
@@ -1053,10 +1015,11 @@ func (g *dguest) fchmodat(dirfd int64, pathAddr uint64, mode uint32, flags int64
 	if flags&^(lxAtSymlinkNofollow|lxAtEmptyPath) != 0 {
 		return sErr(lxEINVAL)
 	}
-	gp, d, e := g.pathArg(dirfd, pathAddr, flags&lxAtSymlinkNofollow == 0, flags)
+	at, d, e := g.pathArgLoc(dirfd, pathAddr, flags&lxAtSymlinkNofollow == 0, flags)
 	if e != 0 {
 		return sErr(e)
 	}
+	gp := at.Path
 	if d != nil && !d.held() && !d.fx.opath {
 		return sErr(lxEBADF)
 	}
@@ -1066,9 +1029,9 @@ func (g *dguest) fchmodat(dirfd int64, pathAddr uint64, mode uint32, flags int64
 		// the sub-floor override runs in the backend. Without AT_SYMLINK_NOFOLLOW the
 		// final symlink is followed (chmod operates on the target) -- including a
 		// /proc/<pid>/fd/<n> magic link, how a runtime chmods a device it holds open.
-		loc, err := g.vns().Resolve(gp, flags&lxAtSymlinkNofollow == 0)
-		if err != nil {
-			return sErr(osErrno(err))
+		loc, e := g.nodeAt(at, flags&lxAtSymlinkNofollow == 0)
+		if e != 0 {
+			return sErr(e)
 		}
 		if loc.Node.Kind() == core.Symlink {
 			return sErr(lxEOPNOTSUPP)
@@ -1131,10 +1094,11 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 	if flags&^(lxAtSymlinkNofollow|lxAtEmptyPath) != 0 {
 		return sErr(lxEINVAL)
 	}
-	gp, d, e := g.pathArg(dirfd, pathAddr, flags&lxAtSymlinkNofollow == 0, flags)
+	at, d, e := g.pathArgLoc(dirfd, pathAddr, flags&lxAtSymlinkNofollow == 0, flags)
 	if e != 0 {
 		return sErr(e)
 	}
+	gp := at.Path
 	if d != nil && !d.held() && !d.fx.opath {
 		return 0 // stub-served stdio
 	}
@@ -1161,11 +1125,11 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 		// non-symlink; a -1 id leaves that id unchanged. Without AT_SYMLINK_NOFOLLOW
 		// the final symlink is followed (incl. a /proc/<pid>/fd magic link, how a
 		// runtime chowns a device it holds open).
-		loc, err := g.vns().Resolve(gp, flags&lxAtSymlinkNofollow == 0)
-		if err != nil {
-			return sErr(osErrno(err))
+		loc, e := g.nodeAt(at, flags&lxAtSymlinkNofollow == 0)
+		if e != 0 {
+			return sErr(e)
 		}
-		cur, ce := g.statGuest(gp)
+		cur, ce := g.statLoc(loc)
 		if ce != 0 {
 			return sErr(ce)
 		}
@@ -1255,15 +1219,16 @@ func (g *dguest) utimensat(dirfd int64, pathAddr, timesAddr uint64, flags int64)
 	if pathAddr == 0 && dirfd != lxAtFdcwd {
 		flags |= lxAtEmptyPath
 	}
-	gp, d, e := g.pathArg(dirfd, pathAddr, flags&lxAtSymlinkNofollow == 0, flags)
+	at, d, e := g.pathArgLoc(dirfd, pathAddr, flags&lxAtSymlinkNofollow == 0, flags)
 	if e != 0 {
 		return sErr(e)
 	}
+	gp := at.Path
 	if d != nil && !d.held() && !d.fx.opath {
 		return 0 // stub-served stdio
 	}
 	if omit[0] && omit[1] {
-		if _, e := g.lstatGuest(gp); e != 0 && d == nil {
+		if _, e := g.nodeAt(at, false); e != 0 && d == nil {
 			return sErr(e)
 		}
 		return 0
@@ -1288,9 +1253,9 @@ func (g *dguest) utimensat(dirfd int64, pathAddr, timesAddr uint64, flags int64)
 		// A pathname (or lower-backed fd) utimes routes through the overlay
 		// Namespace: resolve the node and set its times (copy-up and the host
 		// utimes run in the backend). An omitted time the backend keeps.
-		loc, err := g.vns().Resolve(gp, false)
-		if err != nil {
-			return sErr(osErrno(err))
+		loc, e := g.nodeAt(at, false)
+		if e != 0 {
+			return sErr(e)
 		}
 		var u core.AttrUpdate
 		if !omit[0] {
@@ -1327,11 +1292,15 @@ func (g *dguest) utimensat(dirfd int64, pathAddr, timesAddr uint64, flags int64)
 }
 
 func (g *dguest) truncate(pathAddr uint64, length int64) int64 {
-	gp, e := g.lookup(lxAtFdcwd, pathAddr, true)
+	loc, e := g.lookupLoc(lxAtFdcwd, pathAddr, true)
 	if e != 0 {
 		return sErr(e)
 	}
-	fi, e := g.lstatGuest(gp)
+	if loc.Node == nil {
+		return sErr(lxENOENT)
+	}
+	gp := loc.Path
+	fi, e := g.lstatLoc(loc)
 	if e != 0 {
 		return sErr(e)
 	}
@@ -1346,10 +1315,6 @@ func (g *dguest) truncate(pathAddr uint64, length int64) int64 {
 	}
 	// Truncate through the overlay backend: a writable open copies the file up,
 	// and the top copy's descriptor is truncated.
-	loc, err := g.vns().Resolve(gp, true)
-	if err != nil {
-		return sErr(osErrno(err))
-	}
 	if core.IsReadOnly(loc.FS) {
 		return sErr(lxEROFS)
 	}
@@ -1389,6 +1354,7 @@ func (g *dguest) statfs(dirfd int64, pathAddr, bufAddr uint64) int64 {
 	var s core.StatFS
 	var err error
 	var fsp string
+	var fsys core.FileSystem
 	if pathAddr == 0 {
 		d, ok := g.ft.get(int(dirfd))
 		if !ok {
@@ -1400,18 +1366,24 @@ func (g *dguest) statfs(dirfd int64, pathAddr, bufAddr uint64) int64 {
 			fsp = "/dev" // stub-served stdio: the guest's /dev
 		}
 	} else {
-		gp, e := g.lookup(lxAtFdcwd, pathAddr, true)
+		loc, e := g.lookupLoc(lxAtFdcwd, pathAddr, true)
 		if e != 0 {
 			return sErr(e)
 		}
-		fsp = gp
-		s, err = g.statfsPath(gp)
+		if loc.Node == nil {
+			return sErr(lxENOENT)
+		}
+		fsp, fsys = loc.Path, loc.FS
+		s, err = g.statfsLoc(loc)
 	}
 	if err != nil {
 		return sErr(osErrno(err))
 	}
 	var b [120]byte
 	magic := g.fsMagic(fsp)
+	if fsys != nil {
+		magic = fsMagicOf(fsys)
+	}
 	if magic == lxOverlayfsMagic && s.Type != 0 {
 		// A non-pseudo path reports the real backing host filesystem's type, not
 		// laboon's internal overlay: the guest sees an ordinary filesystem (ext4,
@@ -1447,9 +1419,15 @@ func (g *dguest) statfs(dirfd int64, pathAddr, bufAddr uint64) int64 {
 // type when known.
 func (g *dguest) fsMagic(gp string) uint64 {
 	if _, mfs := g.vns().MountOf(gp); mfs != nil {
-		if t, ok := mfs.(interface{ fsType() uint64 }); ok {
-			return t.fsType()
-		}
+		return fsMagicOf(mfs)
+	}
+	return lxOverlayfsMagic
+}
+
+// fsMagicOf is fsMagic for an object of the filesystem fsys.
+func fsMagicOf(fsys core.FileSystem) uint64 {
+	if t, ok := fsys.(interface{ fsType() uint64 }); ok {
+		return t.fsType()
 	}
 	return lxOverlayfsMagic
 }
@@ -1516,13 +1494,19 @@ func (g *dguest) statfsPath(gp string) (core.StatFS, error) {
 	if err != nil {
 		return core.StatFS{}, err
 	}
+	return g.statfsLoc(loc)
+}
+
+// statfsLoc is statfsPath of the object at loc.
+func (g *dguest) statfsLoc(loc namespace.Loc) (core.StatFS, error) {
 	if sf, ok := loc.FS.(core.StatFSer); ok {
 		st, err := sf.StatFS(loc.Node)
 		if !errors.Is(err, errors.ErrUnsupported) {
 			return st, err
 		}
 	}
-	if loc, err = g.vns().Resolve("/", false); err != nil {
+	loc, err := g.vns().Resolve("/", false)
+	if err != nil {
 		return core.StatFS{}, err
 	}
 	sf, ok := loc.FS.(core.StatFSer)
@@ -1538,21 +1522,16 @@ func (g *dguest) faccessat2(dirfd int64, pathAddr uint64, mode, flags int64) int
 	if mode&^7 != 0 || flags&^(lxAtEaccess|lxAtSymlinkNofollow|lxAtEmptyPath) != 0 {
 		return sErr(lxEINVAL)
 	}
-	if p := g.rawPath(pathAddr); pathAddr != 0 && (p != "" || flags&lxAtEmptyPath != 0) {
-		if loc, ok := g.deadCwd(dirfd, p); ok {
-			a, err := loc.Node.Stat()
-			if err != nil {
-				return sErr(osErrno(err))
-			}
-			return sErr(g.dacAccessInfo(core.FileInfo(".", a, loc.Node.ID()), mode, flags))
-		}
-	}
-	gp, d, e := g.pathArg(dirfd, pathAddr, flags&lxAtSymlinkNofollow == 0, flags)
+	loc, d, e := g.pathArgLoc(dirfd, pathAddr, flags&lxAtSymlinkNofollow == 0, flags)
 	if e != 0 {
 		return sErr(e)
 	}
 	if d != nil && !d.held() && !d.fx.opath {
 		return 0
 	}
-	return sErr(g.dacAccess(gp, mode, flags))
+	fi, e := g.lstatFound(loc)
+	if e != 0 {
+		return sErr(e)
+	}
+	return sErr(g.dacAccessInfo(fi, mode, flags))
 }

@@ -67,11 +67,10 @@ func BenchmarkResolveStat(b *testing.B) {
 	abs := func(i int) string { return fmt.Sprint(dir, "/f", i) }
 	rel := func(i int) string { return fmt.Sprint("f", i) }
 	follow := Walk{FollowLast: true}
-	fromDir := Walk{Start: dir, FollowLast: true}
+	fromDir := Walk{Start: dloc, FollowLast: true}
 
 	run("absolute", follow, abs, nil)
 	run("relative", fromDir, rel, nil)
-	run("relativeHeld", Walk{From: dloc, FollowLast: true}, rel, nil)
 	run("afterWrite", follow, abs, func() {
 		loc, err := ns.Resolve(dir+"/w", false)
 		if err != nil {

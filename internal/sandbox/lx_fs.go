@@ -1184,32 +1184,16 @@ func indexByte(b []byte, c byte) int {
 // Linux's, so dirfd arguments must be compared against the Linux constant.
 const lxAtFdcwd = -100
 
-// rootDir is the overlay-absolute directory the process sees as "/".
-func (g *dguest) rootDir() string {
-	if r := g.chrootRoot(); r != "" {
-		return r
-	}
-	return "/"
-}
-
 // resolve follows symlinks in gp, an absolute path in the Namespace (already
 // joined onto the process root), and returns the symlink-free path it names. followLast controls
 // the final component (lstat/readlink/unlink don't follow).
 func (g *dguest) resolve(gp string, followLast bool) (string, lxErrno) {
-	if loc, e, ok := g.deadRoot(gp); ok {
-		return loc.Path, e
-	}
-	w := namespace.Walk{Root: g.rootDir(), Start: "/", FollowLast: followLast}
-	return g.walk(w, strings.TrimLeft(gp, "/"))
-}
-
-// walk resolves p in the guest's Namespace as w says.
-func (g *dguest) walk(w namespace.Walk, p string) (string, lxErrno) {
-	gp, err := w.Path(g.vns(), p)
+	w := namespace.Walk{Root: g.rootLoc(), Start: g.vns().RootLoc(), FollowLast: followLast}
+	loc, err := w.Loc(g.vns(), strings.TrimLeft(gp, "/"))
 	if err != nil {
 		return "", osErrno(err)
 	}
-	return gp, 0
+	return loc.Path, 0
 }
 
 // walkAt resolves the guest path argument p, relative to dirfd, to the
@@ -1228,16 +1212,10 @@ func (g *dguest) walkLocAt(dirfd int64, p string, followLast bool) (namespace.Lo
 // walkLoc is walkLocAt; with parent, the final name is looked up in its
 // directory, which the location reports (Loc.Dir) for the caller to act in.
 func (g *dguest) walkLoc(dirfd int64, p string, followLast, parent bool) (namespace.Loc, lxErrno) {
-	if loc, ok := g.deadCwd(dirfd, p); ok {
-		return loc, 0
-	}
-	if loc, e, ok := g.deadRoot(p); ok {
-		return loc, e
-	}
-	w := namespace.Walk{Root: g.rootDir(), FollowLast: followLast, Parent: parent}
+	w := namespace.Walk{Root: g.rootLoc(), FollowLast: followLast, Parent: parent}
 	if !path.IsAbs(p) {
 		var e lxErrno
-		if w.Start, w.From, p, e = g.relStart(dirfd, p); e != 0 {
+		if w.Start, e = g.startLoc(dirfd); e != 0 {
 			return namespace.Loc{}, e
 		}
 	}
@@ -1248,67 +1226,20 @@ func (g *dguest) walkLoc(dirfd int64, p string, followLast, parent bool) (namesp
 	return loc, 0
 }
 
-// startDir is the directory a relative path from dirfd starts at.
-func (g *dguest) startDir(dirfd int64) (string, lxErrno) {
+// startLoc is the held directory a relative path from dirfd starts at: the
+// working directory, or the directory dirfd has open.
+func (g *dguest) startLoc(dirfd int64) (namespace.Loc, lxErrno) {
 	if dirfd = int64(int32(dirfd)); dirfd == lxAtFdcwd {
-		return g.getCwd(), 0
+		return g.cwdLoc(), 0
 	}
 	d, ok := g.ft.get(int(dirfd))
 	if !ok {
-		return "", lxEBADF
+		return namespace.Loc{}, lxEBADF
 	}
-	return d.name(), 0
-}
-
-// relStart is where the relative path p from dirfd starts: the path, the
-// held directory when there is one, which the walk begins at whatever was
-// renamed since, and what of p is left to walk from there. Below a removed
-// working directory no name resolves, while ".." leaves it for its parent,
-// as on Linux.
-func (g *dguest) relStart(dirfd int64, p string) (string, namespace.Loc, string, lxErrno) {
-	if int64(int32(dirfd)) != lxAtFdcwd {
-		d, ok := g.ft.get(int(int32(dirfd)))
-		if !ok {
-			return "", namespace.Loc{}, "", lxEBADF
-		}
-		if d.dirNode != nil && d.dirFS != nil {
-			from := namespace.Loc{FS: d.dirFS, Node: d.dirNode, Path: d.name()}
-			if l, ok := g.vns().Locate(from); ok {
-				from.Path = l.Path // wherever anyone moved it
-			}
-			return from.Path, from, p, 0
-		}
-		return d.name(), namespace.Loc{}, p, 0
+	if d.dirNode == nil || d.dirFS == nil {
+		return namespace.Loc{}, lxENOTDIR
 	}
-	c, live := g.cwdNow()
-	if c.pin != nil && !c.gone {
-		return c.path(), namespace.Loc{FS: c.loc.FS, Node: c.pin.node, Path: c.path()}, p, 0
-	}
-	if live {
-		return c.path(), namespace.Loc{}, p, 0
-	}
-	first, rest, _ := strings.Cut(p, "/")
-	if first != ".." {
-		return "", namespace.Loc{}, "", lxENOENT
-	}
-	if rest = strings.TrimLeft(rest, "/"); rest == "" {
-		rest = "."
-	}
-	return path.Dir(c.path()), namespace.Loc{}, rest, 0
-}
-
-// deadCwd is the working directory itself when p names nothing but it ("."
-// and "/" alone) and no path reaches it any more: a removed directory, which
-// the walk cannot reach by its path.
-func (g *dguest) deadCwd(dirfd int64, p string) (namespace.Loc, bool) {
-	if int64(int32(dirfd)) != lxAtFdcwd || strings.Trim(p, "./") != "" || strings.Contains(p, "..") || path.IsAbs(p) {
-		return namespace.Loc{}, false
-	}
-	c, live := g.cwdNow()
-	if live || c.pin == nil {
-		return namespace.Loc{}, false
-	}
-	return c.loc, true
+	return namespace.Loc{FS: d.dirFS, Node: d.dirNode, Path: d.name()}, 0
 }
 
 // linkTarget reads gp as a symlink through the overlay (upper wins, whiteouts
@@ -1823,11 +1754,7 @@ func (g *dguest) statPath(dirfd int64, pathAddr uint64, flags int64) (lxStat, lx
 			return lxStat{}, lxENOENT
 		}
 		if dirfd == lxAtFdcwd {
-			c, live := g.cwdNow()
-			if !live && c.pin != nil {
-				return g.statLoc(c.loc)
-			}
-			return g.statGuest(c.path())
+			return g.statLoc(g.cwdLoc())
 		}
 		return g.fdStat(dirfd)
 	}
@@ -1841,10 +1768,13 @@ func (g *dguest) statPath(dirfd int64, pathAddr uint64, flags int64) (lxStat, lx
 			return s, e
 		}
 	}
+	if loc.Node == nil {
+		return lxStat{}, lxENOENT
+	}
 	// The walk's own location is stated, not found again by a second walk.
 	st, e := g.statLoc(loc)
-	if g.ov.mk.await(loc.Path) {
-		return g.statNode(loc.Path)
+	if g.ov.mk.await(loc.Path) && loc.Node != nil {
+		return g.statLoc(loc)
 	}
 	return st, e
 }
@@ -1968,16 +1898,11 @@ func HostDevIno(fi os.FileInfo) (dev, ino uint64) {
 }
 
 func (g *dguest) getcwd(bufAddr uint64, n int64) int64 {
-	c, live := g.cwdNow()
+	at, live := g.cwdRef().where(g)
 	if !live {
 		return sErr(lxENOENT) // the cwd was removed
 	}
-	if c.pin == nil {
-		if _, e := g.lstatGuest(c.path()); e != 0 {
-			return sErr(lxENOENT)
-		}
-	}
-	cwd := g.visibleCwd(c.path())
+	cwd := g.visibleCwd(at)
 	b := append([]byte(cwd), 0)
 	if int64(len(b)) > n {
 		return sErr(lxERANGE)
@@ -2223,14 +2148,10 @@ func (g *dguest) fchdir(fd int64) int64 {
 	if !d.isDir {
 		return sErr(lxENOTDIR)
 	}
-	loc, err := g.vns().Resolve(d.name(), true)
-	switch {
-	case d.dirNode != nil && (err != nil || loc.Node.ID() != d.dirNode.ID()):
-		loc = namespace.Loc{Node: d.dirNode}
-	case err != nil:
-		loc = namespace.Loc{}
+	if d.dirNode == nil || d.dirFS == nil {
+		return sErr(lxENOTDIR)
 	}
-	g.setCwd(dirLoc(d.name(), loc.Node, loc.FS))
+	g.setCwd(dirLoc(d.name(), d.dirNode, d.dirFS))
 	return 0
 }
 

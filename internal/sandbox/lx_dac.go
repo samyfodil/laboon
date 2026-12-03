@@ -58,21 +58,32 @@ func (g *dguest) dacCheck(gp string, want int) lxErrno {
 	return lxEACCES
 }
 
-// dacOpen checks an open of gp with Linux open flags.
-func (g *dguest) dacOpen(gp string, flags int64) lxErrno {
+// dacOpen checks an open, with Linux open flags, of what its walk found at
+// loc: the object, or for a create the directory the name is missing from.
+func (g *dguest) dacOpen(loc namespace.Loc, flags int64) lxErrno {
 	const oPath = 0x200000
 	c, ok := g.fsCred()
 	if !ok {
 		return 0
 	}
-	fi, le := g.lstatGuest(gp)
-	if le != 0 {
-		if le == lxENOENT && flags&lxOCreat != 0 {
-			return g.dacCheck(path.Dir(gp), mayWrite|mayExec)
+	if loc.Node == nil {
+		if flags&lxOCreat == 0 {
+			return 0
 		}
-		return 0
+		if loc.Dir == nil {
+			return g.dacCheck(path.Dir(loc.Path), mayWrite|mayExec)
+		}
+		a, err := loc.Dir.Stat()
+		if err != nil || g.dacFile(&c, core.FileInfo(path.Base(path.Dir(loc.Path)), a, loc.Dir.ID()), mayWrite|mayExec) {
+			return 0
+		}
+		return lxEACCES
 	}
 	if flags&oPath != 0 {
+		return 0
+	}
+	fi, le := g.lstatLoc(loc)
+	if le != 0 {
 		return 0
 	}
 	want := 0
@@ -93,9 +104,28 @@ func (g *dguest) dacOpen(gp string, flags int64) lxErrno {
 	return 0
 }
 
-// dacCreate checks that gp may be created in its directory.
-func (g *dguest) dacCreate(gp string) lxErrno {
-	return g.dacCheck(path.Dir(gp), mayWrite|mayExec)
+// sockDir is the directory a bind of the socket the walk to loc named makes
+// it in, as mknod would: the one the walk found the name missing from, which
+// the caller may create in; EADDRINUSE when the name is there.
+func (g *dguest) sockDir(loc namespace.Loc) (namespace.Loc, lxErrno) {
+	if loc.Node != nil {
+		return namespace.Loc{}, lxEADDRINUSE
+	}
+	ploc, e := g.dirOf(loc)
+	if e != 0 {
+		return namespace.Loc{}, e
+	}
+	a, err := ploc.Node.Stat()
+	switch {
+	case err != nil:
+		return namespace.Loc{}, osErrno(err)
+	case a.Kind != core.Dir:
+		return namespace.Loc{}, lxENOTDIR
+	}
+	if c, ok := g.fsCred(); ok && !g.dacFile(&c, core.FileInfo(path.Base(ploc.Path), a, ploc.Node.ID()), mayWrite|mayExec) {
+		return namespace.Loc{}, lxEACCES
+	}
+	return ploc, 0
 }
 
 // dacCreateIn checks that a name may be created in the directory dir.

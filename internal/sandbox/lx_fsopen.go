@@ -230,27 +230,17 @@ func (g *dguest) openat2(dirfd int64, pathAddr, howAddr, size uint64) int64 {
 // IN_ROOT treats dirfd as the root; BENEATH refuses to leave it; NO_SYMLINKS
 // refuses any symlink and NO_MAGICLINKS a procfs magic link.
 func (g *dguest) resolveHow(dirfd int64, p string, follow bool, resolve uint64) (namespace.Loc, lxErrno) {
-	if resolve&(lxResolveInRoot|lxResolveBeneath) == 0 {
-		if loc, e, ok := g.deadRoot(p); ok {
-			return loc, e
-		}
-	}
 	w := namespace.Walk{
-		Root:       g.rootDir(),
+		Root:       g.rootLoc(),
 		InRoot:     resolve&lxResolveInRoot != 0,
 		Beneath:    resolve&lxResolveBeneath != 0,
 		NoSymlinks: resolve&lxResolveNoSymlinks != 0,
 		NoMagic:    resolve&(lxResolveNoMagiclinks|lxResolveNoSymlinks) != 0,
 		FollowLast: follow,
 	}
-	if !path.IsAbs(p) {
+	if !path.IsAbs(p) || w.InRoot || w.Beneath {
 		var e lxErrno
-		if w.Start, w.From, p, e = g.relStart(dirfd, p); e != 0 {
-			return namespace.Loc{}, e
-		}
-	} else if w.InRoot || w.Beneath {
-		var e lxErrno
-		if w.Start, e = g.startDir(dirfd); e != 0 {
+		if w.Start, e = g.startLoc(dirfd); e != 0 {
 			return namespace.Loc{}, e
 		}
 	}
@@ -273,12 +263,6 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 	if opath {
 		flags &= lxOPath | lxOCloexec | lxODirectory | lxONofollow
 	}
-	if loc, ok := g.deadCwd(dirfd, p); ok && !opath {
-		if flags&(lxOAccmod|lxOCreat|lxOTrunc|lxOTmpfile) != 0 {
-			return sErr(lxEISDIR)
-		}
-		return g.openDirLoc(loc, loc.Path, flags)
-	}
 	tmpfile := flags&lxOTmpfile != 0
 	creat := flags&lxOCreat != 0 && !tmpfile
 	excl := creat && flags&lxOExcl != 0
@@ -300,12 +284,12 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 	if (creat || flags&lxOAccmod != lxORdonly || flags&lxOTrunc != 0) && g.readOnlyMount(gp) {
 		return sErr(lxEROFS)
 	}
-	if de := g.dacOpen(gp, flags); de != 0 {
+	if de := g.dacOpen(wloc, flags); de != 0 {
 		return sErr(de)
 	}
 	var fi os.FileInfo
 	se := lxENOENT
-	if wloc.Node != nil || wloc.Dir == nil {
+	if wloc.Node != nil {
 		fi, se = g.lstatLoc(wloc)
 	}
 	if se != 0 {
@@ -338,10 +322,7 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 	case slash && !isDir:
 		return sErr(lxENOTDIR)
 	}
-	loc, le := g.found(wloc)
-	if le != 0 {
-		return sErr(le)
-	}
+	loc := wloc
 	if opath {
 		d := pathDesc(loc, gp)
 		d.isDir = isDir

@@ -648,7 +648,7 @@ func (g *dguest) pseudoOpen(gp string, flags int64) (int64, bool) {
 		if err != nil {
 			return sErr(osErrno(err)), true
 		}
-		d = &dfile{f: f, gp: gp, isDir: true, stub: -1, dirNode: loc.Node, dinfo: core.FileInfo(path.Base(gp), info, loc.Node.ID())}
+		d = &dfile{f: f, gp: gp, isDir: true, stub: -1, dirNode: loc.Node, dirFS: loc.FS, dinfo: core.FileInfo(path.Base(gp), info, loc.Node.ID())}
 		d.dirID, d.dirIDok = g.ov.canon(loc.Node.ID()), true
 	case pFile:
 		if wr && !n.write {

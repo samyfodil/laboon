@@ -65,6 +65,18 @@ func wantGone(t *testing.T, ns *Namespace, p string) {
 	}
 }
 
+// heldAt is the location p resolves to, as a process holds it.
+func heldAt(t *testing.T, ns *Namespace, p string) Loc {
+	t.Helper()
+	loc, err := ns.Resolve(p, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loc.Path = absPath(loc.Path)
+	t.Cleanup(Hold(loc.Node))
+	return loc
+}
+
 func walkPath(t *testing.T, ns *Namespace, w Walk, p string) string {
 	t.Helper()
 	gp, err := w.Path(ns, p)
@@ -117,7 +129,7 @@ func TestResolveCacheSurvivesWritableOpen(t *testing.T) {
 // for both the old and the new name.
 func TestResolveCacheRename(t *testing.T) {
 	ofs, _, ns := cacheTree(t, map[string]string{"a/d/x": "x"})
-	rel := Walk{Start: "/a", FollowLast: true}
+	rel := Walk{Start: heldAt(t, ns, "/a"), FollowLast: true}
 	if gp := walkPath(t, ns, rel, "d/x"); gp != "/a/d/x" {
 		t.Fatalf("d/x from /a = %q", gp)
 	}
@@ -142,7 +154,7 @@ func TestResolveCacheRename(t *testing.T) {
 // cached walk through the old directory must not survive the swap.
 func TestResolveCacheSymlinkSwap(t *testing.T) {
 	ofs, _, ns := cacheTree(t, map[string]string{"a/d/f": "inside", "other/f": "outside"})
-	rel := Walk{Start: "/a", FollowLast: true}
+	rel := Walk{Start: heldAt(t, ns, "/a"), FollowLast: true}
 	if got := content(t, mustLoc(t, ns, "/a/d/f", true).Node); got != "inside" {
 		t.Fatalf("/a/d/f = %q", got)
 	}
@@ -280,14 +292,17 @@ func TestResolveCacheMount(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(mdir, "y"), []byte("mounted"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	rel := Walk{Start: "/m", FollowLast: true}
+	rel := Walk{Start: heldAt(t, ns, "/m"), FollowLast: true}
 	mustLoc(t, ns, "/m/x", true)
 	walkPath(t, ns, rel, "x")
 	wantGone(t, ns, "/m/y")
 
 	ns.MountShadow("/m", newTestDirFS(mdir))
 	wantGone(t, ns, "/m/x")
-	if _, err := rel.Path(ns, "x/z"); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := rel.Path(ns, "x/z"); !errors.Is(err, ErrNotDir) {
+		t.Fatalf("x/z from the /m the mount covers: %v", err)
+	}
+	if _, err := (Walk{Start: heldAt(t, ns, "/m"), FollowLast: true}).Path(ns, "x/z"); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("x/z from /m under the mount: %v", err)
 	}
 	if got := content(t, mustLoc(t, ns, "/m/y", true).Node); got != "mounted" {
@@ -311,13 +326,13 @@ func TestResolveCacheMount(t *testing.T) {
 func TestResolveCacheStartAndRoot(t *testing.T) {
 	ofs, _, ns := cacheTree(t, map[string]string{"a/f": "a", "b/f": "b", "f": "top"})
 	for i := 0; i < 2; i++ {
-		if gp := walkPath(t, ns, Walk{Start: "/a", FollowLast: true}, "f"); gp != "/a/f" {
+		if gp := walkPath(t, ns, Walk{Start: heldAt(t, ns, "/a"), FollowLast: true}, "f"); gp != "/a/f" {
 			t.Fatalf("f from /a = %q", gp)
 		}
-		if gp := walkPath(t, ns, Walk{Start: "/b", FollowLast: true}, "f"); gp != "/b/f" {
+		if gp := walkPath(t, ns, Walk{Start: heldAt(t, ns, "/b"), FollowLast: true}, "f"); gp != "/b/f" {
 			t.Fatalf("f from /b = %q", gp)
 		}
-		if gp := walkPath(t, ns, Walk{Start: "/a", FollowLast: true}, "../b/f"); gp != "/b/f" {
+		if gp := walkPath(t, ns, Walk{Start: heldAt(t, ns, "/a"), FollowLast: true}, "../b/f"); gp != "/b/f" {
 			t.Fatalf("../b/f from /a = %q", gp)
 		}
 	}
@@ -326,16 +341,16 @@ func TestResolveCacheStartAndRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {
-		if gp := walkPath(t, ns, Walk{Start: "/a", FollowLast: true}, "l"); gp != "/f" {
+		if gp := walkPath(t, ns, Walk{Start: heldAt(t, ns, "/a"), FollowLast: true}, "l"); gp != "/f" {
 			t.Fatalf("l from /a = %q", gp)
 		}
-		if gp := walkPath(t, ns, Walk{Root: "/a", Start: "/a", FollowLast: true}, "l"); gp != "/a/f" {
+		if gp := walkPath(t, ns, Walk{Root: heldAt(t, ns, "/a"), Start: heldAt(t, ns, "/a"), FollowLast: true}, "l"); gp != "/a/f" {
 			t.Fatalf("l from /a under root /a = %q", gp)
 		}
-		if gp := walkPath(t, ns, Walk{Root: "/a", FollowLast: true}, "/l"); gp != "/a/f" {
+		if gp := walkPath(t, ns, Walk{Root: heldAt(t, ns, "/a"), FollowLast: true}, "/l"); gp != "/a/f" {
 			t.Fatalf("/l under root /a = %q", gp)
 		}
-		if gp := walkPath(t, ns, Walk{Root: "/a", Start: "/a", FollowLast: true}, "../f"); gp != "/a/f" {
+		if gp := walkPath(t, ns, Walk{Root: heldAt(t, ns, "/a"), Start: heldAt(t, ns, "/a"), FollowLast: true}, "../f"); gp != "/a/f" {
 			t.Fatalf("../f from /a under root /a = %q", gp)
 		}
 	}

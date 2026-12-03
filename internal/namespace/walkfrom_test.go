@@ -35,7 +35,7 @@ func TestWalkFromHeld(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	w := Walk{From: held}
+	w := Walk{Start: held}
 	loc, err := w.Loc(ns, "in")
 	if err != nil || loc.Node == nil {
 		t.Fatalf("in from held after exchange: %v %v", loc, err)
@@ -59,7 +59,7 @@ func TestWalkFromHeld(t *testing.T) {
 		t.Fatal(err)
 	}
 	held.Path = "/b"
-	w = Walk{From: held}
+	w = Walk{Start: held}
 	if loc, err = w.Loc(ns, "./."); err != nil || loc.Node.ID() != held.Node.ID() {
 		t.Fatalf("./. of removed = %+v %v", loc, err)
 	}
