@@ -435,9 +435,9 @@ func (g *dguest) recvOne(d *dfile, addr uint64, m msghdr, flags uint32) int64 {
 		room = 0
 	}
 	ctl, cf := g.recvCreds(d, &r, room)
-	if len(r.oob) > 0 {
+	if r.hasControl() {
 		rest := max(room-len(ctl), 0)
-		dctl, df := g.guestControl(r.oob, rest, flags&lxMsgCmsgCloexec != 0, flags&lxMsgPeek != 0)
+		dctl, df := g.guestControl(&r, rest, flags&lxMsgCmsgCloexec != 0, flags&lxMsgPeek != 0)
 		ctl = append(ctl, dctl...)
 		cf |= df
 	}

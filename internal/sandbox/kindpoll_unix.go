@@ -48,6 +48,9 @@ func (sockOps) poll(_ *dguest, d *dfile, w *waiter) (uint16, pollKind) {
 		return pollDefaultMask, pollFixed
 	}
 	queue(&hw.q, w)
+	if _, ok := d.sk.heldLen(); ok {
+		return sockLevel(d) | lxPollIn | lxPollRdnorm, pollQueue
+	}
 	return sockLevel(d), pollQueue
 }
 

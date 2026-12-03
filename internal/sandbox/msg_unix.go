@@ -303,7 +303,16 @@ func claimToken(fd int, run *dnet, peek bool) *dfile {
 // waiting in its listen queue, are released, as Linux's unix_release_sock
 // purges them.
 func (d *dfile) dropQueued() {
-	if d.sk == nil || d.sk.family != lxAFUnix || d.sk.adopted || d.f == nil {
+	if d.sk == nil {
+		return
+	}
+	if h := d.sk.held; h != nil {
+		d.sk.held = nil
+		for _, x := range h.rights {
+			x.unref()
+		}
+	}
+	if d.sk.family != lxAFUnix || d.sk.adopted || d.f == nil {
 		return
 	}
 	h := hostFd(d.f)
@@ -476,11 +485,12 @@ func closeAll(fds []int) {
 
 // recvResult is one received message, ready for the guest.
 type recvResult struct {
-	data  []byte // at most what the guest asked for
-	full  int    // the datagram's real length (== len(data) for a stream)
-	from  []byte // guest sockaddr of the sender, nil if none
-	oob   []byte // Darwin control messages
-	flags uint32 // Linux msg_flags
+	data   []byte   // at most what the guest asked for
+	full   int      // the datagram's real length (== len(data) for a stream)
+	from   []byte   // guest sockaddr of the sender, nil if none
+	oob    []byte   // host control messages
+	rights []*dfile // the descriptions a held message carries
+	flags  uint32   // Linux msg_flags
 }
 
 // recv receives up to n bytes (n at most sendChunk for a stream). A datagram
@@ -495,6 +505,20 @@ func (g *dguest) recv(d *dfile, n, oobCap int, flags uint32) (recvResult, lxErrn
 	if sk.nl != nil && sk.nl.overrun.Swap(false) {
 		return r, lxENOBUFS
 	}
+	// Rights the caller takes no control data for are still received, and
+	// closed, as Linux's scm_recv drops them.
+	unwanted := oobCap == 0 && sk.family == lxAFUnix
+	if unwanted {
+		oobCap = recvOobCap(sk)
+	}
+	peek := flags&lxMsgPeek != 0
+	if r, ok := sk.takeHeld(n, peek); ok {
+		if unwanted {
+			g.guestControl(&r, 0, false, peek)
+			r.oob, r.rights = nil, nil
+		}
+		return r, 0
+	}
 	size := min(n, sendChunk)
 	if sk.typ != lxSockStream {
 		floor := 65536
@@ -504,12 +528,6 @@ func (g *dguest) recv(d *dfile, n, oobCap int, flags uint32) (recvResult, lxErrn
 		size = min(max(n, floor), dgramMax)
 	}
 	buf := g.rbufOf(size) // reused per-thread; the data is scattered to the guest before return
-	// Rights the caller takes no control data for are still received, and
-	// closed, as Linux's scm_recv drops them.
-	unwanted := oobCap == 0 && sk.family == lxAFUnix
-	if unwanted {
-		oobCap = recvOobCap(sk)
-	}
 	var oob []byte
 	if oobCap > 0 {
 		oob = make([]byte, oobCap)
@@ -559,7 +577,15 @@ func (g *dguest) recv(d *dfile, n, oobCap int, flags uint32) (recvResult, lxErrn
 		}
 	}
 	r.full = got
-	if sk.sp != nil && flags&lxMsgPeek == 0 {
+	if peek && !hostPeeksRights && sk.family == lxAFUnix && hasRights(r.oob) {
+		r, e := g.holdPeeked(d, n, got)
+		if e == 0 && unwanted {
+			g.guestControl(&r, 0, false, true)
+			r.oob, r.rights = nil, nil
+		}
+		return r, e
+	}
+	if sk.sp != nil && !peek {
 		sk.sp.queue(sk.side, -got)
 		sk.sp.received(sk.side, got == 0)
 	}
@@ -569,11 +595,112 @@ func (g *dguest) recv(d *dfile, n, oobCap int, flags uint32) (recvResult, lxErrn
 	}
 	r.data = buf[:got]
 	if unwanted && r.oob != nil {
-		g.guestControl(r.oob, 0, false, flags&lxMsgPeek != 0)
+		g.guestControl(&r, 0, false, peek)
 		r.oob = nil
 	}
 	return r, 0
 }
+
+// heldMsg is a message holdPeeked took off its host socket.
+type heldMsg struct {
+	data   []byte
+	from   []byte
+	oob    []byte   // its host control messages but SCM_RIGHTS
+	rights []*dfile // a reference to each description its SCM_RIGHTS named
+}
+
+func hasRights(oob []byte) bool {
+	msgs, _ := unix.ParseSocketControlMessage(oob)
+	for i := range msgs {
+		if msgs[i].Header.Level == unix.SOL_SOCKET && msgs[i].Header.Type == unix.SCM_RIGHTS {
+			return true
+		}
+	}
+	return false
+}
+
+// holdPeeked takes the message a peek found carrying descriptors off the
+// host socket, which cannot show them to a peek (hostPeeksRights), and holds
+// it, its rights as the descriptions they name, for the receives that follow
+// (takeHeld). The peek of up to n bytes, of the full bytes found, is answered
+// from it.
+func (g *dguest) holdPeeked(d *dfile, n, full int) (recvResult, lxErrno) {
+	sk := d.sk
+	buf := make([]byte, max(full, 1))
+	oob := make([]byte, recvOobCap(sk))
+	m, oobn, _, from, err := unix.Recvmsg(hostFd(d.f), buf, oob, unix.MSG_DONTWAIT)
+	if err != nil {
+		return recvResult{}, osErrno(err)
+	}
+	h := &heldMsg{data: buf[:m]}
+	if from != nil {
+		h.from = g.guestFrom(sk, from)
+	}
+	msgs, _ := unix.ParseSocketControlMessage(oob[:oobn])
+	for i := range msgs {
+		fds, err := unix.ParseUnixRights(&msgs[i])
+		if err != nil {
+			h.oob = append(h.oob, hostCmsg(msgs[i].Header.Level, msgs[i].Header.Type, msgs[i].Data)...)
+			continue
+		}
+		for _, fd := range fds {
+			h.rights = append(h.rights, g.received(fd, false))
+		}
+	}
+	if sk.sp != nil {
+		sk.sp.queue(sk.side, -m)
+		sk.sp.received(sk.side, false)
+	}
+	sk.mu.Lock()
+	sk.held = h
+	sk.mu.Unlock()
+	r, _ := sk.takeHeld(n, true)
+	return r, 0
+}
+
+// takeHeld answers a receive of up to n bytes from the held message, if
+// there is one: a peek leaves it, giving the caller a reference to each of
+// its descriptions; a receive takes it, or on a stream the bytes it reads,
+// the descriptions going with the first.
+func (sk *dsock) takeHeld(n int, peek bool) (recvResult, bool) {
+	sk.mu.Lock()
+	defer sk.mu.Unlock()
+	h := sk.held
+	if h == nil {
+		return recvResult{}, false
+	}
+	k := min(n, len(h.data))
+	r := recvResult{data: append([]byte(nil), h.data[:k]...), full: len(h.data), from: h.from, oob: h.oob, rights: h.rights}
+	switch {
+	case sk.typ == lxSockStream:
+		r.full = k
+	case k < len(h.data):
+		r.flags |= lxMsgTrunc
+	}
+	switch {
+	case peek:
+		for _, d := range h.rights {
+			d.refs.Add(1)
+		}
+	case sk.typ == lxSockStream && k < len(h.data):
+		h.data, h.oob, h.rights = h.data[k:], nil, nil
+	default:
+		sk.held = nil
+	}
+	return r, true
+}
+
+// heldLen is the length of the held message, if there is one.
+func (sk *dsock) heldLen() (int, bool) {
+	sk.mu.Lock()
+	defer sk.mu.Unlock()
+	if sk.held == nil {
+		return 0, false
+	}
+	return len(sk.held.data), true
+}
+
+func (r *recvResult) hasControl() bool { return len(r.oob) > 0 || len(r.rights) > 0 }
 
 // recvInto receives into the iovec list. MSG_WAITALL on a blocking stream
 // keeps receiving, a chunk at a time, until the whole list is filled or the
@@ -657,13 +784,16 @@ func (g *dguest) guestFrom(sk *dsock, sa unix.Sockaddr) []byte {
 // guestControl converts received Darwin control messages to the guest's
 // layout within room bytes. SCM_RIGHTS fds become guest fds; ones that do
 // not fit are dropped and reported with MSG_CTRUNC.
-func (g *dguest) guestControl(oob []byte, room int, cloexec, peek bool) ([]byte, uint32) {
-	msgs, err := unix.ParseSocketControlMessage(oob)
-	if err != nil {
-		return nil, 0
-	}
+func (g *dguest) guestControl(r *recvResult, room int, cloexec, peek bool) ([]byte, uint32) {
 	var out []byte
 	var flags uint32
+	if len(r.rights) > 0 {
+		out, flags = g.putRights(out, r.rights, room, cloexec)
+	}
+	msgs, err := unix.ParseSocketControlMessage(r.oob)
+	if err != nil {
+		return out, flags
+	}
 	sort.SliceStable(msgs, func(i, j int) bool {
 		_, _, _, ri, _ := lxCmsg(&msgs[i])
 		_, _, _, rj, _ := lxCmsg(&msgs[j])
@@ -680,38 +810,52 @@ func (g *dguest) guestControl(oob []byte, room int, cloexec, peek bool) ([]byte,
 		if err != nil {
 			continue
 		}
-		fit := 0
-		if left := room - len(out) - 16; left >= 4 {
-			fit = min(len(fds), left/4)
+		ds := make([]*dfile, len(fds))
+		for j, fd := range fds {
+			ds[j] = g.received(fd, peek)
 		}
-		for _, fd := range fds[fit:] {
-			g.received(fd, peek).unref()
-		}
-		if fit < len(fds) {
-			flags |= lxMsgCtrunc
-		}
-		if fit == 0 {
-			continue
-		}
-		c := make([]byte, 16+4*fit)
-		put64(c, uint64(16+4*fit))
-		put32(c[8:], 1)
-		put32(c[12:], lxScmRights)
-		for j, fd := range fds[:fit] {
-			d := g.received(fd, peek)
-			gfd := g.ft.add(d, 0)
-			d.unref()
-			if cloexec {
-				g.ft.setCloexec(gfd, true)
-			}
-			put32(c[16+4*j:], uint32(gfd))
-		}
-		for len(c)%8 != 0 && len(out)+len(c) < room {
-			c = append(c, 0)
-		}
-		out = append(out, c...)
+		var f uint32
+		out, f = g.putRights(out, ds, room, cloexec)
+		flags |= f
 	}
 	return out, flags
+}
+
+// putRights installs the descriptions ds, one reference each for the
+// caller, in the guest's table and appends them to out as an SCM_RIGHTS
+// message within room bytes; those that do not fit are released, with
+// MSG_CTRUNC.
+func (g *dguest) putRights(out []byte, ds []*dfile, room int, cloexec bool) ([]byte, uint32) {
+	var flags uint32
+	fit := 0
+	if left := room - len(out) - 16; left >= 4 {
+		fit = min(len(ds), left/4)
+	}
+	for _, d := range ds[fit:] {
+		d.unref()
+	}
+	if fit < len(ds) {
+		flags |= lxMsgCtrunc
+	}
+	if fit == 0 {
+		return out, flags
+	}
+	c := make([]byte, 16+4*fit)
+	put64(c, uint64(16+4*fit))
+	put32(c[8:], 1)
+	put32(c[12:], lxScmRights)
+	for j, d := range ds[:fit] {
+		gfd := g.ft.add(d, 0)
+		d.unref()
+		if cloexec {
+			g.ft.setCloexec(gfd, true)
+		}
+		put32(c[16+4*j:], uint32(gfd))
+	}
+	for len(c)%8 != 0 && len(out)+len(c) < room {
+		c = append(c, 0)
+	}
+	return append(out, c...), flags
 }
 
 // adoptRecvFd wraps a host fd received over SCM_RIGHTS as a new open-file

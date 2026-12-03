@@ -52,8 +52,9 @@ type dsock struct {
 	vpeer      []byte // vnet: the loopback or virtual-network peer a virtual datagram socket is connected to
 	unlink     string // host file of an abstract name, removed with the socket
 	listening  bool
-	adopted    bool // received from outside the run: others may hold it too
-	wrShut     bool // its write side is shut down
+	adopted    bool     // received from outside the run: others may hold it too
+	held       *heldMsg // a message a peek took off the host socket (holdPeeked)
+	wrShut     bool     // its write side is shut down
 	rcvTimeo   time.Duration
 	sndTimeo   time.Duration
 	opts       map[[2]int]int32 // Linux-only options kept for getsockopt
@@ -1145,10 +1146,15 @@ func (g *dguest) sockIoctl(d *dfile, req, arg uint64) (int64, bool) {
 	var err error
 	switch req {
 	case lxFionread:
-		if sp := d.sk.sp; sp != nil {
-			v = sp.inq(d.sk.side)
-		} else {
+		held, ok := d.sk.heldLen()
+		switch {
+		case ok && d.sk.typ != lxSockStream:
+			v = held
+		case d.sk.sp != nil:
+			v = d.sk.sp.inq(d.sk.side) + held
+		default:
 			v, err = sockInq(hostFd(d.f), d.sk.typ == lxSockStream)
+			v += held
 		}
 	case lxSiocatmark:
 		v, err = unix.IoctlGetInt(hostFd(d.f), hostSIOCATMARK)
