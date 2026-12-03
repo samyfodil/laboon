@@ -24,7 +24,7 @@ func openFds(t *testing.T) int {
 // descriptors it started with.
 func TestRunsLeaveNoDirectoriesOpen(t *testing.T) {
 	root := t.TempDir()
-	bin, err := os.ReadFile("testdata/hello")
+	bin, err := os.ReadFile(buildGuest(t, "hello", "testdata/hello.c"))
 	if err != nil {
 		t.Fatal(err)
 	}
