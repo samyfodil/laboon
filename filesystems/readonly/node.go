@@ -196,6 +196,8 @@ type roMapStreamFile struct {
 
 func (f roMapStreamFile) Stream() (*os.File, error) { return f.s.Stream() }
 
+func (f roFile) PinNode() func() { return PinNode(f.File) }
+
 func wrapFile(f File) File {
 	m, mok := f.(Mapper)
 	s, sok := f.(FifoStreamer)
@@ -211,3 +213,5 @@ func wrapFile(f File) File {
 }
 
 func (n roNode) Hold() func() { return Hold(n.Node) }
+
+func (n roNode) Follow() func() { return Follow(n.Node) }

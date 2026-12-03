@@ -42,6 +42,7 @@ type overlay struct {
 	// one overlay inode.
 	heldMu sync.Mutex
 	held   map[NodeID][]*heldNode
+	heldAt heldTree // the same nodes by where they are now, for a rename
 }
 
 // OverlayFS unions layers (lowest first, writable top last) into a copy-on-write
@@ -120,8 +121,9 @@ func (f *overlay) Layer(n Node) (FileSystem, Node) {
 // where absent); the owner is the top-most layer that has it.
 type overlayNode struct {
 	fs   *overlay
-	p    atomic.Pointer[string] // where it is now: a rename through the overlay moves a held node's along
-	gone atomic.Bool            // a held directory since removed: it has no names, and no names below it
+	p    atomic.Pointer[string]      // where it is now: a rename through the overlay moves a held node's along
+	gone atomic.Bool                 // a held directory since removed: it has no names, and no names below it
+	up   atomic.Pointer[overlayNode] // a gone directory's: the directory it was removed from
 	set  atomic.Pointer[layerSet]
 	kind Kind
 }
@@ -209,35 +211,62 @@ func (f *overlay) moved(from, to string, exchange bool) {
 	top := len(f.layers) - 1
 	f.heldMu.Lock()
 	defer f.heldMu.Unlock()
-	for _, hs := range f.held {
-		for _, h := range hs {
-			p := h.n.path()
-			np, ok := under(p, from, to)
-			if !ok && exchange {
+	hs := f.heldAt.under(from, nil)
+	if exchange {
+		hs = f.heldAt.under(to, hs)
+	}
+	seen := map[*heldNode]bool{}
+	to2 := map[*overlayNode]string{}
+	for _, h := range hs {
+		if seen[h] {
+			continue
+		}
+		seen[h] = true
+		p := h.n.path()
+		np, ok := to2[h.n]
+		if !ok {
+			if np, ok = under(p, from, to); !ok && exchange {
 				np, ok = under(p, to, from)
 			}
 			if !ok {
 				continue
 			}
-			h.n.p.Store(&np)
-			ls := h.n.ls()
-			if tn := ls.nodes[top]; tn != nil && IsPathBound(tn) {
-				if c, err := layerPath(f.top(), np); err == nil && c.ID() == tn.ID() {
-					h.n.set.Store(ls.with(top, c, false))
-				}
+			to2[h.n] = np
+		}
+		f.heldAt.del(p, h)
+		f.heldAt.add(np, h)
+	}
+	for n, np := range to2 {
+		n.p.Store(&np)
+		ls := n.ls()
+		if tn := ls.nodes[top]; tn != nil && IsPathBound(tn) {
+			if c, err := layerPath(f.top(), np); err == nil && c.ID() == tn.ID() {
+				n.set.Store(ls.with(top, c, false))
 			}
 		}
 	}
 }
 
 // removed marks every held node of the directory n, which a remove or a
-// rename onto its name ended, as gone.
-func (f *overlay) removed(n *overlayNode) {
+// rename onto its name in the directory up ended, as gone.
+func (f *overlay) removed(n, up *overlayNode) {
 	f.heldMu.Lock()
 	defer f.heldMu.Unlock()
 	for _, h := range f.held[n.ID()] {
+		h.n.up.Store(up)
 		h.n.gone.Store(true)
 	}
+}
+
+// Parent is the directory a held directory n was removed from, once it is
+// gone; a live one is found where it is (Locate).
+func (f *overlay) Parent(n Node) (Node, bool) {
+	on, ok := n.(*overlayNode)
+	if !ok || !on.gone.Load() {
+		return nil, false
+	}
+	up := on.up.Load()
+	return up, up != nil
 }
 
 // layerPath is the node at the cleaned path p in L, one component at a time.
@@ -483,6 +512,19 @@ func (f *overlay) Locate(n Node) (string, bool) {
 	return on.path(), true
 }
 
+// Same is whether a and b reach one object: one with a node kept from before
+// its copy-up, which keeps the ID of its lower object, and one found where
+// only the copy is, which has the copy's.
+func (f *overlay) Same(a, b Node) bool {
+	x, ok := a.(*overlayNode)
+	y, ok2 := b.(*overlayNode)
+	if !ok || !ok2 {
+		return false
+	}
+	tx, ty := f.topOf(x), f.topOf(y)
+	return x.ID() == y.ID() || tx != nil && ty != nil && tx.ID() == ty.ID()
+}
+
 // topOf is n's node in the top layer, nil while it has none.
 func (f *overlay) topOf(n *overlayNode) Node {
 	return n.ls().nodes[len(f.layers)-1]
@@ -670,7 +712,7 @@ func (f *overlay) Remove(dir Node, name string, isDir bool) (err error) {
 	if isDir {
 		defer func() {
 			if err == nil {
-				f.removed(c)
+				f.removed(c, d)
 			}
 		}()
 	}
@@ -770,7 +812,7 @@ func (f *overlay) Rename(fromDir Node, from string, toDir Node, to string) (err 
 	if dst, lerr := f.Lookup(toDir, to); lerr == nil && dst.Kind() == Dir && dst.ID() != src.ID() {
 		defer func() {
 			if err == nil {
-				f.removed(dst.(*overlayNode))
+				f.removed(dst.(*overlayNode), td)
 			}
 		}()
 	}
@@ -1028,13 +1070,20 @@ func (n *overlayNode) InPlace() bool {
 
 // Hold holds the object in each layer that backs n, and keeps n current
 // with the object's copy-up and renames until the release.
-func (n *overlayNode) Hold() func() {
+func (n *overlayNode) Hold() func() { return n.track(true) }
+
+// Follow keeps n current with the object's copy-up and renames until the
+// release, holding only a copy made after it: the File open on n holds what
+// it was opened on.
+func (n *overlayNode) Follow() func() { return n.track(false) }
+
+func (n *overlayNode) track(hold bool) func() {
 	f := n.fs
 	id := n.ID()
 	h := &heldNode{n: n}
 	f.heldMu.Lock()
 	for _, b := range n.ls().nodes {
-		if b != nil {
+		if hold && b != nil {
 			h.rel = append(h.rel, Hold(b))
 		}
 	}
@@ -1042,11 +1091,13 @@ func (n *overlayNode) Hold() func() {
 		f.held = map[NodeID][]*heldNode{}
 	}
 	f.held[id] = append(f.held[id], h)
+	f.heldAt.add(n.path(), h)
 	f.heldMu.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			f.heldMu.Lock()
+			f.heldAt.del(n.path(), h)
 			hs := f.held[id]
 			for i, x := range hs {
 				if x == h {

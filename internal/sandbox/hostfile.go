@@ -5,9 +5,11 @@ package sandbox
 import (
 	"io"
 	"os"
+	"sync"
 
 	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
+	"github.com/samyfodil/laboon/internal/namespace"
 )
 
 // hostBacked reports whether f is an open host object's handle, which follows
@@ -88,6 +90,119 @@ func (d *dfile) mapObj(fn func(fd int)) bool {
 // backing or an open file of any kind but O_PATH.
 func (d *dfile) held() bool {
 	return d.vf != nil || d.ops != nil && !d.fx.opath
+}
+
+// vnUse is what a regular file description keeps of the node it was opened
+// through, until the description goes: its filesystem follows the node from
+// the open (core.Follow), the File pins it (core.NodePinner) once a
+// /proc/<pid>/fd link to the file is followed where no name reaches the file,
+// and an open for writing counts as a writer of the object (textBusy).
+type vnUse struct {
+	mu     sync.Mutex
+	follow func()
+	pin    func()
+	busy   *textBusy
+	id     core.NodeID
+	done   bool
+}
+
+// useVn starts d's use of the node it was opened through.
+func (d *dfile) useVn(busy *textBusy) {
+	if d.fx.opath || d.vf == nil || d.vn == nil {
+		return
+	}
+	d.vuse.follow = core.Follow(d.vn)
+	if !d.fx.pseudo && d.writable() {
+		d.vuse.busy, d.vuse.id = busy, d.vn.ID()
+		busy.add(&d.vuse, namespace.Loc{FS: d.nfs, Node: d.vn})
+	}
+}
+
+// fileLoc is the node the regular file d was opened through, which its
+// filesystem keeps current with the file's renames, with its filesystem;
+// false for a description with none.
+func (d *dfile) fileLoc(name string) (namespace.Loc, bool) {
+	if d.vf == nil || d.vn == nil || d.nfs == nil || d.fx.unnamed {
+		return namespace.Loc{}, false
+	}
+	return namespace.Loc{FS: d.nfs, Node: d.vn, Path: name}, true
+}
+
+// pinVn pins the node d was opened through, so it reaches d's object once no
+// name does.
+func (d *dfile) pinVn() {
+	d.vuse.mu.Lock()
+	defer d.vuse.mu.Unlock()
+	if !d.vuse.done && d.vuse.pin == nil {
+		d.vuse.pin = core.PinNode(d.vf)
+	}
+}
+
+// unuseVn ends d's use of its node, for good.
+func (d *dfile) unuseVn() {
+	d.vuse.mu.Lock()
+	pin, follow, busy := d.vuse.pin, d.vuse.follow, d.vuse.busy
+	d.vuse.follow, d.vuse.pin, d.vuse.busy, d.vuse.done = nil, nil, nil, true
+	d.vuse.mu.Unlock()
+	for _, rel := range []func(){pin, follow} {
+		if rel != nil {
+			rel()
+		}
+	}
+	if busy != nil {
+		busy.done(&d.vuse, d.vuse.id)
+	}
+}
+
+// textBusy counts, by object, the regular files open for writing, which
+// execve refuses to run with ETXTBSY, as Linux's deny_write_access does. A
+// writer in a filesystem whose nodes of one object can differ in ID (a
+// core.Samer: an overlay's from before a copy-up, and one found at a name
+// only the copy has) is kept by its node too, which its filesystem keeps
+// current, for busy to ask the filesystem.
+type textBusy struct {
+	mu sync.Mutex
+	n  map[core.NodeID]int
+	w  map[*vnUse]namespace.Loc
+}
+
+func (t *textBusy) add(u *vnUse, l namespace.Loc) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.n == nil {
+		t.n = map[core.NodeID]int{}
+	}
+	t.n[l.Node.ID()]++
+	if _, ok := l.FS.(core.Samer); ok {
+		if t.w == nil {
+			t.w = map[*vnUse]namespace.Loc{}
+		}
+		t.w[u] = l
+	}
+}
+
+func (t *textBusy) done(u *vnUse, id core.NodeID) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.n[id]--; t.n[id] <= 0 {
+		delete(t.n, id)
+	}
+	delete(t.w, u)
+}
+
+// busy is whether a file open for writing has l's object open.
+func (t *textBusy) busy(l namespace.Loc) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.n[l.Node.ID()] > 0 {
+		return true
+	}
+	for _, w := range t.w {
+		if namespace.SameObject(l, w) {
+			return true
+		}
+	}
+	return false
 }
 
 // fsFile is d's filesystem handle: a host-backed object's, or a non-host

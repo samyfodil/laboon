@@ -306,11 +306,27 @@ func (g *dguest) descExec(d *dfile) (progOpen, lxErrno) {
 			e = lxEACCES
 		}
 	}
+	l := namespace.Loc{FS: d.nfs, Node: d.vn}
+	if l.Node == nil {
+		l = d.path
+	}
+	if e == 0 && l.Node != nil && g.dfs.busy.busy(l) {
+		e = lxETXTBSY
+	}
 	if e != 0 {
 		po.release()
 		return progOpen{}, e
 	}
 	return po, 0
+}
+
+// pathBusy is ETXTBSY when the program at gp is open for writing, which
+// Linux's execve refuses to run (deny_write_access).
+func (g *dguest) pathBusy(gp string) lxErrno {
+	if loc, err := g.vns().Resolve(gp, false); err == nil && g.dfs.busy.busy(loc) {
+		return lxETXTBSY
+	}
+	return 0
 }
 
 // execTarget resolves an execve's program within the root, following #!
@@ -360,13 +376,13 @@ func (g *dguest) execTarget(dirfd int64, pathAddr, argvAddr uint64, flags int64)
 		if e != 0 {
 			return fail(e)
 		}
-		// A /proc/<pid>/fd/<n> (or /dev/fd/<n>) that names an open file with no
-		// path of its own — a memfd or an unlinked file — is run from the
-		// descriptor, as execve of that magic link does on Linux. This is how
+		// A /proc/<pid>/fd/<n> (or /dev/fd/<n>) is run from the descriptor,
+		// as execve of that magic link does on Linux, whatever its file's
+		// names are now: a memfd, an unlinked or a renamed file. This is how
 		// laboon's own stub is launched (memfd + exec /proc/self/fd/N), so it
 		// lets a guest run laboon under laboon.
 		if loc, rerr := g.vns().Resolve(lp, false); rerr == nil {
-			if d := fdOfPseudo(loc.Node); d != nil {
+			if d := fdOfLink(loc.Node); d != nil {
 				po, e := g.descExec(d)
 				if e != 0 {
 					return fail(e)
@@ -397,6 +413,11 @@ func (g *dguest) execTarget(dirfd int64, pathAddr, argvAddr uint64, flags int64)
 		var po progOpen
 		if depth == 0 {
 			po, fexec = fexec, progOpen{}
+		}
+		if po.f == nil {
+			if e := g.pathBusy(cur); e != 0 {
+				return fail(e)
+			}
 		}
 		s, e := g.execSource(cur, po)
 		if e != 0 {

@@ -3,6 +3,7 @@
 package hostfs
 
 import (
+	"path"
 	"strings"
 
 	"github.com/samyfodil/laboon/core"
@@ -26,6 +27,27 @@ func (f *HostDirFS) Locate(n core.Node) (string, bool) {
 		return f.locateLeaf(hn.ref.h)
 	}
 	return f.locateDir(hn.ref.h)
+}
+
+// Parent is the directory the directory n was last in as laboon reached and
+// renamed it, kept once n is removed. false for the root and for a node
+// reached by path.
+func (f *HostDirFS) Parent(n core.Node) (core.Node, bool) {
+	hn, ok := n.(*HostNode)
+	if !ok || hn.fs != f || hn.ref == nil || hn.kind != core.Dir {
+		return nil, false
+	}
+	l := hn.ref.h.link.Load()
+	if l == nil {
+		return nil, false
+	}
+	p, ok := l.parent.path()
+	if !ok {
+		if p = path.Dir(hn.p); p == "." {
+			p = ""
+		}
+	}
+	return f.handleNode(p, l.parent), true
 }
 
 func (f *HostDirFS) locateLeaf(h *hostHandle) (string, bool) {

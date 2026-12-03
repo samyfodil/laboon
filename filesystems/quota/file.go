@@ -25,6 +25,8 @@ func (m mapFile) WithMapping(write bool, fn func(core.MapObject) error) error {
 	return m.m.WithMapping(write, fn)
 }
 
+func (f *file) PinNode() func() { return core.PinNode(f.File) }
+
 type duper interface{ Dup() (core.File, error) }
 
 // dupFile and dupMapFile are a file and a mapFile whose backing gives a second

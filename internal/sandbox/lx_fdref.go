@@ -25,6 +25,7 @@ func (d *dfile) releaseAll() {
 	stubFiles.closed(d)
 	d.releaseFx()
 	d.unwatchHost()
+	d.unuseVn()
 	if h := d.fsFile(); h != nil {
 		h.Close() // the File the Namespace opened it through
 	}

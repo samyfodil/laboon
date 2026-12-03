@@ -689,6 +689,16 @@ func fdOfPseudo(n core.Node) *dfile {
 	return nil
 }
 
+// fdOfLink returns the open file a /proc/<pid>/fd/<n> link names: one
+// fdOfPseudo returns, or a regular file the link jumps to. nil for any other
+// node.
+func fdOfLink(n core.Node) *dfile {
+	if pn, ok := n.(*pnodeNode); ok && pn.n != nil && (pn.n.kind == pFdObj || pn.n.kind == pLink) {
+		return pn.n.fd
+	}
+	return nil
+}
+
 // linkUnnamed gives an O_TMPFILE file a name at np. It has no host name to link,
 // so the name is created in the backend (which copies up its parents) and the
 // file's data copied into it.
