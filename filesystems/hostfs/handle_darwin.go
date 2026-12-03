@@ -13,7 +13,8 @@ import (
 )
 
 // darwin has no O_PATH: a directory's handle is an O_SEARCH descriptor of it,
-// and any other object is reached by its name in its directory's handle,
+// and any other object is reached by its identity through volfs (byID), or,
+// on a volume volfs does not serve, by its name in its directory's handle,
 // checked to still reach it on every use.
 
 const darwinDirOpen = unix.O_SEARCH | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
