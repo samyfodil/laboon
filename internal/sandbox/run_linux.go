@@ -83,6 +83,8 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 	if _, err := stubFile.Write(chooseStub()); err != nil {
 		return 0, err
 	}
+	win := holdWindow()
+	defer win.release()
 
 	tmp, err := newRunTmp()
 	if err != nil {
@@ -228,7 +230,7 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 	if err := dg.applyInitDir(cfg); err != nil {
 		return 0, err
 	}
-	if err := boot(dg, src, argv, cfg.Env); err != nil {
+	if err := boot(dg, win, src, argv, cfg.Env); err != nil {
 		return 0, err
 	}
 	leader := cmd.Process.Pid // every stub of the run is in its process group
@@ -315,7 +317,7 @@ func initProgram(dg *dguest, exe string, argv []string) (execSrc, []string, lxEr
 
 // boot loads the program into the stub that reported ready on dg's slot and
 // starts it.
-func boot(dg *dguest, src execSrc, argv, env []string) error {
+func boot(dg *dguest, win *windowHold, src execSrc, argv, env []string) error {
 	ch := dg.ch
 	if err := ch.wait(); err != nil {
 		return err
@@ -327,7 +329,11 @@ func boot(dg *dguest, src execSrc, argv, env []string) error {
 	// top-level ET_EXEC, or the free high window the outer placed the PIE at.
 	// Adopt it before loading guests so slot addressing and the window
 	// exclusion use the live base.
-	adoptWindow(ch.page.args[0])
+	err := adoptWindow(ch.page.args[0])
+	win.release()
+	if err != nil {
+		return err
+	}
 	if s, ok := hostStackOf(int(dg.mp.pid.Load())); ok {
 		dg.mp.hostStack.Store(&s)
 	}
