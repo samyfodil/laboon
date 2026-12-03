@@ -1721,14 +1721,21 @@ fn faultSignal(dsig: c_int, mc: *const std.c.mcontext_t, info: *Info) u32 {
                 // none an unmapped address; Darwin's own code says ACCERR for
                 // addresses it reserves without a mapping. The low 4 GiB is the
                 // stub's __PAGEZERO, a mapping the guest never sees.
+                const need: u32 = if (esr >> 26 >= 0x24) (if (esr & (1 << 6) != 0) 2 else 1) else 4;
                 if (dfsc == 0x21) {
                     sig = SIGBUS;
                     code = BUS_ADRALN;
+                } else if (mem.fencedProt(far)) |p| {
+                    // A fenced page (mem.zig, in an x86-64 host task) lies past
+                    // its file's end: an access the mapping permits is SIGBUS.
+                    if (p & need != 0) {
+                        sig = SIGBUS;
+                        code = BUS_ADRERR;
+                    } else code = SEGV_ACCERR;
                 } else if (far < PAGEZERO_END) {} else if (mem.protAt(far)) |p| {
                     // An access the mapping permits that Darwin still could not
                     // serve -- a page of a file mapping past the file's end -- is
                     // Linux's SIGBUS; one it does not permit, a protection failure.
-                    const need: u32 = if (esr >> 26 >= 0x24) (if (esr & (1 << 6) != 0) 2 else 1) else 4;
                     if (dsig == DW_SIGBUS and dfsc & 0x3c == 0x04 and p & need != 0) {
                         sig = SIGBUS;
                         code = BUS_ADRERR;
@@ -1939,8 +1946,8 @@ fn onFault(dsig_in: c_int, si: *std.c.siginfo_t, ctx: ?*anyopaque) callconv(.C) 
             return;
         }
     }
-    if (!tstate.arm64 and (dsig_in == DW_SIGSEGV or dsig_in == DW_SIGBUS) and mc.es.trapno == 14) {
-        if (mem.unfence(mc.es.faultvaddr)) return;
+    if ((dsig_in == DW_SIGSEGV or dsig_in == DW_SIGBUS) and (tstate.arm64 or mc.es.trapno == 14)) {
+        if (mem.unfence(if (tstate.arm64) mc.es.far else mc.es.faultvaddr)) return;
     }
     // A touch of a lazy mapping's page not filled yet: the supervisor fills
     // it and the access is tried again, or it lies past the file's end.

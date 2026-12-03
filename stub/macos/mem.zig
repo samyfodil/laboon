@@ -43,6 +43,7 @@ const X86 = @import("builtin").cpu.arch == .x86_64;
 // is the x86-64 one, its low 4 GiB reserved for the guest, its 4 KiB pages on
 // 16 KiB hardware ones.
 const HOST_X86 = X86 or tstate.rosetta;
+extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
 pub const TASK_SIZE: u64 = 1 << 47;
 const HOST_TOP: u64 = 0x7fff_fe00_0000;
 // TOP_LO starts the guest's window under the task size, above the stub's
@@ -2147,13 +2148,17 @@ pub fn forceWrite(addr: u64, src: u64, n: u64) bool {
     if (np > prots.len) return false;
     for (0..np) |i| {
         const p = protAt(lo + i * PAGE) orelse return false;
-        if (p & PROT_WRITE == 0 and p & PROT_EXEC != 0 and !X86) return false;
+        if (p & PROT_WRITE == 0 and p & PROT_EXEC != 0 and !X86 and !tstate.rosetta) return false;
         prots[i] = @intCast(p);
     }
+    // The Rosetta host's pages are never writable and executable at once: a
+    // code page is written without execute, as W^X has it.
+    const drop: u64 = if (tstate.rosetta) PROT_EXEC else 0;
     for (0..np) |i| {
-        if (prots[i] & PROT_WRITE == 0) _ = sys(SYS_mprotect, lo + i * PAGE, PAGE, prots[i] | PROT_WRITE, 0, 0, 0);
+        if (prots[i] & PROT_WRITE == 0) _ = sys(SYS_mprotect, lo + i * PAGE, PAGE, (prots[i] & ~drop) | PROT_WRITE, 0, 0, 0);
     }
     const ok = sig.copyGuest(addr, src, n);
+    if (tstate.rosetta) sys_icache_invalidate(@ptrFromInt(addr), n);
     for (0..np) |i| {
         if (prots[i] & PROT_WRITE == 0) _ = sys(SYS_mprotect, lo + i * PAGE, PAGE, prots[i], 0, 0, 0);
     }
