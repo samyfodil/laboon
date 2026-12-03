@@ -2,17 +2,13 @@
 
 package hostfs
 
-import (
-	"os"
-
-	"golang.org/x/sys/unix"
-)
+import "golang.org/x/sys/unix"
 
 // xattrOp runs an xattr call on n's host object. A held node is reached
 // through its handle, wherever it is now; a confined (writable,
-// guest-mutable) layer is reached through an fd opened without following a
-// symlink, so a dir→symlink swap cannot redirect the call; a read-only layer
-// uses the path directly.
+// guest-mutable) layer is reached by the identity of the object its confined
+// lookup found, so neither a dir→symlink swap nor a name swapped in since
+// redirects the call; a read-only layer uses the path directly.
 func (n *HostNode) xattrOp(byFd func(int) error, byPath func(string) error) error {
 	if n.ref != nil {
 		h, err := n.handle()
@@ -27,36 +23,40 @@ func (n *HostNode) xattrOp(byFd func(int) error, byPath func(string) error) erro
 	if !f.confine {
 		return byPath(hp)
 	}
-	fd, err := f.h.hOpen(hp, os.O_RDONLY|unix.O_SYMLINK|unix.O_NONBLOCK, 0)
+	fi, err := f.h.hLstat(hp)
+	if err != nil {
+		return err
+	}
+	id := fileID(fi)
+	err = idAct(id, byPath, func() bool {
+		fi, err := f.h.hLstat(hp)
+		return err == nil && fileID(fi) == id
+	})
+	if err != errNoVolfs {
+		return err
+	}
+	fl, err := objectFlags(HostKind(fi))
+	if err != nil {
+		return err
+	}
+	fd, err := f.h.hOpen(hp, fl, 0)
 	if err != nil {
 		return err
 	}
 	defer fd.Close()
+	if err := sameObject(int(fd.Fd()), id); err != nil {
+		return err
+	}
 	return byFd(int(fd.Fd()))
 }
 
-// xattrH runs an xattr call on h's object: a directory through a readable
-// descriptor of its own, anything else as withObject reaches it, by its
-// identity where it cannot be opened.
+// xattrH runs an xattr call on h's object: a directory through its own
+// descriptor, anything else as withObject reaches it.
 func xattrH(h *hostHandle, byFd func(int) error, byPath func(string) error) error {
-	byName := func(dir int, name string) error {
-		if dir == unix.AT_FDCWD {
-			return byPath(name)
-		}
-		return inDirFd(dir, func() error { return byPath(name) })
+	if h.fd >= 0 {
+		return byFd(h.fd)
 	}
-	if h.fd < 0 {
-		return withObject(h, byFd, byName)
-	}
-	fd, err := openAtRetry(h.fd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK)
-	if err == nil {
-		defer unix.Close(fd)
-		return byFd(fd)
-	}
-	if err != unix.EACCES && err != unix.EPERM {
-		return err
-	}
-	return byID(h, byName)
+	return withObject(h, byFd, byPath)
 }
 
 func (n *HostNode) Getxattr(name string) ([]byte, error) {
