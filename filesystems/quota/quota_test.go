@@ -3,6 +3,7 @@ package quota
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/samyfodil/laboon/core"
@@ -11,7 +12,7 @@ import (
 
 func newTmpfs(t *testing.T, o Options) Owned {
 	t.Helper()
-	inner := hostfs.NewOwnedDir(t.TempDir())
+	inner := hostfs.NewOwnedDir(tempDir(t))
 	t.Cleanup(inner.Release)
 	q, err := NewOwned(inner, o)
 	if err != nil {
@@ -136,7 +137,7 @@ func TestSetLimits(t *testing.T) {
 }
 
 func TestObjectBytesAndScan(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDir(t)
 	if err := os.WriteFile(dir+"/old", make([]byte, PageSize+1), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -162,4 +163,14 @@ func TestObjectBytesAndScan(t *testing.T) {
 	if _, err := q.Create(q.Root(), "e", core.CreateSpec{Kind: core.Reg, Mode: 0o644}); !isNoSpace(err) {
 		t.Fatalf("empty files take a page each: %v", err)
 	}
+}
+
+// tempDir is a test directory by a path with no symlink in it, which an
+// owned tree's root must be (macOS's temp dir is under /var -> /private/var).
+func tempDir(t *testing.T) string {
+	d, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
 }

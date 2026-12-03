@@ -70,7 +70,11 @@ type object struct {
 func New(inner core.FileSystem, o Options) (*FS, error) {
 	q := &FS{inner: inner, host: o.HostCounts, obj: pagesOf(int64(o.ObjectBytes)), objs: map[core.NodeID]*object{}}
 	q.maxPages, q.maxInodes = pagesOf(int64(o.Bytes)), o.Inodes
-	if err := q.scan(inner.Root()); err != nil {
+	root := inner.Root()
+	if root == nil {
+		return nil, errors.New("quota: the filesystem has no root")
+	}
+	if err := q.scan(root); err != nil {
 		return nil, err
 	}
 	return q, nil
