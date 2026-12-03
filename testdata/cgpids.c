@@ -144,6 +144,21 @@ int main(void) {
 	waitpid(c, NULL, 0);
 
 	printf("a populated: %s\n", rd(CG "/a/cgroup.events"));
+
+	struct {
+		unsigned long long flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls, set_tid, set_tid_size, cgroup;
+	} args = {.flags = 0x200000000ULL /* CLONE_INTO_CGROUP */, .exit_signal = SIGCHLD};
+	args.cgroup = open(CG "/a/b", O_RDONLY | O_DIRECTORY);
+	pid_t k = syscall(435 /* clone3 */, &args, sizeof args);
+	if (k == 0) {
+		printf("cloned into: %s\n", rd("/proc/self/cgroup"));
+		_exit(0);
+	}
+	if (k < 0)
+		printf("clone3 into a/b: %s\n", strerror(errno));
+	waitpid(k, NULL, 0);
+	close(args.cgroup);
+
 	printf("rmdir a/b: %s\n", res(rmdir(CG "/a/b")));
 	printf("rmdir a: %s\n", res(rmdir(CG "/a")));
 	printf("self: %s\n", rd("/proc/self/cgroup"));

@@ -16,7 +16,8 @@ type cloneReq struct {
 	stack      uint64 // the child's sp; 0 keeps the parent's
 	ptid, tls  uint64
 	ctid       uint64
-	pidfdAddr  uint64 // where CLONE_PIDFD stores the new pidfd
+	pidfdAddr  uint64   // where CLONE_PIDFD stores the new pidfd
+	cg         *cgGroup // the cgroup CLONE_INTO_CGROUP puts the child in
 }
 
 // nrVforkWait is the stub's pseudo-syscall that parks a vfork parent.
@@ -55,6 +56,7 @@ const (
 	lxCloneNewMask     = 0x7e020000 // CLONE_NEW{NS,CGROUP,UTS,IPC,USER,PID,NET}
 	lxCloneNewNs       = 0x00020000
 	lxCloneNewCgroup   = 0x02000000
+	lxCloneIntoCgroup  = 0x200000000
 	lxCloneNewUser     = 0x10000000
 	lxCloneNewPid      = 0x20000000
 	lxCloneNewNet      = 0x40000000
@@ -94,11 +96,21 @@ func (g *dguest) clone3Args(addr, size uint64) (cloneReq, lxErrno) {
 	}
 	b = append(b, make([]byte, full)...)
 	flags, sig, stack, ssize := le64(b), le64(b[32:]), le64(b[40:]), le64(b[48:])
-	if flags&0xff != 0 || sig > 64 || le64(b[72:]) != 0 || flags>>32 != 0 ||
+	if flags&0xff != 0 || sig > 64 || le64(b[72:]) != 0 || flags>>32&^(lxCloneIntoCgroup>>32) != 0 ||
 		(stack == 0) != (ssize == 0) {
 		return cloneReq{}, lxEINVAL
 	}
 	r := cloneReq{flags: flags, exitSignal: int(sig), ptid: le64(b[24:]), tls: le64(b[56:]), ctid: le64(b[16:])}
+	if flags&lxCloneIntoCgroup != 0 {
+		if size < full {
+			return cloneReq{}, lxEINVAL
+		}
+		cg, e := g.cgroupOfFd(le64(b[80:]))
+		if e != 0 {
+			return cloneReq{}, e
+		}
+		r.cg = cg
+	}
 	if stack != 0 {
 		r.stack = stack + ssize
 	}
@@ -129,7 +141,10 @@ func (g *dguest) clone(r cloneReq, cfg Config) int {
 	case f&lxClonePidfd != 0 && f&lxCloneThread != 0:
 		return fail(lxEINVAL)
 	}
-	release, ok := g.dfs.reserveTask(g.ps)
+	if r.cg != nil && f&lxCloneThread != 0 && r.cg != g.dfs.cgStore().cgOfLocked(g.ps) {
+		return fail(lxEOPNOTSUPP) // a thread cannot leave its process's cgroup
+	}
+	release, ok := g.dfs.reserveTask(g.ps, r.cg)
 	if !ok {
 		return fail(lxEAGAIN)
 	}
@@ -270,10 +285,14 @@ func (fs *dfs) superseded(g *dguest) bool {
 }
 
 // cloneNamespaces places the new process ps, global pid gpid, in the
-// namespaces clone's flags ask for and gives it a pid in each pid namespace
+// cgroup and namespaces clone asks for and gives it a pid in each pid namespace
 // it is seen from. The caller holds fs.mu.
-func (g *dguest) cloneNamespaces(ps *pstate, gpid int, flags uint64) {
+func (g *dguest) cloneNamespaces(ps *pstate, gpid int, r cloneReq) {
 	fs := g.dfs
+	flags := r.flags
+	if r.cg != nil {
+		ps.cg = r.cg
+	}
 	if flags&lxCloneNewUser != 0 {
 		// The child is root in its new user namespace, with every capability
 		// (a sandbox clones itself this way).

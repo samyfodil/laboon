@@ -36,8 +36,9 @@ thread bomb: 4 more, then Resource temporarily unavailable
 // process moves through cgroup.procs and /proc/<pid>/cgroup follows it,
 // pids.current counts each subtree's tasks, zombies included, a pids.max
 // refuses a fork below it with EAGAIN and counts it in pids.events up the
-// tree, a populated cgroup cannot be removed, and a cgroup namespace roots
-// both /proc/<pid>/cgroup and a cgroup2 mount at its cgroup.
+// tree, a populated cgroup cannot be removed, a cgroup namespace roots both
+// /proc/<pid>/cgroup and a cgroup2 mount at its cgroup, and clone3 with
+// CLONE_INTO_CGROUP starts the child in the cgroup it names.
 func TestCgroupPids(t *testing.T) {
 	root, exe := guestRoot(t, "cgpids")
 	code, out, errb := runGuest(t, root, exe)
@@ -75,6 +76,7 @@ mount: ok
 its mount's pids.max: 10
 mkdir in its mount: ok, seen at a/b/c
 a populated: populated 0 frozen 0
+cloned into: 0::/a/b
 rmdir a/b: ok
 rmdir a: ok
 self: 0::/

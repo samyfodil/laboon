@@ -87,6 +87,36 @@ func (s *cgStore) cgOf(ps *pstate) *cgGroup {
 	return ps.cg
 }
 
+// cgOfLocked is cgOf for a caller not holding dfs.mu.
+func (s *cgStore) cgOfLocked(ps *pstate) *cgGroup {
+	s.fs.mu.Lock()
+	defer s.fs.mu.Unlock()
+	return s.cgOf(ps)
+}
+
+// cgroupOfFd is the cgroup a descriptor of its directory on a cgroup2 mount
+// names, for CLONE_INTO_CGROUP; EBADF for any other descriptor.
+func (g *dguest) cgroupOfFd(fd uint64) (*cgGroup, lxErrno) {
+	d, ok := g.ft.get(int(fd))
+	if !ok || !d.isDir {
+		return nil, lxEBADF
+	}
+	p := d.name()
+	at, mfs := g.vns().MountOf(p)
+	root, ok := cgroupFS(mfs)
+	if !ok {
+		return nil, lxEBADF
+	}
+	s := g.dfs.cgStore()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cg := s.dirs[root+strings.TrimSuffix(p[len(at):], "/")]
+	if cg == nil {
+		return nil, lxENODEV
+	}
+	return cg, 0
+}
+
 // cgNsOf is the root of ps's cgroup namespace. The caller holds dfs.mu.
 func (s *cgStore) cgNsOf(ps *pstate) *cgGroup {
 	if ps.cgns == nil {
@@ -129,17 +159,21 @@ func (s *cgStore) counts() map[*cgGroup]int {
 }
 
 // reserveTask holds a place for a task ps is about to create, in its cgroup
-// and each above it, as the pids controller charges a fork: past a pids.max
+// (or into, CLONE_INTO_CGROUP's) and each above it, as the pids controller
+// charges a fork: past a pids.max
 // on the way it fails, and that cgroup and those above it count the refusal
 // in pids.events. The place is held until release, once the new task is
 // registered or the clone failed.
-func (fs *dfs) reserveTask(ps *pstate) (release func(), ok bool) {
+func (fs *dfs) reserveTask(ps *pstate, into *cgGroup) (release func(), ok bool) {
 	s := fs.cgStore()
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	g := s.cgOf(ps)
+	if into != nil {
+		g = into
+	}
 	limited := false
 	for a := g; a != nil; a = a.parent {
 		limited = limited || a.pidsMax >= 0
