@@ -2544,6 +2544,7 @@ pub fn main() void {
     sig.g_restorer = buildRestorer();
     jit.initThread();
     hwcap.init();
+    chan.setSpin();
     fdlink.init();
     mem.init();
     stdio.init();

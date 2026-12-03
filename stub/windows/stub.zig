@@ -113,7 +113,15 @@ const MSG_HOSTRET: u64 = 3;
 pub const SCRATCH_OFF: u64 = 128;
 const ST_REQ: u32 = 1;
 const ST_REP: u32 = 2;
-const SPIN = 20000;
+// spin is how many times exchange polls for the reply before it sleeps: none
+// when the process may run on one CPU only, where the supervisor cannot answer
+// while the stub polls (setSpin).
+var spin: u32 = 20000;
+
+fn setSpin() void {
+    var pbi: win.PROCESS_BASIC_INFORMATION = undefined;
+    if (win.ntdll.NtQueryInformationProcess(win.self_process_handle, .ProcessBasicInformation, &pbi, @sizeOf(win.PROCESS_BASIC_INFORMATION), null) == .SUCCESS and @popCount(pbi.AffinityMask) == 1) spin = 0;
+}
 
 // LC_FAULT reports a guest fault the guest cannot handle yet (signo, address,
 // pc); the supervisor ends the process as killed by that signal.
@@ -265,7 +273,7 @@ fn exchangeOnce(ch: *Chan) void {
     }
     defer if (woke != 0) noteWake(sig.nowNs() - woke);
     if (spinFor(ch)) return;
-    if (woke != 0) {
+    if (woke != 0 and spin > 0) {
         const end = woke + @min(2 * @atomicLoad(i64, &wake_ns, .monotonic), MAX_WAKE_SPIN);
         while (sig.nowNs() < end) if (spinFor(ch)) return;
     }
@@ -279,7 +287,7 @@ fn exchangeOnce(ch: *Chan) void {
 
 fn spinFor(ch: *Chan) bool {
     var i: u32 = 0;
-    while (i < SPIN) : (i += 1) {
+    while (i < spin) : (i += 1) {
         if (@atomicLoad(u32, &ch.state, .seq_cst) == ST_REP) return true;
         std.atomic.spinLoopHint();
     }
@@ -507,6 +515,7 @@ pub fn forkReset(idx: usize, es: HANDLE, ep: HANDLE) void {
 pub export fn wWinMainCRTStartup() callconv(win.WINAPI) noreturn {
     var h: [4]usize = undefined;
     cmdArgs(&h);
+    setSpin();
     const off = h[3];
     const idx = off / SLOT_SIZE;
     if (!blocks.ensure(idx)) die(0xE0000002);

@@ -348,8 +348,14 @@ fn answered(ch: *Chan) bool {
 // supervisor that has to answer them; parking when answers are slow frees those
 // cores. park_cost (cputicks) starts at the supervisor's calibration, handed
 // over at REP_START, and then follows the wakes this process sees (parkSeen);
-// while it is 0 (not supplied yet) the stub parks at once.
+// while it is 0 (not supplied yet, or the process may run on one CPU only)
+// the stub parks at once.
 pub var park_cost: u64 = 0;
+// park_cap bounds what parkSeen learns, PARK_CAP_X times the cost handed over
+// (sandbox/adaptspin.go parkCapX): slow wakes mean busy cores, where a longer
+// spin only takes CPU from the supervisor that has to answer.
+var park_cap: u64 = 0;
+const PARK_CAP_X = 16;
 
 // parkSeen folds the latency of the wake that ended a park into park_cost: a
 // median estimate, stepping a sixteenth toward each sample, so what parking
@@ -361,7 +367,7 @@ fn parkSeen(ch: *Chan) void {
     const c = @atomicLoad(u64, &park_cost, .monotonic);
     if (at == 0 or now <= at or c == 0) return;
     const step = (c >> 4) | 1;
-    const n = if (now - at > c) c + step else c - step;
+    const n = if (now - at > c) (if (park_cap == 0 or c < park_cap) c + step else c) else c - step;
     @atomicStore(u64, &park_cost, @max(n, 1), .monotonic);
 }
 
@@ -514,6 +520,7 @@ export fn lc_fork_child(cs: u64, req: u64, ctx: u64, stack: u64, cap: u64) callc
     _ = sys(nr(.rt_sigprocmask), SIG_UNBLOCK, @intFromPtr(&io), 0, 8, 0, 0);
     winBase = req & ~(WIN_SIZE - 1);
     park_cost = cap >> 2;
+    park_cap = PARK_CAP_X * park_cost;
     startHop(req); // before announcing: the supervisor routes to it from then
     seccomp.confineGuest();
     arch.setSlot(cs);
@@ -909,6 +916,7 @@ export fn stub_main(sp: u64) callconv(.C) noreturn {
     if (ch.kind != REP_START) die(127);
     ch.stdio = ch.args[2];
     park_cost = ch.args[3]; // the supervisor's measured park cost, in cputicks
+    park_cap = PARK_CAP_X * park_cost;
     startHop(hopReqAddr() + ch.args[4] * SLOT_SIZE);
     seccomp.confineGuest();
     arch.enter(ch.args[0], ch.args[1]);

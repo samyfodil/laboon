@@ -27,8 +27,14 @@ func spinHint()
 
 // parkCostCy is this machine's cost, in cputicks, to park on a futex and be
 // woken: calibrateParkCost's figure at first, then following the wakes the
-// waits see (parkSeen). The spin budget never exceeds it.
-var parkCostCy atomic.Uint64
+// waits see (parkSeen), up to parkCapX times the calibration (parkCalCy, zero
+// before calibrating). The spin budget never exceeds it.
+var parkCostCy, parkCalCy atomic.Uint64
+
+// parkCapX bounds the learning: slow wakes mean busy cores, where a longer
+// spin only takes CPU from the peer that has to answer, slowing the wakes
+// further, so an unbounded estimate runs away. The stub's is PARK_CAP_X.
+const parkCapX = 16
 
 func parkCost() uint64 { return parkCostCy.Load() }
 
@@ -44,7 +50,9 @@ func parkSeen(at uint64) {
 	}
 	step := c>>4 | 1
 	if now-at > c {
-		c += step
+		if cal := parkCalCy.Load(); cal == 0 || c < parkCapX*cal {
+			c += step
+		}
 	} else {
 		c -= step
 	}
