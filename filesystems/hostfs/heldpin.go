@@ -168,7 +168,8 @@ func (p *heldPins) stat(id core.NodeID) (a core.Attr, ok bool) {
 
 // open opens n's object with flags through its name, checked to reach it
 // before anything (a truncation) acts on what was opened, or, where the name
-// no longer reaches a held object, through its pin.
+// no longer reaches a held object, through its pin. A name that reaches
+// another object fails ErrStale, for the caller to look it up again.
 func (p *heldPins) open(n *HostNode, flags int) (*os.File, error) {
 	f, err := n.fs.h.hOpen(n.fs.npath(n), flags&^os.O_TRUNC, 0)
 	if err == nil {
@@ -182,7 +183,7 @@ func (p *heldPins) open(n *HostNode, flags int) (*os.File, error) {
 			return f, nil
 		}
 		f.Close()
-		err = core.NotExist("open", n.p)
+		err = core.Stale("open", n.p)
 	}
 	if !p.holds(n.id) {
 		return nil, err
@@ -221,7 +222,7 @@ func (n *HostNode) truncate(f *os.File, flags int) error {
 	}
 	defer w.Close()
 	if !n.opened(w) {
-		return core.NotExist("open", n.p)
+		return core.Stale("open", n.p)
 	}
 	return w.Truncate(0)
 }
