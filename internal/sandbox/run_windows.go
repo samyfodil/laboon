@@ -198,6 +198,9 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 	}
 	// The rest of the run goes with pid 1, as a pid namespace's does.
 	windows.TerminateJobObject(job, 128+9)
+	if runEndHook != nil {
+		runEndHook()
+	}
 	fs.wg.Wait() // let the serve goroutines unwind before the section is unmapped
 	close(done)
 	if perr := fs.faulted(); perr != nil {

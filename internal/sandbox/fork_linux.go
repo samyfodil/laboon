@@ -296,6 +296,9 @@ func (g *dguest) cloneThread(r cloneReq, cfg Config) int {
 	child.tgid = g.tgid
 	child.ppid = g.ppid
 	child.ps = g.ps
+	if cloneHook != nil {
+		cloneHook(g)
+	}
 	fs.mu.Lock()
 	if g.cloneRefused() {
 		fs.mu.Unlock()
