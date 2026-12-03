@@ -14,6 +14,7 @@ import (
 // the host network, or of another process's namespace, holds that namespace
 // for whoever opens it.
 func TestNsBindJoinPolicy(t *testing.T) {
+	needHvf(t)
 	code, out := runBusybox(t, `mkdir /t && touch /t/a /t/host /t/c && mkfifo /t/p /t/q && `+
 		`readlink /proc/self/ns/net && mount --bind /proc/self/ns/net /t/host && `+
 		`unshare -n sh -c 'readlink /proc/self/ns/net; `+
@@ -34,6 +35,7 @@ func TestNsBindJoinPolicy(t *testing.T) {
 // only process moves to another), the bind fails rather than pinning an id
 // that names nothing.
 func TestNsBindWalkedNetnsEnds(t *testing.T) {
+	needHvf(t)
 	var once sync.Once
 	hit := false
 	walkedHook = func(g *dguest, op string, loc namespace.Loc) {
@@ -71,6 +73,7 @@ func TestNsBindWalkedNetnsEnds(t *testing.T) {
 // a namespace bind among them, as on Linux: the copy is the child's own, so
 // its umount leaves the parent's mount, and it outlives the parent namespace.
 func TestMountNsInherits(t *testing.T) {
+	needHvf(t)
 	code, out := runBusybox(t, `mkdir /m && touch /x && mkfifo /q /r /s && `+
 		`unshare -mn sh -c 'readlink /proc/self/ns/net; mount -t tmpfs none /m && touch /m/f && mount --bind /proc/self/ns/net /x && `+
 		`unshare -mn sh -c "ls /m; stat -f -c %t /x; nsenter --net=/x readlink /proc/self/ns/net; umount /m; ls /m; echo --" && `+
@@ -92,6 +95,7 @@ func TestMountNsInherits(t *testing.T) {
 // the end of the run: a process unsharing in a loop keeps one copy of its
 // mounts, not one per unshare.
 func TestMountNsLeftByUnshare(t *testing.T) {
+	needHvf(t)
 	mounts, seen := -1, 0
 	walkedHook = func(g *dguest, op string, loc namespace.Loc) {
 		if op != "mount" {
@@ -116,6 +120,7 @@ func TestMountNsLeftByUnshare(t *testing.T) {
 // A mount goes on a directory only if it is one, and on a non-directory
 // only if it is not one, as Linux's graft_tree has it.
 func TestMountKindMismatch(t *testing.T) {
+	needHvf(t)
 	code, out := runBusybox(t, `mkdir /d && touch /f && `+
 		`{ mount --bind /proc/self/ns/net /d 2>&1 || echo e1; } && { mount --bind /tmp /f 2>&1 || echo e2; } && `+
 		`{ mount -t tmpfs none /f 2>&1 || echo e3; } && stat -f -c %t /d && ls -ld /d | cut -c1`)

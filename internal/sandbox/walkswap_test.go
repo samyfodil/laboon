@@ -87,6 +87,7 @@ func runSwappedIn(t *testing.T, root, op, at string, swaps [][2]string, script s
 // before the program was opened. (A #! script's interpreter opens the script
 // by its name, as on Linux, so the program here is an ELF: busybox, as echo.)
 func TestExecWalkedSwap(t *testing.T) {
+	needHvf(t)
 	out := runSwapped(t, "exec", "/t/echo", [][2]string{{"/t/echo", "/t/orig"}, {"/t/decoy", "/t/echo"}},
 		`mkdir /t && cp /bin/busybox /t/echo && printf '#!/bin/sh\necho DECOY\n' >/t/decoy && chmod 755 /t/decoy && /t/echo ORIG; echo end`)
 	if out != "ORIG\nend\n" {
@@ -97,6 +98,7 @@ func TestExecWalkedSwap(t *testing.T) {
 // A mount goes on the directory its walk found, wherever a rename took it
 // before the mount was made, not on the one that took its name.
 func TestMountWalkedSwap(t *testing.T) {
+	needHvf(t)
 	out := runSwapped(t, "mount", "/t/mp", [][2]string{{"/t/mp", "/t/moved"}, {"/t/decoy", "/t/mp"}},
 		`mkdir -p /t/mp /t/decoy && touch /t/mp/orig /t/decoy/decoyfile && mount -t tmpfs none /t/mp && ls /t/moved && echo -- && ls /t/mp`)
 	if out != "--\ndecoyfile\n" {
@@ -107,6 +109,7 @@ func TestMountWalkedSwap(t *testing.T) {
 // A bind mounts the source its walk found, also when a namespace file took
 // its name: what is bound, and how, is decided by the one walk.
 func TestBindWalkedSwap(t *testing.T) {
+	needHvf(t)
 	for _, decoy := range []string{"mkdir /t/decoy && touch /t/decoy/decoyfile", "ln -s /proc/self/ns/net /t/decoy"} {
 		out := runSwapped(t, "bind", "/t/src", [][2]string{{"/t/src", "/t/moved"}, {"/t/decoy", "/t/src"}},
 			`mkdir -p /t/src /t/mp && touch /t/src/orig && `+decoy+` && mount --bind /t/src /t/mp && ls /t/mp`)
@@ -119,6 +122,7 @@ func TestBindWalkedSwap(t *testing.T) {
 // A #! script runs under the interpreter its walk found, though another file
 // took the interpreter's name before it was opened.
 func TestInterpWalkedSwap(t *testing.T) {
+	needHvf(t)
 	out := runSwapped(t, "interp", "/t/sh", [][2]string{{"/t/sh", "/t/orig"}, {"/t/decoy", "/t/sh"}},
 		`mkdir /t && cp /bin/busybox /t/sh && printf '#!/bin/sh\necho DECOY\n' >/t/decoy && chmod 755 /t/decoy && `+
 			`printf '#!/t/sh\necho ORIG\n' >/t/script && chmod 755 /t/script && /t/script; echo end`)
@@ -130,6 +134,7 @@ func TestInterpWalkedSwap(t *testing.T) {
 // A dynamic program is loaded by the PT_INTERP loader its walk found, though
 // another file took the loader's name before it was opened.
 func TestPTInterpWalkedSwap(t *testing.T) {
+	needHvf(t)
 	root := busyboxRoot(t)
 	ld := "/lib/ld-musl-" + map[string]string{"amd64": "x86_64", "arm64": "aarch64"}[runtime.GOARCH] + ".so.1"
 	for at, member := range map[string]string{"/dyn/busybox": "./bin/busybox", ld: "." + ld} {
@@ -152,6 +157,7 @@ func TestPTInterpWalkedSwap(t *testing.T) {
 // An umount detaches the mount its walk found, though a rename above it put
 // another mount at that path.
 func TestUmountWalkedSwap(t *testing.T) {
+	needHvf(t)
 	out := runSwapped(t, "umount", "/t/a/m", [][2]string{{"/t/a", "/t/x"}, {"/t/b", "/t/a"}},
 		`mkdir /t && mount -t tmpfs none /t && mkdir -p /t/a/m /t/b/m && mount -t tmpfs none /t/a/m && mount -t tmpfs none /t/b/m && `+
 			`touch /t/a/m/A /t/b/m/B && umount /t/a/m && ls /t/x/m && echo -- && ls /t/a/m`)
@@ -164,6 +170,7 @@ func TestUmountWalkedSwap(t *testing.T) {
 // its open walked to, though a rename between the walk and the open put an
 // unbound file at that name.
 func TestSetnsWalkedSwap(t *testing.T) {
+	needHvf(t)
 	out := runSwapped(t, "open", "/t/nst/x", [][2]string{{"/t/nst", "/t/old"}, {"/t/new", "/t/nst"}},
 		`mkdir -p /t/a /t/new && touch /t/a/x /t/new/x && mv /t/a /t/nst && mount --bind /proc/self/ns/net /t/nst/x && `+
 			`readlink /proc/self/ns/net && nsenter --net=/t/nst/x readlink /proc/self/ns/net && nsenter --net=/t/nst/x readlink /proc/self/ns/net`)
@@ -178,6 +185,7 @@ func TestSetnsWalkedSwap(t *testing.T) {
 // to the file is not the namespace file and can be removed, and the bound
 // name cannot be until it is unmounted.
 func TestNsBindOnName(t *testing.T) {
+	needHvf(t)
 	code, out := runBusybox(t, `mkdir /t && mkfifo /t/f && mount --bind /proc/self/ns/net /t/f && stat -f -c %t /t/f && umount /t/f && `+
 		`touch /t/a && ln /t/a /t/b && mount --bind /proc/self/ns/net /t/a && stat -f -c %t /t/a && stat -f -c %t /t/b && `+
 		`rm /t/b && echo removed && { rm /t/a 2>/dev/null || echo busy; } && umount /t/a && rm /t/a && ls /t`)
@@ -190,6 +198,7 @@ func TestNsBindOnName(t *testing.T) {
 // setns through a bound namespace file joins the namespace bound on that
 // file, wherever a rename took it, and a file that took its name pins none.
 func TestSetnsHeldBind(t *testing.T) {
+	needHvf(t)
 	out := runSwapped(t, "mount", "/t/nst/x", nil,
 		`mkdir -p /t/nst && touch /t/nst/x && mount --bind /proc/self/ns/net /t/nst/x && readlink /proc/self/ns/net && `+
 			`mv /t/nst /t/old && mkdir /t/nst && touch /t/nst/x && `+
