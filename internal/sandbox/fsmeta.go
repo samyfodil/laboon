@@ -41,12 +41,6 @@ func (o *inodeMeta) update(k ikey, f func(m *imeta)) {
 	})
 }
 
-// canon maps a node identity to the one that survives copy-up: a top-layer file
-// copied up from a lower resolves back to the lower identity it came from, so a
-// directory opened before copy-up and the same directory read after it compare
-// equal. Any identity not copied up maps to itself.
-func (o *inodeMeta) canon(id core.NodeID) core.NodeID { return o.store.OriginOf(id) }
-
 // hostPerm is the host permission an upper file with guest bits perm carries.
 func hostPerm(perm uint32, dir bool) uint32 {
 	if dir {

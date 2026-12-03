@@ -640,16 +640,9 @@ func (g *dguest) pseudoOpen(gp string, flags int64) (int64, bool) {
 		if err != nil {
 			return sErr(osErrno(err)), true
 		}
-		info, err := loc.Node.Stat()
-		if err != nil {
-			return sErr(osErrno(err)), true
+		if d, e = g.dirDesc(loc, gp); e != 0 {
+			return sErr(e), true
 		}
-		f, err := g.dfs.openEmpty()
-		if err != nil {
-			return sErr(osErrno(err)), true
-		}
-		d = &dfile{f: f, gp: gp, isDir: true, stub: -1, dirNode: loc.Node, dinfo: core.FileInfo(path.Base(gp), info, loc.Node.ID())}
-		d.dirID, d.dirIDok = g.ov.canon(loc.Node.ID()), true
 	case pFile:
 		if wr && !n.write {
 			return sErr(lxEACCES), true

@@ -431,7 +431,11 @@ func (g *dguest) dirOf(loc namespace.Loc) (namespace.Loc, lxErrno) {
 // emptyDir reports whether the directory loc found has no entries.
 func (g *dguest) emptyDir(loc namespace.Loc) bool {
 	if loc.Node == nil {
-		return g.isEmptyDir(loc.Path)
+		l, err := g.vns().Resolve(loc.Path, true)
+		if err != nil {
+			return true // the removal reports why
+		}
+		loc = l
 	}
 	des, err := loc.FS.ReadDir(loc.Node)
 	return err == nil && len(des) == 0
@@ -452,20 +456,7 @@ func (g *dguest) dirDesc(loc namespace.Loc, gp string) (*dfile, lxErrno) {
 	if e != 0 {
 		return nil, e
 	}
-	info, err := loc.Node.Stat()
-	if err != nil {
-		f.Close()
-		return nil, osErrno(err)
-	}
-	d := &dfile{f: f, gp: gp, isDir: true, stub: -1, mem: mem, dirNode: loc.Node, dinfo: core.FileInfo(path.Base(gp), info, loc.Node.ID())}
-	// Pin the directory's identity so getdents enumerates the directory that
-	// was opened, not whichever one later occupies this path: if the path is
-	// rmdir'd and remade, or another directory is renamed onto it, a fresh
-	// resolve of the (unchanged) path would otherwise list the impostor.
-	// canon survives copy-up, so a later write into the directory does not
-	// make it look replaced.
-	d.dirID, d.dirIDok = g.ov.canon(loc.Node.ID()), true
-	d.dirFS, d.dirRel = loc.FS, core.Hold(loc.Node)
+	d := &dfile{f: f, gp: gp, isDir: true, stub: -1, mem: mem, dirNode: loc.Node, dirFS: loc.FS, dirRel: core.Hold(loc.Node)}
 	if mem == nil {
 		d.dh = dirHandle(loc.Node)
 	}
@@ -580,24 +571,21 @@ func (d *dfile) holdNode(n core.Node) {
 	}
 }
 
-// metaFile is the handle d's metadata is read and changed through: a lower
-// device's copy-up once it has one, else the vfs handle hf.
-// dirAt is the directory d opened, reached by its current name, which follows
-// a rename, and confirmed to be that directory, with its filesystem. A node is
-// not a handle (a host directory's is its path), so a change or a stat through
-// the descriptor must not reach whatever later took the name: ok is false once
-// the directory is gone from it.
+// dirAt is the directory d opened, with its filesystem: its held node, which
+// reaches that directory wherever its name has gone; ok is false for a
+// description of no directory.
 func (g *dguest) dirAt(d *dfile) (core.FileSystem, core.Node, bool) {
-	if !d.dirIDok {
+	if !d.dirOpen() {
 		return nil, nil, false
 	}
-	loc, err := g.vns().Resolve(d.name(), false)
-	if err != nil || g.ov.canon(loc.Node.ID()) != d.dirID {
-		return nil, nil, false
-	}
-	return loc.FS, loc.Node, true
+	return d.dirFS, d.dirNode, true
 }
 
+// dirOpen is whether d is a directory opened for reading.
+func (d *dfile) dirOpen() bool { return d.isDir && d.dirNode != nil && !d.fx.opath }
+
+// metaFile is the handle d's metadata is read and changed through: a lower
+// device's copy-up once it has one, else the vfs handle hf.
 func (d *dfile) metaFile() core.File {
 	if up := d.devUp.Load(); up != nil {
 		return *up

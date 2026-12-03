@@ -938,7 +938,7 @@ func (g *dguest) fdInPlace(d *dfile) bool {
 	if d == nil {
 		return false
 	}
-	if d.dirIDok {
+	if d.dirOpen() {
 		return true
 	}
 	if !d.held() {
@@ -978,15 +978,8 @@ func (g *dguest) inPlaceTarget(d *dfile) (attrTarget, lxErrno) {
 		return attrTarget{fi: info}, 0
 	}
 	n := d.sn
-	if n == nil && d.dirIDok {
-		n = d.memDir()
-	}
-	if n == nil && d.dirIDok {
-		_, dn, ok := g.dirAt(d)
-		if !ok {
-			return attrTarget{}, lxENOENT
-		}
-		n = dn
+	if n == nil && d.dirOpen() {
+		n = d.dirNode
 	}
 	if n == nil {
 		return attrTarget{}, lxEBADF
@@ -1034,12 +1027,8 @@ func (g *dguest) handleSetAttr(d *dfile, u core.AttrUpdate) lxErrno {
 		err = d.metaFile().SetAttr(u)
 	case d.sn != nil:
 		err = d.sn.SetAttr(u)
-	case d.dirIDok:
-		_, n, ok := g.dirAt(d)
-		if !ok {
-			return lxENOENT
-		}
-		err = n.SetAttr(u)
+	case d.dirOpen():
+		err = d.dirNode.SetAttr(u)
 	default:
 		return lxEBADF
 	}

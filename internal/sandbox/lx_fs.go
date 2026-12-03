@@ -725,28 +725,25 @@ func (g *dguest) rbufOf(n int) []byte {
 // when the last reference goes. A stdio entry (stub >= 0) is also the stub's
 // own host fd of that number, which the stub serves itself on the fast path.
 type dfile struct {
-	ops     fileOps // what the description does (fileops.go); nil for a kind still on legacyOps
-	f       *os.File
-	dh      core.File       // a directory's handle, held from open when its node is changed in place, so fstat and attribute changes follow the opened directory wherever its name goes
-	hf      core.File       // a host-backed file's vfs handle: fstat goes through it (hf.Stat), f is only the borrowed data-plane descriptor; nil for non-host and non-file fds
-	dinfo   core.Info       // a directory's stat at open, which fstat reports once the directory is gone from its name (dirAt)
-	sn      core.Node       // a special's vfs node (a mknod'd device, whose data plane may be a host device): fstat reports its identity, the overlay's across copy-up, and, with no hf, its attributes
-	vf      core.File       // a non-host regular file's backing (in-memory, user-defined); nil for host and non-regular fds
-	vn      core.Node       // its node, for fstat and SEEK_END
-	nfs     core.FileSystem // the filesystem vn or sn is in, where Locate finds it
-	fs      *dfs            // set with vf/vn: reaches the per-vnode MAP_SHARED backing (sharedback.go)
-	fpos    int64           // its file offset (laboon owns it; the backing has only ReadAt/WriteAt)
-	fmu     sync.Mutex      // serializes fpos across concurrent read/write on a shared description
-	gp      string          // guest path (resolved, rooted), for relative lookups
-	isDir   bool
-	stub    int         // the stub's host stdio fd this description is, or -1
-	feed    *stdinFeed  // the run's stdin filled by a feed: a read asks it, any other use streams it
-	dents   []dirent    // merged directory listing, built on first getdents64
-	dpos    int         // cursor into dents
-	dmu     sync.Mutex  // guards dents/dpos: a description is shared across threads and forks
-	dirID   core.NodeID // the opened directory's copy-up-stable identity, for getdents
-	dirIDok bool        // dirID was captured (a real directory opened by openat)
-	refs    atomic.Int32
+	ops   fileOps // what the description does (fileops.go); nil for a kind still on legacyOps
+	f     *os.File
+	dh    core.File       // a directory's host handle, held from open, so fstat and attribute changes follow the opened directory wherever its name goes
+	hf    core.File       // a host-backed file's vfs handle: fstat goes through it (hf.Stat), f is only the borrowed data-plane descriptor; nil for non-host and non-file fds
+	sn    core.Node       // a special's vfs node (a mknod'd device, whose data plane may be a host device): fstat reports its identity, the overlay's across copy-up, and, with no hf, its attributes
+	vf    core.File       // a non-host regular file's backing (in-memory, user-defined); nil for host and non-regular fds
+	vn    core.Node       // its node, for fstat and SEEK_END
+	nfs   core.FileSystem // the filesystem vn or sn is in, where Locate finds it
+	fs    *dfs            // set with vf/vn: reaches the per-vnode MAP_SHARED backing (sharedback.go)
+	fpos  int64           // its file offset (laboon owns it; the backing has only ReadAt/WriteAt)
+	fmu   sync.Mutex      // serializes fpos across concurrent read/write on a shared description
+	gp    string          // guest path (resolved, rooted), for relative lookups
+	isDir bool
+	stub  int        // the stub's host stdio fd this description is, or -1
+	feed  *stdinFeed // the run's stdin filled by a feed: a read asks it, any other use streams it
+	dents []dirent   // merged directory listing, built on first getdents64
+	dpos  int        // cursor into dents
+	dmu   sync.Mutex // guards dents/dpos: a description is shared across threads and forks
+	refs  atomic.Int32
 
 	rkind atomic.Uint32 // the host file's readKind, once asked
 
@@ -1388,12 +1385,12 @@ const (
 )
 
 // openDir opens a directory for getdents and fchdir. Its listing is read
-// through the Namespace (readDirNS) and its metadata through its handle or
-// node, so the descriptor behind it is the run's empty directory whatever
-// backs it. The backend's open still decides whether the directory may be
-// opened. A directory a backend serves from memory (tmpfs, WithMount) returns
-// its node too, for fstat; a host one is reached through its handle
-// (dirHandle), a pseudo one through its node by name.
+// through its node (listDir) and its metadata through its handle or node, so
+// the descriptor behind it is the run's empty directory whatever backs it.
+// The backend's open still decides whether the directory may be opened. A
+// directory a backend serves from memory (tmpfs, WithMount) returns its node
+// too, for fstat; a host one is reached through its handle (dirHandle), a
+// pseudo one through its node.
 func (g *dguest) openDir(loc namespace.Loc, gp string) (*os.File, *memFile, lxErrno) {
 	var mem *memFile
 	f, err := loc.Node.Open(os.O_RDONLY)
@@ -2007,7 +2004,7 @@ func (g *dguest) dirents(d *dfile, bufAddr uint64, count int64) int64 {
 		if a, err := statOf(d.dirNode); err == nil && a.Kind == core.Dir && a.Nlink == 0 {
 			return sErr(lxENOENT) // a removed directory lists nothing, as on Linux
 		}
-		d.dents = g.readDirNS(d.name(), d)
+		d.dents = g.listDir(d)
 		d.dpos = 0
 	}
 	var out []byte
@@ -2041,32 +2038,24 @@ func (g *dguest) dirents(d *dfile, bufAddr uint64, count int64) int64 {
 	return int64(len(out))
 }
 
-// readDirNS lists a directory through the Namespace: the pseudo mounts (/proc,
-// /sys, /dev) from their own nodes, every other path through the overlay (upper
-// over lower, whiteouts and opaque markers applied by the backend), with d_ino
-// carried on each Dirent so no per-entry stat is needed. The order is fixed when
-// the listing is built, so an entry's index is a stable d_off for the life of
-// the open directory.
-func (g *dguest) readDirNS(gp string, pin *dfile) []dirent {
-	loc, err := g.vns().Resolve(gp, true)
-	if err != nil {
-		return nil
+// listDir lists the directory d opened through its node, which reaches that
+// directory wherever its name has gone: the backend applies a union's
+// whiteouts and opaque markers and carries d_ino on each Dirent, so no
+// per-entry stat is needed. ".." is the directory's parent where it is now,
+// or, where its filesystem cannot find it, where the guest last moved it.
+// The order is fixed when the listing is built, so an entry's index is a
+// stable d_off for the life of the open directory.
+func (g *dguest) listDir(d *dfile) []dirent {
+	at := d.name()
+	if l, ok := g.locateOpen(d, at); ok {
+		at = l.Path
 	}
-	if pin != nil && pin.dirIDok && g.ov.canon(loc.Node.ID()) != pin.dirID {
-		// The path now resolves to a different directory than the one this
-		// description was opened on (it was removed and remade, or another
-		// directory was renamed onto its path). As on Linux, where the open
-		// descriptor keeps enumerating the original inode, do not enumerate the
-		// impostor; report an empty (removed) directory.
-		return nil
-	}
-	selfIno := loc.Node.ID().Ino
-	parentIno := uint64(1)
-	if pl, e := g.vns().Resolve(path.Dir(gp), true); e == nil {
+	parentIno := d.dirNode.ID().Ino
+	if pl, err := g.vns().Resolve(path.Dir(at), true); err == nil && at != "/" {
 		parentIno = pl.Node.ID().Ino
 	}
-	ents := []dirent{{name: ".", ino: selfIno, typ: dtDir}, {name: "..", ino: parentIno, typ: dtDir}}
-	des, err := loc.FS.ReadDir(loc.Node)
+	ents := []dirent{{name: ".", ino: d.dirNode.ID().Ino, typ: dtDir}, {name: "..", ino: parentIno, typ: dtDir}}
+	des, err := d.dirFS.ReadDir(d.dirNode)
 	if err != nil {
 		return ents
 	}
