@@ -1,6 +1,6 @@
 module github.com/samyfodil/laboon/cmd/laboon
 
-go 1.27.4
+go 1.27.1
 
 require (
 	github.com/samyfodil/laboon v0.0.0
@@ -10,7 +10,7 @@ require (
 require (
 	github.com/docker/cli v29.7.2+incompatible // indirect
 	github.com/docker/docker-credential-helpers v0.9.3 // indirect
-	github.com/ebitengine/purego v0.11.2 // indirect
+	github.com/go-webgpu/goffi v0.5.5 // indirect
 	github.com/google/go-containerregistry v0.22.1 // indirect
 	github.com/klauspost/compress v1.20.2 // indirect
 	github.com/opencontainers/go-digest v1.0.0 // indirect
