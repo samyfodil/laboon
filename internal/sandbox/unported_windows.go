@@ -21,7 +21,8 @@ type runInfo struct{}
 type memProc struct {
 	w       *wguest
 	mu      sync.Mutex
-	names   map[uint64]fileName
+	names   map[uint64]fileName // a file mapping's id (the stub's region name) -> what /proc/<pid>/maps shows for it
+	nameID  map[fileName]uint64 // names' keys, by name
 	shm     map[uint64]*shmAttach
 	semadj  map[int]map[uint16]int
 	backing map[uint64]*backingRef     // shared-futex key -> the backing the stub maps for it (sharedback.go)
@@ -30,7 +31,7 @@ type memProc struct {
 }
 
 func newMemProc() *memProc {
-	return &memProc{names: map[uint64]fileName{}, shm: map[uint64]*shmAttach{}, semadj: map[int]map[uint16]int{}, backing: map[uint64]*backingRef{}, held: map[uint64]map[int64]int32{}}
+	return &memProc{names: map[uint64]fileName{}, nameID: map[fileName]uint64{}, shm: map[uint64]*shmAttach{}, semadj: map[int]map[uint16]int{}, backing: map[uint64]*backingRef{}, held: map[uint64]map[int64]int32{}}
 }
 
 func (m *memProc) stubFd(g *dguest, d *dfile) (int, lxErrno) { return 0, lxENOSYS }

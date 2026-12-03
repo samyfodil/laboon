@@ -24,10 +24,27 @@ import (
 // process's own mappings) is remembered and the search goes on.
 
 // vmaRun is a mapped range; anon marks private anonymous memory, which mremap
-// places with the huge-page rule too.
+// places with the huge-page rule too. what is what /proc/<pid>/maps shows it
+// as, and off the offset in that file of lo.
 type vmaRun struct {
 	lo, hi uint64
 	anon   bool
+	what   mapWhat
+	off    uint64
+}
+
+// mapWhat is a mapping's kind (mapEnt's) and, for a file, its key in
+// memProc.names; the zero value is anonymous memory.
+type mapWhat struct{ kind, id uint64 }
+
+// filed reports whether w shows a file, whose offsets run on with addresses.
+func (w mapWhat) filed() bool {
+	return w.kind == mapFile || w.kind == mapMain || w.kind == mapInterp
+}
+
+// joins reports whether b, starting where a ends, is the same mapping run on.
+func (a vmaRun) joins(b vmaRun) bool {
+	return a.anon == b.anon && a.what == b.what && (!a.what.filed() || a.off+(a.hi-a.lo) == b.off)
 }
 
 // vmaSet is the guest's mappings, sorted and disjoint, adjacent ones of a
@@ -102,18 +119,23 @@ func (s vmaSet) clone() vmaSet {
 // add records [lo, hi) as mapped, replacing what was there, and returns how
 // many bytes were not mapped before.
 func (s *vmaSet) add(lo, hi uint64, anon bool) uint64 {
+	return s.addAs(vmaRun{lo: lo, hi: hi, anon: anon})
+}
+
+// addAs is add for the run nr, with what it shows.
+func (s *vmaSet) addAs(nr vmaRun) uint64 {
+	lo, hi := nr.lo, nr.hi
 	if lo >= hi {
 		return 0
 	}
 	removed := s.sub(lo, hi)
 	i := sort.Search(len(s.r), func(i int) bool { return s.r[i].lo >= lo })
-	nr := vmaRun{lo, hi, anon}
-	if i > 0 && s.r[i-1].hi == lo && s.r[i-1].anon == anon {
+	if i > 0 && s.r[i-1].hi == lo && s.r[i-1].joins(nr) {
 		i--
-		nr.lo = s.r[i].lo
+		nr.lo, nr.off = s.r[i].lo, s.r[i].off
 		s.r = append(s.r[:i], s.r[i+1:]...)
 	}
-	if i < len(s.r) && s.r[i].lo == nr.hi && s.r[i].anon == anon {
+	if i < len(s.r) && s.r[i].lo == nr.hi && nr.joins(s.r[i]) {
 		nr.hi = s.r[i].hi
 		s.r = append(s.r[:i], s.r[i+1:]...)
 	}
@@ -138,19 +160,47 @@ func (s *vmaSet) sub(lo, hi uint64) uint64 {
 			s.r[i].hi = lo
 			s.r = append(s.r, vmaRun{})
 			copy(s.r[i+2:], s.r[i+1:])
-			s.r[i+1] = vmaRun{hi, v.hi, v.anon}
+			s.r[i+1] = v.from(hi)
 			return removed
 		case v.lo < lo:
 			s.r[i].hi = lo
 			i++
 		case v.hi > hi:
-			s.r[i].lo = hi
+			s.r[i] = v.from(hi)
 			return removed
 		default:
 			s.r = append(s.r[:i], s.r[i+1:]...)
 		}
 	}
 	return removed
+}
+
+// from is the part of v from addr on.
+func (v vmaRun) from(addr uint64) vmaRun {
+	if v.what.filed() {
+		v.off += addr - v.lo
+	}
+	v.lo = addr
+	return v
+}
+
+// name records [lo, hi), mapped, as showing w from file offset off.
+func (s *vmaSet) name(lo, hi uint64, w mapWhat, off uint64) {
+	for at := lo; at < hi; {
+		i := sort.Search(len(s.r), func(i int) bool { return s.r[i].hi > at })
+		if i == len(s.r) || s.r[i].lo >= hi {
+			return
+		}
+		v := s.r[i]
+		at = max(at, v.lo)
+		end := min(v.hi, hi)
+		nr := vmaRun{lo: at, hi: end, anon: v.anon, what: w}
+		if w.filed() {
+			nr.off = off + (at - lo)
+		}
+		s.addAs(nr)
+		at = end
+	}
 }
 
 // at is the run that holds addr, if one does.

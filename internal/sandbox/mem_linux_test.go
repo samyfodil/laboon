@@ -131,7 +131,7 @@ func TestVmaSet(t *testing.T) {
 	if n := s.sub(0x14000, 0x2c000); n != 0x18000 {
 		t.Fatalf("sub removed %#x", n)
 	}
-	want := []vmaRun{{0x10000, 0x14000, true}, {0x2c000, 0x30000, true}}
+	want := []vmaRun{{lo: 0x10000, hi: 0x14000, anon: true}, {lo: 0x2c000, hi: 0x30000, anon: true}}
 	if len(s.r) != 2 || s.r[0] != want[0] || s.r[1] != want[1] || s.total() != 0x8000 {
 		t.Fatalf("runs %v, want %v", s.r, want)
 	}

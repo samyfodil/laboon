@@ -493,6 +493,17 @@ func TestProcSmaps(t *testing.T) {
 	}
 }
 
+// TestProcMapsNames: /proc/self/maps names the program, a mapped file and
+// the heap as Linux does (testdata/mapsname.c).
+func TestProcMapsNames(t *testing.T) {
+	root, bin := guestRoot(t, "mapsname")
+	var out bytes.Buffer
+	code, err := Run(context.Background(), bin, Config{Args: []string{"mapsname"}, Stdout: &out, Stderr: &out, RootFS: HostRoot(root)})
+	if err != nil || code != 0 || !strings.Contains(out.String(), "mapsname fails=0") {
+		t.Fatalf("code = %d, err = %v, out:\n%s", code, err, out.String())
+	}
+}
+
 // TestVnetSockets: loopback sockets behave as Linux's, on vnet's loopback and
 // on the run's own with networking. testdata/vaddr.c: the addresses they
 // report (a wildcard-bound socket's source per destination, the address an

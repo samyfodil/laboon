@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"sync"
 	"sync/atomic"
 
@@ -492,6 +493,9 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 	gpid := fs.allocPid()
 	child := g.fork(cch, idx, gpid)
 	child.mp = newMemProc()
+	g.mp.mu.Lock()
+	child.mp.names, child.mp.nameID = maps.Clone(g.mp.names), maps.Clone(g.mp.nameID)
+	g.mp.mu.Unlock()
 	cw := &wguest{run: w.run, cfg: w.cfg, cache: w.cache, entry: w.entry, exitEntry: w.exitEntry, segs: w.segs, traps: w.traps.clone()}
 	w.anon.cloneInto(&cw.anon)
 	child.mp.w = cw
