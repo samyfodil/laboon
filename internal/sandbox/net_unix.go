@@ -52,9 +52,10 @@ type dsock struct {
 	vpeer      []byte // vnet: the loopback or virtual-network peer a virtual datagram socket is connected to
 	unlink     string // host file of an abstract name, removed with the socket
 	listening  bool
-	adopted    bool     // received from outside the run: others may hold it too
-	held       *heldMsg // a message a peek took off the host socket (holdPeeked)
-	wrShut     bool     // its write side is shut down
+	adopted    bool       // received from outside the run: others may hold it too
+	held       *heldMsg   // a message a peek took off the host socket (holdPeeked)
+	rmu        sync.Mutex // serializes receives where a peek may take a message off the host socket (hostPeeksRights)
+	wrShut     bool       // its write side is shut down
 	rcvTimeo   time.Duration
 	sndTimeo   time.Duration
 	opts       map[[2]int]int32 // Linux-only options kept for getsockopt
@@ -145,7 +146,6 @@ type dnet struct {
 	dnsFrom   map[string]int         // family + server sockaddr -> sender fd
 	dnsPort   map[[2]int][]byte      // {family, sender port} -> server sockaddr
 	dnsTCP    net.Listener           // DNS over TCP, started on first use
-	seqs      map[uint64]*seqPair    // seqpacket pairs on their way to an acceptor, by token (seqConnect)
 
 	vports  map[vkey]*vport              // vnet: stream endpoint reservations by (scope, ip, port)
 	vudps   map[vkey]*vport              // vnet: datagram endpoint reservations
@@ -164,7 +164,7 @@ type dnet struct {
 
 func (g *dguest) netState() *dnet {
 	g.dfs.netOnce.Do(func() {
-		n := &dnet{eg: newEgress(g.cfg), names: map[string][]byte{}, conns: map[string]*credLink{}, dnsFrom: map[string]int{}, dnsPort: map[[2]int][]byte{}, seqs: map[uint64]*seqPair{}, vports: map[vkey]*vport{}, vudps: map[vkey]*vport{}, vconns: map[string]vconn{}, vEphem: 32768, ipNetns: map[uint32]int32{}}
+		n := &dnet{eg: newEgress(g.cfg), names: map[string][]byte{}, conns: map[string]*credLink{}, dnsFrom: map[string]int{}, dnsPort: map[[2]int][]byte{}, vports: map[vkey]*vport{}, vudps: map[vkey]*vport{}, vconns: map[string]vconn{}, vEphem: 32768, ipNetns: map[uint32]int32{}}
 		if dir, err := os.MkdirTemp("/tmp", netTmpPrefix()); err == nil {
 			n.dir = dir
 		}

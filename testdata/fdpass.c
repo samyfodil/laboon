@@ -244,6 +244,7 @@ static void unreceived(void) {
 	for (int t = 0; t < 3; t++) {
 		int sv[2], p[2];
 		CHECK(socketpair(AF_UNIX, types[t], 0, sv) == 0 && pipe(p) == 0, "pair %d", t);
+		CHECK(send(sv[0], "", 0, 0) == 0, "send empty %d", t);
 		CHECK(sendfd(sv[0], p[1]) == 0, "send %d", t);
 		close(p[1]);
 		CHECK(inflight(p[0]), "in flight %d", t);
@@ -281,6 +282,22 @@ static void unreceived(void) {
 	close(p[0]);
 	unlink(a.sun_path);
 
+	l = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+	c = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+	CHECK(bind(l, (struct sockaddr *)&a, sizeof a) == 0 && listen(l, 4) == 0 && pipe(p) == 0, "seqpacket listener");
+	CHECK(connect(c, (struct sockaddr *)&a, sizeof a) == 0 && sendfd(c, p[1]) == 0, "send unaccepted seqpacket");
+	close(p[1]);
+	CHECK(inflight(p[0]), "queued unaccepted seqpacket");
+	close(l);
+	CHECK(eof(p[0]), "seqpacket listener gone");
+	char ch;
+	errno = 0;
+	ssize_t r = recv(c, &ch, 1, MSG_DONTWAIT);
+	CHECK(r == 0 || (r < 0 && errno == ECONNRESET), "connector sees its peer gone: %zd", r);
+	close(c);
+	close(p[0]);
+	unlink(a.sun_path);
+
 	int sv[2];
 	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe(p) == 0, "fork pair");
 	pid_t pid = fork();
@@ -296,6 +313,32 @@ static void unreceived(void) {
 	close(sv[1]);
 	CHECK(eof(p[0]), "child's message dropped");
 	close(p[0]);
+}
+
+// waitall: a MSG_WAITALL stream read stops at a message carrying
+// descriptors and delivers them, as Linux's unix_stream_read_generic.
+static void waitall(void) {
+	int sv[2], p[2];
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe(p) == 0, "waitall pair");
+	CHECK(write(sv[0], "ab", 2) == 2 && sendfd(sv[0], p[1]) == 0 && write(sv[0], "cd", 2) == 2, "waitall send");
+	close(p[1]);
+	char b[16];
+	char cbuf[CMSG_SPACE(sizeof(int))];
+	struct iovec iov = {b, sizeof b};
+	struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = cbuf, .msg_controllen = sizeof cbuf};
+	ssize_t n = recvmsg(sv[1], &m, MSG_WAITALL);
+	struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+	int fd = -1;
+	if (h && h->cmsg_type == SCM_RIGHTS)
+		memcpy(&fd, CMSG_DATA(h), sizeof fd);
+	CHECK(n == 3 && memcmp(b, "abr", 3) == 0 && fd >= 0, "waitall stops at the descriptors: %zd fd %d", n, fd);
+	CHECK(inflight(p[0]), "waitall's descriptor received");
+	close(fd);
+	CHECK(eof(p[0]), "waitall's descriptor closed");
+	CHECK(recv(sv[1], b, sizeof b, MSG_DONTWAIT) == 2 && memcmp(b, "cd", 2) == 0, "the rest follows");
+	close(p[0]);
+	close(sv[0]);
+	close(sv[1]);
 }
 
 static void pipes(void) {
@@ -377,6 +420,7 @@ int main(int argc, char **argv) {
 	forked();
 	truncated();
 	unreceived();
+	waitall();
 	pipes();
 	printf("fdpass fails=%d\n", fails);
 	return fails != 0;

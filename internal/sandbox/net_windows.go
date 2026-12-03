@@ -444,11 +444,11 @@ func (g *dguest) socketpair(family, typ, proto int, svAddr uint64) int64 {
 	return 0
 }
 
-// close is the socket's end with its last description.
-// dropQueued: a Windows socket's queues are the supervisor's, and its close
-// releases the descriptions they hold.
+// dropQueued does nothing: a Windows socket's queues are the supervisor's,
+// and its close releases the descriptions they hold.
 func (d *dfile) dropQueued() {}
 
+// close is the socket's end with its last description.
 func (s *dsock) close() {
 	s.nsRef.drop()
 	n := s.n
