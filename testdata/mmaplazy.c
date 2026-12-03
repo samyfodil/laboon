@@ -4,6 +4,9 @@
 //   private: a private mapping sees write() until its page is copied
 //   sigbus:  a page wholly past the end faults SIGBUS, also after a truncate
 //            and once the last page before it opened
+//   growhole: a page past the end opens once a write grows the file over
+//            it, through shared and private mappings, a private copy made
+//            before the growth too; mprotect leaves one past the end faulting
 //   copy:    write() from a mapped page never touched yet
 //   threads: threads touching the same untouched pages at once
 //   regrow:  a store after a truncate shrinks and grows the file stays
@@ -160,6 +163,37 @@ static int sigbus(void) {
 		return bad("first page");
 	if (!touch(p + ps) || !touch(p + 2 * ps))
 		return bad("no SIGBUS past the end once the page before it opened");
+	printf("LAZY-OK\n");
+	return 0;
+}
+
+static int growhole(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0)
+		return bad("open");
+	signal(SIGBUS, onbus);
+	long ps = sysconf(_SC_PAGESIZE);
+	if (ftruncate(fd, 100) != 0)
+		return bad("ftruncate");
+	char *s = mmap(0, 4 * ps, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	char *p = mmap(0, 4 * ps, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+	if (s == MAP_FAILED || p == MAP_FAILED)
+		return bad("mmap");
+	p[0] = 'p';
+	if (s[0] != 'A' || !touch(s + ps) || !touch(p + ps))
+		return bad("no SIGBUS past the end");
+	if (mprotect(s, 4 * ps, PROT_READ) != 0 || !touch(s + 2 * ps))
+		return bad("no SIGBUS past the end after mprotect");
+	if (pwrite(fd, "GROWN", 5, 2 * ps) != 5)
+		return bad("pwrite");
+	if (touch(s + 2 * ps) || memcmp(s + 2 * ps, "GROWN", 5) != 0)
+		return bad("shared page the file grew over");
+	if (touch(p + 2 * ps) || memcmp(p + 2 * ps, "GROWN", 5) != 0)
+		return bad("private page the file grew over");
+	if (touch(p + ps) || p[ps] != 0 || p[0] != 'p')
+		return bad("private pages before");
+	if (!touch(s + 3 * ps) || !touch(p + 3 * ps))
+		return bad("no SIGBUS past the new end");
 	printf("LAZY-OK\n");
 	return 0;
 }
@@ -941,6 +975,8 @@ int main(int argc, char **argv) {
 		return sigbus();
 	if (!strcmp(m, "copy"))
 		return copy();
+	if (!strcmp(m, "growhole"))
+		return growhole();
 	if (!strcmp(m, "threads"))
 		return threads();
 	if (!strcmp(m, "regrow"))

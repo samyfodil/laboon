@@ -84,6 +84,13 @@ func TestMmapLazySigbus(t *testing.T) {
 	}
 }
 
+// A page past the end of a non-host file opens once a write grows the file
+// over it, showing what the write put there, through shared and private
+// mappings; mprotect leaves one past the end faulting SIGBUS.
+func TestMmapLazyGrowHole(t *testing.T) {
+	runMmapGuest(t, guestPath(t, "mmaplazy"), patternFS(4), "LAZY-OK", "growhole")
+}
+
 // The supervisor's copies from and into guest memory (write() from a mapped
 // page not touched yet, read() into one) see the file's bytes.
 func TestMmapLazyCopy(t *testing.T) {

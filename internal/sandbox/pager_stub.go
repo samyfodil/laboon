@@ -36,7 +36,9 @@ func init() {
 
 // pagerServe does op for the stub's lazy mapping of open-file id. A touch
 // answers the run of ready pages around off, in bytes: before it in the low
-// half, from it on in the high; g holds them (pin) until its next call.
+// half, from it on in the high, which ends at the file's end rounded up to
+// the guest's page when the run reaches it (a guest page smaller than the
+// host's past the end faults); g holds them (pin) until its next call.
 func (g *dguest) pagerServe(id, off, op, n uint64) int64 {
 	m := g.mp
 	m.mu.Lock()
@@ -66,6 +68,8 @@ func (g *dguest) pagerServe(id, off, op, n uint64) int64 {
 		for q := b; q < f; q++ {
 			sb.opened(q)
 		}
+		gp := int64(g.guestPageSize())
+		end := min(f*bpage, (sb.eof+gp-1)/gp*gp)
 		// The stub opens the answered pages after this returns: they are held
 		// until the thread's next call, or a reclaim between could drop one
 		// the stub then opens over a hole.
@@ -77,7 +81,7 @@ func (g *dguest) pagerServe(id, off, op, n uint64) int64 {
 			m.hold(id, sb, o, o+int64(n), 1)
 		}
 		g.dfs.settle()
-		return (p-b)*bpage | (f-p)*bpage<<32
+		return (p-b)*bpage | (end-p*bpage)<<32
 	case pgOpFill:
 		sb.mu.Lock()
 		err := sb.fillLocked(o, o+int64(n))
