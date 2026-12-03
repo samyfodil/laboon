@@ -20,7 +20,8 @@ import (
 // it, is renamed and an impostor takes its name, also when the rename goes
 // through a second mount of the tree, which moves no name the descriptor was
 // opened by, and when the directory lies in the image's lower layer, which
-// the rename copies up.
+// the rename copies up. One of a directory the guest removes stats with no
+// links and lists nothing.
 func TestDirListFollowsRename(t *testing.T) {
 	host := t.TempDir()
 	mem := memfs.NewMemFS()
@@ -68,12 +69,32 @@ func TestDirListFollowsRename(t *testing.T) {
 // host bind: while the guest holds a descriptor of o, the host renames o to
 // q, makes a new o and adds q/host; the descriptor lists q, host included.
 func TestDirListFollowsOutsideRename(t *testing.T) {
+	dirListOutside(t, "outside", func(base string) []error {
+		return []error{
+			os.Rename(filepath.Join(base, "o"), filepath.Join(base, "q")),
+			os.Mkdir(filepath.Join(base, "o"), 0o755),
+			os.WriteFile(filepath.Join(base, "o", "impostor"), nil, 0o644),
+			os.WriteFile(filepath.Join(base, "q", "host"), nil, 0o644),
+		}
+	})
+}
+
+// TestDirRemovedOutside is TestDirListFollowsOutsideRename with o removed
+// instead: the descriptor stats with no links and lists nothing, as one of a
+// directory the guest removes.
+func TestDirRemovedOutside(t *testing.T) {
+	dirListOutside(t, "removed", func(base string) []error {
+		return []error{os.RemoveAll(filepath.Join(base, "o"))}
+	})
+}
+
+func dirListOutside(t *testing.T, mode string, change func(base string) []error) {
 	root, prog := guestRoot(t, "dirlist")
 	host := t.TempDir()
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	cfg := Config{
-		Args:   []string{"dirlist", "/bind", "outside"},
+		Args:   []string{"dirlist", "/bind", mode},
 		RootFS: HostRoot(root),
 		Mounts: []Mount{{Guest: "/bind", FS: hostfs.Dir(host)}},
 		Stdin:  inR,
@@ -96,12 +117,7 @@ func TestDirListFollowsOutsideRename(t *testing.T) {
 	for sc.Scan() {
 		o.WriteString(sc.Text() + "\n")
 		if sc.Text() == "ready" {
-			for _, err := range []error{
-				os.Rename(filepath.Join(base, "o"), filepath.Join(base, "q")),
-				os.Mkdir(filepath.Join(base, "o"), 0o755),
-				os.WriteFile(filepath.Join(base, "o", "impostor"), nil, 0o644),
-				os.WriteFile(filepath.Join(base, "q", "host"), nil, 0o644),
-			} {
+			for _, err := range change(base) {
 				if err != nil {
 					t.Error(err)
 				}

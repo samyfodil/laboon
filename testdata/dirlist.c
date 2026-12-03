@@ -10,6 +10,9 @@
 //              name made through it after.
 //   outside    print "ready" and wait for a line on stdin, while which the
 //              caller renames o to q, makes an impostor o and adds q/host.
+//   removed    the same, while which the caller removes o: the descriptor
+//              stats with no links and lists nothing (ENOENT).
+// A directory the guest removes stats with no links and lists nothing too.
 // Prints the first failed check and "done fails=N".
 #define _GNU_SOURCE
 #include <errno.h>
@@ -135,7 +138,26 @@ static void lower(const char *dir) {
 	close(fd);
 }
 
-static void outside(void) {
+// gone checks fd, a directory removed, as Linux has it.
+static void gone(int fd, const char *what) {
+	struct stat st;
+	char buf[1024];
+	CHECK(fstat(fd, &st) == 0 && st.st_nlink == 0, "%s: nlink %d", what, (int)st.st_nlink);
+	lseek(fd, 0, SEEK_SET);
+	errno = 0;
+	CHECK(syscall(SYS_getdents64, fd, buf, sizeof buf) < 0 && errno == ENOENT, "%s lists", what);
+}
+
+static void removed(void) {
+	CHECK(mkdir(at(base, "r"), 0755) == 0, "mkdir r");
+	int fd = open(at(base, "r"), O_RDONLY | O_DIRECTORY);
+	CHECK(fd >= 0, "open r");
+	CHECK(rmdir(at(base, "r")) == 0, "rmdir r");
+	gone(fd, "r removed");
+	close(fd);
+}
+
+static void outside(int rm) {
 	char c;
 	CHECK(mkdir(at(base, "o"), 0755) == 0, "mkdir o");
 	mkfile(at(base, "o/k1"));
@@ -144,8 +166,12 @@ static void outside(void) {
 	printf("ready\n");
 	fflush(stdout);
 	CHECK(read(0, &c, 1) == 1, "read the go-ahead");
-	own(fd, "k1", base, "o moved outside");
-	CHECK(ino(fd, "host") != 0, "o moved outside lists what the host made in it");
+	if (rm) {
+		gone(fd, "o removed outside");
+	} else {
+		own(fd, "k1", base, "o moved outside");
+		CHECK(ino(fd, "host") != 0, "o moved outside lists what the host made in it");
+	}
 	close(fd);
 }
 
@@ -156,8 +182,8 @@ int main(int argc, char **argv) {
 		return 1;
 	}
 	const char *mode = argc > 2 ? argv[2] : "";
-	if (strcmp(mode, "outside") == 0) {
-		outside();
+	if (strcmp(mode, "outside") == 0 || strcmp(mode, "removed") == 0) {
+		outside(strcmp(mode, "removed") == 0);
 	} else if (strncmp(mode, "alias=", 6) == 0) {
 		char mv[PATH_MAX];
 		snprintf(mv, sizeof mv, "%s/dirlist", mode + 6);
@@ -166,6 +192,7 @@ int main(int argc, char **argv) {
 		lower(mode + 6);
 	} else {
 		moved(base);
+		removed();
 	}
 	printf("done fails=%d\n", fails);
 	return fails != 0;
