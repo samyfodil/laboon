@@ -2059,11 +2059,11 @@ func (g *dguest) readlinkat(dirfd int64, pathAddr, bufAddr uint64, bufsiz int64)
 			target = t
 		}
 	} else {
-		gp, errno := g.lookup(dirfd, pathAddr, false)
+		loc, errno := g.lookupLoc(dirfd, pathAddr, false)
 		if errno != 0 {
 			return sErr(errno)
 		}
-		t, e := g.readlinkGuest(gp)
+		t, e := g.readlinkLoc(loc)
 		if e != 0 {
 			return sErr(e)
 		}
@@ -2077,6 +2077,24 @@ func (g *dguest) readlinkat(dirfd int64, pathAddr, bufAddr uint64, bufsiz int64)
 		return sErr(lxEFAULT)
 	}
 	return int64(len(b)) // readlink returns the byte count, no NUL
+}
+
+// readlinkLoc is readlinkGuest of what the walk found at loc.
+func (g *dguest) readlinkLoc(loc namespace.Loc) (string, lxErrno) {
+	if t, e, ok := g.pseudoReadlink(loc.Path); ok {
+		return t, e
+	}
+	switch {
+	case loc.Node == nil:
+		return "", lxENOENT
+	case loc.Node.Kind() != core.Symlink:
+		return "", lxEINVAL
+	}
+	t, err := loc.Node.Readlink()
+	if err != nil {
+		return "", osErrno(err)
+	}
+	return t, 0
 }
 
 func (g *dguest) readlinkGuest(gp string) (string, lxErrno) {
