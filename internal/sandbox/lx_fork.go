@@ -54,6 +54,7 @@ const (
 	lxCloneParentSetid = 0x100000
 	lxCloneNewMask     = 0x7e020000 // CLONE_NEW{NS,CGROUP,UTS,IPC,USER,PID,NET}
 	lxCloneNewNs       = 0x00020000
+	lxCloneNewCgroup   = 0x02000000
 	lxCloneNewUser     = 0x10000000
 	lxCloneNewPid      = 0x20000000
 	lxCloneNewNet      = 0x40000000
@@ -128,6 +129,11 @@ func (g *dguest) clone(r cloneReq, cfg Config) int {
 	case f&lxClonePidfd != 0 && f&lxCloneThread != 0:
 		return fail(lxEINVAL)
 	}
+	release, ok := g.dfs.reserveTask(g.ps)
+	if !ok {
+		return fail(lxEAGAIN)
+	}
+	defer release()
 	switch {
 	case f&lxCloneThread != 0:
 		return g.cloneThread(r, cfg)
@@ -289,6 +295,9 @@ func (g *dguest) cloneNamespaces(ps *pstate, gpid int, flags uint64) {
 	if flags&lxCloneNewNs != 0 {
 		ps.mntns = fs.nextNsID // its mounts are dropped when it empties
 		fs.nextNsID++
+	}
+	if flags&lxCloneNewCgroup != 0 {
+		fs.cgStore().newCgroupNs(ps)
 	}
 	fs.netHold(ps.netns.Load())
 	ps.ns.register(gpid)

@@ -158,6 +158,15 @@ func WithMaxDisk(bytes uint64) Option {
 	return func(o *options) { o.cfg.MaxDisk = bytes }
 }
 
+// WithMaxTasks sets pids.max of the run's root cgroup, /sys/fs/cgroup as the
+// guest sees it (0, the default, is unlimited), as docker run --pids-limit
+// does: the guest's threads and its processes not yet reaped count together,
+// and a fork or thread creation past it fails with EAGAIN. The guest cannot
+// raise it; a cgroup it creates below takes limits of its own.
+func WithMaxTasks(n int) Option {
+	return func(o *options) { o.cfg.MaxTasks = n }
+}
+
 // WithNet enables networking: guest sockets are proxied to host sockets.
 // Without it the guest has loopback only, as Linux has with no network. The
 // guest reaches public addresses only: private, CGNAT, link-local (cloud

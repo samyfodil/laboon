@@ -24,6 +24,7 @@ type pnodeFS struct {
 	base  string // the mount's guest path ("/proc"), for inode hashing
 	magic uint64 // f_type statfs reports (PROC_SUPER_MAGIC, ...)
 	born  int64  // when it was made: its nodes' times, as an inode's are its instantiation's
+	cg    string // a cgroup2 mount's root cgroup, its path under cgRoot
 }
 
 func newPnodeFS(root *pnode, dev, magic uint64, base string) *pnodeFS {
@@ -41,9 +42,21 @@ const (
 
 func (f *pnodeFS) fsType() uint64 { return f.magic }
 
-func isCgroupFS(f core.FileSystem) bool {
+// cgroupFS is a cgroup2 mount's root cgroup, if f is one.
+func cgroupFS(f core.FileSystem) (string, bool) {
 	p, ok := f.(*pnodeFS)
-	return ok && p.magic == cgroupMagic
+	if !ok || p.magic != cgroupMagic {
+		return "", false
+	}
+	return p.cg, true
+}
+
+// newCgroupFS is a cgroup2 mount at base showing the hierarchy from the
+// cgroup at cg.
+func newCgroupFS(s *cgStore, cg, base string) *pnodeFS {
+	f := newPnodeFS(s.dirNode(cg), devSys, cgroupMagic, base)
+	f.cg = cg
+	return f
 }
 
 type pnodeNode struct {

@@ -470,8 +470,10 @@ func (g *dguest) pseudoStat(gp string) (os.FileInfo, lxErrno, bool) {
 // pseudoChange answers mkdir (create) or unlink of a synthetic path, which
 // procfs and sysfs refuse; handled is false for overlay paths.
 func (g *dguest) pseudoChange(gp string, create bool) (int64, bool) {
-	if at, mfs := g.vns().MountOf(gp); gp != at && isCgroupFS(mfs) {
-		return sErr(g.cgStore().change(cgRoot+gp[len(at):], create)), true // a cgroup mkdir/rmdir
+	if at, mfs := g.vns().MountOf(gp); gp != at {
+		if cg, ok := cgroupFS(mfs); ok {
+			return sErr(g.cgStore().change(cg+gp[len(at):], create)), true // a cgroup mkdir/rmdir
+		}
 	}
 	_, e, handled := g.pseudo(gp)
 	switch {

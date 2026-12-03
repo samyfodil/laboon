@@ -158,6 +158,10 @@ type Config struct {
 	// it fails with ENOSPC (one that partly fits is short), and statfs of the
 	// root reports it. A tmpfs mount has its own size= instead.
 	MaxDisk uint64
+	// MaxTasks sets pids.max of the run's root cgroup (0 = unlimited): its
+	// threads and its processes not yet reaped, together, as a pids cgroup
+	// counts them. A fork or clone past it fails with EAGAIN.
+	MaxTasks int
 	// PageCache bounds the memory that mappings of files not on the host
 	// (an in-memory or overlay file system's) hold in the supervisor: past
 	// it, pages no mapping has changed are dropped and read from the file

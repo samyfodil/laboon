@@ -100,6 +100,7 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 	}
 	defer fs.close()
 	fs.pc.init(cfg.PageCache, cfg.pagePeak)
+	fs.cgStore().setMaxTasks(cfg.MaxTasks)
 	fs.backSlot = chans.back
 	if cfg.RootFS == nil {
 		if prog, err = fs.bindProgram(prog); err != nil {

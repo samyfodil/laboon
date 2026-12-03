@@ -131,7 +131,7 @@ func (g *dguest) mount(srcAddr, tgtAddr, fsAddr, flags, dataAddr uint64) int64 {
 	case "sysfs":
 		return g.mountPseudo(target, newPnodeFS(sysRoot(g.cgStore()), devSys, sysfsMagic, target))
 	case "cgroup2":
-		return g.mountPseudo(target, newPnodeFS(cgroupDir(g.cgStore()), devSys, cgroupMagic, target))
+		return g.mountPseudo(target, newCgroupFS(g.cgStore(), g.cgroupMountRoot(), target))
 	case "overlay":
 		data, _ := g.readCStr(dataAddr)
 		return g.mountOverlay(target, data)

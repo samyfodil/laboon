@@ -30,9 +30,9 @@ int main(void) {
 		printf("controllers=%s\n", buf); return 1;
 	}
 	if (mkdir("/sys/fs/cgroup/lab", 0755) != 0) { perror("mkdir lab"); return 2; }
-	if (wr("/sys/fs/cgroup/lab/cgroup.procs", "4321") != 0) { perror("write procs"); return 3; }
-	if (rd("/sys/fs/cgroup/lab/cgroup.procs", buf, sizeof buf) || strcmp(buf, "4321") != 0) {
-		printf("procs readback=%s\n", buf); return 4;
+	if (wr("/sys/fs/cgroup/lab/memory.max", "4321") != 0) { perror("write memory.max"); return 3; }
+	if (rd("/sys/fs/cgroup/lab/memory.max", buf, sizeof buf) || strcmp(buf, "4321") != 0) {
+		printf("memory.max readback=%s\n", buf); return 4;
 	}
 	if (mkdir("/sys/fs/cgroup/lab/ctr", 0755) != 0) { perror("mkdir nested"); return 5; }
 	if (rmdir("/sys/fs/cgroup/lab") == 0) { printf("rmdir non-empty should fail\n"); return 6; }

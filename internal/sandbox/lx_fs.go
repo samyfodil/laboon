@@ -76,8 +76,7 @@ type dfs struct {
 	bindOnce sync.Once  // builds the Config.Mounts file binds once
 	binds    []dynMount // Config.Mounts host-directory binds (a host dir at a guest path), shared by every guest
 
-	cgOnce  sync.Once // builds cgroups on first /sys/fs/cgroup use
-	cgroups *cgStore  // the sandbox's shared writable cgroup v2 hierarchy
+	cgroups *cgStore // the sandbox's shared writable cgroup v2 hierarchy
 
 	nsBindMu sync.Mutex       // guards nsBinds
 	nsBinds  map[string]int32 // namespace bind-mount path -> pinned network namespace
@@ -162,6 +161,7 @@ func newDfs(rootFS core.FileSystem, upper string, disk uint64, mem []byte, done 
 		pt:       map[int]*pstate{},
 	}
 	fs.cond = sync.NewCond(&fs.mu)
+	fs.cgroups = newCGStore(fs)
 	fs.ov.store = core.NewMetaStore() // inode-keyed guest metadata, shared with the overlay backend
 	if fs.takeSlot() != 0 {           // slot 0 is the main process
 		return nil, errors.New("sandbox: no memory for the channel")
@@ -311,9 +311,8 @@ func (g *dguest) vns() *namespace.Namespace {
 
 // guestNS builds a guest's namespace: the shared root backend plus this guest's
 // own /proc and /sys pseudo mounts and the /dev synthetic∪overlay union.
-// cgStore returns the sandbox's shared cgroup v2 hierarchy, built on first use.
+// cgStore returns the sandbox's shared cgroup v2 hierarchy.
 func (fs *dfs) cgStore() *cgStore {
-	fs.cgOnce.Do(func() { fs.cgroups = newCGStore() })
 	return fs.cgroups
 }
 
@@ -323,7 +322,7 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 	// points.
 	ns.MountShadow("/proc", newPnodeFS(g.procRoot(), devProc, procMagic, "/proc"))
 	ns.MountShadow("/sys", newPnodeFS(sysRoot(fs.cgStore()), devSys, sysfsMagic, "/sys"))
-	ns.MountShadow(cgRoot, newPnodeFS(cgroupDir(fs.cgStore()), devSys, cgroupMagic, cgRoot))
+	ns.MountShadow(cgRoot, newCgroupFS(fs.cgStore(), cgRoot, cgRoot))
 	// /dev unions the synthetic device nodes over the overlay's own /dev.
 	var ovDev core.Node
 	if loc, err := fs.ns.Resolve("/dev", true); err == nil {

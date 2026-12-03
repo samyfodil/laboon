@@ -543,6 +543,13 @@ func (g *dguest) unshare(flags int64) int64 {
 		fs.nextNsID++
 		fs.mu.Unlock()
 	}
+	if flags&lxCloneNewCgroup != 0 {
+		// unshare(CLONE_NEWCGROUP) roots the caller's cgroup namespace at its
+		// cgroup: /proc/<pid>/cgroup and a cgroup2 mount it makes start there.
+		g.dfs.mu.Lock()
+		g.dfs.cgStore().newCgroupNs(g.ps)
+		g.dfs.mu.Unlock()
+	}
 	if flags&cloneFs != 0 && g.pfs != nil {
 		// unshare(CLONE_FS) detaches this thread's root, cwd and umask from the
 		// threads it shared them with, so a later chroot or chdir is private to
