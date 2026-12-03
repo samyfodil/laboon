@@ -539,6 +539,7 @@ type pipeIO interface {
 // (open of /proc/<pid>/fd/<n> with the other access mode).
 type pipeObj struct {
 	io    pipeIO
+	named bool // a FIFO's, whose node is on a filesystem the guest names
 	mu    sync.Mutex
 	ends  [2]*dfile    // a live description of the read and the write end
 	sz    atomic.Int32 // F_SETPIPE_SZ capacity, 0 for the default

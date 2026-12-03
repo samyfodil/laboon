@@ -71,6 +71,7 @@ type fileX struct {
 	memfd    bool
 	seals    atomic.Uint32
 	pipeSz   atomic.Int32
+	pipeSeen atomic.Uint64 // a FIFO read end opened non-blocking with no writer: the writer generation then, plus one (darwin's supervisor FIFO)
 	in       *inotify
 	dn       atomic.Pointer[inotify] // F_NOTIFY on a directory
 	sigio    atomic.Int32            // F_SETSIG

@@ -97,6 +97,9 @@ func (p *bufferPipe) read(g *dguest, d *dfile, b []byte, nb, whole bool) (int, e
 		if nb {
 			return 0, lxErr(lxEAGAIN)
 		}
+		if readParkHook != nil {
+			readParkHook(g)
+		}
 		if e := g.wait(p.n, time.Time{}); e != 0 {
 			return 0, pipeWaitError(e)
 		}

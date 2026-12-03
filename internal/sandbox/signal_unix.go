@@ -233,6 +233,9 @@ func (g *dguest) hostInterruptibleRead(f *os.File, buf []byte, k readKind) (int,
 		if err != unix.EAGAIN {
 			return n, err
 		}
+		if readParkHook != nil {
+			readParkHook(g)
+		}
 		if err := g.sigWaitFd(hostFd(f), unix.POLLIN); err == errSigIntr {
 			return 0, os.ErrDeadlineExceeded
 		} else if err != nil {
