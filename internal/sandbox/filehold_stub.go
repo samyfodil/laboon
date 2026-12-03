@@ -3,11 +3,11 @@
 package sandbox
 
 // The stub serves the guest's mappings on darwin and Windows: an address space
-// holds a host-backed file it maps shared under the stub's key for it, until
-// the stub reports its last mapping of that key gone (the same report that
-// releases a non-host file's backing), it forks, or it ends.
+// holds a host-backed file it maps, shared or private, under a key for it (the
+// stub's file id on darwin, the file's maps name on Windows), until the stub
+// reports its last mapping of that key gone, it forks, or it ends.
 
-// holdFileLocked has this address space hold d's file for its shared mappings
+// holdFileLocked has this address space hold d's file for its mappings
 // under key. m.mu held.
 func (m *memProc) holdFileLocked(key uint64, d *dfile) {
 	if m.files[key] != nil {
