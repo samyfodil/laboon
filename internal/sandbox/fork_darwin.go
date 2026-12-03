@@ -410,12 +410,26 @@ func (g *dguest) forked(gpid, ret int, cch *channel, stop chan struct{}, event i
 		fs.endServe(gpid, stop, cch) // the parent died before it forked
 		return
 	}
+	if forkReportHook != nil {
+		forkReportHook(gpid, false)
+	}
+	// A child that checked in named its stub and watches it (serveChild), and
+	// may since have exec'd into a fresh stub: the pid reported here is then
+	// of the stub that exec ended, which must not name the process again,
+	// or that stub's end would end the process.
 	fs.mu.Lock()
-	if p := fs.procs[gpid]; p != nil && p.ospid == 0 {
+	p := fs.procs[gpid]
+	ran := p != nil && p.ps.checkedIn
+	if p != nil && !ran && p.ospid == 0 {
 		p.ospid = pid
 	}
 	fs.mu.Unlock()
-	fs.watchStub(pid)
+	if !ran {
+		fs.watchStub(pid)
+	}
+	if forkReportHook != nil {
+		forkReportHook(gpid, true)
+	}
 	if !reported {
 		return
 	}
