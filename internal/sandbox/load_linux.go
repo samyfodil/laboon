@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"runtime/debug"
 	"slices"
+	"sync"
 
 	"golang.org/x/sys/unix"
 
@@ -35,6 +37,111 @@ type image struct {
 
 	sites        []uint64 // sorted
 	fast, strays int
+
+	// patched is the file with the patches applied that a load maps its
+	// segments from, a reference this image holds; nil to map the file and
+	// write the patches.
+	patched *patchedFile
+}
+
+// patchedFile is a prepared image's file with its patches applied, in a
+// sealed memfd: a load maps its segments from it and writes no patches, so
+// every process running the image shares the patched pages instead of each
+// faulting in its own copy of them. Only the segments' pages are written; the
+// rest of the file (symbols, debug info) is a hole and takes no memory. The
+// prepared table holds one reference and each load one until its image is
+// released; the last release closes the memfd.
+type patchedFile struct {
+	once sync.Once
+	mu   sync.Mutex
+	f    *os.File // nil until built, and when it could not be
+	refs int
+}
+
+func newPatchedFile() *patchedFile { return &patchedFile{refs: 1} }
+
+// acquire references p for one load; false once it was released for good.
+func (p *patchedFile) acquire() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.refs == 0 {
+		return false
+	}
+	p.refs++
+	return true
+}
+
+func (p *patchedFile) release() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.refs--; p.refs == 0 && p.f != nil {
+		p.f.Close()
+		p.f = nil
+	}
+}
+
+// file is the built memfd, nil when there is none; the caller holds a
+// reference.
+func (p *patchedFile) file() *os.File {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.f
+}
+
+// build makes the memfd once, from pf's view and the patches of img, the
+// prepared image in its own coordinates. An image with a patch outside its
+// segments' file bytes gets none.
+func (p *patchedFile) build(pf *progFile, img *image) {
+	p.once.Do(func() {
+		data, err := pf.view()
+		if err != nil || len(data) == 0 {
+			return
+		}
+		fd, err := unix.MemfdCreate("laboon-image", unix.MFD_CLOEXEC|unix.MFD_ALLOW_SEALING)
+		if err != nil {
+			return
+		}
+		f := os.NewFile(uintptr(fd), "laboon-image")
+		ok := unix.Ftruncate(fd, int64(len(data))) == nil
+		for _, s := range img.segs {
+			lo, hi := s.off&^(pageSize-1), min(alignUp(s.off+s.filesz), uint64(len(data)))
+			ok = ok && lo <= hi && pwriteFull(fd, data[lo:hi], int64(lo))
+		}
+		for _, pt := range img.patches {
+			off, in := img.fileOff(pt.addr, len(pt.b))
+			ok = ok && in && pwriteFull(fd, pt.b, off)
+		}
+		const seals = unix.F_SEAL_SEAL | unix.F_SEAL_SHRINK | unix.F_SEAL_GROW | unix.F_SEAL_WRITE
+		if _, err := unix.FcntlInt(uintptr(fd), unix.F_ADD_SEALS, seals); !ok || err != nil {
+			f.Close()
+			return
+		}
+		p.mu.Lock()
+		p.f = f
+		p.mu.Unlock()
+	})
+}
+
+func pwriteFull(fd int, b []byte, off int64) bool {
+	for len(b) > 0 {
+		n, err := unix.Pwrite(fd, b, off)
+		if err != nil || n <= 0 {
+			return false
+		}
+		b, off = b[n:], off+int64(n)
+	}
+	return true
+}
+
+// fileOff is the file offset of the n bytes at addr, if one segment's file
+// bytes hold them all.
+func (img *image) fileOff(addr uint64, n int) (int64, bool) {
+	for _, s := range img.segs {
+		if addr >= s.addr && addr+uint64(n) <= s.addr+s.filesz {
+			return int64(addr - s.addr + s.off), true
+		}
+	}
+	return 0, false
 }
 
 type run struct {
@@ -163,6 +270,9 @@ func (g *dguest) loadELF(pf *progFile, dynBias uint64, mm mmapLayout) (*image, e
 	if pf.hasID {
 		img = g.run.prepared(key)
 	}
+	if img != nil && img.patched != nil {
+		img.patched.build(pf, img)
+	}
 	if img == nil {
 		var err error
 		if img, err = g.prepareELF(pf, bias); err != nil {
@@ -177,6 +287,9 @@ func (g *dguest) loadELF(pf *progFile, dynBias uint64, mm mmapLayout) (*image, e
 		lo, ok := g.mp.placeFresh(mm, img.hi-img.lo)
 		g.mp.mu.Unlock()
 		if !ok {
+			if img.patched != nil {
+				img.patched.release()
+			}
 			return nil, errors.New("no room for the image")
 		}
 		bias = lo + (img.bias - img.lo)
@@ -463,14 +576,25 @@ func (g *dguest) mapSegments(img *image) (err error) {
 		}
 	}()
 	sfd := -1
+	var pfile *os.File
+	if img.patched != nil {
+		pfile = img.patched.file()
+	}
 	if len(img.segs) > 0 {
-		withMapObject(img.file.f, false, func(fd int) error {
-			if s, e := g.passFd(fd); e == 0 {
+		if pfile != nil {
+			if s, e := g.passFd(int(pfile.Fd())); e == 0 {
 				sfd = s
 			}
-			return nil
-		})
+		} else {
+			withMapObject(img.file.f, false, func(fd int) error {
+				if s, e := g.passFd(fd); e == 0 {
+					sfd = s
+				}
+				return nil
+			})
+		}
 	}
+	allMapped := sfd >= 0
 	for _, s := range img.segs {
 		if s.filesz == 0 {
 			continue
@@ -480,6 +604,7 @@ func (g *dguest) mapSegments(img *image) (err error) {
 			uint64(g.host(unix.SYS_MMAP, lo, alignUp(end)-lo, unix.PROT_READ|unix.PROT_WRITE,
 				unix.MAP_PRIVATE|unix.MAP_FIXED, uint64(sfd), s.off&^(pageSize-1))) == lo
 		if !mapped {
+			allMapped = false
 			data, err := img.file.view()
 			if err != nil {
 				return err
@@ -500,6 +625,9 @@ func (g *dguest) mapSegments(img *image) (err error) {
 	}
 	if sfd >= 0 {
 		g.host(unix.SYS_CLOSE, uint64(sfd))
+	}
+	if pfile != nil && allMapped {
+		return nil
 	}
 	return g.writePatches(img.patches)
 }
@@ -572,7 +700,10 @@ func (img *image) release() {
 	if img.file != nil {
 		img.file.close()
 	}
-	img.file, img.segs, img.patches, img.code = nil, nil, nil, nil
+	if img.patched != nil {
+		img.patched.release()
+	}
+	img.file, img.segs, img.patches, img.code, img.patched = nil, nil, nil, nil, nil
 }
 
 func phoff(data []byte) uint64 {
@@ -588,18 +719,28 @@ type preparedKey struct {
 // maxPrepared bounds the images a sandbox keeps prepared.
 const maxPrepared = 256
 
-// prepared returns the image prepared from key's file before, or nil.
+// prepared returns the image prepared from key's file before, or nil. Its
+// patched file, if it still has one, is referenced for this load.
 func (s *runInfo) prepared(k preparedKey) *image {
 	if s == nil {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.images[k]
+	img := s.images[k]
+	if img == nil {
+		return nil
+	}
+	c := *img
+	if c.patched != nil && !c.patched.acquire() {
+		c.patched = nil
+	}
+	return &c
 }
 
 // keepPrepared remembers img, just prepared, for later loads of its file.
-// The kept copy owns its rewritten bytes; the file is not kept.
+// The kept copy owns its rewritten bytes; the file is not kept. One with
+// patches gets the patched file its next load builds.
 func (s *runInfo) keepPrepared(k preparedKey, img *image) {
 	if s == nil {
 		return
@@ -610,10 +751,35 @@ func (s *runInfo) keepPrepared(k preparedKey, img *image) {
 	for i, p := range img.patches {
 		c.patches[i] = patch{p.addr, bytes.Clone(p.b)}
 	}
+	if len(c.patches) > 0 {
+		c.patched = newPatchedFile()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.images == nil || len(s.images) >= maxPrepared {
+		s.dropImagesLocked()
 		s.images = map[preparedKey]*image{}
 	}
+	if old := s.images[k]; old != nil && old.patched != nil {
+		old.patched.release()
+	}
 	s.images[k] = &c
+}
+
+// dropImagesLocked releases the table's references to its patched files; a
+// load still mapping one keeps it until its image is released.
+func (s *runInfo) dropImagesLocked() {
+	for _, img := range s.images {
+		if img.patched != nil {
+			img.patched.release()
+		}
+	}
+	s.images = nil
+}
+
+// closeImages drops the prepared images once the run is over.
+func (s *runInfo) closeImages() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dropImagesLocked()
 }
