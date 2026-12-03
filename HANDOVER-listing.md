@@ -16,8 +16,9 @@ Base 7abf6a6. Worktree /home/samy/Documents/lc-wt/vfs6-listing.
   Open, ID, ...) never race a copy-up (TestOverlayHeldDirCopyUpRace, -race).
 - memfs: `Locate`.
 - hostfs path-mode open (Windows): a name now reaching another object fails
-  `core.ErrStale` (ESTALE); the sandbox open re-resolves once (openPath ->
-  openOnce, Namespace.Invalidate). A node the walk found that is gone by the
+  `core.ErrStale` (ESTALE); the sandbox open re-resolves (openPath ->
+  openOnce, Namespace.Invalidate) for as long as each lookup finds another
+  object, and stops when one finds the same object again. A node the walk found that is gone by the
   open (its handle closed after a rename over it) is stale too. Guest test
   TestOpenWhileReplaced (testdata/openswap.c) fails on Linux without it.
 - darwin: non-directories are acted on by identity through volfs
@@ -36,6 +37,14 @@ Base 7abf6a6. Worktree /home/samy/Documents/lc-wt/vfs6-listing.
 ## Open
 - TestCwdSwapRace hangs on Windows x64 at the base commit too (pre-existing).
 - TestHandleCountStable on Windows x64 is very slow under VM load.
+
+## Results (head)
+- linux/amd64 go test ./...: 16 packages ok.
+- darwin/arm64 sandbox: 362 pass, 0 skip, 0 fail; hostfs ok.
+- Windows arm64 sandbox: 329 pass, 0 skip, 0 fail; hostfs ok.
+- Windows x64 sandbox (binary before the retry loop, 7b8b940's parent):
+  332 pass, 0 fail, TestCwdSwapRace/TestHandleCountStable excluded; final
+  binary: open/list tests x3 pass; hostfs ok.
 
 ## Logs / staging
 Scratchpad r2/ (guests a64/x64 rebuilt for dirlist+openswap; arm64 ones are
