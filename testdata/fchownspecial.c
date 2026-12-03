@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 // A container runtime fchowns the std streams it points at /dev/null and pipes.
