@@ -74,6 +74,22 @@ func (g *wguest) mapFile(dg *dguest, fd uint64) (*dfile, lxErrno) {
 	return d, 0
 }
 
+// mapName puts in the reply's args[5] the id /proc/<pid>/maps lists the
+// mapping of guest fd just made (r, its result) by: the file's, or 0 for
+// memory no file names (anonymous, /dev/zero, the vDSO).
+func (g *wguest) mapName(dg *dguest, fd uint64, r int64) int64 {
+	dg.ch.page.args[5] = 0
+	if r < 0 || fd > 1<<31 {
+		return r
+	}
+	if d, ok := dg.ft.get(int(fd)); ok && !d.isZeroDev() {
+		dg.mp.mu.Lock()
+		dg.ch.page.args[5] = dg.fileNameID(d)
+		dg.mp.mu.Unlock()
+	}
+	return r
+}
+
 // mapFill fills private anonymous memory at addr from [off, off+n) of guest
 // fd's file. With lazy set, a non-host file is not copied: the reply is the
 // section of a copy-on-write mapping of its backing instead (backingSection),

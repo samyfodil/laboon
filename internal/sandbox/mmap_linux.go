@@ -122,6 +122,7 @@ func (g *dguest) sysBrk(want uint64) int64 {
 			return int64(m.brk)
 		}
 		g.trackAs(cur, end-cur, true)
+		g.nameMap(cur, end-cur, mapWhat{kind: mapHeap}, 0)
 	}
 	m.brk = want
 	return int64(want)
@@ -540,6 +541,9 @@ func (g *dguest) mremap(a [6]uint64) int64 {
 		return r
 	}
 	g.trackAs(uint64(r), newLen, v.anon)
+	if v.what != (mapWhat{}) {
+		g.nameMap(uint64(r), newLen, v.what, v.off+(old-v.lo))
+	}
 	if flags&unix.MREMAP_FIXED != 0 {
 		g.mp.removeShMap(uint64(r), uint64(r)+alignUp(newLen), g.dfs) // the file mappings the move replaced
 	}
@@ -620,11 +624,16 @@ func (g *dguest) mremapMove(old, oldLen, newLen, flags uint64, anon bool) int64 
 
 // mmapFile maps a guest file. Executable mappings are rewritten before they
 // become executable. g.mp.mu held.
-func (g *dguest) mmapFile(a [6]uint64) int64 {
+func (g *dguest) mmapFile(a [6]uint64) (r int64) {
 	d, ok := g.ft.get(int(int32(a[4])))
 	if !ok {
 		return sErr(lxEBADF)
 	}
+	defer func() {
+		if r >= 0 {
+			g.nameMap(uint64(r), a[1], g.fileWhat(d), a[5])
+		}
+	}()
 	if d.nonHost() {
 		return g.mmapVF(d, a) // a non-host regular file (in-memory, user-defined, network)
 	}
@@ -632,7 +641,6 @@ func (g *dguest) mmapFile(a [6]uint64) int64 {
 		return sErr(lxEBADF)
 	}
 	// The kind's own host object (core.Mapper), for this mapping only.
-	var r int64
 	write := a[3]&unix.MAP_SHARED != 0 && a[2]&unix.PROT_WRITE != 0
 	ok, err := d.ops.mapObject(d, write, func(fd int, src io.ReaderAt) error {
 		r = g.mmapObject(fd, src, a)
