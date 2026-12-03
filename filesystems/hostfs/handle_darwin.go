@@ -159,7 +159,11 @@ func openPin(h *hostHandle, flags int) (int, error) {
 
 func (fs *DarwinFS) statH(h *hostHandle) (os.FileInfo, error) {
 	if h.fd >= 0 {
-		return darwinStatFd(h.fd)
+		fi, err := darwinStatFd(h.fd)
+		if err == nil && h.kind == core.Dir && fi.st.Nlink != 0 && dirGone(uintptr(h.fd), darwinRdev(uint64(uint32(fi.st.Dev))), fi.st.Ino) {
+			fi.st.Nlink = 0
+		}
+		return fi, err
 	}
 	if pin := h.pinned(); pin != nil {
 		return darwinStatFd(int(pin.Fd()))
