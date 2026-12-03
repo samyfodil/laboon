@@ -70,11 +70,11 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	defer exe.release()
 	var interp *image
 	if exe.interp != "" {
-		ip, e := dg.walkAt(lxAtFdcwd, exe.interp, true)
+		ipo, e := dg.openProgAt(lxAtFdcwd, exe.interp)
 		if e != 0 {
 			return fail(e)
 		}
-		ipf, err := dg.openProgram(&execSrc{gp: ip})
+		ipf, err := dg.openProgram(&execSrc{po: ipo})
 		if err != nil {
 			return fail(osErrno(err))
 		}

@@ -292,16 +292,17 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 func initProgram(dg *dguest, exe string, argv []string) (execSrc, []string, lxErrno) {
 	gp := exe
 	for depth := 0; ; depth++ {
-		rp, e := dg.resolve(gp, true)
+		po, e := dg.openProgPath(gp)
 		if e != 0 {
 			return execSrc{}, nil, e
 		}
-		s, e := dg.execSource(rp, progOpen{})
+		s, e := dg.execSource(po)
 		if e != 0 {
 			return execSrc{}, nil, e
 		}
 		head, e := dg.execSrcHead(s)
 		if e != 0 {
+			s.release()
 			return execSrc{}, nil, e
 		}
 		if len(head) < 2 || head[0] != '#' || head[1] != '!' {
@@ -310,6 +311,7 @@ func initProgram(dg *dguest, exe string, argv []string) (execSrc, []string, lxEr
 			dg.pi.mu.Unlock()
 			return s, argv, 0
 		}
+		s.release()
 		if depth >= maxInterpDepth {
 			return execSrc{}, nil, lxELOOP
 		}
@@ -372,7 +374,11 @@ func boot(dg *dguest, win *windowHold, src execSrc, argv, env []string) error {
 	defer exe.release()
 	var interp *image
 	if exe.interp != "" {
-		ipf, err := dg.openProgram(&execSrc{gp: exe.interp})
+		po, e := dg.openProgPath(exe.interp)
+		if e != 0 {
+			return fmt.Errorf("interpreter %s: %w", exe.interp, lxErr(e))
+		}
+		ipf, err := dg.openProgram(&execSrc{po: po})
 		if err != nil {
 			return fmt.Errorf("interpreter %s: %w", exe.interp, err)
 		}

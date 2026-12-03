@@ -79,8 +79,8 @@ type dfs struct {
 	cgroups *cgStore      // the sandbox's shared writable cgroup v2 hierarchy
 	disk    *quota.Budget // the run's disk (Config.MaxDisk) its writable layers share; nil is unbounded
 
-	nsBindMu sync.Mutex       // guards nsBinds
-	nsBinds  map[string]int32 // namespace bind-mount path -> pinned network namespace
+	nsBindMu sync.Mutex // guards nsBinds
+	nsBinds  []nsBind   // namespace files bind-mounted, each with the network namespace it pins
 
 	shMu    sync.Mutex                 // guards shared
 	shared  map[core.NodeID]*shBacking // the one MAP_SHARED backing per non-host file, keyed by vnode (sharedback.go)
@@ -475,6 +475,7 @@ func (fs *dfs) close() {
 	for _, p := range tmp {
 		os.Remove(p)
 	}
+	fs.dropNsBinds()
 	if fs.net != nil {
 		fs.net.close()
 	}
@@ -1250,6 +1251,16 @@ func (g *dguest) walkLoc(dirfd int64, p string, followLast, parent bool) (namesp
 		return namespace.Loc{}, osErrno(err)
 	}
 	return loc, 0
+}
+
+// walkedHook, when set, sees what the walk of an exec, mount, umount or bind
+// source found, before the call acts on it.
+var walkedHook func(g *dguest, op string, loc namespace.Loc)
+
+func walked(g *dguest, op string, loc namespace.Loc) {
+	if walkedHook != nil {
+		walkedHook(g, op, loc)
+	}
 }
 
 // startLoc is the held directory a relative path from dirfd starts at: the

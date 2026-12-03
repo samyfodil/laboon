@@ -521,6 +521,7 @@ func (g *dguest) nsDir(p *dguest) *pnode {
 		}
 		cgns := g.dfs.cgStore().cgNsID(p.ps)
 		g.dfs.mu.Unlock()
+		netns := uint64(initNs+5) + uint64(p.ps.netns.Load())*0x10000
 		link := func(name string, ino uint64) pchild {
 			return pchild{name, plink(fmt.Sprintf("%s:[%d]", name, ino))}
 		}
@@ -528,7 +529,7 @@ func (g *dguest) nsDir(p *dguest) *pnode {
 			{"cgroup", plink(fmt.Sprintf("cgroup:[%d]", cgns))},
 			link("ipc", initNs+4),
 			link("mnt", initNs+6),
-			link("net", initNs+5),
+			link("net", netns),
 			link("pid", pidns),
 			{"pid_for_children", plink(fmt.Sprintf("pid:[%d]", childns))},
 			link("time", initNs-1),
@@ -764,11 +765,7 @@ func (g *dguest) interpOf(p *dguest) string {
 	if ip != "" {
 		return ip
 	}
-	rp, e := g.resolve(exe, true)
-	if e != 0 {
-		return ""
-	}
-	po, e := g.openProg(rp)
+	po, e := g.openProgPath(exe)
 	if e != 0 {
 		return ""
 	}

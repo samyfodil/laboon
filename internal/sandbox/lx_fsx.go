@@ -485,7 +485,7 @@ func (g *dguest) unlinkat(dirfd int64, pathAddr uint64, flags int64) int64 {
 		return sErr(errno)
 	}
 	gp := loc.Path
-	if g.dfs.isNsBind(gp) || g.vns().IsMount(gp) {
+	if g.dfs.isNsBind(loc) || g.vns().IsMount(gp) {
 		// A mount point, a namespace file's bind among them; like the kernel,
 		// refuse to remove it until it is unmounted.
 		return sErr(lxEBUSY)
@@ -578,7 +578,7 @@ func (g *dguest) renameat2(odfd int64, oaddr uint64, ndfd int64, naddr uint64, f
 			return sErr(lxEBUSY)
 		}
 	}
-	if op == "/" || np == "/" || g.vns().IsMount(op) || g.vns().IsMount(np) {
+	if op == "/" || np == "/" || g.vns().IsMount(op) || g.vns().IsMount(np) || g.dfs.isNsBind(oloc) || g.dfs.isNsBind(nloc) {
 		return sErr(lxEBUSY)
 	}
 	sfi, e := g.lstatFound(oloc)
@@ -1366,11 +1366,13 @@ func (g *dguest) statfs(dirfd int64, pathAddr, bufAddr uint64) int64 {
 	var err error
 	var fsp string
 	var fsys core.FileSystem
+	var nsBound bool
 	if pathAddr == 0 {
 		d, ok := g.ft.get(int(dirfd))
 		if !ok {
 			return sErr(lxEBADF)
 		}
+		_, nsBound = g.dfs.nsBindNetns(d)
 		fsp = d.name()
 		s, err = g.fdStatfs(d)
 		if !d.held() && !d.fx.opath {
@@ -1384,7 +1386,7 @@ func (g *dguest) statfs(dirfd int64, pathAddr, bufAddr uint64) int64 {
 		if loc.Node == nil {
 			return sErr(lxENOENT)
 		}
-		fsp, fsys = loc.Path, loc.FS
+		fsp, fsys, nsBound = loc.Path, loc.FS, g.dfs.isNsBind(loc)
 		s, err = g.statfsLoc(loc)
 	}
 	if err != nil {
@@ -1403,7 +1405,7 @@ func (g *dguest) statfs(dirfd int64, pathAddr, bufAddr uint64) int64 {
 		// real host. Pseudo mounts keep their own magic below.
 		magic = s.Type
 	}
-	if g.dfs.isNsBind(fsp) {
+	if nsBound {
 		magic = 0x6e736673 // NSFS_MAGIC: a persisted namespace file
 	}
 	put64(b[0:], magic)
