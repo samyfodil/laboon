@@ -2004,8 +2004,11 @@ func (g *dguest) dirents(d *dfile, bufAddr uint64, count int64) int64 {
 		if a, err := statOf(d.dirNode); err == nil && a.Kind == core.Dir && a.Nlink == 0 {
 			return sErr(lxENOENT) // a removed directory lists nothing, as on Linux
 		}
-		d.dents = g.listDir(d)
-		d.dpos = 0
+		dents, err := g.listDir(d)
+		if err != nil {
+			return sErr(osErrno(err))
+		}
+		d.dents, d.dpos = dents, 0
 	}
 	var out []byte
 	for d.dpos < len(d.dents) {
@@ -2044,8 +2047,9 @@ func (g *dguest) dirents(d *dfile, bufAddr uint64, count int64) int64 {
 // per-entry stat is needed. ".." is the directory's parent where it is now,
 // or, where its filesystem cannot find it, where the guest last moved it.
 // The order is fixed when the listing is built, so an entry's index is a
-// stable d_off for the life of the open directory.
-func (g *dguest) listDir(d *dfile) []dirent {
+// stable d_off for the life of the open directory. A directory its backend
+// finds gone (a reaped process's /proc/<pid>) fails ENOENT.
+func (g *dguest) listDir(d *dfile) ([]dirent, error) {
 	at := d.name()
 	if l, ok := g.locateOpen(d, at); ok {
 		at = l.Path
@@ -2057,12 +2061,15 @@ func (g *dguest) listDir(d *dfile) []dirent {
 	ents := []dirent{{name: ".", ino: d.dirNode.ID().Ino, typ: dtDir}, {name: "..", ino: parentIno, typ: dtDir}}
 	des, err := d.dirFS.ReadDir(d.dirNode)
 	if err != nil {
-		return ents
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		return ents, nil
 	}
 	for _, de := range des {
 		ents = append(ents, dirent{name: de.Name, ino: de.Ino, typ: direntKind(de.Kind)})
 	}
-	return ents
+	return ents, nil
 }
 
 // direntKind maps a core.Kind to a Linux DT_* directory-entry type.

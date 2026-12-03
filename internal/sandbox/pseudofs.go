@@ -95,6 +95,9 @@ func (f *pnodeFS) ReadDir(dir core.Node) ([]core.Dirent, error) {
 	if d.n.kind != pDir || d.n.kids == nil {
 		return nil, nil
 	}
+	if d.n.gone != nil && d.n.gone() {
+		return nil, &fs.PathError{Op: "readdir", Path: d.p, Err: fs.ErrNotExist}
+	}
 	cs := d.n.kids()
 	out := make([]core.Dirent, 0, len(cs))
 	for _, c := range cs {

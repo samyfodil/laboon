@@ -21,7 +21,7 @@ import (
 // through a second mount of the tree, which moves no name the descriptor was
 // opened by, and when the directory lies in the image's lower layer, which
 // the rename copies up. One of a directory the guest removes stats with no
-// links and lists nothing.
+// links and lists nothing, and so do ones of a reaped child's /proc/<pid>.
 func TestDirListFollowsRename(t *testing.T) {
 	host := t.TempDir()
 	mem := memfs.NewMemFS()
@@ -32,6 +32,7 @@ func TestDirListFollowsRename(t *testing.T) {
 		{"/mem"},
 		{"/mem", "alias=/mem2"},
 		{"/tmp", "lower=/low"},
+		{"/tmp", "proc"},
 	} {
 		root, prog := guestRoot(t, "dirlist")
 		if err := os.MkdirAll(filepath.Join(root, "low"), 0o755); err != nil {

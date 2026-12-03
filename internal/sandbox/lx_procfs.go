@@ -56,6 +56,7 @@ type pnode struct {
 	gen    func(r *dguest) []byte            // r is the reading guest
 	kids   func() []pchild                   // pDir: the listed children
 	nlink  func() uint32                     // pDir: its link count, if cheaper than counting kids
+	gone   func() bool                       // pDir: a process's or thread's: whether it was reaped
 	find   func(string) *pnode               // pDir: lookup of unlisted names (/proc/<tid>)
 	look   func(string) *pnode               // pDir: lookup without building the listing (fd/)
 	target string                            // pLink, and the readlink text of a pFdObj

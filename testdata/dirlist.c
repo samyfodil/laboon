@@ -12,6 +12,8 @@
 //              caller renames o to q, makes an impostor o and adds q/host.
 //   removed    the same, while which the caller removes o: the descriptor
 //              stats with no links and lists nothing (ENOENT).
+//   proc       descriptors of a child's /proc/<pid>, its task and fd
+//              directories list nothing (ENOENT) once the child is reaped.
 // A directory the guest removes stats with no links and lists nothing too.
 // Prints the first failed check and "done fails=N".
 #define _GNU_SOURCE
@@ -23,6 +25,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int fails;
@@ -175,6 +178,40 @@ static void outside(int rm) {
 	close(fd);
 }
 
+static void reaped(void) {
+	int pfd[2];
+	CHECK(pipe(pfd) == 0, "pipe");
+	pid_t pid = fork();
+	if (pid == 0) {
+		char c;
+		close(pfd[1]);
+		read(pfd[0], &c, 1);
+		_exit(0);
+	}
+	close(pfd[0]);
+	const char *sub[] = {"", "/task", "/fd"};
+	int fds[3];
+	char p[64], tid[16];
+	snprintf(tid, sizeof tid, "%d", (int)pid);
+	for (int i = 0; i < 3; i++) {
+		snprintf(p, sizeof p, "/proc/%d%s", (int)pid, sub[i]);
+		fds[i] = open(p, O_RDONLY | O_DIRECTORY);
+		CHECK(fds[i] >= 0, "open %s", p);
+	}
+	CHECK(ino(fds[0], "status") != 0, "/proc/<child> lists status");
+	CHECK(ino(fds[1], tid) != 0, "/proc/<child>/task lists the child");
+	close(pfd[1]);
+	int st;
+	CHECK(waitpid(pid, &st, 0) == pid, "waitpid");
+	for (int i = 0; i < 3; i++) {
+		char buf[1024];
+		lseek(fds[i], 0, SEEK_SET);
+		errno = 0;
+		CHECK(syscall(SYS_getdents64, fds[i], buf, sizeof buf) < 0 && errno == ENOENT, "/proc/<child>%s lists after the reap", sub[i]);
+		close(fds[i]);
+	}
+}
+
 int main(int argc, char **argv) {
 	snprintf(base, sizeof base, "%s/dirlist", argc > 1 ? argv[1] : "/tmp");
 	if (mkdir(base, 0755) != 0) {
@@ -188,6 +225,8 @@ int main(int argc, char **argv) {
 		char mv[PATH_MAX];
 		snprintf(mv, sizeof mv, "%s/dirlist", mode + 6);
 		moved(mv);
+	} else if (strcmp(mode, "proc") == 0) {
+		reaped();
 	} else if (strncmp(mode, "lower=", 6) == 0) {
 		lower(mode + 6);
 	} else {
