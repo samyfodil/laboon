@@ -265,11 +265,11 @@ func (f *HostDirFS) nodeVia(p string, r *idRel) (core.Node, error) {
 		if !ok {
 			return nil, core.NotExist("lookup", p)
 		}
-		h, err := f.walkH(r, p)
+		h, refd, err := f.walkH(r, p)
 		if err != nil {
 			return nil, lookupErr(p, err)
 		}
-		defer h.unref()
+		defer walkDone(h, refd)
 		return f.handleNode(p, h), nil
 	}
 	lstat := f.h.hLstat
@@ -302,12 +302,12 @@ func (f *HostDirFS) childNode(dir *HostNode, rel string) (*HostNode, error) {
 	if err != nil {
 		return nil, err
 	}
-	h, err := f.walkH(d, rel)
+	h, refd, err := f.walkH(d, rel)
 	d.unref()
 	if err != nil {
 		return nil, err
 	}
-	defer h.unref()
+	defer walkDone(h, refd)
 	at, ok := dir.at()
 	if !ok {
 		at = dir.p
@@ -727,14 +727,23 @@ func (n *HostNode) Stat() (core.Attr, error) {
 }
 
 func (n *HostNode) statH() (core.Attr, error) {
-	h, err := n.handle()
-	if err != nil {
-		return core.Attr{}, err
+	h := n.ref.h
+	var fi os.FileInfo
+	refd := h.tryRef()
+	if !refd {
+		fi = n.fs.statUnpinned(h)
 	}
-	defer h.unref()
-	fi, err := n.fs.hh.statH(h)
-	if err != nil {
-		return core.Attr{}, err
+	if fi == nil {
+		if !refd {
+			if err := h.acquire(); err != nil {
+				return core.Attr{}, core.NotExist("lookup", n.p)
+			}
+		}
+		defer h.unref()
+		var err error
+		if fi, err = n.fs.hh.statH(h); err != nil {
+			return core.Attr{}, err
+		}
 	}
 	st, _ := StatOf(fi)
 	a := attrFromHostStat(st)
