@@ -121,6 +121,7 @@ func (f *overlay) Layer(n Node) (FileSystem, Node) {
 type overlayNode struct {
 	fs    *overlay
 	p     atomic.Pointer[string] // where it is now: a rename through the overlay moves a held node's along
+	gone  atomic.Bool            // a held directory since removed: it has no names, and no names below it
 	nodes []Node
 	owner int
 	kind  Kind
@@ -208,6 +209,16 @@ func (f *overlay) moved(from, to string, exchange bool) {
 	}
 }
 
+// removed marks every held node of the directory n, which a remove or a
+// rename onto its name ended, as gone.
+func (f *overlay) removed(n *overlayNode) {
+	f.heldMu.Lock()
+	defer f.heldMu.Unlock()
+	for _, h := range f.held[n.ID()] {
+		h.n.gone.Store(true)
+	}
+}
+
 // layerPath is the node at the cleaned path p in L, one component at a time.
 func layerPath(L FileSystem, p string) (Node, error) {
 	n := L.Root()
@@ -244,6 +255,9 @@ func (f *overlay) Root() Node {
 
 func (f *overlay) Lookup(dir Node, name string) (Node, error) {
 	d := dir.(*overlayNode)
+	if d.gone.Load() {
+		return nil, NotExist("lookup", path.Join(d.path(), name))
+	}
 	nodes := make([]Node, len(f.layers))
 	owner := -1
 	var doubt error // a layer's lookup that could not tell whether the name is there
@@ -292,6 +306,9 @@ func (f *overlay) Lookup(dir Node, name string) (Node, error) {
 
 func (f *overlay) ReadDir(dir Node) ([]Dirent, error) {
 	d := dir.(*overlayNode)
+	if d.gone.Load() {
+		return nil, nil
+	}
 	seen := map[string]bool{}
 	whited := map[string]bool{}
 	var out []Dirent
@@ -344,7 +361,8 @@ func (f *overlay) topDir(p string) (Node, error) {
 		return nil, err
 	}
 	a := Attr{Kind: Dir, Mode: 0o755}
-	if sn, err := f.resolve(p); err == nil {
+	sn, err := f.resolve(p)
+	if err == nil {
 		if sa, e := sn.Stat(); e == nil {
 			a = sa
 		}
@@ -362,6 +380,11 @@ func (f *overlay) topDir(p string) (Node, error) {
 		return nil, err
 	}
 	l.Unlock()
+	if sn != nil {
+		// A held node of the directory reaches its copy from now on, as
+		// copyUp's do.
+		f.setTop(sn, c)
+	}
 	f.changed(parent)
 	return c, nil
 }
@@ -602,7 +625,7 @@ func (f *overlay) Link(dir Node, name string, target Node) (Node, error) {
 	return f.child(d, name)
 }
 
-func (f *overlay) Remove(dir Node, name string, isDir bool) error {
+func (f *overlay) Remove(dir Node, name string, isDir bool) (err error) {
 	d := dir.(*overlayNode)
 	defer f.changing(d)()
 	child, err := f.Lookup(dir, name)
@@ -610,6 +633,13 @@ func (f *overlay) Remove(dir Node, name string, isDir bool) error {
 		return err
 	}
 	c := child.(*overlayNode)
+	if isDir {
+		defer func() {
+			if err == nil {
+				f.removed(c)
+			}
+		}()
+	}
 	top := len(f.layers) - 1
 	if c.nodes[top] != nil {
 		if topDir := f.topOf(d); topDir != nil {
@@ -690,7 +720,7 @@ func (f *overlay) deepCopyUp(n *overlayNode) error {
 	return nil
 }
 
-func (f *overlay) Rename(fromDir Node, from string, toDir Node, to string) error {
+func (f *overlay) Rename(fromDir Node, from string, toDir Node, to string) (err error) {
 	fd, td := fromDir.(*overlayNode), toDir.(*overlayNode)
 	defer f.changing(fd, td)()
 	src, err := f.Lookup(fromDir, from)
@@ -699,6 +729,13 @@ func (f *overlay) Rename(fromDir Node, from string, toDir Node, to string) error
 	}
 	if err := f.deepCopyUp(src.(*overlayNode)); err != nil {
 		return err
+	}
+	if dst, err := f.Lookup(toDir, to); err == nil && dst.Kind() == Dir && dst.ID() != src.ID() {
+		defer func() {
+			if err == nil {
+				f.removed(dst.(*overlayNode))
+			}
+		}()
 	}
 	fTop, err := f.dirTop(fd)
 	if err != nil {
@@ -874,7 +911,10 @@ func (n *overlayNode) Stat() (Attr, error) {
 	if err != nil {
 		return Attr{}, err
 	}
-	if a.Kind == Dir && n.merged() {
+	switch {
+	case n.gone.Load():
+		a.Nlink = 0
+	case a.Kind == Dir && n.merged():
 		// A merged directory's link count is unknown (entries come from several
 		// layers), so report 1, as Linux overlayfs does.
 		a.Nlink = 1
@@ -964,5 +1004,6 @@ type heldNode struct {
 func (n *overlayNode) CloneNode() Node {
 	c := &overlayNode{fs: n.fs, nodes: append([]Node(nil), n.nodes...), owner: n.owner, kind: n.kind}
 	c.p.Store(n.p.Load())
+	c.gone.Store(n.gone.Load())
 	return c
 }
