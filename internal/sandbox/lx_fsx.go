@@ -188,17 +188,26 @@ func (p *procFs) drop() {
 }
 
 // setPfs makes p, a reference the caller passes over, g's filesystem context.
+// The swap is under the dfs lock, which dirRefs holds to reach every
+// process's context.
 func (g *dguest) setPfs(p *procFs) {
+	g.dfs.mu.Lock()
 	old := g.pfs
 	g.pfs = p
+	g.dfs.mu.Unlock()
 	old.drop()
+}
+
+// ensurePfs gives g a filesystem context if it has none.
+func (g *dguest) ensurePfs() {
+	if g.pfs == nil {
+		g.setPfs(newProcFs())
+	}
 }
 
 // setRoot makes the directory at loc g's root.
 func (g *dguest) setRoot(loc namespace.Loc) {
-	if g.pfs == nil {
-		g.pfs = newProcFs()
-	}
+	g.ensurePfs()
 	if old := g.pfs.root.Swap(&dirRef{loc: dirLoc(loc.Path, loc.Node, loc.FS), pin: pinDir(loc.Node)}); old != nil {
 		old.pin.drop()
 	}
@@ -292,9 +301,7 @@ func (g *dguest) cwdLoc() namespace.Loc {
 
 // setCwd makes the directory at loc g's working directory.
 func (g *dguest) setCwd(loc namespace.Loc) {
-	if g.pfs == nil {
-		g.pfs = newProcFs()
-	}
+	g.ensurePfs()
 	if old := g.pfs.cwd.Swap(&dirRef{loc: dirLoc(loc.Path, loc.Node, loc.FS), pin: pinDir(loc.Node)}); old != nil {
 		old.pin.drop()
 	}
@@ -372,9 +379,7 @@ func init() {
 	reg(lxStatfs, func(g *dguest, a [6]uint64) int64 { return g.statfs(lxAtFdcwd, a[0], a[1]) })
 	reg(lxFstatfs, func(g *dguest, a [6]uint64) int64 { return g.statfs(int64(a[0]), 0, a[1]) })
 	reg(lxUmask, func(g *dguest, a [6]uint64) int64 {
-		if g.pfs == nil {
-			g.pfs = newProcFs()
-		}
+		g.ensurePfs()
 		return int64(g.pfs.umask.Swap(uint32(a[0]) & 0o777))
 	})
 }

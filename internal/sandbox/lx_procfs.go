@@ -51,8 +51,6 @@ type pnode struct {
 	mem    *dguest
 	kind   pkind
 	perm   uint32
-	dev    uint64
-	ino    uint64
 	gen    func(r *dguest) []byte            // r is the reading guest
 	kids   func() []pchild                   // pDir: the listed children
 	nlink  func() uint32                     // pDir: its link count, if cheaper than counting kids
@@ -132,6 +130,7 @@ func (n *pnode) child(name string) *pnode {
 type pfi struct {
 	name string
 	n    *pnode
+	id   core.NodeID
 }
 
 func (f pfi) Name() string { return f.name }
@@ -407,24 +406,33 @@ func pseudoNode(n core.Node) (pn *pnode, pure bool) {
 // /dev/shm). A missing name is the synthetic filesystem's answer when the
 // nearest directory above it that exists is purely synthetic.
 func (g *dguest) pseudo(gp string) (n *pnode, e lxErrno, handled bool) {
+	n, _, e, handled = g.pseudoID(gp)
+	return n, e, handled
+}
+
+// pseudoID is pseudo with the node's identity at gp.
+func (g *dguest) pseudoID(gp string) (n *pnode, id core.NodeID, e lxErrno, handled bool) {
 	if !g.pseudoMount(gp) {
-		return nil, 0, false
+		return nil, id, 0, false
 	}
 	ns := g.vns()
 	loc, err := ns.Resolve(gp, false)
 	if err == nil {
 		n, _ := pseudoNode(loc.Node)
-		return n, 0, n != nil
+		if n == nil {
+			return nil, id, 0, false
+		}
+		return n, loc.Node.ID(), 0, true
 	}
 	for p := path.Dir(gp); ; p = path.Dir(p) {
 		if l, perr := ns.Resolve(p, false); perr == nil {
 			if n, pure := pseudoNode(l.Node); n != nil && pure {
-				return nil, osErrno(err), true
+				return nil, id, osErrno(err), true
 			}
-			return nil, 0, false
+			return nil, id, 0, false
 		}
 		if p == "/" {
-			return nil, 0, false
+			return nil, id, 0, false
 		}
 	}
 }
@@ -485,11 +493,11 @@ func (g *dguest) pseudoReadlink(gp string) (string, lxErrno, bool) {
 }
 
 func (g *dguest) pseudoStat(gp string) (os.FileInfo, lxErrno, bool) {
-	n, e, handled := g.pseudo(gp)
+	n, id, e, handled := g.pseudoID(gp)
 	if !handled || e != 0 {
 		return nil, e, handled
 	}
-	return pfi{name: path.Base(gp), n: n}, 0, true
+	return pfi{name: path.Base(gp), n: n, id: id}, 0, true
 }
 
 // pseudoChange answers mkdir (create) or unlink of a synthetic path, which
@@ -680,7 +688,7 @@ func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
 				return sErr(lxEACCES), true
 			}
 		}
-		m := &memFile{n: n, name: path.Base(gp), rd: flags&lxOAccmod != lxOWronly, wr: wr}
+		m := &memFile{n: n, id: loc.Node.ID(), name: path.Base(gp), rd: flags&lxOAccmod != lxOWronly, wr: wr}
 		if n.mem != nil {
 			m.memory, e = openProcMem(g, n.mem)
 			if e != 0 {
@@ -718,7 +726,7 @@ func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
 		if !magicTarget(n.target) {
 			return sErr(lxELOOP), true
 		}
-		d = &dfile{gp: gp, stub: -1, mem: &memFile{n: n, name: path.Base(gp), rd: true}}
+		d = &dfile{gp: gp, stub: -1, mem: &memFile{n: n, id: loc.Node.ID(), name: path.Base(gp), rd: true}}
 	default:
 		return sErr(lxELOOP), true
 	}
@@ -758,6 +766,7 @@ type memFile struct {
 	memory procMemIO
 	mu     sync.Mutex
 	n      *pnode
+	id     core.NodeID // n's identity where it was opened
 	name   string
 	rd     bool
 	wr     bool

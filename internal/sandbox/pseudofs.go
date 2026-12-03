@@ -60,10 +60,14 @@ func newCgroupFS(s *cgStore, cg, base string) *pnodeFS {
 	return f
 }
 
+// pnodeNode is a pnode reached at a path. Its identity is the path's, kept
+// here: one pnode can be reached by several paths (a shared cgroup directory
+// under each cgroup2 mount) and from several threads at once.
 type pnodeNode struct {
 	fs *pnodeFS
 	p  string // guest path
 	n  *pnode
+	id core.NodeID
 }
 
 // errPseudoOpen marks a pseudo node whose open the sandbox must perform (its
@@ -83,11 +87,15 @@ func pkindToVfs(k pkind) core.Kind {
 }
 
 func (f *pnodeFS) node(p string, n *pnode) *pnodeNode {
-	n.dev, n.ino = f.dev, pino(p)
+	return &pnodeNode{fs: f, p: p, n: n, id: pnodeID(f.dev, p, n)}
+}
+
+// pnodeID is the identity of n reached at p: a magic link's is its target's.
+func pnodeID(dev uint64, p string, n *pnode) core.NodeID {
 	if n.kind == pLink && magicTarget(n.target) {
-		n.ino = pino(n.target)
+		p = n.target
 	}
-	return &pnodeNode{fs: f, p: p, n: n}
+	return core.NodeID{Dev: dev, Ino: pino(p)}
 }
 
 func (f *pnodeFS) Root() core.Node { return f.node(f.base, f.root) }
@@ -131,7 +139,7 @@ func (f *pnodeFS) Link(core.Node, string, core.Node) (core.Node, error) {
 func (f *pnodeFS) Remove(core.Node, string, bool) error              { return pseudoROFS("remove") }
 func (f *pnodeFS) Rename(core.Node, string, core.Node, string) error { return pseudoROFS("rename") }
 
-func (n *pnodeNode) ID() core.NodeID { return core.NodeID{Dev: n.n.dev, Ino: n.n.ino} }
+func (n *pnodeNode) ID() core.NodeID { return n.id }
 func (n *pnodeNode) Kind() core.Kind { return pkindToVfs(n.n.kind) }
 
 func (n *pnodeNode) Stat() (core.Attr, error) {
@@ -206,16 +214,15 @@ type devNodeU struct {
 	p   string
 	syn *pnode    // set when this node is a synthetic device
 	ov  core.Node // set when it comes from the overlay
+	id  core.NodeID
 }
 
 func (f *devFS) synNode(p string, n *pnode) *devNodeU {
-	n.dev, n.ino = f.dev, pino(p)
-	return &devNodeU{fs: f, p: p, syn: n}
+	return &devNodeU{fs: f, p: p, syn: n, id: pnodeID(f.dev, p, n)}
 }
 
 func (f *devFS) Root() core.Node {
-	f.syn.dev, f.syn.ino = f.dev, pino("/dev")
-	return &devNodeU{fs: f, p: "/dev", syn: f.syn, ov: f.ovDev}
+	return &devNodeU{fs: f, p: "/dev", syn: f.syn, ov: f.ovDev, id: pnodeID(f.dev, "/dev", f.syn)}
 }
 
 func (f *devFS) Lookup(dir core.Node, name string) (core.Node, error) {
@@ -319,7 +326,7 @@ func (f *devFS) ReachSocket(n core.Node, op func(addr string) error) error {
 
 func (n *devNodeU) ID() core.NodeID {
 	if n.syn != nil {
-		return core.NodeID{Dev: n.syn.dev, Ino: n.syn.ino}
+		return n.id
 	}
 	return n.ov.ID()
 }

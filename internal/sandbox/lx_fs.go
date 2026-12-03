@@ -300,19 +300,25 @@ func (fs *dfs) buildNS() {
 // It is never nil for a live guest: buildNS always runs during newDfs.
 func (g *dguest) vns() *namespace.Namespace {
 	gen := g.dfs.dynGen.Load()
+	g.pnsMu.Lock()
 	if (g.pns == nil || g.pnsGen != gen) && !g.pnsBuild {
 		// Building the namespace resolves each mount point, which can walk a
 		// /proc/<pid>/fd magic link whose lstat re-enters vns before the build
 		// finishes. Guard against that so it uses the in-progress view rather
-		// than recursing without bound.
+		// than recursing without bound. A walk from elsewhere meanwhile takes
+		// the view the build replaces.
 		g.pnsBuild = true
+		g.pnsMu.Unlock()
 		ns := g.dfs.guestNS(g)
+		g.pnsMu.Lock()
 		g.pns, g.pnsGen, g.pnsBuild = ns, gen, false
 	}
-	if g.pns == nil {
+	ns := g.pns
+	g.pnsMu.Unlock()
+	if ns == nil {
 		return namespace.NewNamespace(g.dfs.overlay) // re-entered during the first build
 	}
-	return g.pns
+	return ns
 }
 
 // guestNS builds a guest's namespace: the shared root backend plus this guest's
@@ -696,6 +702,7 @@ type dguest struct {
 	pns      *namespace.Namespace // this guest's namespace view (overlay + its own /proc,/sys); built lazily by vns
 	pnsGen   uint64               // dfs.dynGen when pns was built; a mismatch rebuilds it to track mount/umount
 	pnsBuild bool                 // vns is building pns; guards re-entry (a mount point that walks a /proc fd link)
+	pnsMu    sync.Mutex           // guards pns, pnsGen and pnsBuild: another process's /proc entries walk this view
 
 	isThread bool // created by clone(CLONE_VM): its exit (nr 93) retires only this slot
 	slotHeld bool // it led a process that outlived it, which keeps its slot (leaderExited)
@@ -1907,8 +1914,8 @@ func HostDevIno(fi os.FileInfo) (dev, ino uint64) {
 		id := ci.ID()
 		return id.Dev, id.Ino
 	}
-	if n, ok := fi.Sys().(*pnode); ok {
-		return n.dev, n.ino
+	if f, ok := fi.(pfi); ok {
+		return f.id.Dev, f.id.Ino
 	}
 	if st, ok := hostfs.StatOf(fi); ok {
 		return st.Dev(), st.Ino()

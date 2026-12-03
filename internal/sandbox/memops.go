@@ -172,7 +172,7 @@ func (memOps) poll(*dguest, *dfile, *waiter) (uint16, pollKind) {
 }
 
 func (memOps) stat(g *dguest, d *dfile) (lxStat, lxErrno) {
-	return g.linuxStat(pfi{name: d.mem.name, n: d.mem.n}), 0
+	return g.linuxStat(pfi{name: d.mem.name, n: d.mem.n, id: d.mem.id}), 0
 }
 
 // setattr refuses a mode change and takes the rest unkept, as proc_setattr.
