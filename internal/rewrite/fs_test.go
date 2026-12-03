@@ -245,6 +245,35 @@ func TestFSGoBinary(t *testing.T) {
 
 // TestDescentFS: descent finds the %fs instructions reachable from the
 // entries and skips one in data that a linear sweep would take.
+// A string instruction's implicit DS:rSI (or XLAT's DS:rBX) is %fs-relative
+// under the prefix; its ES:rDI operand is not. None can take an island, so
+// such a site is left to the fault handler.
+func TestAnalyzeFSStringOps(t *testing.T) {
+	code := []byte{
+		0x64, 0x48, 0xa5, // movs qword ptr es:[rdi], qword ptr fs:[rsi]
+		0x64, 0xf3, 0xa4, // rep movs byte ptr es:[rdi], byte ptr fs:[rsi]
+		0x64, 0xad, // lods eax, dword ptr fs:[rsi]
+		0x64, 0xa7, // cmps dword ptr fs:[rsi], dword ptr es:[rdi]
+		0x64, 0x6e, // outs dx, byte ptr fs:[rsi]
+		0x64, 0xd7, // xlat byte ptr fs:[rbx]
+		0x64, 0xab, // stos: es:[rdi] only
+		0x64, 0xae, // scas: es:[rdi] only
+		0xc3,
+	}
+	var got []uint32
+	for _, s := range AnalyzeFS(code) {
+		got = append(got, s.Off)
+	}
+	if want := []uint32{0, 3, 6, 8, 10, 12}; !slices.Equal(got, want) {
+		t.Fatalf("sites %v, want %v", got, want)
+	}
+	w := New(0x300000, 4096, 0)
+	w.SegmentSlot(0x1678)
+	if left := w.PatchFS(code, 0x401000, AnalyzeFS(code)); len(left) != 6 || w.FS != 0 {
+		t.Fatalf("left %#x, fs %d", left, w.FS)
+	}
+}
+
 func TestDescentFS(t *testing.T) {
 	code := []byte{
 		0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, // mov rax, fs:0

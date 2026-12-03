@@ -68,7 +68,7 @@ func FuzzX86Decode(f *testing.F) {
 	for _, s := range [][]byte{
 		{0x0f, 0x05}, {0xc3}, {0xe9, 1, 2, 3, 4}, {0x74, 5}, {0xff, 0x25, 0, 0, 0, 0},
 		{0x48, 0x89, 0xde}, {0x64, 0xa0, 1, 2, 3, 4, 5, 6, 7, 8}, {0xf6, 0xc2, 1},
-		{0x0f, 0x1f, 0x44, 0, 0}, {0xcf}, {0xf3, 0x90}, {0x62, 0xf1, 0xfe, 0x48, 0x6f, 0x05, 1, 2, 3, 4},
+		{0x0f, 0x1f, 0x44, 0, 0}, {0xcf}, {0xf3, 0x90}, {0x62, 0xf1, 0xfe, 0x48, 0x6f, 0x05, 1, 2, 3, 4}, {0x41, 0x0f, 0x05},
 	} {
 		f.Add(s)
 	}
@@ -104,6 +104,30 @@ func FuzzX86Decode(f *testing.F) {
 			t.Fatalf("% x (%s): branch got rel=%d ok=%v ref target=%d ok=%v", b[:min(len(b), 15)], ref.Op, got.rel, got.relOK, rt, rok)
 		}
 	})
+}
+
+// Encodings the disassembler oracle does not decode: 3DNow! and FEMMS, which
+// AMD CPUs ran, are framed by their length; ones that are #UD in 64-bit mode
+// (INTO, far CALL, grp4 /2-/7, grp5 /7) make the decoder give up, so the
+// descent stops there instead of reporting a syscall in the bytes after them.
+func TestX86DecodeOutsideOracle(t *testing.T) {
+	for _, c := range []struct {
+		code []byte
+		n    int // 0: gives up
+	}{
+		{[]byte{0x0f, 0x0f, 0xc1, 0x9e, 0x0f, 0x05}, 4}, // pfadd mm0, mm1
+		{[]byte{0x0f, 0x0e, 0x0f, 0x05}, 2},             // femms
+		{[]byte{0xce, 0x0f, 0x05}, 0},                   // into
+		{[]byte{0x9a, 1, 2, 3, 4, 5, 6, 0x0f, 0x05}, 0}, // call far ptr16:32
+		{[]byte{0xfe, 0xd0, 0x0f, 0x05}, 0},             // grp4 /2
+		{[]byte{0xff, 0xff, 0x0f, 0x05}, 0},             // grp5 /7
+		{[]byte{0xfe, 0xc8}, 2},                         // dec al
+		{[]byte{0xff, 0x30}, 2},                         // push [rax]
+	} {
+		if n := InsnLen(c.code); n != c.n {
+			t.Errorf("% x: len %d, want %d", c.code, n, c.n)
+		}
+	}
 }
 
 // RipDisp finds a RIP-relative operand's displacement, legacy and VEX, and
