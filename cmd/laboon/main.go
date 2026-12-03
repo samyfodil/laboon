@@ -130,7 +130,7 @@ func main() {
 	trace := flag.Bool("trace", false, "log guest syscalls to stderr")
 	rejectRWX := flag.Bool("reject-rwx", false, "refuse writable+executable memory (W^X); JIT engines like V8 need it allowed")
 	maxMem := flag.String("mem", "", "cap guest address space, e.g. 256M, 1G (0 = unlimited)")
-	maxDisk := flag.String("disk", "", "cap the guest's writable root layer, as docker --storage-opt size, e.g. 256M, 1G (0 = unlimited)")
+	maxDisk := flag.String("disk", "", "cap the guest's writable root layer, as docker --storage-opt size, and with it its tmpfs mounts, e.g. 256M, 1G (0 = unlimited)")
 	pids := flag.Int("pids", 0, "pids.max of the run's root cgroup, as docker --pids-limit (0 = unlimited)")
 	net := flag.Bool("net", false, "enable networking (proxy guest sockets to host); without it the guest has loopback only")
 	noNet := flag.Bool("no-net", false, "no network at all, not even loopback (without -net)")

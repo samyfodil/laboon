@@ -76,7 +76,8 @@ type dfs struct {
 	bindOnce sync.Once  // builds the Config.Mounts file binds once
 	binds    []dynMount // Config.Mounts host-directory binds (a host dir at a guest path), shared by every guest
 
-	cgroups *cgStore // the sandbox's shared writable cgroup v2 hierarchy
+	cgroups *cgStore      // the sandbox's shared writable cgroup v2 hierarchy
+	disk    *quota.Budget // the run's disk (Config.MaxDisk) its writable layers share; nil is unbounded
 
 	nsBindMu sync.Mutex       // guards nsBinds
 	nsBinds  map[string]int32 // namespace bind-mount path -> pinned network namespace
@@ -112,7 +113,7 @@ type dfs struct {
 	net     *dnet // sockets' shared state, set up on first use
 
 	anonOnce sync.Once       // makes anonFS
-	anonFS   hostfs.OwnedDir // the run-private layer unnamed files live on (anonFile)
+	anonFS   core.FileSystem // the run-private layer unnamed files live on (anonFile)
 	anonErr  error           // anonFS could not be made
 	anonSeq  atomic.Uint64   // names the files while they are made
 
@@ -162,6 +163,9 @@ func newDfs(rootFS core.FileSystem, upper string, disk uint64, mem []byte, done 
 	}
 	fs.cond = sync.NewCond(&fs.mu)
 	fs.cgroups = newCGStore(fs)
+	if disk > 0 {
+		fs.disk = quota.NewBudget(disk)
+	}
 	fs.ov.store = core.NewMetaStore() // inode-keyed guest metadata, shared with the overlay backend
 	if fs.takeSlot() != 0 {           // slot 0 is the main process
 		return nil, errors.New("sandbox: no memory for the channel")
@@ -195,7 +199,7 @@ func newDfs(rootFS core.FileSystem, upper string, disk uint64, mem []byte, done 
 		if err := t.Root().SetAttr(core.AttrUpdate{Mode: &mode}); err != nil {
 			return nil, err
 		}
-		if fs.rootFS, err = diskCapped(t, disk); err != nil {
+		if fs.rootFS, err = fs.diskCapped(t, disk); err != nil {
 			return nil, err
 		}
 		fs.buildNS()
@@ -258,7 +262,7 @@ func (fs *dfs) mountHostImage(root, upper string, disk uint64) error {
 	fs.own(ud)
 	ud.SetMeta(fs.ov.store)
 	ud.LoadSidecar()
-	if up, err = diskCapped(up, disk); err != nil {
+	if up, err = fs.diskCapped(up, disk); err != nil {
 		return err
 	}
 	fs.upper = up
@@ -267,13 +271,15 @@ func (fs *dfs) mountHostImage(root, upper string, disk uint64) error {
 	return nil
 }
 
-// diskCapped is the writable layer w capped at disk bytes (w itself for 0):
-// a file takes its size and every object a block, and statfs reports the cap.
-func diskCapped(w core.FileSystem, disk uint64) (core.FileSystem, error) {
+// diskCapped is the writable root layer w capped at disk bytes (w itself for
+// 0): a file takes its size and every object a block, and statfs reports the
+// cap. Its space is drawn from the run's disk, which its tmpfs mounts and
+// unnamed files share.
+func (fs *dfs) diskCapped(w core.FileSystem, disk uint64) (core.FileSystem, error) {
 	if disk == 0 {
 		return w, nil
 	}
-	return quota.Wrap(w, quota.Options{Bytes: disk, ObjectBytes: quota.PageSize, HostCounts: true})
+	return quota.Wrap(w, quota.Options{Bytes: disk, ObjectBytes: quota.PageSize, HostCounts: true, Shared: fs.disk})
 }
 
 // buildNS composes the guest's filesystem as a vfs Namespace with the root

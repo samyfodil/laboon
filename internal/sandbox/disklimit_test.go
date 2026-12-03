@@ -11,7 +11,7 @@ import (
 // TestMaxDisk checks that Config.MaxDisk holds the run's writable root layer:
 // a write past it is ENOSPC, an unlinked file gives its room back once no
 // descriptor holds it, empty files and sparse sizes count, statfs of / reports
-// the cap, and a tmpfs mount is bounded by its own size instead. Adapted from
+// the cap, and a tmpfs mount and a memfd draw on the same disk. Adapted from
 // PR #36.
 func TestMaxDisk(t *testing.T) {
 	root, exe := guestRoot(t, "diskcap")
@@ -32,7 +32,9 @@ func TestMaxDisk(t *testing.T) {
 		"after closing it: same",
 		"then No space left on device\nftruncate 1 TiB: No space left on device",
 		"statfs /: bsize 4096 blocks 2048",
-		"tmpfs is its own: yes",
+		"tmpfs shares the disk: yes",
+		"memfd: bounded, then No space left on device",
+		"after closing them: same",
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("want %q in:\n%s", want, s)

@@ -153,7 +153,10 @@ func WithPageCache(bytes int64) Option {
 // its image, or to its private root when it has none. A file takes its size,
 // sparse or not, plus a 4 KiB block, and any other object a block; a write
 // past the cap fails with ENOSPC, one that partly fits is short, and statfs of
-// / reports the cap. A tmpfs the guest mounts is bounded by its own size=.
+// / reports the cap. The run's tmpfs mounts (laboon keeps them on host disk),
+// /dev/shm among them, and its unnamed files (memfd, O_TMPFILE) draw on the
+// same cap, beside a tmpfs's own size=, so the cap bounds all the host disk
+// the run writes.
 func WithMaxDisk(bytes uint64) Option {
 	return func(o *options) { o.cfg.MaxDisk = bytes }
 }

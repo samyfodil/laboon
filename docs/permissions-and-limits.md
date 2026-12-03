@@ -52,7 +52,9 @@ does: a file takes its size, sparse or not, and every object a 4 KiB block; a
 write past the cap fails with `ENOSPC`, one that partly fits is short, and
 `statfs` of `/` reports the cap. A `tmpfs` the guest mounts, and `/dev/shm`,
 is bounded by its own `size=` and `nr_inodes=` (by default half of RAM, as
-Linux's), which a remount can change.
+Linux's), which a remount can change. laboon keeps a tmpfs, and unnamed files
+(`memfd`, `O_TMPFILE`), on host disk, so they draw on the `WithMaxDisk` cap
+too: with it set, the run's host disk use is bounded as a whole.
 
 ## Processes
 

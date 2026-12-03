@@ -25,10 +25,29 @@ func (m mapFile) WithMapping(write bool, fn func(core.MapObject) error) error {
 	return m.m.WithMapping(write, fn)
 }
 
+type duper interface{ Dup() (core.File, error) }
+
+// dupFile and dupMapFile are a file and a mapFile whose backing gives a second
+// handle; a file whose backing does not has no Dup, as the backing has none.
+type (
+	dupFile    struct{ *file }
+	dupMapFile struct{ mapFile }
+)
+
+func (f dupFile) Dup() (core.File, error)    { return f.dup() }
+func (f dupMapFile) Dup() (core.File, error) { return f.dup() }
+
 func (q *FS) wrapFile(f core.File, id core.NodeID, o *object) core.File {
 	w := &file{File: f, q: q, id: id, o: o}
-	if m, ok := f.(core.Mapper); ok {
+	m, mok := f.(core.Mapper)
+	_, dok := f.(duper)
+	switch {
+	case mok && dok:
+		return dupMapFile{mapFile{w, m}}
+	case mok:
 		return mapFile{w, m}
+	case dok:
+		return dupFile{w}
 	}
 	return w
 }
@@ -80,10 +99,19 @@ func (f *file) WriteAt(p []byte, off int64) (int, error) {
 	return w, err
 }
 
+// Append writes p at the end: through the backing's own append where it has
+// one, else at its size with every such append of the FS serialized.
 func (f *file) Append(p []byte) (int, int64, error) {
 	a, ok := f.File.(core.Appender)
 	if !ok {
-		return 0, 0, errors.ErrUnsupported
+		f.q.appendMu.Lock()
+		defer f.q.appendMu.Unlock()
+		info, err := f.File.Stat()
+		if err != nil {
+			return 0, 0, err
+		}
+		n, err := f.WriteAt(p, info.Size())
+		return n, info.Size() + int64(n), err
 	}
 	f.q.mu.Lock()
 	n := f.q.grow(f.o, f.o.size, len(p))
@@ -128,10 +156,20 @@ func (f *file) Truncate(size int64) error {
 	return nil
 }
 
+// Allocate reserves through the backing's own allocate where it has one;
+// else, as for a file that manages no storage, it extends the size and
+// KEEP_SIZE does nothing.
 func (f *file) Allocate(off, n int64, keepSize bool) error {
 	a, ok := f.File.(core.Allocator)
 	if !ok {
-		return errors.ErrUnsupported
+		if keepSize {
+			return nil
+		}
+		info, err := f.File.Stat()
+		if err != nil || off+n <= info.Size() {
+			return err
+		}
+		return f.Truncate(off + n)
 	}
 	q := f.q
 	q.mu.Lock()
@@ -161,12 +199,25 @@ func (f *file) Allocate(off, n int64, keepSize bool) error {
 	return nil
 }
 
+// PunchHole frees through the backing where it can, else zeroes the range
+// inside the file, which a punched hole reads as.
 func (f *file) PunchHole(off, n int64) error {
-	a, ok := f.File.(core.Allocator)
-	if !ok {
-		return errors.ErrUnsupported
+	if a, ok := f.File.(core.Allocator); ok {
+		return a.PunchHole(off, n)
 	}
-	return a.PunchHole(off, n)
+	info, err := f.File.Stat()
+	if err != nil {
+		return err
+	}
+	zero := make([]byte, 64<<10)
+	for end := min(off+n, info.Size()); off < end; {
+		c := min(int64(len(zero)), end-off)
+		if _, err := f.File.WriteAt(zero[:c], off); err != nil {
+			return err
+		}
+		off += c
+	}
+	return nil
 }
 
 func (f *file) Close() error {
@@ -178,12 +229,8 @@ func (f *file) Close() error {
 	return err
 }
 
-func (f *file) Dup() (core.File, error) {
-	d, ok := f.File.(interface{ Dup() (core.File, error) })
-	if !ok {
-		return nil, errors.ErrUnsupported
-	}
-	nf, err := d.Dup()
+func (f *file) dup() (core.File, error) {
+	nf, err := f.File.(duper).Dup()
 	if err != nil {
 		return nil, err
 	}

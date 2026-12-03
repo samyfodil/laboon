@@ -174,3 +174,73 @@ func tempDir(t *testing.T) string {
 	}
 	return d
 }
+
+func TestHeldUnlinkedReopen(t *testing.T) {
+	q := newTmpfs(t, Options{Bytes: 8 * PageSize})
+	n, f := create(t, q, "a")
+	if _, err := f.WriteAt(make([]byte, 2*PageSize), 0); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	release := core.Hold(n)
+	if err := q.Remove(q.Root(), "a", false); err != nil {
+		t.Fatal(err)
+	}
+	if b, _, i, _ := q.Usage(); b != 2*PageSize || i != 2 {
+		t.Fatalf("a held unlinked file keeps its pages: bytes %d inodes %d", b, i)
+	}
+	g, err := n.Open(os.O_RDWR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Close()
+	release()
+	if b, _, i, _ := q.Usage(); b != 0 || i != 1 {
+		t.Fatalf("released: bytes %d inodes %d, want 0 and the root's 1", b, i)
+	}
+}
+
+func TestOpenAfterUnlink(t *testing.T) {
+	q := newTmpfs(t, Options{Bytes: 8 * PageSize})
+	n, f := create(t, q, "a")
+	if _, err := f.WriteAt(make([]byte, 2*PageSize), 0); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	inner := core.Hold(unwrap(n))
+	defer inner()
+	if err := q.Remove(q.Root(), "a", false); err != nil {
+		t.Fatal(err)
+	}
+	if g, err := n.Open(os.O_RDWR); err == nil {
+		g.Close()
+	}
+	if b, _, i, _ := q.Usage(); b != 0 || i != 1 {
+		t.Fatalf("closed: bytes %d inodes %d, want 0 and the root's 1", b, i)
+	}
+}
+
+func TestSharedBudget(t *testing.T) {
+	b := NewBudget(4 * PageSize)
+	a := newTmpfs(t, Options{Bytes: 8 * PageSize, Shared: b})
+	c := newTmpfs(t, Options{Shared: b})
+	_, fa := create(t, a, "a")
+	if n, err := fa.WriteAt(make([]byte, 3*PageSize), 0); n != 3*PageSize || err != nil {
+		t.Fatalf("first write: %d %v", n, err)
+	}
+	_, fc := create(t, c, "c")
+	if n, err := fc.WriteAt(make([]byte, 2*PageSize), 0); n != PageSize || err != nil {
+		t.Fatalf("write past the shared budget: %d %v, want %d short", n, err, PageSize)
+	}
+	if s, _ := a.StatFS(a.Root()); s.Blocks != 8 || s.Bfree != 0 {
+		t.Fatalf("statfs under a spent budget: %+v", s)
+	}
+	fc.Close()
+	if err := c.Remove(c.Root(), "c", false); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := a.StatFS(a.Root()); s.Bfree != 1 {
+		t.Fatalf("statfs after the other freed: bfree %d, want 1", s.Bfree)
+	}
+	fa.Close()
+}

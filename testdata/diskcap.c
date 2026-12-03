@@ -1,12 +1,13 @@
 // Under an 8 MiB disk cap, in its writable /tmp: fills a file until a write
 // fails, frees it and fills again, holds an unlinked file open, creates empty
 // files until that fails, and grows a sparse file; statfs of / reports the
-// cap, and a tmpfs is bounded by its own size, not by it. Prints what each
-// step got.
+// cap, and a tmpfs, bounded by its own size, draws on the same disk, as does
+// a memfd. Prints what each step got.
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/statfs.h>
 #include <unistd.h>
@@ -74,8 +75,20 @@ int main(void) {
 			write(t, buf, sizeof buf);
 		close(t);
 		long m = fill("/mnt/m");
-		printf("tmpfs is its own: %s\n", m > a ? "yes" : "no");
+		printf("tmpfs shares the disk: %s\n", m < a - (3 << 20) ? "yes" : "no");
+		unlink("/mnt/m");
+		unlink("/tmp/t");
 	} else
 		printf("mount: %s\n", strerror(errno));
+
+	int mfd = memfd_create("big", 0);
+	long n = 0;
+	ssize_t w = 0;
+	while (n < (16 << 20) && (w = write(mfd, buf, sizeof buf)) > 0)
+		n += w;
+	printf("memfd: %s, then %s\n", n < (16 << 20) ? "bounded" : "unbounded", w < 0 ? strerror(errno) : "stopped");
+	close(mfd);
+	long r = fill("/tmp/r");
+	printf("after closing them: %s\n", r == a ? "same" : "differs");
 	return 0;
 }

@@ -350,7 +350,7 @@ func (fs *dfs) newTmpfs(o tmpfsOpts) (tmpfsFS, error) {
 		return tmpfsFS{}, err
 	}
 	half := memStats().total / 2
-	lim := quota.Options{Bytes: half, Inodes: half / quota.PageSize}
+	lim := quota.Options{Bytes: half, Inodes: half / quota.PageSize, Shared: fs.disk}
 	if o.bytes != nil {
 		lim.Bytes = *o.bytes
 	}
@@ -615,6 +615,15 @@ func (fs *dfs) tmpLayer() (hostfs.OwnedDir, error) {
 	backing.SetMeta(core.NewMetaStore()) // carry device-node kind/rdev the placeholder cannot
 	fs.own(backing.HostDirFS)
 	return backing, nil
+}
+
+// anonLayer is the layer unnamed files live on, drawing on the run's disk.
+func (fs *dfs) anonLayer() (core.FileSystem, error) {
+	backing, err := fs.tmpLayer()
+	if err != nil || fs.disk == nil {
+		return backing, err
+	}
+	return quota.Wrap(backing, quota.Options{Shared: fs.disk})
 }
 
 // own records d, a backend this run made, to be released as the run ends.

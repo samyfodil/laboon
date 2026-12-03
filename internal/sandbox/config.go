@@ -156,7 +156,8 @@ type Config struct {
 	// host-directory root, or the private root of a run with none. A file takes
 	// its size, sparse or not, and every object a 4 KiB block; a write past
 	// it fails with ENOSPC (one that partly fits is short), and statfs of the
-	// root reports it. A tmpfs mount has its own size= instead.
+	// root reports it. The run's tmpfs mounts (host disk here), /dev/shm and
+	// its unnamed files draw on the same cap, each tmpfs within its own size=.
 	MaxDisk uint64
 	// MaxTasks sets pids.max of the run's root cgroup (0 = unlimited): its
 	// threads and its processes not yet reaped, together, as a pids cgroup

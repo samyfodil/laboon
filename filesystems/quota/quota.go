@@ -37,15 +37,46 @@ type Options struct {
 	// HostCounts makes an unlimited count report the wrapped filesystem's own
 	// statfs figures, as a quota over a disk does, instead of 0, as tmpfs does.
 	HostCounts bool
+	// Shared, if set, is space this FS draws from together with others, past
+	// its own Bytes.
+	Shared *Budget
+}
+
+// Budget is space several FSes draw from together: the disk a run's writable
+// layers share.
+type Budget struct {
+	mu   sync.Mutex
+	max  uint64 // pages
+	used uint64
+}
+
+// NewBudget is a Budget of bytes, rounded up to pages.
+func NewBudget(bytes uint64) *Budget { return &Budget{max: pagesOf(int64(bytes))} }
+
+func (b *Budget) add(d uint64) {
+	b.mu.Lock()
+	b.used += d
+	b.mu.Unlock()
+}
+
+func (b *Budget) room() uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.used >= b.max {
+		return 0
+	}
+	return b.max - b.used
 }
 
 // FS is a FileSystem whose space and objects are counted against Options.
 type FS struct {
 	inner core.FileSystem
 	host  bool
+	b     *Budget
 	obj   uint64 // pages every object takes beside its data
 
-	nsMu sync.Mutex // serializes changes to the names, so a removal's victim is the one looked up
+	nsMu     sync.Mutex // serializes changes to the names, so a removal's victim is the one looked up
+	appendMu sync.Mutex // serializes appends to files whose backing cannot append itself
 
 	mu        sync.Mutex
 	maxPages  uint64
@@ -59,7 +90,7 @@ type FS struct {
 type object struct {
 	dir   bool
 	links int   // its names
-	opens int   // its open Files
+	opens int   // its open Files and holds of its node
 	size  int64 // a regular file's size
 	alloc int64 // the end of what fallocate reserved past size
 	pages uint64
@@ -68,7 +99,7 @@ type object struct {
 
 // New wraps inner, counting what its tree already holds.
 func New(inner core.FileSystem, o Options) (*FS, error) {
-	q := &FS{inner: inner, host: o.HostCounts, obj: pagesOf(int64(o.ObjectBytes)), objs: map[core.NodeID]*object{}}
+	q := &FS{inner: inner, host: o.HostCounts, b: o.Shared, obj: pagesOf(int64(o.ObjectBytes)), objs: map[core.NodeID]*object{}}
 	q.maxPages, q.maxInodes = pagesOf(int64(o.Bytes)), o.Inodes
 	root := inner.Root()
 	if root == nil {
@@ -162,12 +193,13 @@ func (q *FS) scan(dir core.Node) error {
 }
 
 // adopt records n's object as it is, charged past the limits: what is
-// already there.
+// already there. An object with no name left is kept only by its opens and
+// holds, so its record goes with the last of them.
 func (q *FS) adopt(n core.Node) *object {
 	a, _ := n.Stat()
 	o := &object{dir: n.Kind() == core.Dir, links: 1}
 	if !o.dir {
-		o.links = max(int(a.Nlink), 1)
+		o.links = int(a.Nlink)
 		if n.Kind() == core.Reg {
 			o.size = a.Size
 		}
@@ -205,7 +237,7 @@ func (q *FS) want(o *object) (pages, slots uint64) {
 // recharge brings o's charge to what it takes. The caller holds mu.
 func (q *FS) recharge(o *object) {
 	p, s := q.want(o)
-	q.pages += p - o.pages
+	q.addPages(p - o.pages)
 	q.inodes += s - o.slots
 	o.pages, o.slots = p, s
 }
@@ -217,7 +249,7 @@ func (q *FS) settle(id core.NodeID, o *object) {
 		q.recharge(o)
 		return
 	}
-	q.pages -= o.pages
+	q.addPages(-o.pages)
 	q.inodes -= o.slots
 	o.pages, o.slots = 0, 0
 	if q.objs[id] == o {
@@ -225,15 +257,25 @@ func (q *FS) settle(id core.NodeID, o *object) {
 	}
 }
 
+// addPages adds d, two's complement, to the pages counted here and in the
+// shared budget. The caller holds mu.
+func (q *FS) addPages(d uint64) {
+	q.pages += d
+	if q.b != nil {
+		q.b.add(d)
+	}
+}
+
 // roomPages is how many more pages fit. The caller holds mu.
 func (q *FS) roomPages() uint64 {
-	if q.maxPages == 0 {
-		return ^uint64(0) / 2
+	room := ^uint64(0) / 2
+	if q.maxPages != 0 {
+		room = q.maxPages - min(q.pages, q.maxPages)
 	}
-	if q.pages >= q.maxPages {
-		return 0
+	if q.b != nil {
+		room = min(room, q.b.room())
 	}
-	return q.maxPages - q.pages
+	return room
 }
 
 // takeSlots reserves n inode slots and pages for new objects, or fails
@@ -243,14 +285,14 @@ func (q *FS) takeSlots(n, pages uint64) error {
 		return errNoSpace
 	}
 	q.inodes += n
-	q.pages += pages
+	q.addPages(pages)
 	return nil
 }
 
 func (q *FS) giveSlots(n, pages uint64) {
 	q.mu.Lock()
 	q.inodes -= n
-	q.pages -= pages
+	q.addPages(-pages)
 	q.mu.Unlock()
 }
 
@@ -290,6 +332,9 @@ func (q *FS) statfs(s core.StatFS) core.StatFS {
 	if q.maxPages != 0 || !q.host {
 		s.Bsize = PageSize
 		s.Blocks, s.Bfree = q.maxPages, q.maxPages-min(q.pages, q.maxPages)
+		if q.b != nil && q.maxPages != 0 {
+			s.Bfree = min(s.Bfree, q.b.room())
+		}
 		s.Bavail = s.Bfree
 	}
 	if q.maxInodes != 0 || !q.host {
@@ -345,8 +390,9 @@ func (q *FS) made(mk func() (core.Node, error)) (core.Node, error) {
 	o := &object{dir: n.Kind() == core.Dir, links: 1, pages: q.obj, slots: 1}
 	q.mu.Lock()
 	if old := q.objs[n.ID()]; old != nil { // a stale record of a reused identity
-		q.pages -= old.pages
+		q.addPages(-old.pages)
 		q.inodes -= old.slots
+		old.pages, old.slots = 0, 0
 	}
 	q.objs[n.ID()] = o
 	q.mu.Unlock()
@@ -514,7 +560,29 @@ func (n node) Open(flags int) (core.File, error) {
 	return n.q.wrapFile(f, n.ID(), o), nil
 }
 
-func (n node) Hold() func()    { return core.Hold(n.Node) }
+// Hold keeps a regular file's object charged while held, as an inode
+// reference keeps its pages after its last name and open file are gone.
+func (n node) Hold() func() {
+	release := core.Hold(n.Node)
+	if n.Kind() != core.Reg {
+		return release
+	}
+	o := n.q.object(n.Node)
+	n.q.mu.Lock()
+	o.opens++
+	n.q.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			release()
+			n.q.mu.Lock()
+			o.opens--
+			n.q.settle(n.ID(), o)
+			n.q.mu.Unlock()
+		})
+	}
+}
+
 func (n node) PathBound() bool { return core.IsPathBound(n.Node) }
 
 func (n node) CloneNode() core.Node {
