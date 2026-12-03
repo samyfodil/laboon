@@ -442,7 +442,7 @@ func (g *dguest) pidDir(t *dguest, task bool) *pnode {
 			{"sessionid", pstr("4294967295")},
 			{"uid_map", pmap("         0          0 4294967295\n", idMapPut(false))},
 			{"gid_map", pmap("         0          0 4294967295\n", idMapPut(true))},
-			{"setgroups", pmap("allow\n", func(w *dguest, b []byte) lxErrno { return 0 })},
+			{"setgroups", pmap("allow\n", func(*dguest, *opener, []byte) lxErrno { return 0 })},
 			{"ns", goneWith(g.nsDir(p), gone)},
 			{"personality", pstr("00000000\n")},
 			{"wchan", pstr("0")},
@@ -1134,8 +1134,8 @@ func (g *dguest) mapsLines(p *dguest, es []mapEnt) []string {
 // idMapPut applies a write to /proc/<pid>/uid_map or gid_map: the caller
 // becomes the first (inside) id, root in its user namespace, completing the
 // mapping a Chromium-style unprivileged sandbox sets up after unshare.
-func idMapPut(gid bool) func(w *dguest, b []byte) lxErrno {
-	return func(w *dguest, b []byte) lxErrno {
+func idMapPut(gid bool) func(w *dguest, by *opener, b []byte) lxErrno {
+	return func(w *dguest, _ *opener, b []byte) lxErrno {
 		f := strings.Fields(string(b))
 		if len(f) == 0 {
 			return lxEINVAL

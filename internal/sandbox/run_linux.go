@@ -203,6 +203,9 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 			sr.killRest()
 			fs.killAll()
 			fs.killHops()
+			if runEndHook != nil {
+				runEndHook()
+			}
 			fs.wg.Wait()
 			// A stub forked as the run ended never checked in, so nothing
 			// else reaps it.

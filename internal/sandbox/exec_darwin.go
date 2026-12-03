@@ -314,6 +314,9 @@ func (g *dguest) execRespawn(t *execTarget, main, interp *execSrc, mainSites, in
 		fs.awaitStubGone(old)
 	}
 	g.takeOverGroup()
+	fs.mu.Lock()
+	g.ps.execing = false
+	fs.mu.Unlock()
 	g.execDone(t.comm)
 	g.noteExec(gp, t.comm, argv, g.exePin(t, namespace.Loc{}))
 

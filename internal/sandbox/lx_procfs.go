@@ -51,21 +51,31 @@ type pnode struct {
 	mem    *dguest
 	kind   pkind
 	perm   uint32
-	gen    func(r *dguest) []byte            // r is the reading guest
-	kids   func() []pchild                   // pDir: the listed children
-	nlink  func() uint32                     // pDir: its link count, if cheaper than counting kids
-	gone   func() bool                       // pDir: a process's or thread's: whether it was reaped
-	find   func(string) *pnode               // pDir: lookup of unlisted names (/proc/<tid>)
-	look   func(string) *pnode               // pDir: lookup without building the listing (fd/)
-	target string                            // pLink, and the readlink text of a pFdObj
-	jump   *namespace.Loc                    // pLink: the held object a walk through it continues at
-	rdev   uint64                            // pDev Linux device number
-	fd     *dfile                            // pFdObj
-	write  bool                              // pFile: writes accepted (and dropped unless put)
-	put    func(w *dguest, b []byte) lxErrno // pFile: applies a write
-	owned  bool                              // owned by root, its perm checked against the opener (cgroupfs)
-	netns  int32                             // a "net:[...]" pLink: the network namespace it names
-	pins   bool                              // a bound network namespace file: any open of it may hold netns
+	gen    func(r *dguest) []byte                        // r is the reading guest
+	kids   func() []pchild                               // pDir: the listed children
+	nlink  func() uint32                                 // pDir: its link count, if cheaper than counting kids
+	gone   func() bool                                   // pDir: a process's or thread's: whether it was reaped
+	find   func(string) *pnode                           // pDir: lookup of unlisted names (/proc/<tid>)
+	look   func(string) *pnode                           // pDir: lookup without building the listing (fd/)
+	target string                                        // pLink, and the readlink text of a pFdObj
+	jump   *namespace.Loc                                // pLink: the held object a walk through it continues at
+	rdev   uint64                                        // pDev Linux device number
+	fd     *dfile                                        // pFdObj
+	write  bool                                          // pFile: writes accepted (and dropped unless put)
+	put    func(w *dguest, by *opener, b []byte) lxErrno // pFile: applies a write, checked against the file's opener
+	owned  bool                                          // its owner and mode checked against the opener (cgroupfs)
+	attr   func() (uid, gid, mode uint32)                // an owned node's owner and permission bits, if not root's and perm
+	chown  func(uid, gid uint32) error                   // gives an owned node another owner and group
+	netns  int32                                         // a "net:[...]" pLink: the network namespace it names
+	pins   bool                                          // a bound network namespace file: any open of it may hold netns
+}
+
+// owner is n's owner, group and permission bits.
+func (n *pnode) owner() (uid, gid, mode uint32) {
+	if n.attr != nil {
+		return n.attr()
+	}
+	return 0, 0, n.perm
 }
 
 type pchild struct {
@@ -85,7 +95,7 @@ func pwfile(s string) *pnode {
 
 // pmap is a writable /proc file (uid_map, gid_map, setgroups) whose write put
 // applies.
-func pmap(s string, put func(w *dguest, b []byte) lxErrno) *pnode {
+func pmap(s string, put func(w *dguest, by *opener, b []byte) lxErrno) *pnode {
 	return &pnode{kind: pFile, perm: 0o644, gen: func(*dguest) []byte { return []byte(s) }, write: true, put: put}
 }
 func plink(t string) *pnode { return &pnode{kind: pLink, perm: 0o777, target: t} }
@@ -143,7 +153,8 @@ func (f pfi) Size() int64 {
 	return 0
 }
 func (f pfi) Mode() os.FileMode {
-	m := os.FileMode(f.n.perm & 0o777)
+	_, _, perm := f.n.owner()
+	m := os.FileMode(perm & 0o777)
 	switch f.n.kind {
 	case pDir:
 		m |= os.ModeDir
@@ -152,7 +163,7 @@ func (f pfi) Mode() os.FileMode {
 	case pDev:
 		m |= os.ModeDevice | os.ModeCharDevice
 	}
-	if f.n.perm&0o1000 != 0 {
+	if perm&0o1000 != 0 {
 		m |= os.ModeSticky
 	}
 	return m
@@ -502,15 +513,12 @@ func (g *dguest) pseudoStat(gp string) (os.FileInfo, lxErrno, bool) {
 	return pfi{name: path.Base(gp), n: n, id: id}, 0, true
 }
 
-// pseudoChange answers mkdir (create) or unlink of a synthetic path, which
-// procfs and sysfs refuse; handled is false for overlay paths.
-func (g *dguest) pseudoChange(gp string, create bool) (int64, bool) {
+// pseudoChange answers mkdir (create, of mode) or unlink of a synthetic path,
+// which procfs and sysfs refuse; handled is false for overlay paths.
+func (g *dguest) pseudoChange(gp string, create bool, mode uint32) (int64, bool) {
 	if at, mfs := g.vns().MountOf(gp); gp != at {
 		if cg, ok := cgroupFS(mfs); ok {
-			if c, ok := g.fsCred(); ok && !dacPermits(&c, 0, 0, cgDirPerm, true, mayWrite|mayExec) {
-				return sErr(lxEACCES), true
-			}
-			return sErr(g.cgStore().change(cg+gp[len(at):], create)), true // a cgroup mkdir/rmdir
+			return sErr(g.cgStore().change(g, cg+gp[len(at):], create, mode)), true // a cgroup mkdir/rmdir
 		}
 	}
 	_, e, handled := g.pseudo(gp)
@@ -685,12 +693,20 @@ func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
 		if wr && !n.write {
 			return sErr(lxEACCES), true
 		}
-		if wr && n.owned {
-			if c, ok := g.fsCred(); ok && !dacPermits(&c, 0, 0, n.perm, false, mayWrite) {
+		if n.owned {
+			want := mayRead
+			switch flags & lxOAccmod {
+			case lxOWronly:
+				want = mayWrite
+			case lxORdwr:
+				want |= mayWrite
+			}
+			uid, gid, perm := n.owner()
+			if c, ok := g.fsCred(); ok && !dacPermits(&c, uid, gid, perm, false, want) {
 				return sErr(lxEACCES), true
 			}
 		}
-		m := &memFile{n: n, id: loc.Node.ID(), name: path.Base(gp), rd: flags&lxOAccmod != lxOWronly, wr: wr}
+		m := &memFile{n: n, id: loc.Node.ID(), name: path.Base(gp), rd: flags&lxOAccmod != lxOWronly, wr: wr, by: g.opener()}
 		if n.mem != nil {
 			m.memory, e = openProcMem(g, n.mem)
 			if e != 0 {
@@ -767,9 +783,27 @@ func (fs *dfs) openEmpty() (*os.File, error) {
 // I/O is memOps (memops.go). It serves two kinds. A synthetic file (/proc, /sys) generates its bytes
 // on demand from a pnode (n). An in-memory backend file (tmpfs, WithMount) reads and
 // writes real content through a core.File handle (vf) over a core.Node (vn).
+// opener is who opened a synthetic file, as it opened it: its writes are
+// checked against these, as Linux checks them against the file's f_cred and
+// the cgroup namespace it was opened in, not whoever writes to it later.
+type opener struct {
+	cred dacCred
+	dac  bool // cred is held to DAC (dacCredOf)
+	cgns *cgGroup
+}
+
+// opener is g as an opener of a file now.
+func (g *dguest) opener() opener {
+	g.dfs.mu.Lock()
+	defer g.dfs.mu.Unlock()
+	c, dac := dacCredOf(&g.ps.cred)
+	return opener{cred: c, dac: dac, cgns: g.ps.cgns}
+}
+
 type memFile struct {
 	memory procMemIO
 	mu     sync.Mutex
+	by     opener // a synthetic file's opener
 	n      *pnode
 	id     core.NodeID // n's identity where it was opened
 	name   string

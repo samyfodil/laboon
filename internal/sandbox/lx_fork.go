@@ -219,13 +219,20 @@ func (g *dguest) endSharedThread() error {
 }
 
 // cloneRefused reports whether a new thread or CLONE_VM child of g must not be
-// registered: another thread's exec is retiring g's (execing), or g itself has
-// been told to end (its process is exiting, it was retired, or the run is
-// ending). Its serve loop can still be in clone then, and a child registered
-// after whatever ends the others (takeOverGroup, killAll) would never be ended,
+// registered: another thread's exec is retiring g's (execing), the run's
+// teardown has taken its sweep of the threads (ending), or g itself has been
+// told to end (its process is exiting, it was retired, or the run is ending).
+// Its serve loop can still be in clone then, and a child registered after
+// whatever ends the others (takeOverGroup, killAll) would never be ended,
 // holding up the exec or Run. Linux's clone fails once de_thread or an exit
 // has begun. The caller holds mu.
-func (g *dguest) cloneRefused() bool { return g.ps.execing || g.ch.dead() }
+func (g *dguest) cloneRefused() bool {
+	refused := g.ps.execing || g.dfs.ending || g.ch.dead()
+	if cloneRefusedHook != nil {
+		cloneRefusedHook(g, refused)
+	}
+	return refused
+}
 
 const cloneFiles = 0x00000400 // share the open-file table (same fds)
 const cloneFs = 0x00000200    // share the fs state (root and cwd)
@@ -281,6 +288,18 @@ var exitNotifyHook func(g *dguest)
 // run serves it (on Linux, before it registers pid 1), with kill, which kills
 // that stub and returns once the run has seen it end.
 var stubStartHook func(kill func())
+
+// cloneHook, when set, sees a new thread's clone as it is about to register the
+// thread, and cloneRefusedHook whether it was refused (under mu). runEndHook
+// sees a run's teardown once it has ended every serve loop it knows of, before
+// it waits for them to unwind, and killAllHook a killAll once it has taken its
+// snapshot, before it ends what it found.
+var (
+	cloneHook        func(g *dguest)
+	cloneRefusedHook func(g *dguest, refused bool)
+	runEndHook       func()
+	killAllHook      func()
+)
 
 // superseded reports whether g, a process leader, was replaced by a thread
 // that exec'd: the registry's entry for its pid now serves another channel.
