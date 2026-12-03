@@ -11,7 +11,7 @@ import (
 // symlink while it runs neither bypasses DAC (an unprivileged user reads a
 // root-only file) nor leaves a chroot or an openat2 RESOLVE_BENEATH scope.
 func TestOpenSwapRace(t *testing.T) {
-	for _, mode := range []string{"dac", "chroot", "beneath"} {
+	for _, mode := range []string{"dac", "dacdir", "chroot", "beneath"} {
 		t.Run(mode, func(t *testing.T) {
 			root, exe := guestRoot(t, "openrace")
 			var out bytes.Buffer

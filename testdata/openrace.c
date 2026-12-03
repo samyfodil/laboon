@@ -53,6 +53,19 @@ int main(int argc, char **argv) {
 		put("/tmp/real/shadow", "mine", 0644);
 		if (symlink("/tmp/etc", "/tmp/d")) { perror("symlink"); return 13; }
 		a = "/tmp/d", b = "/tmp/real", target = "/tmp/d/shadow", bad = "ROOTONLY";
+	} else if (!strcmp(argv[1], "dacdir")) {
+		// The directory holding the root-only file is the one swapped, with a
+		// symlink to a directory whose file of that name anyone may read.
+		mkdir("/tmp/d", 0755);
+		put("/tmp/d/shadow", "ROOTONLY", 0600);
+		mkdir("/tmp/pub", 0755);
+		put("/tmp/pub/shadow", "mine", 0644);
+		chmod("/tmp", 01777);
+		if (chown("/tmp/d", 1000, 1000)) { perror("chown"); return 11; }
+		if (setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) { perror("setuid"); return 11; }
+		if (open("/tmp/d/shadow", O_RDONLY) >= 0) { puts("direct open of a root-only file succeeded"); return 12; }
+		if (symlink("/tmp/pub", "/tmp/s")) { perror("symlink"); return 13; }
+		a = "/tmp/d", b = "/tmp/s", target = "/tmp/d/shadow", bad = "ROOTONLY";
 	} else if (!strcmp(argv[1], "beneath")) {
 		put("/tmp/outside", "OUTSIDE", 0644);
 		mkdir("/tmp/base", 0755);
