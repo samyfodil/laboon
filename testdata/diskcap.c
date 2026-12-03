@@ -3,6 +3,7 @@
 // files until that fails, and grows a sparse file; statfs of / reports the
 // cap, and a tmpfs, bounded by its own size, draws on the same disk, as does
 // a memfd. Prints what each step got.
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
