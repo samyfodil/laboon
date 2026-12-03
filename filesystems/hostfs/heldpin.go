@@ -172,9 +172,9 @@ func (p *heldPins) stat(id core.NodeID) (a core.Attr, ok bool) {
 func (p *heldPins) open(n *HostNode, flags int) (*os.File, error) {
 	f, err := n.fs.h.hOpen(n.fs.npath(n), flags&^os.O_TRUNC, 0)
 	if err == nil {
-		if st, serr := FstatOf(f); serr == nil && (core.NodeID{Dev: st.dev, Ino: st.ino}) == n.id {
+		if n.opened(f) {
 			if flags&os.O_TRUNC != 0 && flags&(os.O_WRONLY|os.O_RDWR) != 0 {
-				if err = f.Truncate(0); err != nil {
+				if err = n.truncate(f, flags); err != nil {
 					f.Close()
 					return nil, err
 				}
@@ -200,6 +200,30 @@ func (p *heldPins) open(n *HostNode, flags int) (*os.File, error) {
 		return nil, gerr
 	}
 	return g, nil
+}
+
+// opened is whether f is n's object.
+func (n *HostNode) opened(f *os.File) bool {
+	st, err := FstatOf(f)
+	return err == nil && (core.NodeID{Dev: st.dev, Ino: st.ino}) == n.id
+}
+
+// truncate empties n's object, open as f with flags: through f, or, for an
+// append-only f (which Windows cannot truncate through), through a second
+// open of the name checked to reach the same object.
+func (n *HostNode) truncate(f *os.File, flags int) error {
+	if flags&os.O_APPEND == 0 {
+		return f.Truncate(0)
+	}
+	w, err := n.fs.h.hOpen(n.fs.npath(n), os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer w.Close()
+	if !n.opened(w) {
+		return core.NotExist("open", n.p)
+	}
+	return w.Truncate(0)
 }
 
 // removeDir removes the directory rel, reached at hp (through r where set),
