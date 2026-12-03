@@ -47,3 +47,41 @@ func TestExecThreadHang(t *testing.T) {
 		t.Fatalf("%d of 60 multithreaded execs did not exit 0 (first: %v)", n, first.Load())
 	}
 }
+
+// TestExecRetiresCloneInFlight: a clone by a thread an exec retired, which
+// reaches registration only once the run is ending, is refused rather than
+// registering a thread that nothing ends, which would keep Run from returning.
+func TestExecRetiresCloneInFlight(t *testing.T) {
+	held := make(chan struct{})
+	ended := make(chan struct{})
+	var holdOnce sync.Once
+	cloneHook = func(g *dguest) {
+		if g.isThread {
+			holdOnce.Do(func() { close(held) })
+			<-ended
+		}
+	}
+	runEndHook = func() { close(ended) }
+	prevExec := execHook
+	execHook = func(g *dguest) {
+		<-held
+		prevExec(g)
+	}
+	t.Cleanup(func() { cloneHook, runEndHook, execHook = nil, nil, prevExec })
+	root, prog := guestRoot(t, "execthread")
+	done := make(chan struct{})
+	var code int
+	var err error
+	go func() {
+		code, err = Run(context.Background(), prog, Config{Args: []string{prog}, RootFS: HostRoot(root)})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(60 * time.Second):
+		t.Fatal("the exec never returned from Run")
+	}
+	if code != 0 || err != nil {
+		t.Fatalf("exit %d, %v", code, err)
+	}
+}

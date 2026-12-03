@@ -61,6 +61,12 @@ func (g *dguest) cloneVMProc(r cloneReq, cfg Config) int {
 	child.mp = g.mp.share()
 
 	fs.mu.Lock()
+	if g.cloneRefused() {
+		fs.mu.Unlock()
+		child.release()
+		fs.freeSlot(idx)
+		return fail(lxEINTR)
+	}
 	ppid, sig := g.ps.tgid, r.exitSignal
 	if r.flags&lxCloneParent != 0 {
 		ppid, sig = g.ps.ppid, g.ps.exitSignal
@@ -282,7 +288,18 @@ func (g *dguest) cloneThread(r cloneReq, cfg Config) int {
 	child.tgid = g.tgid // one thread group: the child's getpid == the process
 	child.ppid = g.ppid
 	child.ps = g.ps
+	if cloneHook != nil {
+		cloneHook(g)
+	}
 	fs.mu.Lock()
+	if g.cloneRefused() {
+		fs.mu.Unlock()
+		child.release()
+		fs.freeSlot(idx)
+		g.ch.page.ret = errno(lxEINTR)
+		g.ch.reply(repResult)
+		return -1
+	}
 	g.ps.threads++
 	fs.cgStore().charged(r.slot)
 	g.ps.ns.register(tid)

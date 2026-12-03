@@ -282,6 +282,14 @@ var exitNotifyHook func(g *dguest)
 // that stub and returns once the run has seen it end.
 var stubStartHook func(kill func())
 
+// cloneHook, when set, sees a new thread's clone as it is about to register the
+// thread, and runEndHook a run's teardown once it has ended every serve loop it
+// knows of, before it waits for them to unwind.
+var (
+	cloneHook  func(g *dguest)
+	runEndHook func()
+)
+
 // superseded reports whether g, a process leader, was replaced by a thread
 // that exec'd: the registry's entry for its pid now serves another channel.
 func (fs *dfs) superseded(g *dguest) bool {
