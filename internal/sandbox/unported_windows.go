@@ -26,6 +26,7 @@ type memProc struct {
 	shm     map[uint64]*shmAttach
 	semadj  map[int]map[uint16]int
 	backing map[uint64]*backingRef     // shared-futex key -> the backing the stub maps for it (sharedback.go)
+	files   map[uint64]*fileHold       // shared-futex key -> the host-backed file the stub maps shared (filehold_stub.go)
 	held    map[uint64]map[int64]int32 // shared-futex key -> backing page -> its mappings here holding it writable (pager_stub.go)
 	hadLazy atomic.Bool                // the stub has mapped a backing filled on demand
 }

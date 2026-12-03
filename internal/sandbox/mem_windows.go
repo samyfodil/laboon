@@ -184,6 +184,12 @@ func (g *wguest) mapSection(dg *dguest, fd, off, n, prot uint64) int64 {
 			case merr != nil:
 				return sErr(osErrno(merr))
 			}
+			if r >= 0 {
+				// Held until the stub's last view of it goes (lcDropBacking).
+				dg.mp.mu.Lock()
+				dg.mp.holdFileLocked(dg.ch.page.args[0], d)
+				dg.mp.mu.Unlock()
+			}
 			return r
 		}
 	}
@@ -431,7 +437,9 @@ func (dg *dguest) dropBacking(key uint64) int64 {
 	if r != nil {
 		m.letGoLocked(key, r.sb)
 	}
+	h := m.unholdFileLocked(key)
 	m.mu.Unlock()
+	dropHolds(h)
 	if r != nil {
 		dg.dfs.release(r.sb, int64(r.refs))
 	}
@@ -449,11 +457,13 @@ func (m *memProc) forkBacking(parent *memProc) {
 		m.backing[key] = &backingRef{sb: r.sb, refs: r.refs}
 		r.sb.reserve(int64(r.refs))
 	}
+	parent.forkFilesLocked(m)
 	parent.adoptHeld(m)
 	m.hadLazy.Store(parent.hadLazy.Load())
 }
 
-// dropBackings releases every backing this address space held, at teardown.
+// dropBackings releases every backing and file this address space held, at
+// teardown.
 func (m *memProc) dropBackings(fs *dfs) {
 	m.mu.Lock()
 	refs := m.backing
@@ -461,7 +471,9 @@ func (m *memProc) dropBackings(fs *dfs) {
 		m.letGoLocked(key, r.sb)
 	}
 	m.backing = map[uint64]*backingRef{}
+	files := m.takeFilesLocked()
 	m.mu.Unlock()
+	dropHolds(files...)
 	for _, r := range refs {
 		fs.release(r.sb, int64(r.refs))
 	}

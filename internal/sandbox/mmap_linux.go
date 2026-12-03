@@ -151,12 +151,12 @@ func (g *dguest) mmap(a [6]uint64) (r int64) {
 		g.parkSpecial(addr, addr+alignUp(length))
 		// The file mappings a fixed mapping replaces leave the table first and
 		// are released once it took, or come back if it did not.
-		if old := g.mp.takeShMaps(addr, addr+alignUp(length)); old != nil {
+		if old := g.mp.takeShMaps(addr, addr+alignUp(length)); !old.empty() {
 			defer func() {
 				if r >= 0 {
 					g.mp.releaseShMaps(old, g.dfs)
 				} else {
-					g.mp.shMaps = append(g.mp.shMaps, old...)
+					g.mp.putBack(old)
 				}
 			}()
 		}
@@ -533,6 +533,7 @@ func (g *dguest) mremap(a [6]uint64) int64 {
 		return r
 	}
 	sb, soff := g.mp.shMapAt(old) // a shared backing moving with the mapping, if any
+	held := g.mp.fileMapAt(old)   // or a host-backed file it holds
 	if flags&unix.MREMAP_DONTUNMAP == 0 {
 		g.untrack(old, oldLen)
 	}
@@ -561,6 +562,13 @@ func (g *dguest) mremap(a [6]uint64) int64 {
 		} else {
 			g.mp.addShMap(uint64(r), uint64(r)+alignUp(newLen), soff, sb, g.dfs)
 		}
+	}
+	if held != nil {
+		held.add(int64(alignUp(newLen) / pageSize))
+		if flags&unix.MREMAP_DONTUNMAP == 0 {
+			g.mp.removeShMap(old, old+alignUp(oldLen), g.dfs)
+		}
+		g.mp.addFileMap(uint64(r), uint64(r)+alignUp(newLen), held)
 	}
 	if ro {
 		g.notePerm(uint64(r), newLen, unix.PROT_NONE) // one mapping moved: its protection with it
@@ -651,6 +659,11 @@ func (g *dguest) mmapFile(a [6]uint64) (r int64) {
 		return sErr(lxENODEV)
 	case err != nil:
 		return sErr(osErrno(err))
+	}
+	if r >= 0 && a[3]&unix.MAP_SHARED != 0 {
+		if h := holdFile(d, int64(alignUp(a[1])/pageSize)); h != nil {
+			g.mp.addFileMap(uint64(r), uint64(r)+alignUp(a[1]), h)
+		}
 	}
 	return r
 }

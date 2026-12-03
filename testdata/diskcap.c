@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/statfs.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static char buf[1 << 16];
@@ -24,6 +25,48 @@ static long fill(const char *p) {
 	printf("%s: %ld KiB, then %s\n", p, n >> 10, w < 0 ? strerror(errno) : "stopped at 16 MiB");
 	close(fd);
 	return n;
+}
+
+// mapped maps 4 MiB of a file (a memfd for NULL) shared, then unlinks and
+// closes it: its blocks stay charged while the mapping lasts, in this process
+// or (forked) in a child after this one unmaps it, and come back once the last
+// mapping goes, the child's as it exits.
+static void mapped(const char *p, long a, int forked) {
+	int fd = p ? open(p, O_CREAT | O_RDWR, 0644) : memfd_create("m", 0);
+	for (int i = 0; i < 64; i++)
+		write(fd, buf, sizeof buf);
+	char *m = mmap(NULL, 4 << 20, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (m == MAP_FAILED) {
+		printf("mmap %s: %s\n", p ? p : "memfd", strerror(errno));
+		return;
+	}
+	if (p)
+		unlink(p);
+	close(fd);
+	int go[2] = {-1, -1};
+	pid_t pid = -1;
+	if (forked) {
+		pipe(go);
+		pid = fork();
+		if (pid == 0) {
+			char c;
+			read(go[0], &c, 1);
+			m[0] = 'y';
+			_exit(0);
+		}
+		munmap(m, 4 << 20);
+	}
+	long c = fill("/tmp/c");
+	unlink("/tmp/c");
+	if (forked) {
+		write(go[1], "x", 1);
+		waitpid(pid, NULL, 0);
+	} else
+		munmap(m, 4 << 20);
+	long d = fill("/tmp/d");
+	unlink("/tmp/d");
+	printf("%s%s mapped unlinked: %s, unmapped: %s\n", p ? p : "memfd", forked ? " forked" : "",
+	       c < a - (3 << 20) ? "less" : "not less", d == a ? "same" : "differs");
 }
 
 int main(void) {
@@ -91,5 +134,11 @@ int main(void) {
 	close(mfd);
 	long r = fill("/tmp/r");
 	printf("after closing them: %s\n", r == a ? "same" : "differs");
+	unlink("/tmp/r");
+
+	mapped("/tmp/m", a, 0);
+	mapped("/tmp/m", a, 1);
+	mapped("/mnt/m", a, 0);
+	mapped(NULL, a, 0);
 	return 0;
 }

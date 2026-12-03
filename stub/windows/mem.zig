@@ -1067,7 +1067,11 @@ fn mmap(hint: u64, len0: u64, prot: u64, flags: u64, fd: u64, off: u64) u64 {
         return r;
     }
     const lz: u8 = if (root.slot().args[4] != 0) LAZY_SH else 0;
+    const key = root.slot().args[0];
     const m = mapSectionAt(i, lo, len, prot, r, if (anon) 0 else off, anon, lz);
+    // What the supervisor holds for the file's views here goes with the last
+    // of them: one that did not take may have been the only one.
+    if (!anon and @as(i64, @bitCast(m)) < 0 and !fileMapped(key)) _ = root.request(LC_DROPBACKING, .{ key, 0, 0, 0, 0, 0 });
     // A lazy view mapped executable runs as shared code does, filled first
     // (protect).
     if (lz != 0 and prot & PROT_EXEC != 0 and @as(i64, @bitCast(m)) >= 0 and !protect(lo, lo + len, prot)) {

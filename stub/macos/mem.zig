@@ -1649,6 +1649,14 @@ fn mmap(addr: u64, len: u64, prot_in: u64, flags: u64, fd: u64, off: u64) u64 {
             file = true;
             r = mapFile(hint, n, prot, shared, fixed, noreplace, @intCast(k & 0xffffffff), fd, off);
         }
+        // The supervisor holds what a mapping of the file keeps until its
+        // last mapping here goes: one that did not take may have been the
+        // only one.
+        if (file and isErr(r)) {
+            if (fdlink.idOf(@intCast(k & 0xffffffff))) |id| {
+                if (!mapsId(id)) _ = root.hostCall(LC_UNMAPFILE, .{ id, 0, 0, 0, 0, 0 });
+            }
+        }
     }
     if (!isErr(r)) {
         if (file and !shared and prot & 6 == 6) {

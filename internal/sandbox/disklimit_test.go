@@ -11,8 +11,9 @@ import (
 // TestMaxDisk checks that Config.MaxDisk holds the run's writable root layer:
 // a write past it is ENOSPC, an unlinked file gives its room back once no
 // descriptor holds it, empty files and sparse sizes count, statfs of / reports
-// the cap, and a tmpfs mount and a memfd draw on the same disk. Adapted from
-// PR #36.
+// the cap, and a tmpfs mount and a memfd draw on the same disk. A file mapped
+// shared keeps its blocks after its last name and descriptor go, until its last
+// mapping, in any process, does. Adapted from PR #36.
 func TestMaxDisk(t *testing.T) {
 	root, exe := guestRoot(t, "diskcap")
 	var out bytes.Buffer
@@ -35,6 +36,10 @@ func TestMaxDisk(t *testing.T) {
 		"tmpfs shares the disk: yes",
 		"memfd: bounded, then No space left on device",
 		"after closing them: same",
+		"/tmp/m mapped unlinked: less, unmapped: same",
+		"/tmp/m forked mapped unlinked: less, unmapped: same",
+		"/mnt/m mapped unlinked: less, unmapped: same",
+		"memfd mapped unlinked: less, unmapped: same",
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("want %q in:\n%s", want, s)
