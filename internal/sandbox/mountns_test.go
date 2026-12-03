@@ -75,7 +75,7 @@ func TestMountNsInherits(t *testing.T) {
 		`unshare -mn sh -c 'readlink /proc/self/ns/net; mount -t tmpfs none /m && touch /m/f && mount --bind /proc/self/ns/net /x && `+
 		`unshare -mn sh -c "ls /m; stat -f -c %t /x; nsenter --net=/x readlink /proc/self/ns/net; umount /m; ls /m; echo --" && `+
 		`ls /m && stat -f -c %t /x && { unshare -m sh -c "echo > /s; cat /q >/dev/null; ls /m > /r" & } && cat /s >/dev/null' && `+
-		`echo > /q && cat /r && echo -- && ls /m && stat -f -c %t /x`)
+		`echo > /q && read l < /r && echo $l && echo -- && ls /m && stat -f -c %t /x`)
 	l := strings.Split(strings.TrimSpace(out), "\n")
 	want := []string{"", "f", "6e736673", "", "--", "f", "6e736673", "f", "--", ""}
 	if code != 0 || len(l) != len(want) || l[3] != l[0] || l[9] == "6e736673" {
