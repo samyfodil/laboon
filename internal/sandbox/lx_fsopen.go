@@ -168,8 +168,9 @@ func init() {
 
 type openHow struct {
 	flags, mode, resolve uint64
-	raced                bool // a create lost to another process's: open what it made
-	reval                bool // the object a lookup found lost its name: look it up again
+	raced                bool        // a create lost to another process's: open what it made
+	found, stale         core.NodeID // the object this lookup found; the one the last lost
+	gone                 bool        // the found object was gone, not replaced
 }
 
 func (g *dguest) openat(dirfd int64, pathAddr uint64, flags, mode int64) int64 {
@@ -264,19 +265,29 @@ func (g *dguest) resolveHow(dirfd int64, p string, follow bool, resolve uint64) 
 
 // openPath opens p. Where the object its lookup found is no longer reached
 // by the time the open acts on it (another one took its name, and its
-// backend kept nothing of it), it looks the name up again once, as Linux
-// does on ESTALE.
+// backend kept nothing of it), it looks the name up again, as Linux does on
+// ESTALE, for as long as each lookup finds another object: each retry
+// follows a change another process completed, and one that finds the same
+// object again ends it.
 func (g *dguest) openPath(dirfd int64, p string, how openHow) int64 {
-	fd := g.openOnce(dirfd, p, how)
-	if fd == sErr(lxESTALE) && !how.reval {
-		how.reval = true
+	for {
+		how.found, how.gone = core.NodeID{}, false
+		fd := g.openOnce(dirfd, p, &how)
+		if fd != sErr(lxESTALE) {
+			return fd
+		}
+		if how.found == how.stale {
+			if how.gone {
+				return sErr(lxENOENT)
+			}
+			return fd
+		}
+		how.stale = how.found
 		g.vns().Invalidate()
-		fd = g.openOnce(dirfd, p, how)
 	}
-	return fd
 }
 
-func (g *dguest) openOnce(dirfd int64, p string, how openHow) (fd int64) {
+func (g *dguest) openOnce(dirfd int64, p string, how *openHow) (fd int64) {
 	flags := int64(how.flags)
 	if p == "" {
 		return sErr(lxENOENT)
@@ -304,6 +315,9 @@ func (g *dguest) openOnce(dirfd int64, p string, how openHow) (fd int64) {
 		return sErr(e)
 	}
 	gp := wloc.Path
+	if wloc.Node != nil {
+		how.found = wloc.Node.ID()
+	}
 	if !opath {
 		if fd, ok := g.openTTY(gp, flags); ok {
 			return fd
@@ -321,7 +335,8 @@ func (g *dguest) openOnce(dirfd int64, p string, how openHow) (fd int64) {
 	// A node the walk found that is gone by the time it is used is stale,
 	// not missing: its name may reach another object now.
 	stale := func(e lxErrno) lxErrno {
-		if e == lxENOENT && !how.reval {
+		if e == lxENOENT {
+			how.gone = true
 			return lxESTALE
 		}
 		return e
@@ -349,7 +364,7 @@ func (g *dguest) openOnce(dirfd int64, p string, how openHow) (fd int64) {
 			// Another process made it since the lookup: O_CREAT without
 			// O_EXCL opens what is there, as on Linux.
 			how.raced = true
-			return g.openPath(dirfd, p, how)
+			return g.openPath(dirfd, p, *how)
 		}
 		return fd
 	}
@@ -368,6 +383,7 @@ func (g *dguest) openOnce(dirfd int64, p string, how openHow) (fd int64) {
 	if le != 0 {
 		return sErr(stale(le))
 	}
+	how.found = loc.Node.ID()
 	defer func() {
 		if fd == sErr(lxENOENT) {
 			fd = sErr(stale(lxENOENT))
