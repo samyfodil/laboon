@@ -85,16 +85,12 @@ func withName(h *hostHandle, op func(dir int, name string, fi *HostInfo) error) 
 // pinH opens a held regular file by its identity, read-write where the host
 // allows it, so the file is still reached once the name is removed.
 func (fs *DarwinFS) pinH(h *hostHandle) {
-	if h.kind != core.Reg {
-		return
-	}
-	h.mu.Lock()
-	h.pins++
-	have := h.pin != nil
-	h.mu.Unlock()
-	if have {
-		return
-	}
+	pinWith(h, func() (int, error) { return pinByID(h) })
+}
+
+// pinByID opens the regular file h by its identity, read-write where the
+// host allows it.
+func pinByID(h *hostHandle) (int, error) {
 	var fd int
 	err := byID(h, func(dir int, name string) error {
 		var err error
@@ -111,6 +107,41 @@ func (fs *DarwinFS) pinH(h *hostHandle) {
 		}
 		return err
 	})
+	return fd, err
+}
+
+// pinFileH pins a held regular file as pinH does, or, where no name reaches
+// it any more, through a duplicate of f, open on it.
+func (fs *DarwinFS) pinFileH(h *hostHandle, f *os.File) {
+	pinWith(h, func() (int, error) {
+		if fd, err := pinByID(h); err == nil {
+			return fd, nil
+		}
+		fd, err := dupHandleFd(f)
+		if err != nil {
+			return -1, err
+		}
+		if err = sameObject(fd, h.id); err != nil {
+			unix.Close(fd)
+		}
+		return fd, err
+	})
+}
+
+// pinWith counts a pin of h, a regular file, giving it the descriptor open
+// opens when it has none.
+func pinWith(h *hostHandle, open func() (int, error)) {
+	if h.kind != core.Reg {
+		return
+	}
+	h.mu.Lock()
+	h.pins++
+	have := h.pin != nil
+	h.mu.Unlock()
+	if have {
+		return
+	}
+	fd, err := open()
 	if err != nil {
 		return
 	}

@@ -300,6 +300,14 @@ func (g *dguest) descExec(d *dfile) (progOpen, lxErrno) {
 		po.release()
 		return progOpen{}, e
 	}
+	l := namespace.Loc{FS: d.nfs, Node: d.vn}
+	if l.Node == nil {
+		l = d.path
+	}
+	if l.Node != nil && g.dfs.busy.busy(l) {
+		po.release()
+		return progOpen{}, lxETXTBSY
+	}
 	return po, 0
 }
 
@@ -362,13 +370,21 @@ func (g *dguest) execTarget(dirfd int64, pathAddr, argvAddr uint64, flags int64)
 		if e := g.execDirSuffix(dirfd, prog); e != 0 {
 			return fail(e)
 		}
-		loc, e := g.walkLocAt(dirfd, prog, flags&lxAtSymlinkNofollow == 0)
+		// A /proc/<pid>/fd/<n> (or /dev/fd/<n>) names its open file, so it is
+		// found without following it; any other symlink is followed unless
+		// AT_SYMLINK_NOFOLLOW.
+		loc, e := g.walkLocAt(dirfd, prog, false)
 		if e != 0 {
 			return fail(e)
 		}
+		if fdOfLink(loc.Node) == nil && loc.Node != nil && loc.Node.Kind() == core.Symlink && flags&lxAtSymlinkNofollow == 0 {
+			if loc, e = g.walkLocAt(dirfd, prog, true); e != 0 {
+				return fail(e)
+			}
+		}
 		defer core.Hold(loc.Node)()
 		walked(g, "exec", loc)
-		d := fdOfPseudo(loc.Node)
+		d := fdOfLink(loc.Node)
 		switch {
 		case loc.Node == nil:
 			return fail(lxENOENT)
@@ -380,8 +396,8 @@ func (g *dguest) execTarget(dirfd int64, pathAddr, argvAddr uint64, flags int64)
 		}
 		if d != nil {
 			// A /proc/<pid>/fd/<n> (or /dev/fd/<n>) is run from the descriptor,
-			// as execve of that magic link does on Linux, also when the open file
-			// has no path of its own (a memfd or an unlinked file). This is how
+			// as execve of that magic link does on Linux, whatever its file's
+			// names are now: a memfd, an unlinked or a renamed file. This is how
 			// laboon's own stub is launched (memfd + exec /proc/self/fd/N), so it
 			// lets a guest run laboon under laboon.
 			po, e := g.descExec(d)
@@ -412,6 +428,12 @@ func (g *dguest) execTarget(dirfd int64, pathAddr, argvAddr uint64, flags int64)
 			if e := g.progExec(po); e != 0 {
 				po.release()
 				return fail(e)
+			}
+			// Linux's execve refuses a program open for writing
+			// (deny_write_access).
+			if po.loc.Node != nil && g.dfs.busy.busy(po.loc) {
+				po.release()
+				return fail(lxETXTBSY)
 			}
 		}
 		s, e := g.execSource(po)

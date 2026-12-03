@@ -29,10 +29,40 @@ type heldPin struct {
 	write bool
 	refs  int
 	last  *core.Attr // a directory kept by identity: its attributes when last seen
+
+	// up is, for a directory laboon removed, the directory it was removed
+	// from, held (upRel) until the pin goes.
+	up    *HostNode
+	upRel func()
 }
 
 // hold pins n's object until the release.
 func (p *heldPins) hold(n *HostNode) func() {
+	return p.holdWith(n, n.openPin)
+}
+
+// holdFile pins n's object, which f has open (for writing when write is set),
+// until the release, as hold does, or, where its name no longer reaches it,
+// with a descriptor of f's.
+func (p *heldPins) holdFile(n *HostNode, f *os.File, write bool) func() {
+	if n.kind != core.Reg {
+		return func() {}
+	}
+	return p.holdWith(n, func() (*os.File, bool) {
+		if d, w := n.openPin(); d != nil {
+			return d, w
+		}
+		d, err := dupOf(f)
+		if err != nil {
+			return nil, false
+		}
+		return d, write
+	})
+}
+
+// holdWith pins n's object until the release, taking a descriptor of it from
+// open where it needs one.
+func (p *heldPins) holdWith(n *HostNode, open func() (*os.File, bool)) func() {
 	if n.kind != core.Reg && n.kind != core.Dir {
 		return func() {}
 	}
@@ -42,7 +72,7 @@ func (p *heldPins) hold(n *HostNode) func() {
 	pin := p.m[n.id]
 	p.mu.Unlock()
 	if pin == nil && (n.kind == core.Reg || holdDirOpen) {
-		if f, write = n.openPin(); f == nil {
+		if f, write = open(); f == nil {
 			return func() {}
 		}
 	}
@@ -76,6 +106,9 @@ func (p *heldPins) release(id core.NodeID, pin *heldPin) {
 	p.mu.Unlock()
 	if last && pin.f != nil {
 		pin.f.Close()
+	}
+	if last && pin.upRel != nil {
+		pin.upRel()
 	}
 }
 
@@ -227,9 +260,30 @@ func (n *HostNode) truncate(f *os.File, flags int) error {
 	return w.Truncate(0)
 }
 
+// replaceDir removes the directory rel, reached at tp (through r where set),
+// that a rename of the directory at fp onto it replaces, when it is held by
+// identity, as removeDir does, for the rename to take its name; false when
+// the rename removes no held directory.
+func (p *heldPins) replaceDir(f *HostDirFS, fp, tp, rel string, r *idRel, up *HostNode) (bool, error) {
+	if holdDirOpen || p.n.Load() == 0 {
+		return false, nil
+	}
+	tfi, err := f.h.hLstat(tp)
+	if err != nil || HostKind(tfi) != core.Dir || !p.holds(fileID(tfi)) {
+		return false, nil
+	}
+	ffi, err := f.h.hLstat(fp)
+	if err != nil || HostKind(ffi) != core.Dir || fileID(ffi) == fileID(tfi) {
+		return false, nil
+	}
+	return true, p.removeDir(f, rel, tp, r, up)
+}
+
 // removeDir removes the directory rel, reached at hp (through r where set),
-// which, held by identity, keeps a descriptor once it is gone.
-func (p *heldPins) removeDir(f *HostDirFS, rel, hp string, r *idRel) error {
+// from the directory up. Held by identity, it keeps a descriptor once it is
+// gone, and holds up as the directory ".." from it goes to, as a Linux
+// dentry pins its parent.
+func (p *heldPins) removeDir(f *HostDirFS, rel, hp string, r *idRel, up *HostNode) error {
 	if holdDirOpen || p.n.Load() == 0 {
 		return f.h.hUnlink(hp, true)
 	}
@@ -261,7 +315,32 @@ func (p *heldPins) removeDir(f *HostDirFS, rel, hp string, r *idRel) error {
 	if d != nil {
 		d.Close()
 	}
+	if pin != nil && err == nil {
+		rel := up.Hold()
+		p.mu.Lock()
+		if p.m[id] == pin && pin.up == nil {
+			pin.up, pin.upRel, rel = up, rel, nil
+		}
+		p.mu.Unlock()
+		if rel != nil {
+			rel()
+		}
+	}
 	return err
+}
+
+// upOf is the directory laboon removed the held directory id from.
+func (p *heldPins) upOf(id core.NodeID) (*HostNode, bool) {
+	if p.n.Load() == 0 {
+		return nil, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pin := p.m[id]
+	if pin == nil || pin.up == nil {
+		return nil, false
+	}
+	return pin.up, true
 }
 
 // openPin opens n's object through its name, a regular file read-write where

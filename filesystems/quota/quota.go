@@ -507,11 +507,28 @@ func (q *FS) LookupPath(dir core.Node, rel string) (core.Node, error) {
 	return q.wrap(n), nil
 }
 
+func (q *FS) Same(a, b core.Node) bool {
+	s, ok := q.inner.(core.Samer)
+	return ok && s.Same(unwrap(a), unwrap(b))
+}
+
 func (q *FS) Locate(n core.Node) (string, bool) {
 	if l, ok := q.inner.(core.Locator); ok {
 		return l.Locate(unwrap(n))
 	}
 	return "", false
+}
+
+func (q *FS) Parent(n core.Node) (core.Node, bool) {
+	p, ok := q.inner.(core.Parenter)
+	if !ok {
+		return nil, false
+	}
+	pn, ok := p.Parent(unwrap(n))
+	if !ok {
+		return nil, false
+	}
+	return q.wrap(pn), true
 }
 
 func (q *FS) LooseNames() bool {
@@ -582,6 +599,8 @@ func (n node) Hold() func() {
 		})
 	}
 }
+
+func (n node) Follow() func() { return core.Follow(n.Node) }
 
 func (n node) PathBound() bool { return core.IsPathBound(n.Node) }
 
