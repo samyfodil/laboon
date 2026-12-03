@@ -52,11 +52,6 @@ func (g *dguest) createPerm(mode int64) uint32 {
 	return uint32(mode) & 0o7777 &^ g.getUmask()
 }
 
-// isEmptyDir reports whether the merged directory gp has no entries.
-func (g *dguest) isEmptyDir(gp string) bool {
-	return len(g.readDirNS(gp, nil)) <= 2
-}
-
 func timespecTime(ts syscall.Timespec) time.Time { return time.Unix(ts.Sec, ts.Nsec) }
 
 // ---- Linux stat --------------------------------------------------------------

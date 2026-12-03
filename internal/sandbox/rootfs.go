@@ -59,3 +59,11 @@ func (h *hostRoot) Remove(d core.Node, name string, isDir bool) error {
 func (h *hostRoot) Rename(fd core.Node, from string, td core.Node, to string) error {
 	return h.backend().Rename(fd, from, td, to)
 }
+
+func (h *hostRoot) Locate(n core.Node) (string, bool) {
+	l, ok := h.backend().(core.Locator)
+	if !ok {
+		return "", false
+	}
+	return l.Locate(n)
+}

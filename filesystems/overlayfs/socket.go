@@ -36,14 +36,15 @@ func (f *overlay) BindSocket(dir Node, name string, bind func(addr string) error
 // the image builder's, so nothing answers.
 func (f *overlay) ReachSocket(n Node, op func(addr string) error) error {
 	o := n.(*overlayNode)
-	if o.owner != len(f.layers)-1 {
+	ls := o.ls()
+	if ls.owner != len(f.layers)-1 {
 		return syscall.ECONNREFUSED
 	}
 	s, ok := f.top().(SocketFS)
 	if !ok {
 		return ErrSocketUnsupported
 	}
-	return s.ReachSocket(o.nodes[o.owner], op)
+	return s.ReachSocket(ls.own(), op)
 }
 
 // Persist persists the writable top, the layer that holds the union's changes.

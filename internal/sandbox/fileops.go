@@ -6,9 +6,11 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/samyfodil/laboon/core"
+	"github.com/samyfodil/laboon/internal/namespace"
 )
 
 // fileOps is what an open file description does, Linux's file_operations: the
@@ -205,7 +207,7 @@ func opsFor(d *dfile) fileOps {
 		return opathOps{}
 	case d.vf != nil:
 		return regOps{}
-	case d.isDir && d.dirIDok:
+	case d.dirOpen():
 		return dirOps{}
 	case d.mem != nil && !d.isDir:
 		return memOps{}
@@ -346,8 +348,8 @@ func (regOps) setFlags(g *dguest, d *dfile, flags int64) {
 
 func (regOps) release(d *dfile) { d.releaseAll() }
 
-// dirOps is a directory opened by openat: its stream is the merged listing of
-// the directory it opened (dirID), and its metadata that directory's.
+// dirOps is a directory opened by openat: its stream is the listing of the
+// directory it opened (dirNode), and its metadata that directory's.
 type dirOps struct {
 	fsXattrs
 	noMap
@@ -400,51 +402,36 @@ func (dirOps) fsync(g *dguest, d *dfile, _ bool) int64 {
 	return 0
 }
 
-// dirStat is fstat of an opened directory: through its handle, which follows
-// it after it is renamed or removed, else the non-host node it opened, else its
-// vfs node reached by its current name (dirAt) while that is still the same
-// directory, else its stat at open. Its identity is the node's from open (the
-// overlay's, stable across copy-up).
+// dirStat is fstat of an opened directory: through its handle, else the node
+// it opened, either of which follows it after it is renamed or removed. Its
+// identity is the node's from open (the overlay's, stable across copy-up).
 func (g *dguest) dirStat(d *dfile) (lxStat, lxErrno) {
-	st := nodeStat(d.dinfo.Attr(), d.dinfo.ID())
+	var st lxStat
 	if d.dh != nil {
 		info, err := d.dh.Stat()
 		if err != nil {
 			return lxStat{}, osErrno(err)
 		}
-		st = nodeStat(info.Attr(), d.dinfo.ID())
-	} else if d.mem != nil && d.mem.vn != nil {
-		a, err := d.mem.vn.Stat()
+		st = nodeStat(info.Attr(), d.dirNode.ID())
+	} else {
+		a, err := d.dirNode.Stat()
 		if err != nil {
 			return lxStat{}, osErrno(err)
 		}
-		st = nodeStat(a, d.mem.vn.ID())
-	} else if _, n, ok := g.dirAt(d); ok {
-		a, err := n.Stat()
-		if err != nil {
-			return lxStat{}, osErrno(err)
-		}
-		st = nodeStat(a, n.ID())
+		st = nodeStat(a, d.dirNode.ID())
 	}
 	d.attrs().over(&st)
 	return st, 0
 }
 
-// dirSetAttr changes an opened directory's attributes through its handle, else
-// the non-host node it opened when that node changes in place, else its node
-// while its name still reaches it; ENOENT once it is gone.
+// dirSetAttr changes an opened directory's attributes through its handle,
+// else the node it opened.
 func (g *dguest) dirSetAttr(d *dfile, u core.AttrUpdate) lxErrno {
 	var err error
 	if d.dh != nil {
 		err = d.dh.SetAttr(u)
-	} else if n := d.memDir(); n != nil {
-		err = n.SetAttr(u)
 	} else {
-		_, n, ok := g.dirAt(d)
-		if !ok {
-			return lxENOENT
-		}
-		err = n.SetAttr(u)
+		err = d.dirNode.SetAttr(u)
 	}
 	if err != nil {
 		return osErrno(err)
@@ -452,14 +439,10 @@ func (g *dguest) dirSetAttr(d *dfile, u core.AttrUpdate) lxErrno {
 	return 0
 }
 
-// dirHandle is a handle on the directory node n opened, when its changes are
-// made in place (its handle stays the directory's whatever happens to its
-// name): nil for a directory a union would copy up first, whose changes must
-// go through its node.
+// dirHandle is a handle on the host directory node n opened, which stays the
+// directory's whatever happens to its name (a union's copies it up on a
+// change); nil for a directory with no host handle.
 func dirHandle(n core.Node) core.File {
-	if !core.WritableInPlace(n) {
-		return nil
-	}
 	h, err := n.Open(os.O_RDONLY)
 	if err != nil {
 		return nil
@@ -469,15 +452,6 @@ func dirHandle(n core.Node) core.File {
 		return nil
 	}
 	return h
-}
-
-// memDir is the non-host directory node d opened when that node is changed in
-// place, so it is the directory's handle wherever its name goes; nil otherwise.
-func (d *dfile) memDir() core.Node {
-	if d.mem == nil || d.mem.vn == nil || !core.WritableInPlace(d.mem.vn) {
-		return nil
-	}
-	return d.mem.vn
 }
 
 // reopen of a regular file: a new description of the same open file, with an
@@ -504,6 +478,17 @@ func (regOps) reopen(g *dguest, d *dfile, flags int64) (*dfile, lxErrno) {
 	return nd, 0
 }
 
+// reopen of a directory is a new description of the directory it opened.
 func (dirOps) reopen(g *dguest, d *dfile, flags int64) (*dfile, lxErrno) {
-	return g.reopenHost(d, flags)
+	if flags&lxOAccmod != lxORdonly {
+		return nil, lxEISDIR
+	}
+	nd, e := g.dirDesc(namespace.Loc{FS: d.dirFS, Node: d.dirNode, Path: d.name()}, d.name())
+	if e != 0 {
+		return nil, e
+	}
+	if strings.HasPrefix(nd.gp, "/") {
+		g.ov.trackFile(nd)
+	}
+	return nd, 0
 }

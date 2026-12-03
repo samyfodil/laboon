@@ -373,7 +373,7 @@ type procUsage struct {
 func (g *dguest) usage(p *dguest) procUsage {
 	var u procUsage
 	u.ti, _ = pidTaskInfo(g.hostPidOf(p.tgid))
-	u.threads = len(g.threadsOf(p.tgid))
+	u.threads = len(g.threadsIn(p))
 	u.img = g.imgInfoOf(p)
 	p.pi.mu.Lock()
 	for _, v := range p.pi.vmas {
@@ -402,7 +402,11 @@ func (g *dguest) pidDir(t *dguest, task bool) *pnode {
 	}
 	pi := p.pi
 	ints := func(s string) *pnode { return pwfile(s + "\n") }
-	return pdir(func() []pchild {
+	gone := g.procGone(p)
+	if task {
+		gone = g.taskGone(t)
+	}
+	n := pdir(func() []pchild {
 		pi.mu.Lock()
 		exe, exePin, argv, env := pi.exe, pi.exePin, pi.argv, pi.env
 		pi.mu.Unlock()
@@ -428,8 +432,8 @@ func (g *dguest) pidDir(t *dguest, task bool) *pnode {
 			{"limits", pfileR(func(r *dguest) []byte { return r.pidLimits(p) })},
 			{"mountinfo", pstr(mountinfo)},
 			{"mounts", pstr(mounts)},
-			{"fd", g.fdDir(p)},
-			{"fdinfo", g.fdinfoDir(p)},
+			{"fd", goneWith(g.fdDir(p), gone)},
+			{"fdinfo", goneWith(g.fdinfoDir(p), gone)},
 			{"oom_score_adj", ints("0")},
 			{"oom_adj", ints("0")},
 			{"oom_score", pstr("666\n")},
@@ -439,7 +443,7 @@ func (g *dguest) pidDir(t *dguest, task bool) *pnode {
 			{"uid_map", pmap("         0          0 4294967295\n", idMapPut(false))},
 			{"gid_map", pmap("         0          0 4294967295\n", idMapPut(true))},
 			{"setgroups", pmap("allow\n", func(w *dguest, b []byte) lxErrno { return 0 })},
-			{"ns", g.nsDir(p)},
+			{"ns", goneWith(g.nsDir(p), gone)},
 			{"personality", pstr("00000000\n")},
 			{"wchan", pstr("0")},
 			{"io", pstr("rchar: 0\nwchar: 0\nsyscr: 0\nsyscw: 0\nread_bytes: 0\nwrite_bytes: 0\ncancelled_write_bytes: 0\n")},
@@ -455,6 +459,46 @@ func (g *dguest) pidDir(t *dguest, task bool) *pnode {
 		}
 		return kids
 	})
+	return goneWith(n, gone)
+}
+
+// goneWith is the directory n of a process or thread, which gone reports
+// reaped: it then lists nothing (ENOENT), as Linux's /proc/<pid> of a reaped
+// process.
+func goneWith(n *pnode, gone func() bool) *pnode {
+	n.gone = gone
+	return n
+}
+
+// procGone is whether p's process was reaped: its pid may name another one
+// now.
+func (fs *dfs) procGone(p *dguest) func() bool {
+	return func() bool {
+		fs.mu.Lock()
+		defer fs.mu.Unlock()
+		return fs.pt[p.tgid] != p.ps
+	}
+}
+
+// taskGone is whether the thread t has ended.
+func (fs *dfs) taskGone(t *dguest) func() bool {
+	return func() bool {
+		fs.mu.Lock()
+		defer fs.mu.Unlock()
+		d := fs.procs[t.pid]
+		return d == nil || d.g != t
+	}
+}
+
+// threadsIn is the live threads of p's process, leader first.
+func (fs *dfs) threadsIn(p *dguest) []*dguest {
+	var out []*dguest
+	for _, t := range fs.threadsOf(p.tgid) {
+		if t.ps == p.ps {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // nsDir is /proc/<pid>/ns: the magic links naming the process's namespaces.
@@ -497,7 +541,7 @@ func (g *dguest) nsDir(p *dguest) *pnode {
 func (g *dguest) taskDir(p *dguest) *pnode {
 	n := pdir(func() []pchild {
 		var kids []pchild
-		for _, t := range g.threadsOf(p.tgid) {
+		for _, t := range g.threadsIn(p) {
 			// Threads are listed by their tid in the reading process's namespace.
 			kids = append(kids, pchild{strconv.Itoa(g.nsPid(t.pid)), g.pidDir(t, true)})
 		}
@@ -506,8 +550,8 @@ func (g *dguest) taskDir(p *dguest) *pnode {
 	// nlink without building a node per thread: 2 (. and ..) plus one per
 	// thread subdirectory, the count Chromium's sandbox reads to confirm the
 	// process is single-threaded.
-	n.nlink = func() uint32 { return uint32(2 + len(g.threadsOf(p.tgid))) }
-	return n
+	n.nlink = func() uint32 { return uint32(2 + len(g.threadsIn(p))) }
+	return goneWith(n, g.procGone(p))
 }
 
 func nulJoin(v []string) string {

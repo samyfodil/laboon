@@ -56,6 +56,7 @@ type pnode struct {
 	gen    func(r *dguest) []byte            // r is the reading guest
 	kids   func() []pchild                   // pDir: the listed children
 	nlink  func() uint32                     // pDir: its link count, if cheaper than counting kids
+	gone   func() bool                       // pDir: a process's or thread's: whether it was reaped
 	find   func(string) *pnode               // pDir: lookup of unlisted names (/proc/<tid>)
 	look   func(string) *pnode               // pDir: lookup without building the listing (fd/)
 	target string                            // pLink, and the readlink text of a pFdObj
@@ -661,16 +662,9 @@ func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
 		if wr {
 			return sErr(lxEISDIR), true
 		}
-		info, err := loc.Node.Stat()
-		if err != nil {
-			return sErr(osErrno(err)), true
+		if d, e = g.dirDesc(loc, gp); e != 0 {
+			return sErr(e), true
 		}
-		f, err := g.dfs.openEmpty()
-		if err != nil {
-			return sErr(osErrno(err)), true
-		}
-		d = &dfile{f: f, gp: gp, isDir: true, stub: -1, dirNode: loc.Node, dirFS: loc.FS, dinfo: core.FileInfo(path.Base(gp), info, loc.Node.ID())}
-		d.dirID, d.dirIDok = g.ov.canon(loc.Node.ID()), true
 	case pFile:
 		if wr && !n.write {
 			return sErr(lxEACCES), true

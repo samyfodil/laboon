@@ -16,6 +16,7 @@ func FstatOf(f *os.File) (HostStat, error) {
 		return HostStat{}, err
 	}
 	st, _ := StatOf(fi)
+	unlinkedDir(fdOf(f), &st)
 	return st, nil
 }
 

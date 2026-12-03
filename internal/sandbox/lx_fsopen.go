@@ -168,7 +168,9 @@ func init() {
 
 type openHow struct {
 	flags, mode, resolve uint64
-	raced                bool // a create lost to another process's: open what it made
+	raced                bool        // a create lost to another process's: open what it made
+	found, stale         core.NodeID // the object this lookup found; the one the last lost
+	gone                 bool        // the found object was gone, not replaced
 }
 
 func (g *dguest) openat(dirfd int64, pathAddr uint64, flags, mode int64) int64 {
@@ -251,7 +253,31 @@ func (g *dguest) resolveHow(dirfd int64, p string, follow bool, resolve uint64) 
 	return loc, 0
 }
 
-func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
+// openPath opens p. Where the object its lookup found is no longer reached
+// by the time the open acts on it (another one took its name, and its
+// backend kept nothing of it), it looks the name up again, as Linux does on
+// ESTALE, for as long as each lookup finds another object: each retry
+// follows a change another process completed, and one that finds the same
+// object again ends it.
+func (g *dguest) openPath(dirfd int64, p string, how openHow) int64 {
+	for {
+		how.found, how.gone = core.NodeID{}, false
+		fd := g.openOnce(dirfd, p, &how)
+		if fd != sErr(lxESTALE) {
+			return fd
+		}
+		if how.found == how.stale {
+			if how.gone {
+				return sErr(lxENOENT)
+			}
+			return fd
+		}
+		how.stale = how.found
+		g.vns().Invalidate()
+	}
+}
+
+func (g *dguest) openOnce(dirfd int64, p string, how *openHow) (fd int64) {
 	flags := int64(how.flags)
 	if p == "" {
 		return sErr(lxENOENT)
@@ -273,6 +299,9 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 		return sErr(e)
 	}
 	gp := wloc.Path
+	if wloc.Node != nil {
+		how.found = wloc.Node.ID()
+	}
 	if !opath {
 		if fd, ok := g.openTTY(wloc, flags); ok {
 			return fd
@@ -284,10 +313,20 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 	if (creat || flags&lxOAccmod != lxORdonly || flags&lxOTrunc != 0) && readOnlyMount(wloc) {
 		return sErr(lxEROFS)
 	}
+	// A node the walk found that is gone by the time it is used is stale,
+	// not missing: its name may reach another object now.
+	stale := func(e lxErrno) lxErrno {
+		if e == lxENOENT {
+			how.gone = true
+			return lxESTALE
+		}
+		return e
+	}
 	var fi os.FileInfo
 	se := lxENOENT
 	if wloc.Node != nil {
 		fi, se = g.lstatLoc(wloc)
+		se = stale(se)
 	}
 	if de := g.dacOpen(wloc, fi, flags); de != 0 {
 		return sErr(de)
@@ -307,7 +346,7 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 			// Another process made it since the lookup: O_CREAT without
 			// O_EXCL opens what is there, as on Linux.
 			how.raced = true
-			return g.openPath(dirfd, p, how)
+			return g.openPath(dirfd, p, *how)
 		}
 		return fd
 	}
@@ -323,6 +362,11 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 		return sErr(lxENOTDIR)
 	}
 	loc := wloc
+	defer func() {
+		if fd == sErr(lxENOENT) {
+			fd = sErr(stale(lxENOENT))
+		}
+	}()
 	if opath {
 		d := pathDesc(loc, gp)
 		d.isDir = isDir
@@ -412,7 +456,11 @@ func (g *dguest) dirOf(loc namespace.Loc) (namespace.Loc, lxErrno) {
 // emptyDir reports whether the directory loc found has no entries.
 func (g *dguest) emptyDir(loc namespace.Loc) bool {
 	if loc.Node == nil {
-		return g.isEmptyDir(loc.Path)
+		l, err := g.vns().Resolve(loc.Path, true)
+		if err != nil {
+			return true // the removal reports why
+		}
+		loc = l
 	}
 	des, err := loc.FS.ReadDir(loc.Node)
 	return err == nil && len(des) == 0
@@ -433,20 +481,7 @@ func (g *dguest) dirDesc(loc namespace.Loc, gp string) (*dfile, lxErrno) {
 	if e != 0 {
 		return nil, e
 	}
-	info, err := loc.Node.Stat()
-	if err != nil {
-		f.Close()
-		return nil, osErrno(err)
-	}
-	d := &dfile{f: f, gp: gp, isDir: true, stub: -1, mem: mem, dirNode: loc.Node, dinfo: core.FileInfo(path.Base(gp), info, loc.Node.ID())}
-	// Pin the directory's identity so getdents enumerates the directory that
-	// was opened, not whichever one later occupies this path: if the path is
-	// rmdir'd and remade, or another directory is renamed onto it, a fresh
-	// resolve of the (unchanged) path would otherwise list the impostor.
-	// canon survives copy-up, so a later write into the directory does not
-	// make it look replaced.
-	d.dirID, d.dirIDok = g.ov.canon(loc.Node.ID()), true
-	d.dirFS, d.dirRel = loc.FS, core.Hold(loc.Node)
+	d := &dfile{f: f, gp: gp, isDir: true, stub: -1, mem: mem, dirNode: loc.Node, dirFS: loc.FS, dirRel: core.Hold(loc.Node)}
 	if mem == nil {
 		d.dh = dirHandle(loc.Node)
 	}
@@ -560,24 +595,21 @@ func (d *dfile) holdNode(n core.Node) {
 	}
 }
 
-// metaFile is the handle d's metadata is read and changed through: a lower
-// device's copy-up once it has one, else the vfs handle hf.
-// dirAt is the directory d opened, reached by its current name, which follows
-// a rename, and confirmed to be that directory, with its filesystem. A node is
-// not a handle (a host directory's is its path), so a change or a stat through
-// the descriptor must not reach whatever later took the name: ok is false once
-// the directory is gone from it.
+// dirAt is the directory d opened, with its filesystem: its held node, which
+// reaches that directory wherever its name has gone; ok is false for a
+// description of no directory.
 func (g *dguest) dirAt(d *dfile) (core.FileSystem, core.Node, bool) {
-	if !d.dirIDok {
+	if !d.dirOpen() {
 		return nil, nil, false
 	}
-	loc, err := g.vns().Resolve(d.name(), false)
-	if err != nil || g.ov.canon(loc.Node.ID()) != d.dirID {
-		return nil, nil, false
-	}
-	return loc.FS, loc.Node, true
+	return d.dirFS, d.dirNode, true
 }
 
+// dirOpen is whether d is a directory opened for reading.
+func (d *dfile) dirOpen() bool { return d.isDir && d.dirNode != nil && !d.fx.opath }
+
+// metaFile is the handle d's metadata is read and changed through: a lower
+// device's copy-up once it has one, else the vfs handle hf.
 func (d *dfile) metaFile() core.File {
 	if up := d.devUp.Load(); up != nil {
 		return *up

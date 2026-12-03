@@ -109,3 +109,45 @@ func TestOverlayHeldDirSurvivesFailedRename(t *testing.T) {
 		t.Fatalf("held b/y after the failed rename: %v", err)
 	}
 }
+
+// TestOverlayHeldDirCopyUpRace lists and stats a held lower directory while
+// another goroutine creates in it through a fresh lookup, which copies it up
+// and hands the copy to the held node.
+func TestOverlayHeldDirCopyUpRace(t *testing.T) {
+	for range 50 {
+		lower := memfs.NewMemFS()
+		if _, err := lower.Create(lower.Root(), "d", CreateSpec{Kind: Dir, Mode: 0o755}); err != nil {
+			t.Fatal(err)
+		}
+		f := OverlayFS(lower, memfs.NewMemFS())
+		d, err := f.Lookup(f.Root(), "d")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rel := Hold(d)
+		done := make(chan error)
+		go func() {
+			d2, err := f.Lookup(f.Root(), "d")
+			if err == nil {
+				_, err = f.Create(d2, "x", CreateSpec{Kind: Reg, Mode: 0o644})
+			}
+			done <- err
+		}()
+		for i := 0; i < 100; i++ {
+			if _, err := f.ReadDir(d); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := d.Stat(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		ents, err := f.ReadDir(d)
+		if err != nil || len(ents) != 1 || ents[0].Name != "x" {
+			t.Fatalf("held dir lists %v, %v", ents, err)
+		}
+		rel()
+	}
+}
