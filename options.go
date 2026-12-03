@@ -131,6 +131,16 @@ func WithRejectRWX() Option {
 	return func(o *options) { o.cfg.RejectRWX = true }
 }
 
+// WithRosettaHost runs an arm64 guest the native macOS stub cannot map -- a
+// non-PIE program linked below 4 GiB, or one linked for 4 KiB pages -- in an
+// x86-64 process under Rosetta, where its code still runs natively, instead of
+// in a Hypervisor.framework VM. It is experimental and off by default. It
+// takes effect on macOS on Apple Silicon with an arm64 laboon, and does nothing
+// elsewhere.
+func WithRosettaHost() Option {
+	return func(o *options) { o.cfg.RosettaHost = true }
+}
+
 // WithMaxMemory caps the guest's memory in bytes (0, the default, is
 // unlimited): on Linux the address space its mappings take, which the
 // supervisor counts; on Windows the memory the run's stub processes commit,

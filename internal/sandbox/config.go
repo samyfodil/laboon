@@ -115,6 +115,12 @@ type Config struct {
 	// JIT engines like V8 can map RWX code; the syscall backstop holds
 	// either way.
 	RejectRWX bool
+	// RosettaHost (darwin/arm64, experimental) runs an arm64 guest that the
+	// native stub cannot map -- a non-PIE program linked below 4 GiB, or one
+	// linked for 4 KiB pages -- in an x86-64 process under Rosetta, where its
+	// code runs natively at 4 KiB pages, instead of in a Hypervisor.framework
+	// VM. Elsewhere it does nothing.
+	RosettaHost bool
 	// Net enables networking: guest sockets are proxied to host sockets.
 	// Without it the guest has loopback only, as Linux has with no network:
 	// sockets on 127.0.0.1 and ::1 reach each other inside the run, and

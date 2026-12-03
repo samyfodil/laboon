@@ -70,22 +70,22 @@ func (g *dguest) execve(dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	// stub can't map it (the __PAGEZERO wall), and the in-place reload below is a
 	// native-stub operation, so such a target always forces a fresh stub of the
 	// right kind -- the per-exec backend handoff.
-	targetHvf := needsHvf(main)
-	if targetHvf && !hvfAvailable() {
+	target := backendFor(main, g.cfg)
+	if target == backendHvf && !hvfAvailable() {
 		return fail(lxENOEXEC)
 	}
 	fs.mu.Lock()
 	// In-place reload is a native-stub operation, so it is only for a native
-	// process execing a native target; any other combination (either side HVF)
-	// respawns into a stub of the right kind.
-	respawn := (g.ps.forked || g.ps.threads > 1 || g.ps.shared || targetHvf || g.ps.hvf) && fs.run != nil
+	// process execing a native target; any other combination (either side HVF
+	// or the Rosetta host) respawns into a stub of the right kind.
+	respawn := (g.ps.forked || g.ps.threads > 1 || g.ps.shared || target != backendNative || g.ps.hvf || g.ps.rosetta) && fs.run != nil
 	layout := execLayout(g.ps.personality, g.ps.rlim[rlimitStack].cur, g.cfg)
 	fs.mu.Unlock()
 	// The stub that loads the program, this one or the fresh one on this slot,
 	// reads how to place it here.
 	atomic.StoreUint32(&g.ch.page.alive, layout)
 	if respawn {
-		return g.execRespawn(&t, main, interp, mainSites, interpSites, prefix, argvAddr, skip, envpAddr, gp, targetHvf)
+		return g.execRespawn(&t, main, interp, mainSites, interpSites, prefix, argvAddr, skip, envpAddr, gp, target)
 	}
 
 	link := imgLink{mp: g.mp}
@@ -190,6 +190,7 @@ func (g *dguest) execSrcHead(s execSrc) ([]byte, lxErrno) {
 // the run's stdio.
 type runInfo struct {
 	stub, hvfStub, chanPath string // stub = the guest's map+rewrite stub; hvfStub = VM (HVF)
+	rosettaStub             string // the Rosetta host's launcher (Config.RosettaHost), else empty
 	x64                     bool   // the guest is x86-64 (runs in the x86-64 stub, under Rosetta on Apple Silicon)
 	pgid                    int
 	stdin, stdout, stderr   *os.File
@@ -205,11 +206,15 @@ type runInfo struct {
 // and makes it the run's. mu guards run.pgid.
 //
 // The new stub gets its own fdlink pairing (mem_darwin.go) as fd 3.
-// stubFor returns the signed stub for a backend: the HVF (VM) stub for a guest
-// that needs it (a non-PIE low ET_EXEC), else the native map-and-rewrite stub.
-func (run *runInfo) stubFor(hvf bool) string {
-	if hvf {
+// stubFor returns the signed stub for a backend: the HVF (VM) stub or the
+// Rosetta host for a guest that needs one (a non-PIE low ET_EXEC), else the
+// native map-and-rewrite stub.
+func (run *runInfo) stubFor(b backend) string {
+	switch b {
+	case backendHvf:
 		return run.hvfStub
+	case backendRosetta:
+		return run.rosettaStub
 	}
 	return run.stub
 }
@@ -241,7 +246,7 @@ func (run *runInfo) spawn(stub string, args []string, imgs []*os.File, mu *sync.
 // group). Its own environment is empty; the guest's travels in args.
 func (run *runInfo) startStub(stub string, args []string, pgid int, link *os.File, imgs []*os.File) (*stubCmd, error) {
 	files := append([]*os.File{run.stdin, run.stdout, run.stderr, link, run.life}, imgs...)
-	cmd := &stubCmd{Path: stub, Args: args, Files: files, Pgid: pgid, Bootstrap: run.broker.port}
+	cmd := &stubCmd{Path: stub, Args: args, Files: files, Pgid: pgid, Bootstrap: run.broker.port, Rosetta: stub == run.rosettaStub}
 	return cmd, cmd.Start()
 }
 
@@ -262,7 +267,7 @@ func (fs *dfs) isMainStub(ospid int) bool {
 // carry over. argv and envp are read from the old image first, so a bad
 // pointer still fails the call with EFAULT. A CLONE_VM child's old stub is
 // its parent's: only its thread there ends.
-func (g *dguest) execRespawn(t *execTarget, main, interp *execSrc, mainSites, interpSites string, prefix []string, argvAddr, skip, envpAddr uint64, gp string, targetHvf bool) bool {
+func (g *dguest) execRespawn(t *execTarget, main, interp *execSrc, mainSites, interpSites string, prefix []string, argvAddr, skip, envpAddr uint64, gp string, target backend) bool {
 	fail := func(e lxErrno) bool {
 		g.ch.page.ret = errno(e)
 		return false
@@ -311,7 +316,7 @@ func (g *dguest) execRespawn(t *execTarget, main, interp *execSrc, mainSites, in
 	}
 	g.ps.ospid = 0 // nor the run's watcher pid 1's
 	g.ps.shared = false
-	g.ps.hvf = targetHvf // this process's new backend, for its next exec's choice
+	g.ps.hvf, g.ps.rosetta = target == backendHvf, target == backendRosetta // this process's new backend, for its next exec's choice
 	fs.mu.Unlock()
 	var ru rusage
 	if shared {
@@ -338,7 +343,7 @@ func (g *dguest) execRespawn(t *execTarget, main, interp *execSrc, mainSites, in
 	var cmd *stubCmd
 	var mp *memProc
 	var err error
-	if !targetHvf { // the pool holds native stubs only; an HVF target spawns fresh
+	if target == backendNative { // the pool holds native stubs only; another target spawns fresh
 		if p := fs.takePooled(); p != nil {
 			link := imgLink{mp: p.mp}
 			host, herr := link.add(main)
@@ -362,7 +367,7 @@ func (g *dguest) execRespawn(t *execTarget, main, interp *execSrc, mainSites, in
 		marker := fmt.Sprintf("lc-stub@%x@%x@%x@%x", slotOff, uids, gids, len(argv))
 		args := append(append([]string{marker, run.chanPath, host, interpHost, mainSites, interpSites}, argv...), envv...)
 		if err == nil {
-			if cmd, mp, err = run.spawn(run.stubFor(targetHvf), args, link.files, &fs.mu); err == nil {
+			if cmd, mp, err = run.spawn(run.stubFor(target), args, link.files, &fs.mu); err == nil {
 				err = link.commit()
 			}
 		}

@@ -290,8 +290,10 @@ const seatbelt_profile: [*:0]const u8 =
 // generated exception" / "failed to allocate runtime msg port"). Allow the Mach
 // layer there; the deny-default and the BSD allowlist still bound file, network,
 // signal and process reach. A native x86-64 mac (no Rosetta) can later use the
-// tight arm64-style list.
-const mach_profile = if (tstate.arm64)
+// tight arm64-style list. The Rosetta host's arm64 stub lives in a translated
+// task, with Rosetta's runtime and the launcher's x86-64 thread beside it, so it
+// takes the x86-64 list.
+const mach_profile = if (tstate.arm64 and !tstate.rosetta)
     "\n(deny syscall-mach" ++ sb_kill ++ ")\n" ++
     \\(allow syscall-mach
     \\  (machtrap-number MSC__kernelrpc_mach_vm_allocate_trap MSC__kernelrpc_mach_vm_deallocate_trap)
@@ -2115,7 +2117,9 @@ fn loadElf(src: ElfSrc, sites: []const u32, hint: u64, fixed: bool, isl: *Island
     const exec = rd16(d, 16) == ET_EXEC;
     const low = exec and maxend <= LOW_TOP;
     const near = fixed or low;
-    const tail: u64 = if (near) 0 else ISLAND_CAP;
+    // Islands follow the image, in the reserve too for the Rosetta host's
+    // arm64 stub, as nothing else there is free for them.
+    const tail: u64 = if (fixed or (low and !(tstate.rosetta and maxend + ISLAND_CAP <= LOW_TOP))) 0 else ISLAND_CAP;
     const at = if (exec) minbase else if (hint == 0 and !fixed) mem.pickFree(imageLen + tail) else hint;
     const rp = mmap(@ptrFromInt(at), imageLen + tail, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | (if (near) MAP_FIXED else 0), -1, 0);
     if (rp == null or rp == MAP_FAILED) return null;
@@ -2171,7 +2175,7 @@ fn loadElf(src: ElfSrc, sites: []const u32, hint: u64, fixed: bool, isl: *Island
     // The islands go after the image, and for an image wider than a b reaches,
     // in arenas near its far sites too (Islands).
     isl.* = Islands{ .size = ISLAND_CAP };
-    if (!near) isl.add(rb + imageLen, ISLAND_CAP, 0);
+    if (tail != 0) isl.add(rb + imageLen, ISLAND_CAP, 0);
     for (sites) |s| rewriteSite(isl, rb + s);
     isl.seal();
 
@@ -2225,7 +2229,7 @@ fn loadElf(src: ElfSrc, sites: []const u32, hint: u64, fixed: bool, isl: *Island
         } else if (mprotect(@ptrFromInt(a), len, @intCast(protmap[pg])) != 0) _exit(6);
         pg = run;
     }
-    if (!near and mprotect(@ptrFromInt(rb + imageLen), ISLAND_CAP, PROT_READ | PROT_EXEC) != 0) _exit(6);
+    if (tail != 0 and mprotect(@ptrFromInt(rb + imageLen), ISLAND_CAP, PROT_READ | PROT_EXEC) != 0) _exit(6);
 
     // AT_PHDR: prefer an explicit PT_PHDR, else the first PT_LOAD spanning e_phoff.
     var phdrAddr: u64 = 0;
@@ -2552,7 +2556,8 @@ pub fn main() void {
     sfork.register();
     service.start(serviceMaps, serviceSmaps, &@import("wx.zig").code);
     dropBootstrap();
-    if (!sbcache.apply(seatbelt_profile, argv[1])) _exit(126);
+    const sandboxed = if (tstate.rosetta) @import("rt.zig").sandbox(seatbelt_profile, argv[1]) else sbcache.apply(seatbelt_profile, argv[1]);
+    if (!sandboxed) _exit(126);
     if (pool != null) poolRun(base);
 
     const interp: ?[*:0]const u8 = blk: {

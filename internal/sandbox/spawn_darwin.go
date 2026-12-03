@@ -26,7 +26,10 @@ type stubCmd struct {
 	Files     []*os.File // the stub's fds 0, 1, 2, ...: stdio, the fdlink pairing, the lifeline
 	Pgid      int        // the process group to join; 0 starts a new one
 	Bootstrap uint32     // a send right for the task's bootstrap port (the broker's), if any
+	Rosetta   bool       // the Rosetta host's launcher: start its runtime (rosetta_darwin.go)
 	Process   *os.Process
+
+	rport *rosettaPort
 }
 
 const (
@@ -127,6 +130,18 @@ func (c *stubCmd) Start() error {
 		}
 	}
 
+	if c.Rosetta {
+		p, err := newRosettaPort()
+		if err != nil {
+			return err
+		}
+		if err := p.attach(ap); err != nil {
+			p.close()
+			return err
+		}
+		c.rport = p
+	}
+
 	top := int32(len(c.Files))
 	for _, f := range c.Files {
 		top = max(top, int32(f.Fd())+1)
@@ -152,7 +167,13 @@ func (c *stubCmd) Start() error {
 	runtime.KeepAlive(ke)
 	runtime.KeepAlive(c.Files)
 	if rc != 0 {
+		if c.rport != nil {
+			c.rport.close()
+		}
 		return &os.PathError{Op: "posix_spawn", Path: c.Path, Err: syscall.Errno(rc)}
+	}
+	if c.rport != nil {
+		go c.rport.handoff()
 	}
 	p, err := os.FindProcess(int(pid))
 	if err != nil {
@@ -166,6 +187,9 @@ func (c *stubCmd) Start() error {
 // *exec.ExitError, as exec.Cmd.Wait gives.
 func (c *stubCmd) Wait() error {
 	st, err := c.Process.Wait()
+	if c.rport != nil {
+		c.rport.close()
+	}
 	if err != nil {
 		return err
 	}

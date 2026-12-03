@@ -190,6 +190,7 @@ const USER_SS: u16 = 0x2b;
 const DW_SIGILL: c_int = 4;
 const DW_SIGTRAP: c_int = 5;
 const DW_SIGFPE: c_int = 8;
+const DW_SIGKILL: c_int = 9;
 const DW_SIGBUS: c_int = 10;
 const DW_SIGSEGV: c_int = 11;
 const DW_SIGPIPE: c_int = 13;
@@ -199,6 +200,7 @@ const DW_SA_ONSTACK: c_int = 0x1;
 const DW_SA_SIGINFO: c_int = 0x40;
 const DW_SIG_DFL: usize = 0;
 const DW_SIG_IGN: usize = 1;
+extern "c" fn getpid() c_int;
 const ALT_SIZE: usize = 0x10000;
 const MCONTEXT_AVX64: u64 = 1028;
 const PAGEZERO_END: u64 = 0x100000000;
@@ -1900,6 +1902,13 @@ fn onFault(dsig_in: c_int, si: *std.c.siginfo_t, ctx: ?*anyopaque) callconv(.C) 
                 .no => {},
             }
             if (idReg(mc)) return;
+            // In the Rosetta host's translated task an svc is no Darwin call
+            // but an undefined instruction: one the stub did not place is a
+            // syscall the rewriter missed, and the stub dies as the Seatbelt
+            // profile kills one elsewhere.
+            if (tstate.rosetta and @as(*const u32, @ptrFromInt(mc.ss.pc)).* & 0xffe0001f == 0xd4000001) {
+                _ = std.c.kill(getpid(), DW_SIGKILL);
+            }
         } else {
             // A rewritten guest syscall site is a 2-byte ud2 (0f 0b). Service it
             // straight from the mcontext and resume past it (AMD64.md 1e/1f).

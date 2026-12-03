@@ -60,6 +60,7 @@ type pstate struct {
 	forked     bool // its stub came from a fork, not an exec of the stub binary
 	shared     bool // a clone(CLONE_VM) child: a thread of its parent's stub, until it execs
 	hvf        bool // darwin: this process runs in the HVF (VM) stub, not the native one
+	rosetta    bool // darwin: this process runs in the Rosetta-hosted arm64 stub (Config.RosettaHost)
 
 	threads int            // live threads, the leader included
 	cloning int            // threads registered whose stub host thread is not yet spawned

@@ -38,6 +38,11 @@ pub const GUEST_BASE: u64 = 1 << 40;
 // program's end. Each is drawn anew at an exec (drawLayout) and kept across a
 // fork; ADDR_NO_RANDOMIZE leaves them all at their bases.
 const X86 = @import("builtin").cpu.arch == .x86_64;
+// HOST_X86 is an x86-64 host task: the x86-64 stub's, or the Rosetta host's,
+// whose arm64 stub lives in its launcher (tstate.rosetta). Its address space
+// is the x86-64 one, its low 4 GiB reserved for the guest, its 4 KiB pages on
+// 16 KiB hardware ones.
+const HOST_X86 = X86 or tstate.rosetta;
 pub const TASK_SIZE: u64 = 1 << 47;
 const HOST_TOP: u64 = 0x7fff_fe00_0000;
 // TOP_LO starts the guest's window under the task size, above the stub's
@@ -91,7 +96,7 @@ pub fn drawLayout(flags: u32) void {
         rnd = randBelow(MMAP_RND_PAGES) * PAGE;
         pad += STACK_RND;
     }
-    const tsize: u64 = if (X86) guest_top else TASK_SIZE;
+    const tsize: u64 = if (HOST_X86) guest_top else TASK_SIZE;
     var gap = rlim;
     if (gap +% pad > gap) gap += pad;
     gap = std.math.clamp(gap, 128 << 20, tsize / 6 * 5);
@@ -651,7 +656,7 @@ fn vmaSplitAt(a: u64) void {
 
 // ---- pages past a shared file's end -------------------------------------------
 //
-// An x86-64 guest's 4 KiB pages lie on Darwin's 16 KiB ones, and Darwin zero
+// A guest's 4 KiB pages in an x86-64 host task lie on Darwin's 16 KiB ones, and Darwin zero
 // fills a shared file mapping's pages past the file's end up to the end of the
 // host page that holds it, where Linux raises SIGBUS. Those pages are fenced:
 // inaccessible on the host, their vma keeping the guest's protection, so a
@@ -671,7 +676,7 @@ fn fenceSet(lo: u64, hi: u64, f: u8) void {
 // fenceFile fences what of the shared mapping [lo, hi) of fd at off lies past
 // the file's end, which the guest maps with prot. lock held.
 fn fenceFile(lo: u64, hi: u64, off: u64, fd: i32, prot: u64) void {
-    if (!X86) return;
+    if (!HOST_X86) return;
     const end = rdUp(fileSize(fd) orelse return);
     if (off + (hi - lo) <= end) return;
     const f = if (end > off) lo + (end - off) else lo;
@@ -682,7 +687,7 @@ fn fenceFile(lo: u64, hi: u64, off: u64, fd: i32, prot: u64) void {
 // refence fences anew, after a call that may have cut a file short, every
 // shared file page that now lies past its file's end.
 pub fn refence() void {
-    if (!X86) return;
+    if (!HOST_X86) return;
     lock.lock();
     defer lock.unlock();
     var i: usize = 0;
@@ -712,7 +717,7 @@ fn fenceProt(lo: u64, hi: u64, prot: u64) void {
 // fencedProt is the guest's protection of a fenced page at addr, null if it is
 // not one.
 pub fn fencedProt(addr: u64) ?u32 {
-    if (!X86) return null;
+    if (!HOST_X86) return null;
     lock.lock();
     defer lock.unlock();
     for (vmas.items) |e| {
@@ -724,7 +729,7 @@ pub fn fencedProt(addr: u64) ?u32 {
 // unfence gives the fenced pages of the mapping at addr that the file now
 // covers the guest's protection back; whether addr's page is one of them.
 pub fn unfence(addr: u64) bool {
-    if (!X86) return false;
+    if (!HOST_X86) return false;
     lock.lock();
     defer lock.unlock();
     for (vmas.items) |e| {
@@ -1915,7 +1920,7 @@ fn protectPlain(addr: u64, n: u64, p: u64) u64 {
     const emulate = p & PROT_EXEC != 0 and (shared or !cleanText(addr, addr + n, p));
     if (shared and p & PROT_EXEC != 0) markCode(addr, addr + n);
     const r = wx.protect(addr, n, p, emulate, shared);
-    if (X86 and shared and !isErr(r)) {
+    if (HOST_X86 and shared and !isErr(r)) {
         lock.lock();
         fenceProt(addr, addr + n, p);
         lock.unlock();
@@ -2459,7 +2464,7 @@ const LOW_TOP: u64 = 4 << 30;
 // inLow reports [lo, hi) inside the low reserve: what the guest leaves there
 // goes back to the reserve rather than to Darwin.
 fn inLow(lo: u64, hi: u64) bool {
-    return X86 and lo >= LOW_LO and hi <= LOW_TOP;
+    return HOST_X86 and lo >= LOW_LO and hi <= LOW_TOP;
 }
 
 pub fn inWindow(lo: u64, hi: u64) bool {
@@ -2524,7 +2529,7 @@ pub fn noteHost() void {
         nhost += 1;
         a = ra + size;
     }
-    if (X86) guest_top = HOST_BLOCK;
+    if (HOST_X86) guest_top = HOST_BLOCK;
 }
 
 // HOST_BLOCK bounds from below where the host's own high block starts, which
