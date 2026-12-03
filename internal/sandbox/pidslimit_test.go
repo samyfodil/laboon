@@ -25,6 +25,7 @@ pids.events: max 1
 raise pids.max: Operation not permitted
 pids.current: 4
 after reaping: fork ok
+chains of 4 forks: ok
 thread bomb: 4 more, then Resource temporarily unavailable
 `
 	if out.String() != want {
@@ -76,6 +77,8 @@ mount: ok
 its mount's pids.max: 10
 mkdir in its mount: ok, seen at a/b/c
 a populated: populated 0 frozen 0
+as uid 1000: join a/b Permission denied, a pids.max Permission denied, mkdir Permission denied
+a pids.max: 4
 cloned into: 0::/a/b
 rmdir a/b: ok
 rmdir a: ok

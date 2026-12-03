@@ -45,6 +45,9 @@ type cgGroup struct {
 
 const cgRoot = "/sys/fs/cgroup"
 
+// cgDirPerm is a cgroup directory's mode; it and its control files are root's.
+const cgDirPerm = 0o755
+
 func newCGStore(fs *dfs) *cgStore {
 	root := newCGGroup(cgRoot, nil, 0)
 	return &cgStore{fs: fs, dirs: map[string]*cgGroup{cgRoot: root}, root: root, nextID: 1}
@@ -158,13 +161,19 @@ func (s *cgStore) counts() map[*cgGroup]int {
 	return m
 }
 
+// taskSlot is a place reserveTask holds for a task being created.
+type taskSlot struct {
+	g    *cgGroup
+	held bool
+}
+
 // reserveTask holds a place for a task ps is about to create, in its cgroup
 // (or into, CLONE_INTO_CGROUP's) and each above it, as the pids controller
-// charges a fork: past a pids.max
-// on the way it fails, and that cgroup and those above it count the refusal
-// in pids.events. The place is held until release, once the new task is
-// registered or the clone failed.
-func (fs *dfs) reserveTask(ps *pstate, into *cgGroup) (release func(), ok bool) {
+// charges a fork: past a pids.max on the way it fails, and that cgroup and
+// those above it count the refusal in pids.events. The place is given up by
+// charged, in the critical section that registers the new task, so the task
+// counts once, or once the clone failed.
+func (fs *dfs) reserveTask(ps *pstate, into *cgGroup) (*taskSlot, bool) {
 	s := fs.cgStore()
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
@@ -190,11 +199,20 @@ func (fs *dfs) reserveTask(ps *pstate, into *cgGroup) (release func(), ok bool) 
 		}
 	}
 	g.pending++
-	return func() {
-		s.mu.Lock()
-		g.pending--
-		s.mu.Unlock()
-	}, true
+	return &taskSlot{g: g, held: true}, true
+}
+
+// charged gives up t's place, once its task is registered or its clone failed.
+func (s *cgStore) charged(t *taskSlot) {
+	if t == nil {
+		return
+	}
+	s.mu.Lock()
+	if t.held {
+		t.held = false
+		t.g.pending--
+	}
+	s.mu.Unlock()
 }
 
 // setMaxTasks sets the root cgroup's pids.max for the run (Config.MaxTasks).
@@ -253,7 +271,7 @@ func cgroupDir(s *cgStore) *pnode { return s.dirNode(cgRoot) }
 
 func (s *cgStore) dirNode(gp string) *pnode {
 	return &pnode{
-		kind: pDir, perm: 0o555,
+		kind: pDir, perm: cgDirPerm, owned: true,
 		look: func(name string) *pnode { return s.child(gp, name) },
 		kids: func() []pchild { return s.children(gp) },
 	}
@@ -299,7 +317,7 @@ func (s *cgStore) fileNode(gp, name string) *pnode {
 	if spec.write || spec.put != nil {
 		perm = 0o644
 	}
-	n := &pnode{kind: pFile, perm: perm, write: spec.write || spec.put != nil}
+	n := &pnode{kind: pFile, perm: perm, write: spec.write || spec.put != nil, owned: true}
 	n.gen = func(r *dguest) []byte {
 		switch {
 		case spec.live != nil:
@@ -466,11 +484,17 @@ func (s *cgStore) target(w *dguest, v string) (*pstate, lxErrno) {
 }
 
 // moveProc moves the process a pid names into g, as writing cgroup.procs
-// does; pids.max does not hold a move back, as Linux's does not.
+// does; pids.max does not hold a move back, as Linux's does not. Both its
+// cgroup and g must be in the writer's cgroup namespace. Write access to the
+// common ancestor's cgroup.procs, which Linux also asks, is the access to
+// this one checked at open, as every cgroup's is root's 0644.
 func (s *cgStore) moveProc(g *cgGroup, w *dguest, v string) lxErrno {
 	ps, e := s.target(w, v)
 	if e != 0 {
 		return e
+	}
+	if ns := s.cgNsOf(w.ps); !g.under(ns) || !s.cgOf(ps).under(ns) {
+		return lxENOENT
 	}
 	ps.cg = g
 	if g == s.root {

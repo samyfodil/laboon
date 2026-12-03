@@ -18,6 +18,7 @@ type cloneReq struct {
 	ctid       uint64
 	pidfdAddr  uint64   // where CLONE_PIDFD stores the new pidfd
 	cg         *cgGroup // the cgroup CLONE_INTO_CGROUP puts the child in
+	slot       *taskSlot
 }
 
 // nrVforkWait is the stub's pseudo-syscall that parks a vfork parent.
@@ -144,11 +145,12 @@ func (g *dguest) clone(r cloneReq, cfg Config) int {
 	if r.cg != nil && f&lxCloneThread != 0 && r.cg != g.dfs.cgStore().cgOfLocked(g.ps) {
 		return fail(lxEOPNOTSUPP) // a thread cannot leave its process's cgroup
 	}
-	release, ok := g.dfs.reserveTask(g.ps, r.cg)
+	slot, ok := g.dfs.reserveTask(g.ps, r.cg)
 	if !ok {
 		return fail(lxEAGAIN)
 	}
-	defer release()
+	r.slot = slot
+	defer g.dfs.cgStore().charged(slot)
 	switch {
 	case f&lxCloneThread != 0:
 		return g.cloneThread(r, cfg)
@@ -293,6 +295,7 @@ func (g *dguest) cloneNamespaces(ps *pstate, gpid int, r cloneReq) {
 	if r.cg != nil {
 		ps.cg = r.cg
 	}
+	fs.cgStore().charged(r.slot)
 	if flags&lxCloneNewUser != 0 {
 		// The child is root in its new user namespace, with every capability
 		// (a sandbox clones itself this way).

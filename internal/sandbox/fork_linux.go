@@ -303,6 +303,7 @@ func (g *dguest) cloneThread(r cloneReq, cfg Config) int {
 		return fail(lxEINTR)
 	}
 	g.ps.threads++
+	fs.cgStore().charged(r.slot)
 	g.ps.ns.register(tid)
 	nsTid := g.ps.ns.localOf(tid) // the new thread's tid in its namespace
 	g.ps.comm[tid] = g.ps.comm[g.pid]

@@ -63,6 +63,7 @@ type pnode struct {
 	fd     *dfile                            // pFdObj
 	write  bool                              // pFile: writes accepted (and dropped unless put)
 	put    func(w *dguest, b []byte) lxErrno // pFile: applies a write
+	owned  bool                              // owned by root, its perm checked against the opener (cgroupfs)
 }
 
 type pchild struct {
@@ -472,6 +473,9 @@ func (g *dguest) pseudoStat(gp string) (os.FileInfo, lxErrno, bool) {
 func (g *dguest) pseudoChange(gp string, create bool) (int64, bool) {
 	if at, mfs := g.vns().MountOf(gp); gp != at {
 		if cg, ok := cgroupFS(mfs); ok {
+			if c, ok := g.fsCred(); ok && !dacPermits(&c, 0, 0, cgDirPerm, true, mayWrite|mayExec) {
+				return sErr(lxEACCES), true
+			}
 			return sErr(g.cgStore().change(cg+gp[len(at):], create)), true // a cgroup mkdir/rmdir
 		}
 	}
@@ -655,6 +659,11 @@ func (g *dguest) pseudoOpen(gp string, flags int64) (int64, bool) {
 	case pFile:
 		if wr && !n.write {
 			return sErr(lxEACCES), true
+		}
+		if wr && n.owned {
+			if c, ok := g.fsCred(); ok && !dacPermits(&c, 0, 0, n.perm, false, mayWrite) {
+				return sErr(lxEACCES), true
+			}
 		}
 		m := &memFile{n: n, name: path.Base(gp), rd: flags&lxOAccmod != lxOWronly, wr: wr}
 		if n.mem != nil {

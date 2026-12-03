@@ -1,7 +1,8 @@
 // The cgroup v2 pids controller: a process moved through cgroup.procs, the
 // counts each cgroup's pids.current keeps (zombies included), pids.max
 // refusing a fork in a cgroup below it with EAGAIN and counting it in
-// pids.events, a busy cgroup's rmdir, and a cgroup namespace's view.
+// pids.events, a busy cgroup's rmdir, a cgroup namespace's view, and an
+// unprivileged process refused the root-owned control files.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -144,6 +145,20 @@ int main(void) {
 	waitpid(c, NULL, 0);
 
 	printf("a populated: %s\n", rd(CG "/a/cgroup.events"));
+
+	pid_t u = fork();
+	if (u == 0) {
+		if (setgid(1000) != 0 || setuid(1000) != 0) {
+			printf("setuid: %s\n", strerror(errno));
+			_exit(1);
+		}
+		printf("as uid 1000: join a/b %s", wr(CG "/a/b/cgroup.procs", "0"));
+		printf(", a pids.max %s", wr(CG "/a/pids.max", "max"));
+		printf(", mkdir %s\n", res(mkdir(CG "/a/x", 0755)));
+		_exit(0);
+	}
+	waitpid(u, NULL, 0);
+	printf("a pids.max: %s\n", rd(CG "/a/pids.max"));
 
 	struct {
 		unsigned long long flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls, set_tid, set_tid_size, cgroup;

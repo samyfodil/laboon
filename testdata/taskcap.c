@@ -1,7 +1,8 @@
 // Under a cap of 8 tasks (the root cgroup's pids.max): creates 3 threads, then
 // forks children that exit at once and are left unreaped, until each fails.
 // It reads the root cgroup's pids files, reaps the children and forks once
-// more, which must succeed, then creates threads until that fails.
+// more, which must succeed, forks a chain of children that each fork at once,
+// filling the cap exactly, then creates threads until that fails.
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -13,6 +14,21 @@
 static void *idle(void *a) {
 	pause();
 	return a;
+}
+
+// chain forks a child that forks the next at once, depth deep; it is the
+// errno of a fork that failed, or 0.
+static int chain(int depth) {
+	if (depth == 0)
+		return 0;
+	pid_t c = fork();
+	if (c < 0)
+		return errno;
+	if (c == 0)
+		_exit(chain(depth - 1));
+	int st;
+	waitpid(c, &st, 0);
+	return WEXITSTATUS(st);
 }
 
 static void show(const char *name) {
@@ -58,6 +74,10 @@ int main(void) {
 		_exit(0);
 	printf("after reaping: %s\n", c > 0 ? "fork ok" : strerror(errno));
 	waitpid(c, NULL, 0);
+	int ce = 0;
+	for (int i = 0; i < 20 && ce == 0; i++)
+		ce = chain(4);
+	printf("chains of 4 forks: %s\n", ce ? strerror(ce) : "ok");
 	int more = 0, r;
 	while (more < 64 && (r = pthread_create(&t, NULL, idle, NULL)) == 0)
 		more++;
