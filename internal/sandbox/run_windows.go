@@ -1029,6 +1029,8 @@ func (g *wguest) syscall(dg *dguest, nr uint64, a [6]uint64) int64 {
 		return dg.syncBacking(a[0], a[1], a[2])
 	case lcDropBacking:
 		return dg.dropBacking(a[0])
+	case lcDropName:
+		return dg.dropName(a[0])
 	case lcFutex:
 		return dg.futex.serve(dg, a)
 	case lcCodeSize:

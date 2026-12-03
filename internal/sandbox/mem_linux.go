@@ -47,6 +47,7 @@ type memProc struct {
 	vm         vmaSet       // the guest's mappings: execve's teardown, the memory cap and placement
 	noWrite    vmaSet       // the mapped ranges the guest cannot write (mapped or protected without PROT_WRITE)
 	shMaps     []shMap      // this address space's mappings of non-host files (shmaps_linux.go, pager_linux.go)
+	fileMaps   []fileMap    // its mappings of host-backed files (shmaps_linux.go)
 	hadLazy    atomic.Bool  // shMaps has held a lazy mapping
 	lazyOpens  uint64       // lazy pages opened so far: a fault taken before one opened may be stale (pager_linux.go)
 	forker     *dguest      // the thread forking it, from the child's copy of its mappings until the host fork (pager_linux.go)
@@ -107,12 +108,15 @@ func (m *memProc) share() *memProc {
 }
 
 // release drops a thread's reference; the last one, the process exiting,
-// lets go of its memory and SysV IPC state.
+// lets go of its memory, its shared mappings and SysV IPC state.
 func (m *memProc) release(g *dguest) {
 	m.mu.Lock()
 	m.refs--
 	last := m.refs == 0
 	ipc := len(m.shm) > 0 || len(m.semadj) > 0
+	if last {
+		m.dropShMaps(g.dfs)
+	}
 	m.mu.Unlock()
 	if !last {
 		return
