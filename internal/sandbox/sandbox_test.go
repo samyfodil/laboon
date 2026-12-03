@@ -323,6 +323,28 @@ func TestSigSyscall(t *testing.T) {
 	}
 }
 
+// TestSigStart: a thread signalled while it is still starting runs its handler
+// on its own stack and goes on. On macOS an arm64 supervisor also hosts its
+// x86-64 build.
+func TestSigStart(t *testing.T) {
+	names := []string{"sigstart"}
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
+		names = append(names, "sigstart+x64")
+	}
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			root, out := guestRoot(t, name)
+			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+			defer cancel()
+			var o bytes.Buffer
+			code, err := Run(ctx, out, Config{Args: []string{"sigstart", "2000"}, Stdout: &o, Stderr: &o, RootFS: HostRoot(root)})
+			if err != nil || code != 0 || !strings.Contains(o.String(), "sigstart: 2000 threads ok") {
+				t.Fatalf("code = %d, err = %v, out:\n%s", code, err, o.String())
+			}
+		})
+	}
+}
+
 // TestASLR: a program is placed as Linux's ASLR places it, anew at each
 // execve, the same across a fork and fixed under ADDR_NO_RANDOMIZE, built
 // position-independent and not.
