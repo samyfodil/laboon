@@ -59,6 +59,7 @@ type pnode struct {
 	find   func(string) *pnode               // pDir: lookup of unlisted names (/proc/<tid>)
 	look   func(string) *pnode               // pDir: lookup without building the listing (fd/)
 	target string                            // pLink, and the readlink text of a pFdObj
+	jump   *namespace.Loc                    // pLink: the held object a walk through it continues at
 	rdev   uint64                            // pDev Linux device number
 	fd     *dfile                            // pFdObj
 	write  bool                              // pFile: writes accepted (and dropped unless put)
@@ -86,6 +87,12 @@ func pmap(s string, put func(w *dguest, b []byte) lxErrno) *pnode {
 	return &pnode{kind: pFile, perm: 0o644, gen: func(*dguest) []byte { return []byte(s) }, write: true, put: put}
 }
 func plink(t string) *pnode { return &pnode{kind: pLink, perm: 0o777, target: t} }
+
+// jlink is a magic link reading as t that a walk follows to the held object at
+// l, not to the path t.
+func jlink(t string, l namespace.Loc) *pnode {
+	return &pnode{kind: pLink, perm: 0o777, target: t, jump: &l}
+}
 
 // exeNode serves /proc/<pid>/exe. When the exec'd file is pinned it is a
 // descriptor-backed magic link (openable after its path is gone, with the
@@ -420,6 +427,22 @@ func (g *dguest) pseudo(gp string) (n *pnode, e lxErrno, handled bool) {
 	}
 }
 
+// pseudoAt is pseudo for the location a walk found: the synthetic node there,
+// or for a missing name, the synthetic filesystem's answer when the directory
+// it was looked up in is purely synthetic.
+func pseudoAt(loc namespace.Loc) (n *pnode, e lxErrno, handled bool) {
+	if loc.Node != nil {
+		n, _ := pseudoNode(loc.Node)
+		return n, 0, n != nil
+	}
+	if loc.Dir != nil {
+		if n, pure := pseudoNode(loc.Dir); n != nil && pure {
+			return nil, lxENOENT, true
+		}
+	}
+	return nil, 0, false
+}
+
 func pino(gp string) uint64 {
 	if gp == "/proc" || gp == "/sys" || gp == "/dev" {
 		return 1 // a mount's root
@@ -614,9 +637,11 @@ func dupMode(f *os.File, acc int64) (*os.File, lxErrno) {
 	return dupFile(f)
 }
 
-// pseudoOpen opens a synthetic path; handled is false for overlay paths.
-func (g *dguest) pseudoOpen(gp string, flags int64) (int64, bool) {
-	n, e, handled := g.pseudo(gp)
+// pseudoOpen opens the synthetic object a walk found; handled is false for
+// overlay paths.
+func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
+	gp := loc.Path
+	n, e, handled := pseudoAt(loc)
 	if !handled {
 		return 0, false
 	}
@@ -635,10 +660,6 @@ func (g *dguest) pseudoOpen(gp string, flags int64) (int64, bool) {
 	case pDir:
 		if wr {
 			return sErr(lxEISDIR), true
-		}
-		loc, err := g.vns().Resolve(gp, false)
-		if err != nil {
-			return sErr(osErrno(err)), true
 		}
 		info, err := loc.Node.Stat()
 		if err != nil {
@@ -666,10 +687,6 @@ func (g *dguest) pseudoOpen(gp string, flags int64) (int64, bool) {
 		m, ok := memDevOf(n.rdev)
 		if !ok {
 			return sErr(lxENXIO), true
-		}
-		loc, err := g.vns().Resolve(gp, false)
-		if err != nil {
-			return sErr(osErrno(err)), true
 		}
 		d = g.openMemDev(m, loc.Node, gp)
 	case pFdObj:
@@ -937,6 +954,9 @@ func (t *dguest) fdNode(d *dfile) *pnode {
 		if t.pseudoMount(name) {
 			return plink(name)
 		}
+		if l, ok := d.heldDir(); ok {
+			return jlink(t.shownAt(name, l), l)
+		}
 		if d.fx.opath && d.path.Node != nil && !d.isDir {
 			// An O_PATH fd pins its inode; /proc/<pid>/fd/<n> is the kernel's magic
 			// link to that open object, not a re-resolution of the name it shows.
@@ -969,6 +989,31 @@ func (t *dguest) fdNode(d *dfile) *pnode {
 		return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: name + " (deleted)"}
 	}
 	return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: t.fdTarget(d)}
+}
+
+// heldDir is the directory d holds, an opened directory or an O_PATH one.
+func (d *dfile) heldDir() (namespace.Loc, bool) {
+	switch {
+	case d.dirNode != nil && d.dirFS != nil:
+		return namespace.Loc{FS: d.dirFS, Node: d.dirNode, Path: d.name()}, true
+	case d.fx.opath && d.isDir && d.path.Node != nil:
+		l := d.path
+		l.Path = d.name()
+		return l, true
+	}
+	return namespace.Loc{}, false
+}
+
+// shownAt is the path a link to the held l reads as: name while it still
+// reaches l, else where l is now, else name marked deleted.
+func (t *dguest) shownAt(name string, l namespace.Loc) string {
+	if t.reaches(name, l.Node) {
+		return name
+	}
+	if at, ok := t.vns().Locate(l); ok {
+		return at.Path
+	}
+	return name + " (deleted)"
 }
 
 // fdLinkStat answers a followed stat of /proc/<pid>/fd/<n> that names an object

@@ -274,14 +274,14 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 	}
 	gp := wloc.Path
 	if !opath {
-		if fd, ok := g.openTTY(gp, flags); ok {
+		if fd, ok := g.openTTY(wloc, flags); ok {
 			return fd
 		}
-		if fd, ok := g.pseudoOpen(gp, flags); ok {
+		if fd, ok := g.pseudoOpen(wloc, flags); ok {
 			return fd // /proc, /sys, /dev (procfs_darwin.go)
 		}
 	}
-	if (creat || flags&lxOAccmod != lxORdonly || flags&lxOTrunc != 0) && g.readOnlyMount(gp) {
+	if (creat || flags&lxOAccmod != lxORdonly || flags&lxOTrunc != 0) && readOnlyMount(wloc) {
 		return sErr(lxEROFS)
 	}
 	var fi os.FileInfo
@@ -506,12 +506,11 @@ func (g *dguest) openRest(loc namespace.Loc, fi os.FileInfo, flags int64, wr boo
 	return g.install(loc.FS, loc.Node, nf, gp, flags)
 }
 
-// readOnlyMount reports whether gp resolves into a read-only bind mount to a
-// regular file, directory or symlink, so a write-mode open there is refused
+// readOnlyMount reports whether the walk found a regular file, directory or
+// symlink in a read-only bind mount, so a write-mode open there is refused
 // with EROFS; a special's data is not the mount's (Linux's sb_permission).
-func (g *dguest) readOnlyMount(gp string) bool {
-	loc, err := g.vns().Resolve(gp, false)
-	if err != nil || !core.IsReadOnly(loc.FS) {
+func readOnlyMount(loc namespace.Loc) bool {
+	if loc.Node == nil || !core.IsReadOnly(loc.FS) {
 		return false
 	}
 	switch loc.Node.Kind() {

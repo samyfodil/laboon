@@ -5,13 +5,15 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 // An open whose path has a component swapped between a directory and a
 // symlink must act on one object: an unprivileged user never reads a root-only
 // file through the link, and a chrooted process never reads outside its root.
 // Each mode swaps "a" and "b" while readers open "path" and report content
-// starting with "bad".
+// starting with "bad". A walk through /proc/self/root or /proc/self/fd/N goes
+// on from the object the link names, never from a path to it.
 #define ROUNDS 20000
 static const char *a, *b, *target, *bad;
 static volatile int stop, leaked;
@@ -74,6 +76,33 @@ int main(int argc, char **argv) {
 		if (symlink("/tmp", "/tmp/base/d")) { perror("symlink"); return 13; }
 		if ((base = open("/tmp/base", O_RDONLY | O_DIRECTORY)) < 0) { perror("base"); return 11; }
 		a = "/tmp/base/d", b = "/tmp/base/real", target = "d/outside", bad = "OUTSIDE";
+	} else if (!strcmp(argv[1], "fdlink") || !strcmp(argv[1], "fdpath")) {
+		static char t[64];
+		mkdir("/tmp/d", 0755);
+		put("/tmp/d/f", "mine", 0644);
+		mkdir("/tmp/other", 0755);
+		put("/tmp/other/f", "OTHER", 0644);
+		if (symlink("/tmp/other", "/tmp/s")) { perror("symlink"); return 13; }
+		int dfd = open("/tmp/d", (!strcmp(argv[1], "fdpath") ? O_PATH : O_RDONLY) | O_DIRECTORY);
+		if (dfd < 0) { perror("open /tmp/d"); return 11; }
+		snprintf(t, sizeof t, "/proc/self/fd/%d/f", dfd);
+		a = "/tmp/d", b = "/tmp/s", target = t, bad = "OTHER";
+	} else if (!strcmp(argv[1], "procroot")) {
+		put("/tmp/outside", "OUTSIDE", 0644);
+		mkdir("/tmp/jail", 0755);
+		mkdir("/tmp/jail/proc", 0755);
+		mkdir("/tmp/jail/real", 0755);
+		mkdir("/tmp/jail/real/tmp", 0755);
+		put("/tmp/jail/real/tmp/outside", "in-jail", 0644);
+		if (chroot("/tmp/jail") || chdir("/")) { perror("chroot"); return 11; }
+		if (mount("proc", "/proc", "proc", 0, 0)) { perror("mount proc"); return 11; }
+		if (open("/proc/self/root/tmp/outside", O_RDONLY) >= 0) { puts("/proc/self/root left the chroot"); return 12; }
+		int fd = open("/proc/self/cwd/real/tmp/outside", O_RDONLY);
+		char c[8] = {0};
+		if (fd < 0 || read(fd, c, 7) != 7 || strcmp(c, "in-jail")) { puts("/proc/self/cwd missed the working directory"); return 12; }
+		close(fd);
+		if (symlink("/", "/d")) { perror("symlink"); return 13; }
+		a = "/d", b = "/real", target = "/proc/self/root/d/tmp/outside", bad = "OUTSIDE";
 	} else {
 		put("/tmp/outside", "OUTSIDE", 0644);
 		mkdir("/tmp/jail", 0755);

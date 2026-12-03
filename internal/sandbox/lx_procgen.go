@@ -406,14 +406,15 @@ func (g *dguest) pidDir(t *dguest, task bool) *pnode {
 		pi.mu.Lock()
 		exe, exePin, argv, env := pi.exe, pi.exePin, pi.argv, pi.env
 		pi.mu.Unlock()
-		cwd, live := p.cwdRef().where(p)
+		cr := p.cwdRef()
+		cwd, live := cr.where(p)
 		if !live {
 			cwd += " (deleted)"
 		}
 		kids := []pchild{
 			{"exe", p.exeNode(exe, exePin)},
-			{"cwd", plink(cwd)},
-			{"root", plink("/")},
+			{"cwd", jlink(cwd, cr.held())},
+			{"root", jlink("/", p.rootLoc())},
 			{"cmdline", pstr(nulJoin(argv))},
 			{"environ", pstr(nulJoin(env))},
 			{"comm", pwfile(g.commOf(p) + "\n")},

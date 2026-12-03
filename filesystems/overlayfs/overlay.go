@@ -219,6 +219,16 @@ func (f *overlay) removed(n *overlayNode) {
 	}
 }
 
+// Locate is where the held directory n is now: a rename through f moves the
+// path it keeps.
+func (f *overlay) Locate(n Node) (string, bool) {
+	o, ok := n.(*overlayNode)
+	if !ok || o.gone.Load() {
+		return "", false
+	}
+	return o.path(), true
+}
+
 // layerPath is the node at the cleaned path p in L, one component at a time.
 func layerPath(L FileSystem, p string) (Node, error) {
 	n := L.Root()

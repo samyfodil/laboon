@@ -469,7 +469,7 @@ func (ns *Namespace) store(e *resolveEnt) {
 // mounted filesystem it entered. src is the versions of the filesystem the
 // walk is in.
 type walkState struct {
-	held     bool // the walk began at a held directory, whose path may be stale
+	anchor   Loc // a held directory the walk began or jumped at, whose path may be stale
 	crossed  bool
 	lastLink bool
 	track    bool
@@ -562,6 +562,14 @@ func (ns *Namespace) Locate(l Loc) (Loc, bool) {
 // sameLoc is whether a reaches the object held at b.
 func sameLoc(a, b Loc) bool {
 	return a.Node != nil && (b.FS == nil || a.FS == b.FS) && a.Node.ID() == b.Node.ID()
+}
+
+// A Jumper is a magic link to a held object (a process's root or working
+// directory, an open directory): a walk through it continues at that object,
+// wherever it is now, rather than walking a path to it. Without a node, the
+// location is the namespace root.
+type Jumper interface {
+	Jump() (Loc, bool)
 }
 
 // A Walk is how a process resolves a path: under its root, from a starting
@@ -819,7 +827,7 @@ func (ns *Namespace) walkFrom(o *walkOpts, from Loc, p string, followLast bool) 
 			return Loc{}, &fs.PathError{Op: "resolve", Path: p, Err: fs.ErrNotExist}
 		}
 	}
-	st := walkState{held: true}
+	st := walkState{anchor: from}
 	loc, err := ns.walkIn(from, p, followLast, 0, &st, "", o)
 	if err != nil {
 		return Loc{}, err
@@ -935,14 +943,14 @@ func (ns *Namespace) walkIn(cur Loc, p string, followLast bool, hops int, st *wa
 				}
 				continue // ".." at the process root stays there
 			}
-			if st.held && len(trail) == 1 && cur.Path != "" {
-				// The held directory the walk began at goes up from
-				// wherever it is now.
-				st.held = false
+			if cur.Path != "" && cur.Path == st.anchor.Path && sameLoc(cur, st.anchor) {
+				// The held directory the walk began or jumped at goes up
+				// from wherever it is now.
+				st.anchor = Loc{}
 				if l, ok := ns.Locate(cur); ok {
 					cur.Path = strings.TrimSuffix(l.Path, "/")
-					trail[0] = cur
 				}
+				trail = append(trail[:0], cur)
 			}
 			par := parent(cur.Path)
 			if floor != "" && len(par) < len(floor) {
@@ -1005,6 +1013,26 @@ func (ns *Namespace) walkIn(cur Loc, p string, followLast bool, hops int, st *wa
 			}
 			if hops++; hops > maxSymlinkHops {
 				return Loc{}, &fs.PathError{Op: "resolve", Path: p, Err: ErrLoop}
+			}
+			if j, ok := child.(Jumper); ok {
+				if l, ok := j.Jump(); ok {
+					switch {
+					case o != nil && o.noMagic:
+						return Loc{}, &fs.PathError{Op: "resolve", Path: p, Err: ErrLoop}
+					case o != nil && o.scoped:
+						return Loc{}, &fs.PathError{Op: "resolve", Path: p, Err: ErrCrossDevice}
+					}
+					cur = ns.begin(l)
+					mp := ns.mountPointOf(cur.Path)
+					if mp == "" {
+						mp = "/"
+					}
+					ns.enter(st, mp, ns.srcOf(mp))
+					st.anchor, st.lastLink = cur, isLast
+					trail = append(trail[:0], cur)
+					tried = false
+					continue
+				}
 			}
 			// A magic link names an object (an absolute target, or a token); a
 			// relative target on a MagicLinker is an ordinary symlink (/proc/self).

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/samyfodil/laboon/core"
+	"github.com/samyfodil/laboon/internal/namespace"
 )
 
 // pnodeFS exposes a synthetic pnode tree (/proc, /sys, /dev) as a core.FileSystem
@@ -155,6 +156,14 @@ func (n *pnodeNode) SetAttr(u core.AttrUpdate) error {
 
 func (n *pnodeNode) Readlink() (string, error)   { return n.n.target, nil }
 func (n *pnodeNode) Open(int) (core.File, error) { return nil, errPseudoOpen }
+
+// Jump is where a walk through a link to a held object continues.
+func (n *pnodeNode) Jump() (namespace.Loc, bool) {
+	if n.n.jump == nil {
+		return namespace.Loc{}, false
+	}
+	return *n.n.jump, true
+}
 
 // MagicLink makes procfs's links magic: an fd object or a "net:[id]" token
 // resolves to the link itself, an absolute target names its object by its full

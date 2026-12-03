@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/samyfodil/laboon/core"
+	"github.com/samyfodil/laboon/internal/namespace"
 )
 
 // memDev is one of Linux's memory devices (drivers/char/mem.c, major 1). The
@@ -241,11 +242,11 @@ func (g *dguest) openTermDev(rdev uint64, flags int64) (int64, bool) {
 	return 0, false
 }
 
-// openTTY opens the guest terminal device gp, reporting false when gp is not
-// one of them. A terminal is told by the device the path resolves to, as the
-// kernel picks a driver by device number.
-func (g *dguest) openTTY(gp string, flags int64) (int64, bool) {
-	n, e, ok := g.pseudo(gp)
+// openTTY opens the guest terminal device the walk found, reporting false
+// when it is not one of them. A terminal is told by its device, as the kernel
+// picks a driver by device number.
+func (g *dguest) openTTY(loc namespace.Loc, flags int64) (int64, bool) {
+	n, e, ok := pseudoAt(loc)
 	if !ok || e != 0 || n.kind != pDev {
 		return 0, false
 	}
