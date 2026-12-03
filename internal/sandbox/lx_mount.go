@@ -11,6 +11,7 @@ import (
 	"github.com/samyfodil/laboon/filesystems/bind"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
 	"github.com/samyfodil/laboon/filesystems/overlayfs"
+	"github.com/samyfodil/laboon/filesystems/quota"
 	"github.com/samyfodil/laboon/internal/namespace"
 )
 
@@ -84,7 +85,7 @@ func (g *dguest) mount(srcAddr, tgtAddr, fsAddr, flags, dataAddr uint64) int64 {
 	case flags&propagation != 0 && flags&^uint64(propagation|msRec) == 0:
 		return 0
 	case flags&msRemount != 0:
-		return 0
+		return g.remount(tgtAddr, flags, dataAddr)
 	}
 	if !g.ps.cred.capable(capSysAdmin) {
 		return sErr(lxEPERM)
@@ -215,32 +216,152 @@ func parseOverlayOpts(data string) (lower []string, upper, work string) {
 // and separate from the rootfs as the kernel's is, the same wherever it is
 // mounted. Its files are run-private host files, so a MAP_SHARED mapping maps
 // them directly. The root is sticky and world-writable unless a mode= option
-// sets its permission bits.
+// sets its permission bits; size= and nr_inodes= bound it as they bound the
+// kernel's.
 func (g *dguest) mountMem(target, data string) int64 {
-	backing, err := g.dfs.tmpLayer()
+	o, e := parseTmpfs(data)
+	if e != 0 {
+		return sErr(e)
+	}
+	t, err := g.dfs.newTmpfs(o)
 	if err != nil {
 		return sErr(osErrno(err))
 	}
-	mode, ok := tmpfsMode(data)
-	if !ok {
-		mode = 0o1777
+	if !o.hasMode {
+		o.mode = 0o1777
 	}
-	if err := backing.Root().SetAttr(core.AttrUpdate{Mode: &mode}); err != nil {
+	if err := t.Root().SetAttr(core.AttrUpdate{Mode: &o.mode}); err != nil {
 		return sErr(osErrno(err))
 	}
-	return g.mountPseudo(target, tmpfsFS{backing})
+	return g.mountPseudo(target, t)
 }
 
-// tmpfsMode reads the octal mode= option from a tmpfs mount's option string.
-func tmpfsMode(data string) (uint32, bool) {
+// remount changes a tmpfs mount's size= and nr_inodes= as the kernel's
+// remount does. Other remounts change only flags laboon does not model.
+func (g *dguest) remount(tgtAddr, flags, dataAddr uint64) int64 {
+	if flags&msBind != 0 {
+		return 0
+	}
+	target, e := g.lookup(lxAtFdcwd, tgtAddr, true)
+	if e != 0 {
+		return sErr(e)
+	}
+	at, mfs := g.vns().MountOf(target)
+	t, ok := mfs.(tmpfsFS)
+	if at != target || !ok {
+		return 0
+	}
+	if !g.ps.cred.capable(capSysAdmin) {
+		return sErr(lxEPERM)
+	}
+	data, _ := g.readCStr(dataAddr)
+	o, e := parseTmpfs(data)
+	if e != 0 {
+		return sErr(e)
+	}
+	if err := t.SetLimits(o.bytes, o.inodes); err != nil {
+		return sErr(osErrno(err))
+	}
+	return 0
+}
+
+// tmpfsOpts is what a tmpfs mount's options set: its root's mode and its
+// limits, nil where an option did not name one.
+type tmpfsOpts struct {
+	mode          uint32
+	hasMode       bool
+	bytes, inodes *uint64
+}
+
+// parseTmpfs reads a tmpfs mount's mode=, size=, nr_blocks= and nr_inodes=
+// options. A size is bytes with an optional k, m, g, t, p or e suffix, or a
+// percentage of RAM; 0 is unlimited. Options it does not model are ignored.
+func parseTmpfs(data string) (tmpfsOpts, lxErrno) {
+	var o tmpfsOpts
 	for _, kv := range strings.Split(data, ",") {
-		if k, v, ok := strings.Cut(kv, "="); ok && k == "mode" {
-			if m, err := strconv.ParseUint(v, 8, 32); err == nil {
-				return uint32(m) & 0o7777, true
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "mode":
+			m, err := strconv.ParseUint(v, 8, 32)
+			if err != nil {
+				return o, lxEINVAL
 			}
+			o.mode, o.hasMode = uint32(m)&0o7777, true
+		case "size":
+			n, rest, ok := memparse(v)
+			if ok && rest == "%" {
+				n, rest = memStats().total/100*n, ""
+			}
+			if !ok || rest != "" {
+				return o, lxEINVAL
+			}
+			o.bytes = &n
+		case "nr_blocks":
+			n, rest, ok := memparse(v)
+			if !ok || rest != "" {
+				return o, lxEINVAL
+			}
+			n *= quota.PageSize
+			o.bytes = &n
+		case "nr_inodes":
+			n, rest, ok := memparse(v)
+			if !ok || rest != "" {
+				return o, lxEINVAL
+			}
+			o.inodes = &n
 		}
 	}
-	return 0, false
+	return o, 0
+}
+
+// memparse reads a number as the kernel's memparse does: decimal, octal or hex,
+// then an optional binary-multiple suffix. rest is what follows.
+func memparse(s string) (n uint64, rest string, ok bool) {
+	digits := "0123456789"
+	i := 0
+	if len(s) > 1 && s[0] == '0' && s[1]|0x20 == 'x' {
+		digits, i = "0123456789abcdefABCDEF", 2
+	}
+	for i < len(s) && strings.IndexByte(digits, s[i]) >= 0 {
+		i++
+	}
+	n, err := strconv.ParseUint(s[:i], 0, 64)
+	if err != nil {
+		return 0, s, false
+	}
+	rest = s[i:]
+	if rest != "" {
+		if sh := strings.IndexByte("kmgtpe", rest[0]|0x20); sh >= 0 {
+			n <<= 10 * (sh + 1)
+			rest = rest[1:]
+		}
+	}
+	return n, rest, true
+}
+
+// newTmpfs makes a tmpfs bounded as o says, by default as the kernel's is:
+// half of RAM and an inode per two pages of it.
+func (fs *dfs) newTmpfs(o tmpfsOpts) (tmpfsFS, error) {
+	backing, err := fs.tmpLayer()
+	if err != nil {
+		return tmpfsFS{}, err
+	}
+	half := memStats().total / 2
+	lim := quota.Options{Bytes: half, Inodes: half / quota.PageSize}
+	if o.bytes != nil {
+		lim.Bytes = *o.bytes
+	}
+	if o.inodes != nil {
+		lim.Inodes = *o.inodes
+	}
+	q, err := quota.NewOwned(backing, lim)
+	if err != nil {
+		return tmpfsFS{}, err
+	}
+	return tmpfsFS{q}, nil
 }
 
 // mountPseudo mounts a synthetic filesystem (proc, sysfs, cgroup2) at target. A
@@ -515,8 +636,9 @@ func (fs *dfs) releaseOwned() {
 }
 
 // tmpfsFS is a tmpfs backed by a run-private host directory: volatile like the
-// kernel's, with host files a MAP_SHARED mapping can map directly.
-type tmpfsFS struct{ hostfs.OwnedDir }
+// kernel's, with host files a MAP_SHARED mapping can map directly, and its
+// space and inodes counted against its size= and nr_inodes=.
+type tmpfsFS struct{ quota.Owned }
 
 func (tmpfsFS) fsType() uint64 { return tmpfsMagic }
 
@@ -524,13 +646,13 @@ func (tmpfsFS) fsType() uint64 { return tmpfsMagic }
 // tmpfs, as the kernel's is.
 func (fs *dfs) shmFS() core.FileSystem {
 	fs.shmOnce.Do(func() {
-		t, err := fs.tmpLayer()
+		t, err := fs.newTmpfs(tmpfsOpts{})
 		if err != nil {
 			return
 		}
 		mode := uint32(0o1777)
 		if t.Root().SetAttr(core.AttrUpdate{Mode: &mode}) == nil {
-			fs.shm = tmpfsFS{t}
+			fs.shm = t
 		}
 	})
 	return fs.shm
