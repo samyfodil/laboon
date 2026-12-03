@@ -151,6 +151,7 @@ func (sockOps) protoName(d *dfile) string {
 }
 
 func (sockOps) release(d *dfile) {
+	d.dropQueued()
 	d.releaseAll()
 	d.closeHost()
 }

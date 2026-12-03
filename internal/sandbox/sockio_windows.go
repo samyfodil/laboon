@@ -28,6 +28,8 @@ type recvResult struct {
 	flags uint32
 }
 
+func (r *recvResult) hasControl() bool { return len(r.oob) > 0 }
+
 // recvOobCap is how much control data a receive takes: AF_UNIX sockets carry
 // SCM_RIGHTS, nothing else carries any.
 func recvOobCap(sk *dsock) int {
@@ -787,7 +789,8 @@ func (g *dguest) recvInto(d *dfile, iovs [][2]uint64, oobCap int, flags uint32) 
 // guestControl installs received descriptors in the caller's table and
 // renders them as one SCM_RIGHTS message in room bytes; those that do not fit
 // are closed, with MSG_CTRUNC.
-func (g *dguest) guestControl(oob []*dfile, room int, cloexec, peek bool) ([]byte, uint32) {
+func (g *dguest) guestControl(r *recvResult, room int, cloexec, peek bool) ([]byte, uint32) {
+	oob := r.oob
 	fit := 0
 	if room >= 20 {
 		fit = (room - 16) / 4

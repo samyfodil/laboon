@@ -2,17 +2,13 @@
 
 package sandbox
 
-import (
-	"io"
-
-	"golang.org/x/sys/unix"
-)
+import "io"
 
 // hostFionread is FIONREAD of a kind whose bytes are a host descriptor's (a
 // host pipe or stream): what is queued in it, or what is left before the end
 // of a regular file.
 func hostFionread(d *dfile) (int, error) {
-	n, err := unix.IoctlGetInt(hostFd(d.f), hostFIONREAD)
+	n, err := hostHeld(hostFd(d.f))
 	if err == nil {
 		return n, nil
 	}
