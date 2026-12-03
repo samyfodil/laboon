@@ -130,18 +130,19 @@ func (g *dguest) inotifyAddWatch(fd int64, pathAddr uint64, mask uint32) int64 {
 	if mask&inAllEvents == 0 || mask&inMaskAdd != 0 && mask&inMaskCreate != 0 {
 		return sErr(lxEINVAL)
 	}
-	gp, e := g.lookup(lxAtFdcwd, pathAddr, mask&inDontFollow == 0)
+	loc, e := g.lookupLoc(lxAtFdcwd, pathAddr, mask&inDontFollow == 0)
 	if e != 0 {
 		return sErr(e)
 	}
-	fi, e := g.lstatGuest(gp)
+	fi, e := g.lstatFound(loc)
 	if e != 0 {
 		return sErr(e)
 	}
-	st, e := g.statGuest(gp)
+	st, e := g.statLoc(loc)
 	if e != 0 {
 		return sErr(e)
 	}
+	gp := loc.Path
 	if mask&inOnlydir != 0 && !fi.IsDir() {
 		return sErr(lxENOTDIR)
 	}

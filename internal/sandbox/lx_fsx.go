@@ -409,21 +409,28 @@ func (g *dguest) pathArgLoc(dirfd int64, addr uint64, follow bool, flags int64) 
 		return g.cwdLoc(), nil, 0
 	}
 	d, ok := g.ft.get(int(dirfd))
-	switch {
-	case !ok:
+	if !ok {
 		return namespace.Loc{}, nil, lxEBADF
+	}
+	return d.ownLoc(), d, 0
+}
+
+// ownLoc is the object d holds: an O_PATH description's, a directory's, a
+// file's or a special's node, or for a description that keeps none, its name.
+func (d *dfile) ownLoc() namespace.Loc {
+	switch {
 	case d.path.Node != nil:
 		l := d.path
 		l.Path = d.name()
-		return l, d, 0
+		return l
 	case d.dirNode != nil && d.dirFS != nil:
-		return namespace.Loc{FS: d.dirFS, Node: d.dirNode, Path: d.name()}, d, 0
+		return namespace.Loc{FS: d.dirFS, Node: d.dirNode, Path: d.name()}
 	case d.vn != nil && d.nfs != nil:
-		return namespace.Loc{FS: d.nfs, Node: d.vn, Path: d.name()}, d, 0
+		return namespace.Loc{FS: d.nfs, Node: d.vn, Path: d.name()}
 	case d.sn != nil && d.nfs != nil:
-		return namespace.Loc{FS: d.nfs, Node: d.sn, Path: d.name()}, d, 0
+		return namespace.Loc{FS: d.nfs, Node: d.sn, Path: d.name()}
 	}
-	return namespace.Loc{Path: d.name()}, d, 0
+	return namespace.Loc{Path: d.name()}
 }
 
 // nodeAt is the object at loc: the one the walk found or the description d
