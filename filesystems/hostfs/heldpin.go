@@ -166,14 +166,11 @@ func (p *heldPins) stat(id core.NodeID) (a core.Attr, ok bool) {
 	return a, ok
 }
 
-// open opens n's object with flags through its name or, where the name no
-// longer reaches a held object, through its pin.
+// open opens n's object with flags through its name, checked to reach it
+// before anything (a truncation) acts on what was opened, or, where the name
+// no longer reaches a held object, through its pin.
 func (p *heldPins) open(n *HostNode, flags int) (*os.File, error) {
-	hp := n.fs.npath(n)
-	if !p.holds(n.id) {
-		return n.fs.h.hOpen(hp, flags, 0)
-	}
-	f, err := n.fs.h.hOpen(hp, flags&^os.O_TRUNC, 0)
+	f, err := n.fs.h.hOpen(n.fs.npath(n), flags&^os.O_TRUNC, 0)
 	if err == nil {
 		if st, serr := FstatOf(f); serr == nil && (core.NodeID{Dev: st.dev, Ino: st.ino}) == n.id {
 			if flags&os.O_TRUNC != 0 && flags&(os.O_WRONLY|os.O_RDWR) != 0 {
@@ -185,12 +182,13 @@ func (p *heldPins) open(n *HostNode, flags int) (*os.File, error) {
 			return f, nil
 		}
 		f.Close()
+		err = core.NotExist("open", n.p)
+	}
+	if !p.holds(n.id) {
+		return nil, err
 	}
 	g, gerr := p.dup(n.id, flags)
 	if g == nil && gerr == nil {
-		if err == nil {
-			err = core.NotExist("open", n.p)
-		}
 		return nil, err
 	}
 	if gerr == nil && flags&os.O_TRUNC != 0 && flags&(os.O_WRONLY|os.O_RDWR) != 0 {
