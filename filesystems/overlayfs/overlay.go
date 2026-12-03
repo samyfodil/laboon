@@ -42,6 +42,7 @@ type overlay struct {
 	// one overlay inode.
 	heldMu sync.Mutex
 	held   map[NodeID][]*heldNode
+	heldAt heldTree // the same nodes by where they are now, for a rename
 }
 
 // OverlayFS unions layers (lowest first, writable top last) into a copy-on-write
@@ -210,22 +211,37 @@ func (f *overlay) moved(from, to string, exchange bool) {
 	top := len(f.layers) - 1
 	f.heldMu.Lock()
 	defer f.heldMu.Unlock()
-	for _, hs := range f.held {
-		for _, h := range hs {
-			p := h.n.path()
-			np, ok := under(p, from, to)
-			if !ok && exchange {
+	hs := f.heldAt.under(from, nil)
+	if exchange {
+		hs = f.heldAt.under(to, hs)
+	}
+	seen := map[*heldNode]bool{}
+	to2 := map[*overlayNode]string{}
+	for _, h := range hs {
+		if seen[h] {
+			continue
+		}
+		seen[h] = true
+		p := h.n.path()
+		np, ok := to2[h.n]
+		if !ok {
+			if np, ok = under(p, from, to); !ok && exchange {
 				np, ok = under(p, to, from)
 			}
 			if !ok {
 				continue
 			}
-			h.n.p.Store(&np)
-			ls := h.n.ls()
-			if tn := ls.nodes[top]; tn != nil && IsPathBound(tn) {
-				if c, err := layerPath(f.top(), np); err == nil && c.ID() == tn.ID() {
-					h.n.set.Store(ls.with(top, c, false))
-				}
+			to2[h.n] = np
+		}
+		f.heldAt.del(p, h)
+		f.heldAt.add(np, h)
+	}
+	for n, np := range to2 {
+		n.p.Store(&np)
+		ls := n.ls()
+		if tn := ls.nodes[top]; tn != nil && IsPathBound(tn) {
+			if c, err := layerPath(f.top(), np); err == nil && c.ID() == tn.ID() {
+				n.set.Store(ls.with(top, c, false))
 			}
 		}
 	}
@@ -1075,11 +1091,13 @@ func (n *overlayNode) track(hold bool) func() {
 		f.held = map[NodeID][]*heldNode{}
 	}
 	f.held[id] = append(f.held[id], h)
+	f.heldAt.add(n.path(), h)
 	f.heldMu.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			f.heldMu.Lock()
+			f.heldAt.del(n.path(), h)
 			hs := f.held[id]
 			for i, x := range hs {
 				if x == h {
