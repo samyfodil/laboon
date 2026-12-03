@@ -616,6 +616,21 @@ func (fs *dfs) detachMounts(gone namespace.Loc) {
 	}
 }
 
+// leftMntns is ps's mount namespace when ps, leaving it, was its last live
+// member, so its mounts are to be dropped; 0 otherwise. fs.mu held.
+func (fs *dfs) leftMntns(ps *pstate) int {
+	ns := ps.mntns
+	if ns == 0 {
+		return 0
+	}
+	for _, p := range fs.pt {
+		if p != ps && !p.zombie && p.mntns == ns {
+			return 0
+		}
+	}
+	return ns
+}
+
 // dropMntnsMounts tears down the mounts a mount namespace created once its last
 // process has exited, as the kernel frees a mount namespace when its final
 // member goes. Without it a container's relocated /proc and tmpfs mounts would

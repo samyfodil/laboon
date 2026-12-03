@@ -88,6 +88,31 @@ func TestMountNsInherits(t *testing.T) {
 	}
 }
 
+// A mount namespace its last process leaves by unshare is freed then, not at
+// the end of the run: a process unsharing in a loop keeps one copy of its
+// mounts, not one per unshare.
+func TestMountNsLeftByUnshare(t *testing.T) {
+	mounts, seen := -1, 0
+	walkedHook = func(g *dguest, op string, loc namespace.Loc) {
+		if op != "mount" {
+			return
+		}
+		if seen++; seen != 2 {
+			return
+		}
+		fs := g.dfs
+		fs.dynMu.Lock()
+		mounts = len(fs.dynMounts)
+		fs.dynMu.Unlock()
+	}
+	t.Cleanup(func() { walkedHook = nil })
+	code, out := runBusybox(t, `mkdir /m /n && unshare -m sh -c 'mount -t tmpfs none /m && `+
+		`exec unshare -m unshare -m unshare -m unshare -m mount -t tmpfs none /n'`)
+	if code != 0 || mounts != 1 {
+		t.Fatalf("code = %d, mounts = %d, out = %q", code, mounts, out)
+	}
+}
+
 // A mount goes on a directory only if it is one, and on a non-directory
 // only if it is not one, as Linux's graft_tree has it.
 func TestMountKindMismatch(t *testing.T) {

@@ -391,15 +391,7 @@ func (fs *dfs) processExit(ps *pstate, code int, clean bool) {
 		ps.status = lxSigkill
 	}
 	ps.zombie = true
-	dropNs := ps.mntns // the mount namespace to tear down if this was its last live process
-	if dropNs != 0 {
-		for _, p := range fs.pt {
-			if p != ps && !p.zombie && p.mntns == dropNs {
-				dropNs = 0
-				break
-			}
-		}
-	}
+	dropNs := fs.leftMntns(ps)
 	held := false
 	if fs.tracing != nil {
 		autoReap = autoReap && !fs.tracing.owns(ps)
