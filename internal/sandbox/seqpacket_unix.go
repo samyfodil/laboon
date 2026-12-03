@@ -139,17 +139,24 @@ func (p *seqPair) release(side int) {
 // to the acceptor over the stream along with a token naming the pair, and each
 // side's stream is replaced by its end of the pair.
 
+// seqPending holds the pairs on their way to an acceptor, by token, for
+// every run.
+var seqPending = struct {
+	mu   sync.Mutex
+	next uint64
+	m    map[uint64]*seqPair
+}{m: map[uint64]*seqPair{}}
+
 func (g *dguest) seqConnect(d *dfile) lxErrno {
 	sp, fds, err := newSeqPair()
 	if err != nil {
 		return osErrno(err)
 	}
-	n := g.netState()
-	n.mu.Lock()
-	n.seq++
-	tok := uint64(n.seq)
-	n.seqs[tok] = sp
-	n.mu.Unlock()
+	seqPending.mu.Lock()
+	seqPending.next++
+	tok := seqPending.next
+	seqPending.m[tok] = sp
+	seqPending.mu.Unlock()
 	var b [8]byte
 	put64(b[:], tok)
 	h := hostFd(d.f)
@@ -157,9 +164,9 @@ func (g *dguest) seqConnect(d *dfile) lxErrno {
 	unix.Close(fds[1])
 	if err != nil {
 		unix.Close(fds[0])
-		n.mu.Lock()
-		delete(n.seqs, tok)
-		n.mu.Unlock()
+		seqPending.mu.Lock()
+		delete(seqPending.m, tok)
+		seqPending.mu.Unlock()
 		sp.release(0)
 		sp.release(1)
 		return osErrno(err)
@@ -171,16 +178,17 @@ func (g *dguest) seqConnect(d *dfile) lxErrno {
 	return 0
 }
 
-func (g *dguest) seqAccept(d *dfile) lxErrno {
-	h := hostFd(d.f)
+// seqTake reads the token and pair end a connect sent over the accepted host
+// stream c, and claims its pair.
+func seqTake(c int, wait bool) (*seqPair, int, bool) {
 	var b [8]byte
 	oob := make([]byte, unix.CmsgSpace(4))
 	var got, oobn int
 	var err error
 	for {
-		got, oobn, _, _, err = unix.Recvmsg(h, b[:], oob, 0)
-		if err == unix.EAGAIN {
-			unix.Poll([]unix.PollFd{{Fd: int32(h), Events: unix.POLLIN}}, -1)
+		got, oobn, _, _, err = unix.Recvmsg(c, b[:], oob, unix.MSG_DONTWAIT)
+		if err == unix.EAGAIN && wait {
+			unix.Poll([]unix.PollFd{{Fd: int32(c), Events: unix.POLLIN}}, -1)
 			continue
 		}
 		if err != unix.EINTR {
@@ -188,30 +196,53 @@ func (g *dguest) seqAccept(d *dfile) lxErrno {
 		}
 	}
 	if err != nil || got != len(b) {
-		return lxECONNABORTED
+		return nil, -1, false
 	}
 	msgs, err := unix.ParseSocketControlMessage(oob[:oobn])
 	if err != nil || len(msgs) != 1 {
-		return lxECONNABORTED
+		return nil, -1, false
 	}
 	fds, err := unix.ParseUnixRights(&msgs[0])
 	if err != nil || len(fds) != 1 {
-		return lxECONNABORTED
+		for _, fd := range fds {
+			unix.Close(fd)
+		}
+		return nil, -1, false
 	}
-	n := g.netState()
-	n.mu.Lock()
-	sp := n.seqs[le64(b[:])]
-	delete(n.seqs, le64(b[:]))
-	n.mu.Unlock()
+	seqPending.mu.Lock()
+	sp := seqPending.m[le64(b[:])]
+	delete(seqPending.m, le64(b[:]))
+	seqPending.mu.Unlock()
 	if sp == nil {
 		unix.Close(fds[0])
+		return nil, -1, false
+	}
+	return sp, fds[0], true
+}
+
+func (g *dguest) seqAccept(d *dfile) lxErrno {
+	sp, fd, ok := seqTake(hostFd(d.f), true)
+	if !ok {
 		return lxECONNABORTED
 	}
-	seqAdopt(d, fds[0])
+	seqAdopt(d, fd)
 	d.sk.mu.Lock()
 	d.sk.sp, d.sk.side = sp, 1
 	d.sk.mu.Unlock()
 	return 0
+}
+
+// seqDrop is a closing listener's connection c that was never accepted: its
+// pair's acceptor end goes, with the descriptions sent to it, and its
+// connector reads the end of the stream.
+func seqDrop(c int) {
+	sp, fd, ok := seqTake(c, false)
+	if !ok {
+		return
+	}
+	dropRights(fd)
+	unix.Close(fd)
+	sp.release(1)
 }
 
 // seqAdopt puts the pair's datagram socket dfd behind d in place of its stream.

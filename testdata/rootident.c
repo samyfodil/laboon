@@ -56,6 +56,8 @@ int main(int argc, char **argv) {
 	CHECK(fd >= 0, "create /made after the root moved outside");
 	close(fd);
 	CHECK(chdir("/") == 0 && stat("mine", &st) == 0, "chdir / after the root moved outside");
+	CHECK(symlink("/mine", "lnk") == 0 && stat("lnk", &st) == 0, "an absolute link met by a relative walk after the root moved outside");
+	CHECK(symlink("/impostor", "imp") == 0 && stat("imp", &st) < 0 && errno == ENOENT, "/impostor reached through a link after the root moved outside");
 	printf("done fails=%d\n", fails);
 	return fails != 0;
 }

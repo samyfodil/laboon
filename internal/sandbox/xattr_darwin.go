@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/samyfodil/laboon/core"
+	"github.com/samyfodil/laboon/internal/namespace"
 	"golang.org/x/sys/unix"
 )
 
@@ -44,7 +45,7 @@ func (g *dguest) xattr(op, kind uint64, a [6]uint64) int64 {
 	if op == xattrSet && a[4]&^(lxXattrCreate|lxXattrReplace) != 0 {
 		return sErr(lxEINVAL)
 	}
-	var gp string
+	var at namespace.Loc
 	var d *dfile
 	if kind == 2 {
 		dd, ok := g.ft.get(int(a[0]))
@@ -62,16 +63,16 @@ func (g *dguest) xattr(op, kind uint64, a [6]uint64) int64 {
 			}
 			return g.noXattr(x, op, name, a[2], int64(a[3]))
 		}
-		gp, d = dd.name(), dd
+		at, d = dd.ownLoc(), dd
 	} else {
-		p, e := g.lookup(lxAtFdcwd, a[0], kind == 0)
+		loc, e := g.lookupLoc(lxAtFdcwd, a[0], kind == 0)
 		if e != 0 {
 			return sErr(e)
 		}
-		gp = p
-		if loc, err := g.vns().Resolve(gp, false); err == nil {
+		at = loc
+		if loc.Node != nil {
 			if _, ok := loc.Node.(core.XattrNode); !ok {
-				fi, e := g.lstatGuest(gp)
+				fi, e := g.lstatLoc(loc)
 				if e != 0 {
 					return sErr(e)
 				}
@@ -103,13 +104,13 @@ func (g *dguest) xattr(op, kind uint64, a [6]uint64) int64 {
 	}
 	switch op {
 	case 0:
-		return g.setxattr(gp, d, name, a[2], int64(a[3]), int64(a[4]))
+		return g.setxattr(at, d, name, a[2], int64(a[3]), int64(a[4]))
 	case 1:
-		return g.getxattr(gp, d, name, a[2], int64(a[3]))
+		return g.getxattr(at, d, name, a[2], int64(a[3]))
 	case 2:
-		return g.listxattr(gp, d, a[1], int64(a[2]))
+		return g.listxattr(at, d, a[1], int64(a[2]))
 	default:
-		return g.removexattr(gp, d, name)
+		return g.removexattr(at, d, name)
 	}
 }
 
@@ -132,7 +133,7 @@ func (g *dguest) inPlaceXattr(d *dfile) (core.XattrFile, bool) {
 	return g.xattrFile(d)
 }
 
-func (g *dguest) getxattr(gp string, d *dfile, name string, buf uint64, size int64) int64 {
+func (g *dguest) getxattr(at namespace.Loc, d *dfile, name string, buf uint64, size int64) int64 {
 	if strings.HasPrefix(name, "system.") {
 		return sErr(lxENODATA)
 	}
@@ -152,9 +153,9 @@ func (g *dguest) getxattr(gp string, d *dfile, name string, buf uint64, size int
 		}
 		val, err = x.Getxattr(name)
 	} else {
-		loc, e := g.vns().Resolve(gp, false)
-		if e != nil {
-			return sErr(osErrno(e))
+		loc, e := g.nodeAt(at, d)
+		if e != 0 {
+			return sErr(e)
 		}
 		if loc.Node.Kind() == core.Symlink && strings.HasPrefix(name, "user.") {
 			return sErr(lxENODATA)
@@ -180,7 +181,7 @@ func (g *dguest) getxattr(gp string, d *dfile, name string, buf uint64, size int
 	return int64(len(val))
 }
 
-func (g *dguest) listxattr(gp string, d *dfile, buf uint64, size int64) int64 {
+func (g *dguest) listxattr(at namespace.Loc, d *dfile, buf uint64, size int64) int64 {
 	var raw []byte
 	var err error
 	if d != nil {
@@ -190,9 +191,9 @@ func (g *dguest) listxattr(gp string, d *dfile, buf uint64, size int64) int64 {
 		}
 		raw, err = x.Listxattr()
 	} else {
-		loc, e := g.vns().Resolve(gp, false)
-		if e != nil {
-			return sErr(osErrno(e))
+		loc, e := g.nodeAt(at, d)
+		if e != 0 {
+			return sErr(e)
 		}
 		xn, ok := loc.Node.(core.XattrNode)
 		if !ok {
@@ -221,7 +222,7 @@ func (g *dguest) listxattr(gp string, d *dfile, buf uint64, size int64) int64 {
 	return int64(len(out))
 }
 
-func (g *dguest) setxattr(gp string, d *dfile, name string, valAddr uint64, size, flags int64) int64 {
+func (g *dguest) setxattr(at namespace.Loc, d *dfile, name string, valAddr uint64, size, flags int64) int64 {
 	if flags&^(lxXattrCreate|lxXattrReplace) != 0 {
 		return sErr(lxEINVAL)
 	}
@@ -253,9 +254,9 @@ func (g *dguest) setxattr(gp string, d *dfile, name string, valAddr uint64, size
 		}
 		err = x.Setxattr(name, val, df)
 	} else {
-		loc, e := g.vns().Resolve(gp, false)
-		if e != nil {
-			return sErr(osErrno(e))
+		loc, e := g.nodeAt(at, d)
+		if e != 0 {
+			return sErr(e)
 		}
 		if core.IsReadOnly(loc.FS) {
 			return sErr(lxEROFS)
@@ -272,11 +273,11 @@ func (g *dguest) setxattr(gp string, d *dfile, name string, valAddr uint64, size
 	if err != nil {
 		return sErr(darwinXattrErr(err))
 	}
-	g.notify(gp, inAttrib, 0)
+	g.notify(at.Path, inAttrib, 0)
 	return 0
 }
 
-func (g *dguest) removexattr(gp string, d *dfile, name string) int64 {
+func (g *dguest) removexattr(at namespace.Loc, d *dfile, name string) int64 {
 	if strings.HasPrefix(name, "system.") {
 		return sErr(lxENODATA)
 	}
@@ -284,9 +285,9 @@ func (g *dguest) removexattr(gp string, d *dfile, name string) int64 {
 	if x, ok := g.inPlaceXattr(d); ok {
 		err = x.Removexattr(name)
 	} else {
-		loc, e := g.vns().Resolve(gp, false)
-		if e != nil {
-			return sErr(osErrno(e))
+		loc, e := g.nodeAt(at, d)
+		if e != 0 {
+			return sErr(e)
 		}
 		if core.IsReadOnly(loc.FS) {
 			return sErr(lxEROFS)
@@ -300,6 +301,6 @@ func (g *dguest) removexattr(gp string, d *dfile, name string) int64 {
 	if err != nil {
 		return sErr(darwinXattrErr(err))
 	}
-	g.notify(gp, inAttrib, 0)
+	g.notify(at.Path, inAttrib, 0)
 	return 0
 }

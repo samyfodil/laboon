@@ -66,7 +66,7 @@ func (g *dguest) cloneVMProc(r cloneReq, cfg Config) int {
 		ppid, sig = g.ps.ppid, g.ps.exitSignal
 	}
 	ps := g.ps.forkState(gpid, ppid, sig)
-	g.cloneNamespaces(ps, gpid, r.flags)
+	g.cloneNamespaces(ps, gpid, r)
 	ps.shared, ps.ospid, ps.checkedIn = true, g.ps.ospid, true
 	ps.ft = ft
 	ps.comm[gpid] = g.ps.comm[g.pid]
@@ -194,7 +194,7 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 		ppid, sig = g.ps.ppid, g.ps.exitSignal
 	}
 	ps := g.ps.forkState(gpid, ppid, sig)
-	g.cloneNamespaces(ps, gpid, r.flags)
+	g.cloneNamespaces(ps, gpid, r)
 	ps.ft = child.ft
 	ps.comm[gpid] = g.ps.comm[g.pid]
 	var vforkDone chan struct{}
@@ -284,6 +284,7 @@ func (g *dguest) cloneThread(r cloneReq, cfg Config) int {
 	child.ps = g.ps
 	fs.mu.Lock()
 	g.ps.threads++
+	fs.cgStore().charged(r.slot)
 	g.ps.ns.register(tid)
 	nsTid := g.ps.ns.localOf(tid)
 	g.ps.comm[tid] = g.ps.comm[g.pid]

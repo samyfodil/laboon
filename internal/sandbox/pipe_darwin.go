@@ -221,7 +221,7 @@ func (p *ringPipe) poll(mode int64) uint16 {
 	defer p.mu.Unlock()
 	var m uint16
 	if mode != lxOWronly {
-		if p.used > 0 || p.writers == 0 {
+		if p.used > 0 {
 			m |= pollInSet
 		}
 		if p.writers == 0 {

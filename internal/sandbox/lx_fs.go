@@ -18,6 +18,7 @@ import (
 	"github.com/samyfodil/laboon/filesystems/bind"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
 	"github.com/samyfodil/laboon/filesystems/overlayfs"
+	"github.com/samyfodil/laboon/filesystems/quota"
 	"github.com/samyfodil/laboon/filesystems/readonly"
 	"github.com/samyfodil/laboon/internal/namespace"
 )
@@ -75,8 +76,8 @@ type dfs struct {
 	bindOnce sync.Once  // builds the Config.Mounts file binds once
 	binds    []dynMount // Config.Mounts host-directory binds (a host dir at a guest path), shared by every guest
 
-	cgOnce  sync.Once // builds cgroups on first /sys/fs/cgroup use
-	cgroups *cgStore  // the sandbox's shared writable cgroup v2 hierarchy
+	cgroups *cgStore      // the sandbox's shared writable cgroup v2 hierarchy
+	disk    *quota.Budget // the run's disk (Config.MaxDisk) its writable layers share; nil is unbounded
 
 	nsBindMu sync.Mutex       // guards nsBinds
 	nsBinds  map[string]int32 // namespace bind-mount path -> pinned network namespace
@@ -112,7 +113,7 @@ type dfs struct {
 	net     *dnet // sockets' shared state, set up on first use
 
 	anonOnce sync.Once       // makes anonFS
-	anonFS   hostfs.OwnedDir // the run-private layer unnamed files live on (anonFile)
+	anonFS   core.FileSystem // the run-private layer unnamed files live on (anonFile)
 	anonErr  error           // anonFS could not be made
 	anonSeq  atomic.Uint64   // names the files while they are made
 
@@ -147,7 +148,9 @@ type dproc struct {
 // (HostRoot) runs through the confined host-overlay machinery with a writable
 // upper (upper kept after the run if set, else a fresh one under tmp); any other
 // backend (in-memory, custom) is used as the root directly, with no host path.
-func newDfs(rootFS core.FileSystem, upper string, mem []byte, done <-chan struct{}, tmp string) (*dfs, error) {
+// disk, if not 0, caps the writable layer of a host-directory or private root
+// in bytes, as a container runtime's --storage-opt size does.
+func newDfs(rootFS core.FileSystem, upper string, disk uint64, mem []byte, done <-chan struct{}, tmp string) (*dfs, error) {
 	fs := &dfs{
 		mem: mem, done: done, tmpDir: tmp,
 		slots:    indexPool{limit: maxSlots},
@@ -159,6 +162,10 @@ func newDfs(rootFS core.FileSystem, upper string, mem []byte, done <-chan struct
 		pt:       map[int]*pstate{},
 	}
 	fs.cond = sync.NewCond(&fs.mu)
+	fs.cgroups = newCGStore(fs)
+	if disk > 0 {
+		fs.disk = quota.NewBudget(disk)
+	}
 	fs.ov.store = core.NewMetaStore() // inode-keyed guest metadata, shared with the overlay backend
 	if fs.takeSlot() != 0 {           // slot 0 is the main process
 		return nil, errors.New("sandbox: no memory for the channel")
@@ -192,11 +199,13 @@ func newDfs(rootFS core.FileSystem, upper string, mem []byte, done <-chan struct
 		if err := t.Root().SetAttr(core.AttrUpdate{Mode: &mode}); err != nil {
 			return nil, err
 		}
-		fs.rootFS = t
+		if fs.rootFS, err = fs.diskCapped(t, disk); err != nil {
+			return nil, err
+		}
 		fs.buildNS()
 		return fs, nil
 	}
-	if err := fs.mountHostImage(root, upper); err != nil {
+	if err := fs.mountHostImage(root, upper, disk); err != nil {
 		return nil, err
 	}
 	return fs, nil
@@ -208,7 +217,7 @@ func newDfs(rootFS core.FileSystem, upper string, mem []byte, done <-chan struct
 // and the image's owner/mode sidecar hydrated into it. It is the host-storage
 // setup the run-root uses; the generic fs routing (newDfs) only invokes it, so
 // the host paths and host I/O for the root live here, not in the routing layer.
-func (fs *dfs) mountHostImage(root, upper string) error {
+func (fs *dfs) mountHostImage(root, upper string, disk uint64) error {
 	abs, err := filepath.Abs(root)
 	if err != nil {
 		return err
@@ -253,10 +262,24 @@ func (fs *dfs) mountHostImage(root, upper string) error {
 	fs.own(ud)
 	ud.SetMeta(fs.ov.store)
 	ud.LoadSidecar()
+	if up, err = fs.diskCapped(up, disk); err != nil {
+		return err
+	}
 	fs.upper = up
 	fs.overlay = overlayfs.OverlayFS(lower, up)
 	fs.buildNS()
 	return nil
+}
+
+// diskCapped is the writable root layer w capped at disk bytes (w itself for
+// 0): a file takes its size and every object a block, and statfs reports the
+// cap. Its space is drawn from the run's disk, which its tmpfs mounts and
+// unnamed files share.
+func (fs *dfs) diskCapped(w core.FileSystem, disk uint64) (core.FileSystem, error) {
+	if disk == 0 {
+		return w, nil
+	}
+	return quota.Wrap(w, quota.Options{Bytes: disk, ObjectBytes: quota.PageSize, HostCounts: true, Shared: fs.disk})
 }
 
 // buildNS composes the guest's filesystem as a vfs Namespace with the root
@@ -277,26 +300,31 @@ func (fs *dfs) buildNS() {
 // It is never nil for a live guest: buildNS always runs during newDfs.
 func (g *dguest) vns() *namespace.Namespace {
 	gen := g.dfs.dynGen.Load()
+	g.pnsMu.Lock()
 	if (g.pns == nil || g.pnsGen != gen) && !g.pnsBuild {
 		// Building the namespace resolves each mount point, which can walk a
 		// /proc/<pid>/fd magic link whose lstat re-enters vns before the build
 		// finishes. Guard against that so it uses the in-progress view rather
-		// than recursing without bound.
+		// than recursing without bound. A walk from elsewhere meanwhile takes
+		// the view the build replaces.
 		g.pnsBuild = true
+		g.pnsMu.Unlock()
 		ns := g.dfs.guestNS(g)
+		g.pnsMu.Lock()
 		g.pns, g.pnsGen, g.pnsBuild = ns, gen, false
 	}
-	if g.pns == nil {
+	ns := g.pns
+	g.pnsMu.Unlock()
+	if ns == nil {
 		return namespace.NewNamespace(g.dfs.overlay) // re-entered during the first build
 	}
-	return g.pns
+	return ns
 }
 
 // guestNS builds a guest's namespace: the shared root backend plus this guest's
 // own /proc and /sys pseudo mounts and the /dev synthetic∪overlay union.
-// cgStore returns the sandbox's shared cgroup v2 hierarchy, built on first use.
+// cgStore returns the sandbox's shared cgroup v2 hierarchy.
 func (fs *dfs) cgStore() *cgStore {
-	fs.cgOnce.Do(func() { fs.cgroups = newCGStore() })
 	return fs.cgroups
 }
 
@@ -306,7 +334,7 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 	// points.
 	ns.MountShadow("/proc", newPnodeFS(g.procRoot(), devProc, procMagic, "/proc"))
 	ns.MountShadow("/sys", newPnodeFS(sysRoot(fs.cgStore()), devSys, sysfsMagic, "/sys"))
-	ns.MountShadow(cgRoot, newPnodeFS(cgroupDir(fs.cgStore()), devSys, cgroupMagic, cgRoot))
+	ns.MountShadow(cgRoot, newCgroupFS(fs.cgStore(), cgRoot, cgRoot))
 	// /dev unions the synthetic device nodes over the overlay's own /dev.
 	var ovDev core.Node
 	if loc, err := fs.ns.Resolve("/dev", true); err == nil {
@@ -674,6 +702,7 @@ type dguest struct {
 	pns      *namespace.Namespace // this guest's namespace view (overlay + its own /proc,/sys); built lazily by vns
 	pnsGen   uint64               // dfs.dynGen when pns was built; a mismatch rebuilds it to track mount/umount
 	pnsBuild bool                 // vns is building pns; guards re-entry (a mount point that walks a /proc fd link)
+	pnsMu    sync.Mutex           // guards pns, pnsGen and pnsBuild: another process's /proc entries walk this view
 
 	isThread bool // created by clone(CLONE_VM): its exit (nr 93) retires only this slot
 	slotHeld bool // it led a process that outlived it, which keeps its slot (leaderExited)
@@ -725,28 +754,25 @@ func (g *dguest) rbufOf(n int) []byte {
 // when the last reference goes. A stdio entry (stub >= 0) is also the stub's
 // own host fd of that number, which the stub serves itself on the fast path.
 type dfile struct {
-	ops     fileOps // what the description does (fileops.go); nil for a kind still on legacyOps
-	f       *os.File
-	dh      core.File       // a directory's handle, held from open when its node is changed in place, so fstat and attribute changes follow the opened directory wherever its name goes
-	hf      core.File       // a host-backed file's vfs handle: fstat goes through it (hf.Stat), f is only the borrowed data-plane descriptor; nil for non-host and non-file fds
-	dinfo   core.Info       // a directory's stat at open, which fstat reports once the directory is gone from its name (dirAt)
-	sn      core.Node       // a special's vfs node (a mknod'd device, whose data plane may be a host device): fstat reports its identity, the overlay's across copy-up, and, with no hf, its attributes
-	vf      core.File       // a non-host regular file's backing (in-memory, user-defined); nil for host and non-regular fds
-	vn      core.Node       // its node, for fstat and SEEK_END
-	nfs     core.FileSystem // the filesystem vn or sn is in, where Locate finds it
-	fs      *dfs            // set with vf/vn: reaches the per-vnode MAP_SHARED backing (sharedback.go)
-	fpos    int64           // its file offset (laboon owns it; the backing has only ReadAt/WriteAt)
-	fmu     sync.Mutex      // serializes fpos across concurrent read/write on a shared description
-	gp      string          // guest path (resolved, rooted), for relative lookups
-	isDir   bool
-	stub    int         // the stub's host stdio fd this description is, or -1
-	feed    *stdinFeed  // the run's stdin filled by a feed: a read asks it, any other use streams it
-	dents   []dirent    // merged directory listing, built on first getdents64
-	dpos    int         // cursor into dents
-	dmu     sync.Mutex  // guards dents/dpos: a description is shared across threads and forks
-	dirID   core.NodeID // the opened directory's copy-up-stable identity, for getdents
-	dirIDok bool        // dirID was captured (a real directory opened by openat)
-	refs    atomic.Int32
+	ops   fileOps // what the description does (fileops.go); nil for a kind still on legacyOps
+	f     *os.File
+	dh    core.File       // a directory's host handle, held from open, so fstat and attribute changes follow the opened directory wherever its name goes
+	hf    core.File       // a host-backed file's vfs handle: fstat goes through it (hf.Stat), f is only the borrowed data-plane descriptor; nil for non-host and non-file fds
+	sn    core.Node       // a special's vfs node (a mknod'd device, whose data plane may be a host device): fstat reports its identity, the overlay's across copy-up, and, with no hf, its attributes
+	vf    core.File       // a non-host regular file's backing (in-memory, user-defined); nil for host and non-regular fds
+	vn    core.Node       // its node, for fstat and SEEK_END
+	nfs   core.FileSystem // the filesystem vn or sn is in, where Locate finds it
+	fs    *dfs            // set with vf/vn: reaches the per-vnode MAP_SHARED backing (sharedback.go)
+	fpos  int64           // its file offset (laboon owns it; the backing has only ReadAt/WriteAt)
+	fmu   sync.Mutex      // serializes fpos across concurrent read/write on a shared description
+	gp    string          // guest path (resolved, rooted), for relative lookups
+	isDir bool
+	stub  int        // the stub's host stdio fd this description is, or -1
+	feed  *stdinFeed // the run's stdin filled by a feed: a read asks it, any other use streams it
+	dents []dirent   // merged directory listing, built on first getdents64
+	dpos  int        // cursor into dents
+	dmu   sync.Mutex // guards dents/dpos: a description is shared across threads and forks
+	refs  atomic.Int32
 
 	rkind atomic.Uint32 // the host file's readKind, once asked
 
@@ -1184,32 +1210,16 @@ func indexByte(b []byte, c byte) int {
 // Linux's, so dirfd arguments must be compared against the Linux constant.
 const lxAtFdcwd = -100
 
-// rootDir is the overlay-absolute directory the process sees as "/".
-func (g *dguest) rootDir() string {
-	if r := g.chrootRoot(); r != "" {
-		return r
-	}
-	return "/"
-}
-
 // resolve follows symlinks in gp, an absolute path in the Namespace (already
 // joined onto the process root), and returns the symlink-free path it names. followLast controls
 // the final component (lstat/readlink/unlink don't follow).
 func (g *dguest) resolve(gp string, followLast bool) (string, lxErrno) {
-	if loc, e, ok := g.deadRoot(gp); ok {
-		return loc.Path, e
-	}
-	w := namespace.Walk{Root: g.rootDir(), Start: "/", FollowLast: followLast}
-	return g.walk(w, strings.TrimLeft(gp, "/"))
-}
-
-// walk resolves p in the guest's Namespace as w says.
-func (g *dguest) walk(w namespace.Walk, p string) (string, lxErrno) {
-	gp, err := w.Path(g.vns(), p)
+	w := namespace.Walk{Root: g.rootLoc(), Start: g.vns().RootLoc(), FollowLast: followLast}
+	loc, err := w.Loc(g.vns(), strings.TrimLeft(gp, "/"))
 	if err != nil {
 		return "", osErrno(err)
 	}
-	return gp, 0
+	return loc.Path, 0
 }
 
 // walkAt resolves the guest path argument p, relative to dirfd, to the
@@ -1228,16 +1238,10 @@ func (g *dguest) walkLocAt(dirfd int64, p string, followLast bool) (namespace.Lo
 // walkLoc is walkLocAt; with parent, the final name is looked up in its
 // directory, which the location reports (Loc.Dir) for the caller to act in.
 func (g *dguest) walkLoc(dirfd int64, p string, followLast, parent bool) (namespace.Loc, lxErrno) {
-	if loc, ok := g.deadCwd(dirfd, p); ok {
-		return loc, 0
-	}
-	if loc, e, ok := g.deadRoot(p); ok {
-		return loc, e
-	}
-	w := namespace.Walk{Root: g.rootDir(), FollowLast: followLast, Parent: parent}
+	w := namespace.Walk{Root: g.rootLoc(), FollowLast: followLast, Parent: parent}
 	if !path.IsAbs(p) {
 		var e lxErrno
-		if w.Start, w.From, p, e = g.relStart(dirfd, p); e != 0 {
+		if w.Start, e = g.startLoc(dirfd); e != 0 {
 			return namespace.Loc{}, e
 		}
 	}
@@ -1248,67 +1252,20 @@ func (g *dguest) walkLoc(dirfd int64, p string, followLast, parent bool) (namesp
 	return loc, 0
 }
 
-// startDir is the directory a relative path from dirfd starts at.
-func (g *dguest) startDir(dirfd int64) (string, lxErrno) {
+// startLoc is the held directory a relative path from dirfd starts at: the
+// working directory, or the directory dirfd has open.
+func (g *dguest) startLoc(dirfd int64) (namespace.Loc, lxErrno) {
 	if dirfd = int64(int32(dirfd)); dirfd == lxAtFdcwd {
-		return g.getCwd(), 0
+		return g.cwdLoc(), 0
 	}
 	d, ok := g.ft.get(int(dirfd))
 	if !ok {
-		return "", lxEBADF
+		return namespace.Loc{}, lxEBADF
 	}
-	return d.name(), 0
-}
-
-// relStart is where the relative path p from dirfd starts: the path, the
-// held directory when there is one, which the walk begins at whatever was
-// renamed since, and what of p is left to walk from there. Below a removed
-// working directory no name resolves, while ".." leaves it for its parent,
-// as on Linux.
-func (g *dguest) relStart(dirfd int64, p string) (string, namespace.Loc, string, lxErrno) {
-	if int64(int32(dirfd)) != lxAtFdcwd {
-		d, ok := g.ft.get(int(int32(dirfd)))
-		if !ok {
-			return "", namespace.Loc{}, "", lxEBADF
-		}
-		if d.dirNode != nil && d.dirFS != nil {
-			from := namespace.Loc{FS: d.dirFS, Node: d.dirNode, Path: d.name()}
-			if l, ok := g.vns().Locate(from); ok {
-				from.Path = l.Path // wherever anyone moved it
-			}
-			return from.Path, from, p, 0
-		}
-		return d.name(), namespace.Loc{}, p, 0
+	if d.dirNode == nil || d.dirFS == nil {
+		return namespace.Loc{}, lxENOTDIR
 	}
-	c, live := g.cwdNow()
-	if c.pin != nil && !c.gone {
-		return c.path(), namespace.Loc{FS: c.loc.FS, Node: c.pin.node, Path: c.path()}, p, 0
-	}
-	if live {
-		return c.path(), namespace.Loc{}, p, 0
-	}
-	first, rest, _ := strings.Cut(p, "/")
-	if first != ".." {
-		return "", namespace.Loc{}, "", lxENOENT
-	}
-	if rest = strings.TrimLeft(rest, "/"); rest == "" {
-		rest = "."
-	}
-	return path.Dir(c.path()), namespace.Loc{}, rest, 0
-}
-
-// deadCwd is the working directory itself when p names nothing but it ("."
-// and "/" alone) and no path reaches it any more: a removed directory, which
-// the walk cannot reach by its path.
-func (g *dguest) deadCwd(dirfd int64, p string) (namespace.Loc, bool) {
-	if int64(int32(dirfd)) != lxAtFdcwd || strings.Trim(p, "./") != "" || strings.Contains(p, "..") || path.IsAbs(p) {
-		return namespace.Loc{}, false
-	}
-	c, live := g.cwdNow()
-	if live || c.pin == nil {
-		return namespace.Loc{}, false
-	}
-	return c.loc, true
+	return namespace.Loc{FS: d.dirFS, Node: d.dirNode, Path: d.name()}, 0
 }
 
 // linkTarget reads gp as a symlink through the overlay (upper wins, whiteouts
@@ -1388,12 +1345,12 @@ const (
 )
 
 // openDir opens a directory for getdents and fchdir. Its listing is read
-// through the Namespace (readDirNS) and its metadata through its handle or
-// node, so the descriptor behind it is the run's empty directory whatever
-// backs it. The backend's open still decides whether the directory may be
-// opened. A directory a backend serves from memory (tmpfs, WithMount) returns
-// its node too, for fstat; a host one is reached through its handle
-// (dirHandle), a pseudo one through its node by name.
+// through its node (listDir) and its metadata through its handle or node, so
+// the descriptor behind it is the run's empty directory whatever backs it.
+// The backend's open still decides whether the directory may be opened. A
+// directory a backend serves from memory (tmpfs, WithMount) returns its node
+// too, for fstat; a host one is reached through its handle (dirHandle), a
+// pseudo one through its node.
 func (g *dguest) openDir(loc namespace.Loc, gp string) (*os.File, *memFile, lxErrno) {
 	var mem *memFile
 	f, err := loc.Node.Open(os.O_RDONLY)
@@ -1823,11 +1780,7 @@ func (g *dguest) statPath(dirfd int64, pathAddr uint64, flags int64) (lxStat, lx
 			return lxStat{}, lxENOENT
 		}
 		if dirfd == lxAtFdcwd {
-			c, live := g.cwdNow()
-			if !live && c.pin != nil {
-				return g.statLoc(c.loc)
-			}
-			return g.statGuest(c.path())
+			return g.statLoc(g.cwdLoc())
 		}
 		return g.fdStat(dirfd)
 	}
@@ -1841,10 +1794,13 @@ func (g *dguest) statPath(dirfd int64, pathAddr uint64, flags int64) (lxStat, lx
 			return s, e
 		}
 	}
+	if loc.Node == nil {
+		return lxStat{}, lxENOENT
+	}
 	// The walk's own location is stated, not found again by a second walk.
 	st, e := g.statLoc(loc)
-	if g.ov.mk.await(loc.Path) {
-		return g.statNode(loc.Path)
+	if g.ov.mk.await(loc.Path) && loc.Node != nil {
+		return g.statLoc(loc)
 	}
 	return st, e
 }
@@ -1958,8 +1914,8 @@ func HostDevIno(fi os.FileInfo) (dev, ino uint64) {
 		id := ci.ID()
 		return id.Dev, id.Ino
 	}
-	if n, ok := fi.Sys().(*pnode); ok {
-		return n.dev, n.ino
+	if f, ok := fi.(pfi); ok {
+		return f.id.Dev, f.id.Ino
 	}
 	if st, ok := hostfs.StatOf(fi); ok {
 		return st.Dev(), st.Ino()
@@ -1968,16 +1924,11 @@ func HostDevIno(fi os.FileInfo) (dev, ino uint64) {
 }
 
 func (g *dguest) getcwd(bufAddr uint64, n int64) int64 {
-	c, live := g.cwdNow()
+	at, live := g.cwdRef().where(g)
 	if !live {
 		return sErr(lxENOENT) // the cwd was removed
 	}
-	if c.pin == nil {
-		if _, e := g.lstatGuest(c.path()); e != 0 {
-			return sErr(lxENOENT)
-		}
-	}
-	cwd := g.visibleCwd(c.path())
+	cwd := g.visibleCwd(at)
 	b := append([]byte(cwd), 0)
 	if int64(len(b)) > n {
 		return sErr(lxERANGE)
@@ -2007,8 +1958,11 @@ func (g *dguest) dirents(d *dfile, bufAddr uint64, count int64) int64 {
 		if a, err := statOf(d.dirNode); err == nil && a.Kind == core.Dir && a.Nlink == 0 {
 			return sErr(lxENOENT) // a removed directory lists nothing, as on Linux
 		}
-		d.dents = g.readDirNS(d.name(), d)
-		d.dpos = 0
+		dents, err := g.listDir(d)
+		if err != nil {
+			return sErr(osErrno(err))
+		}
+		d.dents, d.dpos = dents, 0
 	}
 	var out []byte
 	for d.dpos < len(d.dents) {
@@ -2041,39 +1995,35 @@ func (g *dguest) dirents(d *dfile, bufAddr uint64, count int64) int64 {
 	return int64(len(out))
 }
 
-// readDirNS lists a directory through the Namespace: the pseudo mounts (/proc,
-// /sys, /dev) from their own nodes, every other path through the overlay (upper
-// over lower, whiteouts and opaque markers applied by the backend), with d_ino
-// carried on each Dirent so no per-entry stat is needed. The order is fixed when
-// the listing is built, so an entry's index is a stable d_off for the life of
-// the open directory.
-func (g *dguest) readDirNS(gp string, pin *dfile) []dirent {
-	loc, err := g.vns().Resolve(gp, true)
-	if err != nil {
-		return nil
+// listDir lists the directory d opened through its node, which reaches that
+// directory wherever its name has gone: the backend applies a union's
+// whiteouts and opaque markers and carries d_ino on each Dirent, so no
+// per-entry stat is needed. ".." is the directory's parent where it is now,
+// or, where its filesystem cannot find it, where the guest last moved it.
+// The order is fixed when the listing is built, so an entry's index is a
+// stable d_off for the life of the open directory. A directory its backend
+// finds gone (a reaped process's /proc/<pid>) fails ENOENT.
+func (g *dguest) listDir(d *dfile) ([]dirent, error) {
+	at := d.name()
+	if l, ok := g.locateOpen(d, at); ok {
+		at = l.Path
 	}
-	if pin != nil && pin.dirIDok && g.ov.canon(loc.Node.ID()) != pin.dirID {
-		// The path now resolves to a different directory than the one this
-		// description was opened on (it was removed and remade, or another
-		// directory was renamed onto its path). As on Linux, where the open
-		// descriptor keeps enumerating the original inode, do not enumerate the
-		// impostor; report an empty (removed) directory.
-		return nil
-	}
-	selfIno := loc.Node.ID().Ino
-	parentIno := uint64(1)
-	if pl, e := g.vns().Resolve(path.Dir(gp), true); e == nil {
+	parentIno := d.dirNode.ID().Ino
+	if pl, err := g.vns().Resolve(path.Dir(at), true); err == nil && at != "/" {
 		parentIno = pl.Node.ID().Ino
 	}
-	ents := []dirent{{name: ".", ino: selfIno, typ: dtDir}, {name: "..", ino: parentIno, typ: dtDir}}
-	des, err := loc.FS.ReadDir(loc.Node)
+	ents := []dirent{{name: ".", ino: d.dirNode.ID().Ino, typ: dtDir}, {name: "..", ino: parentIno, typ: dtDir}}
+	des, err := d.dirFS.ReadDir(d.dirNode)
 	if err != nil {
-		return ents
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		return ents, nil
 	}
 	for _, de := range des {
 		ents = append(ents, dirent{name: de.Name, ino: de.Ino, typ: direntKind(de.Kind)})
 	}
-	return ents
+	return ents, nil
 }
 
 // direntKind maps a core.Kind to a Linux DT_* directory-entry type.
@@ -2134,11 +2084,11 @@ func (g *dguest) readlinkat(dirfd int64, pathAddr, bufAddr uint64, bufsiz int64)
 			target = t
 		}
 	} else {
-		gp, errno := g.lookup(dirfd, pathAddr, false)
+		loc, errno := g.lookupLoc(dirfd, pathAddr, false)
 		if errno != 0 {
 			return sErr(errno)
 		}
-		t, e := g.readlinkGuest(gp)
+		t, e := g.readlinkLoc(loc)
 		if e != 0 {
 			return sErr(e)
 		}
@@ -2152,6 +2102,24 @@ func (g *dguest) readlinkat(dirfd int64, pathAddr, bufAddr uint64, bufsiz int64)
 		return sErr(lxEFAULT)
 	}
 	return int64(len(b)) // readlink returns the byte count, no NUL
+}
+
+// readlinkLoc is readlinkGuest of what the walk found at loc.
+func (g *dguest) readlinkLoc(loc namespace.Loc) (string, lxErrno) {
+	if t, e, ok := g.pseudoReadlink(loc.Path); ok {
+		return t, e
+	}
+	switch {
+	case loc.Node == nil:
+		return "", lxENOENT
+	case loc.Node.Kind() != core.Symlink:
+		return "", lxEINVAL
+	}
+	t, err := loc.Node.Readlink()
+	if err != nil {
+		return "", osErrno(err)
+	}
+	return t, 0
 }
 
 func (g *dguest) readlinkGuest(gp string) (string, lxErrno) {
@@ -2223,14 +2191,10 @@ func (g *dguest) fchdir(fd int64) int64 {
 	if !d.isDir {
 		return sErr(lxENOTDIR)
 	}
-	loc, err := g.vns().Resolve(d.name(), true)
-	switch {
-	case d.dirNode != nil && (err != nil || loc.Node.ID() != d.dirNode.ID()):
-		loc = namespace.Loc{Node: d.dirNode}
-	case err != nil:
-		loc = namespace.Loc{}
+	if d.dirNode == nil || d.dirFS == nil {
+		return sErr(lxENOTDIR)
 	}
-	g.setCwd(dirLoc(d.name(), loc.Node, loc.FS))
+	g.setCwd(dirLoc(d.name(), d.dirNode, d.dirFS))
 	return 0
 }
 

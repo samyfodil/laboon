@@ -3,6 +3,8 @@ package memfs
 import (
 	"io"
 	"os"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -51,6 +53,8 @@ type memNode struct {
 	atime, mtime, ctime int64 // unix nanoseconds
 
 	kids  map[string]*memNode // directory entries
+	up    *memNode            // a directory's parent, nil once it is removed
+	name  string              // a directory's name in up
 	data  []byte              // regular-file content
 	nlink uint32              // names pointing here (a directory's one name)
 }
@@ -115,6 +119,8 @@ func (f *memFS) Create(dir Node, name string, spec CreateSpec) (Node, error) {
 		n.tgt = spec.Target
 	case Chardev, Blockdev, Fifo, Socket:
 		n.rdev = spec.Rdev
+	case Dir:
+		n.up, n.name = d, name
 	}
 	d.kids[name] = n
 	d.touch()
@@ -194,6 +200,9 @@ func (f *memFS) Remove(dir Node, name string, isDir bool) error {
 		c.nlink--
 		c.ctime = memNow()
 	}
+	if c.kind == Dir {
+		c.up = nil
+	}
 	d.touch()
 	return nil
 }
@@ -231,12 +240,38 @@ func (f *memFS) Rename(fromDir Node, from string, toDir Node, to string) error {
 		if dst.nlink > 0 {
 			dst.nlink--
 		}
+		if dst.kind == Dir {
+			dst.up = nil
+		}
 	}
 	delete(fd.kids, from)
 	td.kids[to] = src
+	if src.kind == Dir {
+		src.up, src.name = td, to
+	}
 	fd.touch()
 	td.touch()
 	return nil
+}
+
+// Locate is where the directory n is now, below the root; false once it is
+// removed.
+func (f *memFS) Locate(n Node) (string, bool) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	m, ok := n.(*memNode)
+	if !ok || m.fs != f || m.kind != Dir {
+		return "", false
+	}
+	var names []string
+	for ; m != f.root; m = m.up {
+		if m.up == nil {
+			return "", false
+		}
+		names = append(names, m.name)
+	}
+	slices.Reverse(names)
+	return strings.Join(names, "/"), true
 }
 
 // StatFS reports a tmpfs-shaped statfs: the magic a guest expects for tmpfs and

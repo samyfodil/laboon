@@ -274,12 +274,13 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 
 	// The shared run state (filesystem + process table) outlives any one guest
 	// process, so serve does not own it. Every forked child references it.
-	fs, err := newDfs(cfg.RootFS, cfg.Upper, mem, done, rtmp)
+	fs, err := newDfs(cfg.RootFS, cfg.Upper, cfg.MaxDisk, mem, done, rtmp)
 	if err != nil {
 		return 0, err
 	}
 	defer fs.close()
 	fs.pc.init(cfg.PageCache, cfg.pagePeak)
+	fs.cgStore().setMaxTasks(cfg.MaxTasks)
 	if cfg.RootFS == nil {
 		if path, err = fs.bindProgram(path); err != nil {
 			return 0, fmt.Errorf("laboon: program: %w", err)

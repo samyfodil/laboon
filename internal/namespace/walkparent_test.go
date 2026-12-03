@@ -51,7 +51,7 @@ func TestWalkHeldCached(t *testing.T) {
 	check := func(when string) {
 		t.Helper()
 		for range 2 {
-			loc, err := Walk{From: held}.Loc(ns, "f")
+			loc, err := Walk{Start: held}.Loc(ns, "f")
 			if err != nil || loc.Node == nil || loc.Node.ID() != want.Node.ID() {
 				t.Fatalf("%s: f = %+v %v, want the held directory's", when, loc, err)
 			}
@@ -82,9 +82,9 @@ func TestWalkParent(t *testing.T) {
 		t.Fatal(err)
 	}
 	held := Loc{FS: m, Node: a, Path: "/a"}
-	for _, w := range []Walk{{Parent: true}, {Parent: true, From: held}} {
+	for _, w := range []Walk{{Parent: true}, {Parent: true, Start: held}} {
 		p := "/a/"
-		if w.From.Node != nil {
+		if w.Start.Node != nil {
 			p = ""
 		}
 		loc, err := w.Loc(ns, p+"f")
@@ -105,7 +105,7 @@ func TestWalkParent(t *testing.T) {
 	if _, err := m.Create(root, "a", CreateSpec{Kind: Dir, Mode: 0o755}); err != nil {
 		t.Fatal(err)
 	}
-	loc, err := Walk{Parent: true, From: held}.Loc(ns, "f")
+	loc, err := Walk{Parent: true, Start: held}.Loc(ns, "f")
 	if err != nil || loc.Node == nil || loc.Node.ID() != f.ID() || loc.Dir.ID() != a.ID() {
 		t.Fatalf("f from the renamed directory: %+v %v", loc, err)
 	}

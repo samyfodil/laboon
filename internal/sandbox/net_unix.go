@@ -52,7 +52,10 @@ type dsock struct {
 	vpeer      []byte // vnet: the loopback or virtual-network peer a virtual datagram socket is connected to
 	unlink     string // host file of an abstract name, removed with the socket
 	listening  bool
-	wrShut     bool // its write side is shut down
+	adopted    bool       // received from outside the run: others may hold it too
+	held       *heldMsg   // a message a peek took off the host socket (holdPeeked)
+	rmu        sync.Mutex // serializes receives where a peek may take a message off the host socket (hostPeeksRights)
+	wrShut     bool       // its write side is shut down
 	rcvTimeo   time.Duration
 	sndTimeo   time.Duration
 	opts       map[[2]int]int32 // Linux-only options kept for getsockopt
@@ -143,8 +146,6 @@ type dnet struct {
 	dnsFrom   map[string]int         // family + server sockaddr -> sender fd
 	dnsPort   map[[2]int][]byte      // {family, sender port} -> server sockaddr
 	dnsTCP    net.Listener           // DNS over TCP, started on first use
-	lent      map[[2]uint64]lent     // descriptions in flight over SCM_RIGHTS, by token
-	seqs      map[uint64]*seqPair    // seqpacket pairs on their way to an acceptor, by token (seqConnect)
 
 	vports  map[vkey]*vport              // vnet: stream endpoint reservations by (scope, ip, port)
 	vudps   map[vkey]*vport              // vnet: datagram endpoint reservations
@@ -163,7 +164,7 @@ type dnet struct {
 
 func (g *dguest) netState() *dnet {
 	g.dfs.netOnce.Do(func() {
-		n := &dnet{eg: newEgress(g.cfg), names: map[string][]byte{}, conns: map[string]*credLink{}, dnsFrom: map[string]int{}, dnsPort: map[[2]int][]byte{}, lent: map[[2]uint64]lent{}, seqs: map[uint64]*seqPair{}, vports: map[vkey]*vport{}, vudps: map[vkey]*vport{}, vconns: map[string]vconn{}, vEphem: 32768, ipNetns: map[uint32]int32{}}
+		n := &dnet{eg: newEgress(g.cfg), names: map[string][]byte{}, conns: map[string]*credLink{}, dnsFrom: map[string]int{}, dnsPort: map[[2]int][]byte{}, vports: map[vkey]*vport{}, vudps: map[vkey]*vport{}, vconns: map[string]vconn{}, vEphem: 32768, ipNetns: map[uint32]int32{}}
 		if dir, err := os.MkdirTemp("/tmp", netTmpPrefix()); err == nil {
 			n.dir = dir
 		}
@@ -174,6 +175,7 @@ func (g *dguest) netState() *dnet {
 }
 
 func (n *dnet) close() {
+	releaseTokens(func(_ [2]uint64, l lent) bool { return l.run == n })
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for _, fd := range n.dnsFrom {
@@ -181,11 +183,6 @@ func (n *dnet) close() {
 	}
 	if n.dnsTCP != nil {
 		n.dnsTCP.Close()
-	}
-	for k, l := range n.lent {
-		l.d.unref()
-		unix.Close(l.w)
-		delete(n.lent, k)
 	}
 	for _, m := range n.pubs {
 		for _, pub := range m {
@@ -452,13 +449,12 @@ func (g *dguest) unixTarget(raw []byte) (unixReach, []byte, lxErrno) {
 		p := n.abstractPath(g.ps.netns.Load(), name)
 		return func(op func(*unix.SockaddrUnix) error) error { return n.viaShort(p, op) }, canon, 0
 	}
-	gp, e := g.walkAt(lxAtFdcwd, name, true)
+	loc, e := g.walkLocAt(lxAtFdcwd, name, true)
 	if e != 0 {
 		return nil, nil, e
 	}
-	loc, err := g.vns().Resolve(gp, true)
-	if err != nil {
-		return nil, nil, osErrno(err)
+	if loc.Node == nil {
+		return nil, nil, lxENOENT
 	}
 	return func(op func(*unix.SockaddrUnix) error) error {
 		if s, ok := loc.FS.(core.SocketFS); ok {
@@ -595,29 +591,18 @@ func (g *dguest) bind(fd int64, addr, addrlen uint64) int64 {
 // bound at a supervisor path the node's identity finds (nodeSock). It returns
 // the address hfd was bound at, which the kernel reports for it.
 func (g *dguest) bindPath(hfd int, name string) (string, lxErrno) {
-	gp, e := g.walkAt(lxAtFdcwd, name, false)
+	loc, e := g.walkLocAt(lxAtFdcwd, name, false)
 	if e != 0 {
 		return "", e
 	}
-	if fi, e := g.lstatGuest(path.Dir(gp)); e != 0 {
+	gp := loc.Path
+	ploc, e := g.sockDir(loc)
+	if e != 0 {
 		return "", e
-	} else if !fi.IsDir() {
-		return "", lxENOTDIR
-	}
-	if _, e := g.lstatGuest(gp); e == 0 {
-		return "", lxEADDRINUSE
-	} else if e != lxENOENT {
-		return "", e
-	}
-	if e := g.dacCreate(gp); e != 0 {
-		return "", e
-	}
-	ploc, err := g.vns().Resolve(path.Dir(gp), true)
-	if err != nil {
-		return "", osErrno(err)
 	}
 	n := g.netState()
 	var bound string
+	var err error
 	if s, ok := ploc.FS.(core.SocketFS); ok {
 		_, err = s.BindSocket(ploc.Node, path.Base(gp), func(addr string) error {
 			bound = addr
@@ -1149,10 +1134,15 @@ func (g *dguest) sockIoctl(d *dfile, req, arg uint64) (int64, bool) {
 	var err error
 	switch req {
 	case lxFionread:
-		if sp := d.sk.sp; sp != nil {
-			v = sp.inq(d.sk.side)
-		} else {
+		held, ok := d.sk.heldLen()
+		switch {
+		case ok && d.sk.typ != lxSockStream:
+			v = held
+		case d.sk.sp != nil:
+			v = d.sk.sp.inq(d.sk.side) + held
+		default:
 			v, err = sockInq(hostFd(d.f), d.sk.typ == lxSockStream)
+			v += held
 		}
 	case lxSiocatmark:
 		v, err = unix.IoctlGetInt(hostFd(d.f), hostSIOCATMARK)

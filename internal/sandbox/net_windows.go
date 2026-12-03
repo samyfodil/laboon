@@ -10,12 +10,12 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"path"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/samyfodil/laboon/core"
+	"github.com/samyfodil/laboon/internal/namespace"
 	"golang.org/x/sys/windows"
 )
 
@@ -444,6 +444,10 @@ func (g *dguest) socketpair(family, typ, proto int, svAddr uint64) int64 {
 	return 0
 }
 
+// dropQueued does nothing: a Windows socket's queues are the supervisor's,
+// and its close releases the descriptions they hold.
+func (d *dfile) dropQueued() {}
+
 // close is the socket's end with its last description.
 func (s *dsock) close() {
 	s.nsRef.drop()
@@ -648,16 +652,16 @@ func (g *dguest) unixKey(s *dsock, raw []byte, create bool) (key any, canon []by
 	if abstract {
 		return absKey{s.netns, name}, canon, 0
 	}
-	gp, e := g.walkAt(lxAtFdcwd, name, !create)
+	loc, e := g.walkLocAt(lxAtFdcwd, name, !create)
 	if e != 0 {
 		return nil, nil, e
 	}
 	if create {
-		if e := g.mkSockNode(gp); e != 0 {
+		if loc.Node, e = g.mkSockNode(loc); e != 0 {
 			return nil, nil, e
 		}
 	}
-	fi, e := g.lstatGuest(gp)
+	fi, e := g.lstatFound(loc)
 	if e != 0 {
 		return nil, nil, e
 	}
@@ -673,31 +677,19 @@ func (g *dguest) unixKey(s *dsock, raw []byte, create bool) (key any, canon []by
 
 // mkSockNode creates the socket node a bind names, as mknod would: the parent
 // must exist and the name must not.
-func (g *dguest) mkSockNode(gp string) lxErrno {
-	if fi, e := g.lstatGuest(path.Dir(gp)); e != 0 {
-		return e
-	} else if !fi.IsDir() {
-		return lxENOTDIR
-	}
-	if _, e := g.lstatGuest(gp); e == 0 {
-		return lxEADDRINUSE
-	} else if e != lxENOENT {
-		return e
-	}
-	if e := g.dacCreate(gp); e != 0 {
-		return e
+func (g *dguest) mkSockNode(loc namespace.Loc) (core.Node, lxErrno) {
+	ploc, e := g.sockDir(loc)
+	if e != 0 {
+		return nil, e
 	}
 	// Create the socket node through the overlay backend, which copies up the
 	// parents and makes the typed node in the writable top.
-	ploc, err := g.vns().Resolve(path.Dir(gp), true)
+	n, err := g.create(ploc, loc.Path, core.CreateSpec{Kind: core.Socket, Mode: g.createPerm(0o777)})
 	if err != nil {
-		return osErrno(err)
+		return nil, osErrno(err)
 	}
-	if _, err := g.create(ploc, gp, core.CreateSpec{Kind: core.Socket, Mode: g.createPerm(0o777)}); err != nil {
-		return osErrno(err)
-	}
-	g.notify(gp, inCreate, 0)
-	return 0
+	g.notify(loc.Path, inCreate, 0)
+	return n, 0
 }
 
 // ---- bind / listen / accept / connect -------------------------------------------
@@ -1253,13 +1245,12 @@ func (g *dguest) hostUnixConnect(d *dfile, raw, canon []byte) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
-	gp, e := g.walkAt(lxAtFdcwd, name, true)
+	loc, e := g.walkLocAt(lxAtFdcwd, name, true)
 	if e != 0 {
 		return sErr(e)
 	}
-	loc, err := g.vns().Resolve(gp, true)
-	if err != nil {
-		return sErr(osErrno(err))
+	if loc.Node == nil {
+		return sErr(lxENOENT)
 	}
 	sfs, ok := loc.FS.(core.SocketFS)
 	if !ok {
@@ -1276,7 +1267,7 @@ func (g *dguest) hostUnixConnect(d *dfile, raw, canon []byte) int64 {
 	}
 	n.mu.Unlock()
 	var c net.Conn
-	err = sfs.ReachSocket(loc.Node, func(addr string) error {
+	err := sfs.ReachSocket(loc.Node, func(addr string) error {
 		var err error
 		c, err = net.Dial("unix", addr)
 		return err

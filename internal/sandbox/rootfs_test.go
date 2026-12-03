@@ -16,7 +16,7 @@ func TestRootFSWiring(t *testing.T) {
 	if _, ok := HostRootPath(mem); ok {
 		t.Fatalf("a memFS is not a host root")
 	}
-	fs, err := newDfs(mem, "", nil, nil, t.TempDir())
+	fs, err := newDfs(mem, "", 0, nil, nil, t.TempDir())
 	if err != nil {
 		t.Fatalf("newDfs(memFS): %v", err)
 	}
@@ -37,7 +37,7 @@ func TestRootFSWiring(t *testing.T) {
 	if p, ok := HostRootPath(hr); !ok || p != dir {
 		t.Fatalf("HostRootPath(HostRoot(%q)) = %q, %v", dir, p, ok)
 	}
-	hfs, err := newDfs(hr, "", nil, nil, t.TempDir())
+	hfs, err := newDfs(hr, "", 0, nil, nil, t.TempDir())
 	if err != nil {
 		t.Fatalf("newDfs(HostRoot): %v", err)
 	}

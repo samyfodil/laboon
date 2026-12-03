@@ -148,6 +148,28 @@ func WithPageCache(bytes int64) Option {
 	return func(o *options) { o.cfg.PageCache = bytes }
 }
 
+// WithMaxDisk caps the run's writable root layer in bytes (0, the default, is
+// unlimited), as docker run --storage-opt size does: what the guest writes over
+// its image, or to its private root when it has none. A file takes its size,
+// sparse or not, plus a 4 KiB block, and any other object a block; a write
+// past the cap fails with ENOSPC, one that partly fits is short, and statfs of
+// / reports the cap. The run's tmpfs mounts (laboon keeps them on host disk),
+// /dev/shm among them, and its unnamed files (memfd, O_TMPFILE) draw on the
+// same cap, beside a tmpfs's own size=, so the cap bounds all the host disk
+// the run writes.
+func WithMaxDisk(bytes uint64) Option {
+	return func(o *options) { o.cfg.MaxDisk = bytes }
+}
+
+// WithMaxTasks sets pids.max of the run's root cgroup, /sys/fs/cgroup as the
+// guest sees it (0, the default, is unlimited), as docker run --pids-limit
+// does: the guest's threads and its processes not yet reaped count together,
+// and a fork or thread creation past it fails with EAGAIN. The guest cannot
+// raise it; a cgroup it creates below takes limits of its own.
+func WithMaxTasks(n int) Option {
+	return func(o *options) { o.cfg.MaxTasks = n }
+}
+
 // WithNet enables networking: guest sockets are proxied to host sockets.
 // Without it the guest has loopback only, as Linux has with no network. The
 // guest reaches public addresses only: private, CGNAT, link-local (cloud

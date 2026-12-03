@@ -29,3 +29,11 @@ func DefinitelyNotExist(err error) bool {
 	var d *doubtful
 	return errors.Is(err, fs.ErrNotExist) && !errors.As(err, &d)
 }
+
+// ErrStale is the error of an operation on a node whose object its name no
+// longer reaches and that the backend cannot reach otherwise: the caller
+// resolves the name again, as Linux retries a lookup that met ESTALE.
+const ErrStale = Errno(116)
+
+// Stale is ErrStale for op on p.
+func Stale(op, p string) error { return &fs.PathError{Op: op, Path: p, Err: ErrStale} }

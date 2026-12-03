@@ -136,6 +136,27 @@ func keventKey(e unix.Kevent_t) uint16 {
 	return ^uint16(0)
 }
 
+// hostHeld is what a read of host descriptor fd could take now. Darwin's
+// FIONREAD of a FIFO open for reading and writing asks its write side, which
+// holds nothing, so a pipe's count is its read filter's, as poll sees it.
+func hostHeld(fd int) (int, error) {
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFIFO {
+		return unix.IoctlGetInt(fd, hostFIONREAD)
+	}
+	kq, err := unix.Kqueue()
+	if err != nil {
+		return 0, err
+	}
+	defer unix.Close(kq)
+	out := make([]unix.Kevent_t, 1)
+	n, err := unix.Kevent(kq, []unix.Kevent_t{{Ident: uint64(fd), Filter: unix.EVFILT_READ, Flags: unix.EV_ADD}}, out, &unix.Timespec{})
+	if err != nil || n == 0 || out[0].Flags&unix.EV_ERROR != 0 {
+		return 0, err
+	}
+	return int(out[0].Data), nil
+}
+
 // hostLevel is the readiness of host descriptor fd now, in Linux's poll bits.
 // Darwin's poll(2) does not support devices, so the answer is a throwaway
 // kqueue's, read the way Linux reports the file: a pipe at hangup with nothing

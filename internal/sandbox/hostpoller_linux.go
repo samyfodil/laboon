@@ -103,6 +103,9 @@ func (p *hostPoller) drain() {
 
 func (p *hostPoller) fds() []int { return p.epfd[:] }
 
+// hostHeld is what a read of host descriptor fd could take now.
+func hostHeld(fd int) (int, error) { return unix.IoctlGetInt(fd, hostFIONREAD) }
+
 // hostLevel is the readiness of host descriptor fd now, in Linux's poll bits,
 // which on Linux are the host's own; a descriptor the host cannot poll is
 // always ready.

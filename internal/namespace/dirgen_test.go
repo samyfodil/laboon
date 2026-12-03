@@ -25,7 +25,7 @@ func TestResolveCacheDirScoped(t *testing.T) {
 		mustLoc(t, ns, "/a/f", true)
 		mustLoc(t, ns, "/b/g", true)
 		mustLoc(t, ns, "/l/x/y", true)
-		walkPath(t, ns, Walk{Start: "/a/d", FollowLast: true}, "x/y")
+		walkPath(t, ns, Walk{Start: heldAt(t, ns, "/a/d"), FollowLast: true}, "x/y")
 		wantGone(t, ns, "/b/nope")
 	}
 	// The first create in /b copies /b up, which changes the root; the next
@@ -42,7 +42,7 @@ func TestResolveCacheDirScoped(t *testing.T) {
 	mustLoc(t, ns, "/a/d/x/y", true)
 	mustLoc(t, ns, "/a/f", true)
 	mustLoc(t, ns, "/l/x/y", true)
-	walkPath(t, ns, Walk{Start: "/a/d", FollowLast: true}, "x/y")
+	walkPath(t, ns, Walk{Start: heldAt(t, ns, "/a/d"), FollowLast: true}, "x/y")
 	if n := c.lookups.Load(); n != 0 {
 		t.Errorf("a create in /b cost %d lookups elsewhere", n)
 	}
@@ -71,7 +71,7 @@ func TestResolveCacheDirScoped(t *testing.T) {
 		t.Fatalf("/gone/x/y reads %q", got)
 	}
 	wantGone(t, ns, "/z/d/x/y")
-	if gp := walkPath(t, ns, Walk{Start: "/gone", FollowLast: true}, "x/../x/y"); gp != "/gone/x/y" {
+	if gp := walkPath(t, ns, Walk{Start: heldAt(t, ns, "/gone"), FollowLast: true}, "x/../x/y"); gp != "/gone/x/y" {
 		t.Fatalf("x/../x/y from /gone = %q", gp)
 	}
 
@@ -83,7 +83,7 @@ func TestResolveCacheDirScoped(t *testing.T) {
 	}
 	wantGone(t, ns, "/a/d/x/y")
 	wantGone(t, ns, "/l/x/y")
-	if _, err := (Walk{Start: "/a/d", FollowLast: true}).Path(ns, "x/y/q"); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := (Walk{Start: heldAt(t, ns, "/a/d"), FollowLast: true}).Path(ns, "x/y/q"); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("x/y/q from /a/d after the remove: %v", err)
 	}
 
@@ -95,7 +95,7 @@ func TestResolveCacheDirScoped(t *testing.T) {
 	}
 	wantGone(t, ns, "/a/d/x")
 	mustLoc(t, ns, "/b/d/x", true)
-	if gp := walkPath(t, ns, Walk{Start: "/b", FollowLast: true}, "d/x"); gp != "/b/d/x" {
+	if gp := walkPath(t, ns, Walk{Start: heldAt(t, ns, "/b"), FollowLast: true}, "d/x"); gp != "/b/d/x" {
 		t.Fatalf("d/x from /b = %q", gp)
 	}
 }

@@ -94,12 +94,13 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 	if upper == "" {
 		upper = testUpper
 	}
-	fs, err := newDfs(cfg.RootFS, upper, mem, done, tmp)
+	fs, err := newDfs(cfg.RootFS, upper, cfg.MaxDisk, mem, done, tmp)
 	if err != nil {
 		return 0, err
 	}
 	defer fs.close()
 	fs.pc.init(cfg.PageCache, cfg.pagePeak)
+	fs.cgStore().setMaxTasks(cfg.MaxTasks)
 	fs.backSlot = chans.back
 	if cfg.RootFS == nil {
 		if prog, err = fs.bindProgram(prog); err != nil {

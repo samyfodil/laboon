@@ -562,24 +562,32 @@ func (p *pipeEnd) close(int64) { p.release() }
 func (p *pipeEnd) resize(int32) lxErrno { return 0 }
 
 // poll is the end's readiness, with w queued for its next change, arming the
-// watcher when there is no data yet.
+// watcher when there is no data yet. A read end whose writers are gone is
+// POLLHUP, and POLLIN too only while bytes are left, as Linux's pipe_poll.
 func (p *pipeEnd) poll(w *waiter) uint16 {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	queue(&p.wq, w)
 	switch {
 	case p.out:
-		if !p.busy {
+		busy := p.busy
+		p.mu.Unlock()
+		if !busy {
 			return pollOutSet
 		}
+		return 0
 	case p.ready:
-		if p.eof {
+		eof := p.eof
+		p.mu.Unlock()
+		if !eof {
+			return pollInSet
+		}
+		if p.avail() > 0 {
 			return pollInSet | lxPollHup
 		}
-		return pollInSet
-	default:
-		p.arm()
+		return lxPollHup
 	}
+	p.arm()
+	p.mu.Unlock()
 	return 0
 }
 

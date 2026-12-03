@@ -420,6 +420,9 @@ func (g *dguest) regRead(d *dfile, v [][2]uint64, off int64) int64 {
 		}
 		if m > 0 {
 			if g.scatter(v, total, b[:m]) != 0 {
+				if total == 0 {
+					return sErr(lxEFAULT)
+				}
 				break
 			}
 			total += m

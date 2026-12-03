@@ -1,7 +1,6 @@
 package sandbox
 
 import (
-	"errors"
 	"io"
 
 	"github.com/samyfodil/laboon/core"
@@ -47,11 +46,8 @@ func (opathOps) stat(g *dguest, d *dfile) (lxStat, lxErrno) {
 }
 
 func (opathOps) statfs(g *dguest, d *dfile) (core.StatFS, error) {
-	if sf, ok := d.path.FS.(core.StatFSer); ok && d.path.Node != nil {
-		st, err := sf.StatFS(d.path.Node)
-		if !errors.Is(err, errors.ErrUnsupported) {
-			return st, err
-		}
+	if d.path.Node != nil {
+		return g.statfsLoc(d.path)
 	}
 	return g.statfsPath(d.name())
 }

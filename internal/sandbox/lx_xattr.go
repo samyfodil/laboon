@@ -63,11 +63,11 @@ func (g *dguest) noXattrCall(op, kind uint64, a [6]uint64) int64 {
 		}
 		x = g.fdXattrInode(d)
 	} else {
-		gp, e := g.lookup(lxAtFdcwd, a[0], kind == 0)
+		loc, e := g.lookupLoc(lxAtFdcwd, a[0], kind == 0)
 		if e != 0 {
 			return sErr(e)
 		}
-		fi, e := g.lstatGuest(gp)
+		fi, e := g.lstatFound(loc)
 		if e != 0 {
 			return sErr(e)
 		}
