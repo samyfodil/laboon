@@ -1,0 +1,84 @@
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+// An open whose path has a component swapped between a directory and a
+// symlink must act on one object: an unprivileged user never reads a root-only
+// file through the link, and a chrooted process never reads outside its root.
+// Each mode swaps "a" and "b" while readers open "path" and report content
+// starting with "bad".
+#define ROUNDS 20000
+static const char *a, *b, *target, *bad;
+static volatile int stop, leaked;
+static int base = -1; // with it, open target beneath it by openat2 RESOLVE_BENEATH
+struct how { unsigned long long flags, mode, resolve; };
+static void *swapper(void *x) {
+	(void)x;
+	while (!stop)
+		syscall(SYS_renameat2, AT_FDCWD, a, AT_FDCWD, b, 2 /* RENAME_EXCHANGE */);
+	return 0;
+}
+static void *reader(void *x) {
+	char buf[64];
+	(void)x;
+	for (int i = 0; i < ROUNDS && !stop; i++) {
+		struct how h = {O_RDONLY, 0, 0x08 /* RESOLVE_BENEATH */};
+		int fd = base < 0 ? open(target, O_RDONLY) : (int)syscall(437, base, target, &h, sizeof h);
+		if (fd < 0) continue;
+		int n = read(fd, buf, sizeof buf - 1);
+		close(fd);
+		if (n > 0 && !strncmp(buf, bad, strlen(bad))) leaked = stop = 1;
+	}
+	return 0;
+}
+static void put(const char *p, const char *s, int mode) {
+	int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, mode);
+	if (fd < 0 || write(fd, s, strlen(s)) < 0) { perror(p); exit(10); }
+	close(fd);
+}
+int main(int argc, char **argv) {
+	if (argc < 2) return 2;
+	if (!strcmp(argv[1], "dac")) {
+		mkdir("/tmp/etc", 0755);
+		put("/tmp/etc/shadow", "ROOTONLY", 0600);
+		chmod("/tmp", 01777);
+		if (setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) { perror("setuid"); return 11; }
+		if (open("/tmp/etc/shadow", O_RDONLY) >= 0) { puts("direct open of a root-only file succeeded"); return 12; }
+		mkdir("/tmp/real", 0755);
+		put("/tmp/real/shadow", "mine", 0644);
+		if (symlink("/tmp/etc", "/tmp/d")) { perror("symlink"); return 13; }
+		a = "/tmp/d", b = "/tmp/real", target = "/tmp/d/shadow", bad = "ROOTONLY";
+	} else if (!strcmp(argv[1], "beneath")) {
+		put("/tmp/outside", "OUTSIDE", 0644);
+		mkdir("/tmp/base", 0755);
+		mkdir("/tmp/base/real", 0755);
+		put("/tmp/base/real/outside", "beneath", 0644);
+		if (symlink("/tmp", "/tmp/base/d")) { perror("symlink"); return 13; }
+		if ((base = open("/tmp/base", O_RDONLY | O_DIRECTORY)) < 0) { perror("base"); return 11; }
+		a = "/tmp/base/d", b = "/tmp/base/real", target = "d/outside", bad = "OUTSIDE";
+	} else {
+		put("/tmp/outside", "OUTSIDE", 0644);
+		mkdir("/tmp/jail", 0755);
+		mkdir("/tmp/jail/real", 0755);
+		mkdir("/tmp/jail/real/tmp", 0755);
+		put("/tmp/jail/real/tmp/outside", "in-jail", 0644);
+		if (chroot("/tmp/jail") || chdir("/")) { perror("chroot"); return 11; }
+		if (open("/tmp/outside", O_RDONLY) >= 0) { puts("direct open outside the root succeeded"); return 12; }
+		if (symlink("/", "/d")) { perror("symlink"); return 13; }
+		a = "/d", b = "/real", target = "/d/tmp/outside", bad = "OUTSIDE";
+	}
+	pthread_t s, r[4];
+	pthread_create(&s, 0, swapper, 0);
+	for (int i = 0; i < 4; i++) pthread_create(&r[i], 0, reader, 0);
+	for (int i = 0; i < 4; i++) pthread_join(r[i], 0);
+	stop = 1;
+	pthread_join(s, 0);
+	if (leaked) { printf("%s: read %s through the swapped link\n", argv[1], bad); return 1; }
+	puts("OPENRACE-OK");
+	return 0;
+}
