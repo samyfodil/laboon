@@ -320,6 +320,7 @@ func (g *dguest) cloneNamespaces(ps *pstate, gpid int, r cloneReq) {
 		ps.uts = g.utsNS().clone()
 	}
 	if flags&lxCloneNewNs != 0 {
+		fs.inheritMounts(g.ps.mntns, fs.nextNsID)
 		ps.mntns = fs.nextNsID // its mounts are dropped when it empties
 		fs.nextNsID++
 	}

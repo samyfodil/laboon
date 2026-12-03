@@ -354,10 +354,10 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 		ns.MountShadow(m.at, m.mfs) // Config.Mounts host-directory binds
 	}
 	for _, m := range dm {
-		// A guest sees the mount(2) mounts of its own mount namespace, plus the
-		// root namespace's (a CLONE_NEWNS child inherits those). A mount made in
-		// one namespace must not appear in a sibling's -- e.g. one nested
-		// container must not see another's mounts.
+		// A guest sees the mount(2) mounts of its own mount namespace (which
+		// started with a copy of its parent's, inheritMounts), plus the root
+		// namespace's. A mount made in one namespace must not appear in a
+		// sibling's -- e.g. one nested container must not see another's mounts.
 		if m.ns != g.ps.mntns && m.ns != 0 {
 			continue
 		}

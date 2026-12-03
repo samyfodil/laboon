@@ -534,11 +534,13 @@ func (g *dguest) unshare(flags int64) int64 {
 	}
 	const cloneNewNs = 0x00020000
 	if flags&cloneNewNs != 0 {
-		// unshare(CLONE_NEWNS) moves the caller into a new mount namespace; the
-		// mounts it then makes (a container runtime's relocated /proc and tmpfs
-		// mounts) are tagged with it and dropped when its last process exits.
+		// unshare(CLONE_NEWNS) moves the caller into a new mount namespace with
+		// a copy of its mounts; the mounts it then makes (a container runtime's
+		// relocated /proc and tmpfs mounts) are tagged with it and dropped when
+		// its last process exits.
 		fs := g.dfs
 		fs.mu.Lock()
+		fs.inheritMounts(g.ps.mntns, fs.nextNsID)
 		g.ps.mntns = fs.nextNsID
 		fs.nextNsID++
 		fs.mu.Unlock()
