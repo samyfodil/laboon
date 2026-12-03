@@ -28,6 +28,19 @@ func suspendThread(h windows.Handle) bool {
 	return uint32(n) != 0xffffffff
 }
 
+// stopThread suspends thread h and returns once it has stopped:
+// SuspendThread returns before that, GetThreadContext waits for it.
+func stopThread(h windows.Handle) bool {
+	if !suspendThread(h) {
+		return false
+	}
+	buf := make([]byte, unsafe.Sizeof(winContext{})+16)
+	ctx := (*winContext)(unsafe.Pointer((uintptr(unsafe.Pointer(&buf[0])) + 15) &^ 15))
+	ctx.ContextFlags = contextFull
+	procGetThreadContext.Call(uintptr(h), uintptr(unsafe.Pointer(ctx)))
+	return true
+}
+
 // dupThread returns a handle of the caller's own to thread h, 0 if it cannot.
 func dupThread(h windows.Handle) windows.Handle {
 	cur := windows.CurrentProcess()

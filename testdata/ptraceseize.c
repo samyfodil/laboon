@@ -15,9 +15,9 @@
 //            whose other thread spins: it reports an EVENT_STOP with SIGSTOP
 //            at once, without a SIGCONT, while the other thread stays
 //            stopped; detached, the process is still stopped until SIGCONT.
-//   stop-many (only when named) a process whose four other threads spin
-//            stops itself, 1000 times: once its stop is reported, no thread
-//            runs.
+//   stop-many (only when named) a process whose four threads spin is
+//            stopped and continued 1000 times: once a stop is reported, no
+//            thread runs.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -233,32 +233,31 @@ static int still(unsigned long *snap) {
 }
 
 static void t_stop_many(void) {
-	int ran = 0;
+	many = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	pid_t c = fork();
+	if (c == 0) {
+		pthread_t t;
+		for (long i = 0; i < 4; i++)
+			pthread_create(&t, 0, many_spinner, (void *)i);
+		for (;;)
+			pause();
+	}
+	for (int i = 0; i < 4; i++)
+		while (many[i * 8] == 0)
+			;
+	int ran = 0, st;
 	for (int k = 0; k < 1000; k++) {
-		// Fresh counters each time: the last child's threads may still be
-		// ending after its exit is reported.
-		many = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-		pid_t c = fork();
-		if (c == 0) {
-			pthread_t t;
-			for (long i = 0; i < 4; i++)
-				pthread_create(&t, 0, many_spinner, (void *)i);
-			for (int i = 0; i < 4; i++)
-				while (many[i * 8] == 0)
-					;
-			raise(SIGSTOP);
-			_exit(4);
-		}
-		int st;
 		unsigned long snap[4];
+		kill(c, SIGSTOP);
 		waitpid(c, &st, WUNTRACED);
 		for (int i = 0; i < 4; i++)
 			snap[i] = many[i * 8];
 		ran += !still(snap);
 		kill(c, SIGCONT);
-		waitpid(c, &st, 0);
-		munmap((void *)many, 4096);
+		waitpid(c, &st, WCONTINUED);
 	}
+	kill(c, SIGKILL);
+	waitpid(c, &st, 0);
 	CHECK(ran == 0, "of 1000 reported stops, threads still ran after %d", ran);
 }
 
