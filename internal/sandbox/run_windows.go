@@ -273,6 +273,12 @@ func (r *procRun) boot(dg *dguest, src imageSrc, argv, env []string, ready func(
 		}
 		fs.mu.Unlock()
 		fs.watchStub(int(pid), sp.proc)
+		if stubStartHook != nil && dg.ps.tgid == 1 {
+			stubStartHook(func() {
+				windows.TerminateProcess(sp.proc, 128+9)
+				windows.WaitForSingleObject(sp.proc, windows.INFINITE)
+			})
+		}
 	}
 
 	err := ch.wait()

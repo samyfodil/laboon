@@ -517,6 +517,12 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 			fs.run.mainGone(err)
 		}
 	}()
+	if stubStartHook != nil {
+		stubStartHook(func() {
+			unix.Kill(cmd.Process.Pid, unix.SIGKILL)
+			<-done
+		})
+	}
 
 	code, runErr := serve(ch, fs, mp, cfg)
 

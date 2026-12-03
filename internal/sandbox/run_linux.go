@@ -170,6 +170,12 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 	}()
 	defer func() { <-reaped }()
 	defer unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
+	if stubStartHook != nil {
+		stubStartHook(func() {
+			unix.Kill(cmd.Process.Pid, unix.SIGKILL)
+			<-reaped
+		})
+	}
 
 	fs.run = &runInfo{stubFile: stubFile, chanFile: chanFile, life: lifeline, entryOff: entryOff,
 		pgid: cmd.Process.Pid, xfer: xferSup}
