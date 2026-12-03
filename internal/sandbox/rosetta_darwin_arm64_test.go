@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -60,5 +61,35 @@ func TestRosettaHostExecStack(t *testing.T) {
 	code, err := Run(context.Background(), prog, Config{Args: []string{"execstack"}, Stdout: &out, Stderr: &out, RootFS: HostRoot(root), RosettaHost: true})
 	if err != nil || code != 0 || out.String() != "execstack ok\n" {
 		t.Fatalf("code=%d err=%v\n%s", code, err, out.String())
+	}
+}
+
+// TestRosettaHostForkExec runs page4k in the Rosetta host, whose fork child
+// is a Rosetta host stub too, and has it exec a native program; and has a
+// native program exec a non-PIE one, its fresh stub the Rosetta host's.
+func TestRosettaHostForkExec(t *testing.T) {
+	root, exe := guestRoot(t, "page4k+musl")
+	copyGuest(t, filepath.Join(root, "hello"), "hello")
+	copyGuest(t, filepath.Join(root, "argouts"), "argouts")
+	copyGuest(t, filepath.Join(root, "argexec_nopie+musl"), "argexec_nopie+musl")
+	for _, c := range []struct {
+		exe  string
+		args []string
+		want []string
+		code int
+	}{
+		{exe, []string{"page4k"}, []string{"pagesize=4096\n", "page4k fails=0"}, 0},
+		{exe, []string{"page4k", "/hello", "world"}, []string{"page4k fails=0", "hello from /hello on Linux laboon, argv[1]=world"}, 7},
+		{"/argouts", []string{"argouts", "exec", "/argexec_nopie+musl"}, []string{"argexec fails=0"}, 0},
+	} {
+		var out bytes.Buffer
+		code, err := Run(context.Background(), c.exe, Config{Args: c.args, Stdout: &out, Stderr: &out, RootFS: HostRoot(root), RosettaHost: true})
+		ok := err == nil && code == c.code
+		for _, w := range c.want {
+			ok = ok && strings.Contains(out.String(), w)
+		}
+		if !ok {
+			t.Fatalf("%v: code=%d err=%v\n%s", c.args, code, err, out.String())
+		}
 	}
 }

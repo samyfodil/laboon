@@ -248,7 +248,8 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 		return 0, err
 	}
 	defer os.Remove(chanFile.Name())
-	defer os.Remove(chanFile.Name() + ".sb") // the stubs' compiled Seatbelt profile
+	defer os.Remove(chanFile.Name() + ".sb")  // the stubs' compiled Seatbelt profile
+	defer os.Remove(chanFile.Name() + ".rsb") // the Rosetta host's
 	defer chanFile.Close()
 	if err := writeSeatbeltPaths(chanFile.Name()); err != nil {
 		return 0, err

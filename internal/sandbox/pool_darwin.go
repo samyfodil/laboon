@@ -50,7 +50,7 @@ func (fs *dfs) fillPool() {
 	go func() {
 		defer fs.wg.Done()
 		for {
-			p := fs.startPooled()
+			p := fs.startPooled(fs.run.stub)
 			pool.mu.Lock()
 			if p != nil {
 				pool.ready = append(pool.ready, p)
@@ -65,8 +65,9 @@ func (fs *dfs) fillPool() {
 	}()
 }
 
-// startPooled starts a pooled stub and waits for it to park, or returns nil.
-func (fs *dfs) startPooled() *pooledStub {
+// startPooled starts a pooled stub of the given binary and waits for it to
+// park, or returns nil.
+func (fs *dfs) startPooled(stub string) *pooledStub {
 	idx := fs.allocSlot()
 	if idx < 0 {
 		return nil
@@ -76,7 +77,7 @@ func (fs *dfs) startPooled() *pooledStub {
 	pg.state, pg.kind, pg.stubSleep, pg.supSleep, pg.rip = 0, 0, 0, 0, 0
 	stop := make(chan struct{})
 	ch.stop = stop
-	cmd, mp, err := fs.run.spawn(fs.run.stub, []string{fmt.Sprintf("lc-stub@pool@%x", idx*slotSize), fs.run.chanPath, "", "", "", ""}, nil, &fs.mu)
+	cmd, mp, err := fs.run.spawn(stub, []string{fmt.Sprintf("lc-stub@pool@%x", idx*slotSize), fs.run.chanPath, "", "", "", ""}, nil, &fs.mu)
 	if err != nil {
 		fs.freeSlot(idx)
 		return nil

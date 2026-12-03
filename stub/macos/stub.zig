@@ -2556,7 +2556,7 @@ pub fn main() void {
     sfork.register();
     service.start(serviceMaps, serviceSmaps, &@import("wx.zig").code);
     dropBootstrap();
-    const sandboxed = if (tstate.rosetta) @import("rt.zig").sandbox(seatbelt_profile, argv[1]) else sbcache.apply(seatbelt_profile, argv[1]);
+    const sandboxed = if (tstate.rosetta) @import("rt.zig").sandbox(seatbelt_profile, argv[1]) else sbcache.apply(seatbelt_profile, argv[1], ".sb");
     if (!sandboxed) _exit(126);
     if (pool != null) poolRun(base);
 

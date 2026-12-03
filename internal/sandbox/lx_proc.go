@@ -134,7 +134,7 @@ func (p *pstate) forkState(tgid, ppid, exitSignal int) *pstate {
 	ps := &pstate{
 		tgid: tgid, ppid: ppid, pgid: p.pgid, sid: p.sid, forked: true, start: time.Now(),
 		exitSignal: exitSignal, threads: 1, comm: map[int]string{},
-		cred: p.cred.clone(), rlim: p.rlim, sched: p.sched.forked(), hvf: p.hvf,
+		cred: p.cred.clone(), rlim: p.rlim, sched: p.sched.forked(), hvf: p.hvf, rosetta: p.rosetta,
 		personality: p.personality, dumpable: p.dumpable, noNewPrivs: p.noNewPrivs,
 		seccompProg: p.seccompProg, ns: p.ns, uts: p.uts, mntns: p.mntns,
 		cg: p.cg, cgns: p.cgns,

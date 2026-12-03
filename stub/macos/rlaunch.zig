@@ -82,7 +82,7 @@ fn proxy(box: *rt.Box) void {
             continue;
         }
         p.ret = switch (p.op) {
-            rt.PX_SANDBOX => @intFromBool(sbcache.apply(@ptrFromInt(p.a[0]), @ptrFromInt(p.a[1]))),
+            rt.PX_SANDBOX => @intFromBool(sbcache.apply(@ptrFromInt(p.a[0]), @ptrFromInt(p.a[1]), ".rsb")),
             rt.PX_MONO => @bitCast(clock_gettime_nsec_np(6)),
             else => -1,
         };

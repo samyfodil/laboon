@@ -341,9 +341,14 @@ func serveThread(fs *dfs, child *dguest, tid int, cfg Config) {
 // slot, where it waits for the parent stub's memory. nil if none could be had.
 func (g *dguest) forkTarget(idx, gpid int) (*pooledStub, *memProc) {
 	fs := g.dfs
-	p := fs.takePooled()
-	if p == nil {
-		if p = fs.startPooled(); p == nil {
+	var p *pooledStub
+	if g.ps.rosetta {
+		// The pool holds native stubs: a Rosetta host child starts fresh.
+		if p = fs.startPooled(fs.run.rosettaStub); p == nil {
+			return nil, nil
+		}
+	} else if p = fs.takePooled(); p == nil {
+		if p = fs.startPooled(fs.run.stub); p == nil {
 			return nil, nil
 		}
 	}

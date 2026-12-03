@@ -33,12 +33,13 @@ fn sym(comptime T: type, lib: ?*anyopaque, name: [*:0]const u8) ?T {
 }
 
 // apply sandboxes this process with profile, using the bytecode cached at
-// <chan_path>.sb when present. It returns false if nothing was applied.
-pub fn apply(profile: [*:0]const u8, chan_path: [*:0]const u8) bool {
+// <chan_path><ext> when present: ".sb", or ".rsb" for the Rosetta host's
+// stub, whose profile differs. It returns false if nothing was applied.
+pub fn apply(profile: [*:0]const u8, chan_path: [*:0]const u8, ext: []const u8) bool {
     const lib = dlopen("/usr/lib/libsandbox.1.dylib", RTLD_NOW);
     const apply_fn = sym(ApplyFn, lib, "sandbox_apply");
     var pbuf: [1024]u8 = undefined;
-    const path = std.fmt.bufPrintZ(&pbuf, "{s}.sb", .{std.mem.span(chan_path)}) catch return false;
+    const path = std.fmt.bufPrintZ(&pbuf, "{s}{s}", .{ std.mem.span(chan_path), ext }) catch return false;
     const alloc = std.heap.page_allocator;
     if (apply_fn) |f| {
         if (std.fs.cwd().readFileAlloc(alloc, path, 1 << 22)) |data| {
