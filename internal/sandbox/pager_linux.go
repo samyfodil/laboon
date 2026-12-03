@@ -609,3 +609,6 @@ func (g *dguest) awaitFork() {
 // forking reports whether m is mid-fork or a fork child whose host process
 // does not run yet: reclaim leaves its open pages be. m.mu held.
 func (m *memProc) forking() bool { return m.forker != nil || m.hopP.Load() == nil }
+
+// readInLocked fills [off, end) of the object from the file. sb.mu held.
+func (sb *shBacking) readInLocked(off, end int64) error { return sb.copyInLocked(off, end) }

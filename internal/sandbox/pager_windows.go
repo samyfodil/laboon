@@ -87,3 +87,6 @@ func (sb *shBacking) punchLocked(off, n int64) error {
 	var got uint32
 	return windows.DeviceIoControl(windows.Handle(sb.f.Fd()), windows.FSCTL_SET_ZERO_DATA, (*byte)(unsafe.Pointer(&z)), uint32(unsafe.Sizeof(z)), nil, 0, &got, nil)
 }
+
+// readInLocked fills [off, end) of the object from the file. sb.mu held.
+func (sb *shBacking) readInLocked(off, end int64) error { return sb.copyInLocked(off, end) }

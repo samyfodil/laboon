@@ -5,6 +5,7 @@ package sandbox
 import (
 	"encoding/binary"
 	"errors"
+	"io"
 
 	"golang.org/x/sys/unix"
 )
@@ -103,4 +104,22 @@ func (sb *shBacking) punchLocked(off, n int64) error {
 	// struct fpunchhole is fstore_t's first fields: flags, a reserved word,
 	// offset and length.
 	return unix.FcntlFstore(sb.f.Fd(), unix.F_PUNCHHOLE, &unix.Fstore_t{Offset: off, Length: n})
+}
+
+// readInLocked fills [off, end) of the object from the file through a
+// mapping of it, zero past what the file holds: a write into the object's
+// hole allocates its blocks then and there, which costs most of a fault,
+// where a store through a mapping takes only the pages. sb.mu held.
+func (sb *shBacking) readInLocked(off, end int64) error {
+	m, err := unix.Mmap(int(sb.f.Fd()), off, int(end-off), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	if err != nil {
+		return sb.copyInLocked(off, end)
+	}
+	defer unix.Munmap(m)
+	n, err := sb.vf.ReadAt(m, off)
+	if err != nil && err != io.EOF {
+		return err
+	}
+	clear(m[n:])
+	return nil
 }
