@@ -69,7 +69,7 @@ func (c *hostChan) wait() error {
 			return nil
 		}
 	}
-	if c.woke != 0 {
+	if c.woke != 0 && spin > 0 {
 		end := c.woke + min(2*time.Duration(wakeNs.Load()), maxWakeSpin)
 		for monoNow() < end {
 			for range spin {

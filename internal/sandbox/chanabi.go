@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"errors"
+	"runtime"
 	"sync/atomic"
 	"unsafe"
 )
@@ -152,8 +153,14 @@ const (
 	slotsLen = slotSize * maxSlots
 )
 
-// spin is how many times a waiter polls page.state before it sleeps.
-const spin = 20000
+// spin is how many times a waiter polls page.state before it sleeps. On one
+// CPU the other side cannot answer while it polls, so it sleeps at once.
+var spin = func() int {
+	if runtime.NumCPU() == 1 {
+		return 0
+	}
+	return 20000
+}()
 
 var errExited = errors.New("stub exited")
 
