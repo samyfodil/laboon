@@ -6,7 +6,7 @@ import (
 	"github.com/samyfodil/laboon/core"
 )
 
-// fileHold is what the shared mappings of a host-backed file hold of it. A
+// fileHold is what the mappings of a host-backed file hold of it. A
 // mapping refers to its file as Linux's VMA does, so the file's object, and the
 // blocks it takes on its filesystem's disk, outlive its last name and
 // descriptor until the last mapping goes. A non-host file's mappings hold it

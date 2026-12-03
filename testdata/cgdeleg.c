@@ -5,6 +5,8 @@
 // delegated cgroup's own resource files stay root's and a move whose common
 // ancestor is above the delegation is refused. A cgroup namespace rooted at a
 // cgroup keeps that cgroup's resource files from its processes (nsdelegate).
+// A write is checked with the credentials the file was opened with: root
+// writing through a cgroup.procs uid 1000 opened moves only what uid 1000 may.
 // Each step is printed as it is taken.
 #define _GNU_SOURCE
 #include <errno.h>
@@ -116,6 +118,24 @@ int main(void) {
 		_exit(0);
 	}
 	waitpid(n, NULL, 0);
+
+	pid_t o = fork();
+	if (o == 0) {
+		if (seteuid(1000) != 0) {
+			printf("seteuid: %s\n", strerror(errno));
+			_exit(1);
+		}
+		int fd = open(CG "/d/cgroup.procs", O_WRONLY);
+		int oe = errno;
+		if (seteuid(0) != 0 || fd < 0) {
+			printf("open as 1000: %s\n", strerror(oe));
+			_exit(1);
+		}
+		printf("opened as 1000, written as root: %s", write(fd, "0", 1) < 0 ? strerror(errno) : "ok");
+		printf(", %s\n", cg());
+		_exit(0);
+	}
+	waitpid(o, NULL, 0);
 	printf("as root: d pids.max %s", wr(CG "/d/pids.max", "7"));
 	printf(", rmdir d/w2 %s", res(rmdir(CG "/d/w2")));
 	printf(", d %s", res(rmdir(CG "/d")));

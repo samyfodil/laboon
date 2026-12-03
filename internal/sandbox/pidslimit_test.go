@@ -94,7 +94,8 @@ self: 0::/
 // cgroups it owns below its delegated cgroup and moves itself between them,
 // but cannot write the delegated cgroup's resource files, move out through a
 // common ancestor it cannot write, or chown what it does not own; a cgroup
-// namespace's root keeps its resource files from the processes inside.
+// namespace's root keeps its resource files from the processes inside; a
+// write is checked with the credentials its file was opened with.
 func TestCgroupDelegation(t *testing.T) {
 	root, exe := guestRoot(t, "cgdeleg")
 	code, out, errb := runGuest(t, root, exe)
@@ -120,6 +121,7 @@ d/w2: 1000:1000 700
 join d/w2: ok, unshare: ok, 0::/
 root of its namespace: pids.max Operation not permitted, cgroup.max.depth Operation not permitted, cgroup.subtree_control ok, cgroup.procs ok
 mkdir d/w2/y: ok, its pids.max ok
+opened as 1000, written as root: Permission denied, 0::/
 as root: d pids.max ok, rmdir d/w2 ok, d ok, e ok
 `
 	if out != want {

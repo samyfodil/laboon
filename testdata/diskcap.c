@@ -27,15 +27,19 @@ static long fill(const char *p) {
 	return n;
 }
 
-// mapped maps 4 MiB of a file (a memfd for NULL) shared, then unlinks and
-// closes it: its blocks stay charged while the mapping lasts, in this process
-// or (forked) in a child after this one unmaps it, and come back once the last
-// mapping goes, the child's as it exits.
-static void mapped(const char *p, long a, int forked) {
+enum { PLAIN, FORKED, PRIVATE, MOVED, OVER };
+static const char *modes[] = {"", " forked", " private", " moved", " over"};
+
+// mapped maps 4 MiB of a file (a memfd for NULL), then unlinks and closes it:
+// its blocks stay charged while the mapping lasts, shared or private, moved
+// by mremap, or (forked) in a child after this one unmaps it, and come back
+// once the last mapping goes: unmapped, mapped over, or the child's as it
+// exits.
+static void mapped(const char *p, long a, int mode) {
 	int fd = p ? open(p, O_CREAT | O_RDWR, 0644) : memfd_create("m", 0);
 	for (int i = 0; i < 64; i++)
 		write(fd, buf, sizeof buf);
-	char *m = mmap(NULL, 4 << 20, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	char *m = mmap(NULL, 4 << 20, PROT_READ | PROT_WRITE, mode == PRIVATE ? MAP_PRIVATE : MAP_SHARED, fd, 0);
 	if (m == MAP_FAILED) {
 		printf("mmap %s: %s\n", p ? p : "memfd", strerror(errno));
 		return;
@@ -43,6 +47,15 @@ static void mapped(const char *p, long a, int forked) {
 	if (p)
 		unlink(p);
 	close(fd);
+	if (mode == MOVED) {
+		char *to = mmap(NULL, 4 << 20, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		m = mremap(m, 4 << 20, 4 << 20, MREMAP_MAYMOVE | MREMAP_FIXED, to);
+		if (m == MAP_FAILED) {
+			printf("mremap: %s\n", strerror(errno));
+			return;
+		}
+	}
+	int forked = mode == FORKED;
 	int go[2] = {-1, -1};
 	pid_t pid = -1;
 	if (forked) {
@@ -61,11 +74,15 @@ static void mapped(const char *p, long a, int forked) {
 	if (forked) {
 		write(go[1], "x", 1);
 		waitpid(pid, NULL, 0);
+	} else if (mode == OVER) {
+		mmap(m, 4 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
 	} else
 		munmap(m, 4 << 20);
 	long d = fill("/tmp/d");
 	unlink("/tmp/d");
-	printf("%s%s mapped unlinked: %s, unmapped: %s\n", p ? p : "memfd", forked ? " forked" : "",
+	if (mode == OVER)
+		munmap(m, 4 << 20);
+	printf("%s%s mapped unlinked: %s, unmapped: %s\n", p ? p : "memfd", modes[mode],
 	       c < a - (3 << 20) ? "less" : "not less", d == a ? "same" : "differs");
 }
 
@@ -136,9 +153,12 @@ int main(void) {
 	printf("after closing them: %s\n", r == a ? "same" : "differs");
 	unlink("/tmp/r");
 
-	mapped("/tmp/m", a, 0);
-	mapped("/tmp/m", a, 1);
-	mapped("/mnt/m", a, 0);
-	mapped(NULL, a, 0);
+	mapped("/tmp/m", a, PLAIN);
+	mapped("/tmp/m", a, FORKED);
+	mapped("/tmp/m", a, PRIVATE);
+	mapped("/tmp/m", a, MOVED);
+	mapped("/tmp/m", a, OVER);
+	mapped("/mnt/m", a, PLAIN);
+	mapped(NULL, a, PLAIN);
 	return 0;
 }

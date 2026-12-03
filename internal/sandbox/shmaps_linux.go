@@ -11,10 +11,9 @@ import "slices"
 // segment, keyed to the backing it maps. Each backing counts its live mapped
 // pages across all address spaces; the last page removed evicts it. A mapping's
 // pages are reserved under fs.shMu when it is made (sharedBacking), so the count
-// can never reach zero while a mapping is being established. A host-backed
-// file mapped shared is held the same way, by its mapped pages (fileMap). All
-// of these run
-// under g.mp.mu, which the mmap/munmap/mremap/fork/execve paths already hold.
+// can never reach zero while a mapping is being established. A mapped
+// host-backed file, shared or private, is held the same way, by its mapped
+// pages (fileMap). All of these run under g.mp.mu, which the mmap/munmap/mremap/fork/execve paths already hold.
 
 // shMap is one MAP_SHARED mapping of a non-host file in an address space.
 type shMap struct {
@@ -128,8 +127,8 @@ func (m *memProc) releaseShMaps(t takenMaps, fs *dfs) {
 	}
 }
 
-// fileMap is one MAP_SHARED mapping of a host-backed file in an address
-// space, holding the file while its pages are mapped.
+// fileMap is one mapping of a host-backed file in an address space, holding
+// the file while its pages are mapped.
 type fileMap struct {
 	lo, hi uint64
 	h      *fileHold
@@ -140,7 +139,7 @@ func (m *memProc) addFileMap(lo, hi uint64, h *fileHold) {
 	m.fileMaps = append(m.fileMaps, fileMap{lo, hi, h})
 }
 
-// fileMapAt is the hold of the host-backed file mapped shared at addr, or nil.
+// fileMapAt is the hold of the host-backed file mapped at addr, or nil.
 func (m *memProc) fileMapAt(addr uint64) *fileHold {
 	for _, f := range m.fileMaps {
 		if addr >= f.lo && addr < f.hi {

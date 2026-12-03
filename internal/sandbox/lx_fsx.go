@@ -1124,6 +1124,13 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 		if gid != ^uint32(0) {
 			u.Gid = &gid
 		}
+		cur, e := d.ops.stat(g, d)
+		if e != 0 {
+			return sErr(e)
+		}
+		if e := g.mayChown(cur, uid, gid); e != 0 {
+			return sErr(e)
+		}
 		if u.Uid == nil && u.Gid == nil {
 			return 0
 		}

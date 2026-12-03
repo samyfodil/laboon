@@ -660,7 +660,7 @@ func (g *dguest) mmapFile(a [6]uint64) (r int64) {
 	case err != nil:
 		return sErr(osErrno(err))
 	}
-	if r >= 0 && a[3]&unix.MAP_SHARED != 0 {
+	if r >= 0 { // shared or private, a mapping holds its file as a VMA's vm_file does
 		if h := holdFile(d, int64(alignUp(a[1])/pageSize)); h != nil {
 			g.mp.addFileMap(uint64(r), uint64(r)+alignUp(a[1]), h)
 		}

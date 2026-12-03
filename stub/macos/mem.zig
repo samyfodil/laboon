@@ -146,7 +146,7 @@ const NR_EPOLL_PWAIT2: u64 = 441;
 pub const LC_MMAPFD: u64 = 0x4c430001; // (guest fd, shared writable, shared executable, shared) -> stub fd | kind << 32
 const LC_CODEFILE: u64 = 0x4c430006; // (open-file id): this stub maps that file shared and executable
 const LC_SYNCFILE: u64 = 0x4c430007; // (open-file id): msync of its MAP_SHARED mapping; write the backing back to the file
-const LC_UNMAPFILE: u64 = 0x4c430008; // (open-file id): this stub's last MAP_SHARED mapping of that non-host file is gone
+const LC_UNMAPFILE: u64 = 0x4c430008; // (open-file id): this stub's last mapping of that file is gone
 pub const LC_REWRITE: u64 = 0x4c430002; // (base, len, file off, guest fd, count only): rewrite, or count, a text range's sites
 const REWRITE_ASK_IMAGE: u64 = 2; // LC_REWRITE's 5th argument: 1 if the file is an image (sandbox/run_darwin.go rewriteAskImage)
 pub const LC_FS_PATCH: u64 = 0x4c430039; // (text, len, file off, guest fd, area, area len | tp << 32): move x86-64 %fs sites to islands in area
@@ -1694,6 +1694,7 @@ fn mapAnon(addr: u64, n: u64, prot_in: u64, flags: u64, shared: bool, fixed_in: 
     if (fixed) dw |= D_FIXED;
     const r = place(addr, n, prot, dw, -1, 0, noreplace);
     if (!isErr(r)) {
+        if (fixed_in) filesGone(r, r + n, null);
         lock.lock();
         if (fixed_in or noreplace_in) vmaPunch(r, r + n, null);
         anonAdd(r, r + n, shared);
@@ -1868,6 +1869,7 @@ fn rewrite(r: u64, n: u64, off: u64, gfd: u64) void {
 
 // record notes a new file mapping at r, undoing it if there is no room.
 fn record(r: u64, n: u64, v: Vma) u64 {
+    filesGone(r, r + n, v.id);
     lock.lock();
     defer lock.unlock();
     vmaPunch(r, r + n, null);
@@ -1982,20 +1984,17 @@ fn syncFiles(lo: u64, hi: u64) u64 {
     }
 }
 
-// sharedIds collects into ids the shared file ids [lo, hi) maps, returning how
-// many; used by munmap to notice when a file's last mapping is gone.
-fn sharedIds(lo: u64, hi: u64, ids: *[8]u64) usize {
-    var n: usize = 0;
-    lock.lock();
-    defer lock.unlock();
+// FilePart is the part of one file mapping that lies in a range.
+const FilePart = struct { lo: u64, hi: u64, id: u64 };
+
+// fileIn is the part in [lo, hi) of the first file mapping there, if any.
+// lock held.
+fn fileIn(lo: u64, hi: u64) ?FilePart {
     for (vmas.items) |e| {
-        if (e.kind != .file or !(e.shared or e.backed) or e.hi <= lo or e.lo >= hi) continue;
-        if (std.mem.indexOfScalar(u64, ids[0..n], e.id) != null) continue;
-        if (n == ids.len) break;
-        ids[n] = e.id;
-        n += 1;
+        if (e.kind != .file or e.hi <= lo or e.lo >= hi) continue;
+        return .{ .lo = @max(lo, e.lo), .hi = @min(hi, e.hi), .id = e.id };
     }
-    return n;
+    return null;
 }
 
 // mapsId reports whether any mapping of file id survives.
@@ -2087,21 +2086,31 @@ fn munmap(addr: u64, len: u64) u64 {
     return 0;
 }
 
-// dropped forgets [lo, hi), unmapped or mapped over, and tells the supervisor
-// of the non-host files it mapped shared that no mapping holds any more (so it
-// releases their backings). wx is held.
+// filesGone forgets the file mappings in [lo, hi), unmapped or mapped over,
+// one at a time, and tells the supervisor of each file no mapping holds any
+// more, so it lets go of what the mappings held (a non-host file's backing, a
+// host file's disk charge). keep is the file a new mapping of the range maps,
+// which goes on holding it. lock not held.
+fn filesGone(lo: u64, hi: u64, keep: ?u64) void {
+    while (true) {
+        lock.lock();
+        const f = fileIn(lo, hi);
+        if (f) |p| vmaPunch(p.lo, p.hi, null);
+        lock.unlock();
+        const p = f orelse break;
+        if (p.id != keep and !mapsId(p.id)) _ = root.hostCall(LC_UNMAPFILE, .{ p.id, 0, 0, 0, 0, 0 });
+    }
+}
+
+// dropped forgets [lo, hi), unmapped or mapped over. wx is held.
 fn dropped(lo: u64, hi: u64) void {
-    var ids: [8]u64 = undefined;
-    const nid = sharedIds(lo, hi, &ids);
+    filesGone(lo, hi, null);
     lock.lock();
     vmaPunch(lo, hi, null);
     anonPunch(lo, hi);
     takenDel(lo, hi);
     lock.unlock();
     wx.unmapped(lo, hi);
-    for (ids[0..nid]) |id| {
-        if (!mapsId(id)) _ = root.hostCall(LC_UNMAPFILE, .{ id, 0, 0, 0, 0, 0 });
-    }
 }
 
 // ---- region queries --------------------------------------------------------------
@@ -2299,6 +2308,9 @@ fn remap(old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u64) u64 {
         if (new_addr & (PAGE - 1) != 0) return neg(EINVAL);
         if (new_addr < old + on and old < new_addr + nn) return neg(EINVAL);
         _ = sys(SYS_munmap, new_addr, nn, 0, 0, 0, 0);
+        lock.unlock();
+        filesGone(new_addr, new_addr + nn, null);
+        lock.lock();
         vmaPunch(new_addr, new_addr + nn, null);
         anonPunch(new_addr, new_addr + nn);
         return moveTo(old, on, nn, new_addr, flags, first, last);
@@ -2429,6 +2441,9 @@ fn dup(old: u64, nn: u64, flags: u64, new_addr: u64) u64 {
     var cur: c_int = 0;
     var max: c_int = 0;
     if (mach_vm_remap(task, &d, nn, 0, vf, task, old, 0, &cur, &max, VM_INHERIT_SHARE) != 0) return neg(ENOMEM);
+    lock.unlock();
+    filesGone(d, d + nn, null);
+    lock.lock();
     vmaPunch(d, d + nn, null);
     anonPunch(d, d + nn);
     anonShared(old, old + nn, d);

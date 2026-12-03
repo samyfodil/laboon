@@ -348,11 +348,11 @@ func (s *cgStore) chown(gp, name string, perm, uid, gid uint32) error {
 	return nil
 }
 
-// nsRootFile refuses w a write to g's file name when g is the root of w's
-// cgroup namespace and the file is not one the namespace may write
-// (nsdelegate). The caller holds dfs.mu.
-func (s *cgStore) nsRootFile(g *cgGroup, w *dguest, name string) lxErrno {
-	if w != nil && w.ps.cgns == g && !cgNsDelegatable[name] {
+// nsRootFile refuses a write to g's file name, opened by by, when g is the
+// root of the cgroup namespace it was opened in and the file is not one the
+// namespace may write (nsdelegate). The caller holds dfs.mu.
+func (s *cgStore) nsRootFile(g *cgGroup, by *opener, name string) lxErrno {
+	if by.cgns == g && !cgNsDelegatable[name] {
 		return lxEPERM
 	}
 	return 0
@@ -427,7 +427,7 @@ func (s *cgStore) fileNode(gp, name string) *pnode {
 	}
 	switch {
 	case spec.put != nil:
-		n.put = func(w *dguest, b []byte) lxErrno {
+		n.put = func(w *dguest, by *opener, b []byte) lxErrno {
 			s.fs.mu.Lock()
 			defer s.fs.mu.Unlock()
 			s.mu.Lock()
@@ -436,13 +436,13 @@ func (s *cgStore) fileNode(gp, name string) *pnode {
 			if g == nil {
 				return lxENODEV
 			}
-			if e := s.nsRootFile(g, w, name); e != 0 {
+			if e := s.nsRootFile(g, by, name); e != 0 {
 				return e
 			}
-			return spec.put(s, g, w, strings.TrimSpace(string(b)))
+			return spec.put(s, g, w, by, strings.TrimSpace(string(b)))
 		}
 	case spec.write:
-		n.put = func(w *dguest, b []byte) lxErrno {
+		n.put = func(_ *dguest, by *opener, b []byte) lxErrno {
 			s.fs.mu.Lock()
 			defer s.fs.mu.Unlock()
 			s.mu.Lock()
@@ -451,7 +451,7 @@ func (s *cgStore) fileNode(gp, name string) *pnode {
 			if g == nil {
 				return lxENODEV
 			}
-			if e := s.nsRootFile(g, w, name); e != 0 {
+			if e := s.nsRootFile(g, by, name); e != 0 {
 				return e
 			}
 			g.files[name] = string(b)
@@ -470,7 +470,7 @@ type cgFile struct {
 	write bool
 	gen   func() string
 	live  func(s *cgStore, g *cgGroup, r *dguest) string
-	put   func(s *cgStore, g *cgGroup, w *dguest, v string) lxErrno
+	put   func(s *cgStore, g *cgGroup, w *dguest, by *opener, v string) lxErrno
 }
 
 var cgFiles = map[string]cgFile{
@@ -581,8 +581,10 @@ func (s *cgStore) target(w *dguest, v string) (*pstate, lxErrno) {
 // does; pids.max does not hold a move back, as Linux's does not. The writer
 // must be able to write the cgroup.procs of the nearest cgroup above both the
 // process's and g (EACCES), the containment of a delegated subtree, and both
-// must be in its cgroup namespace (ENOENT).
-func (s *cgStore) moveProc(g *cgGroup, w *dguest, v string) lxErrno {
+// must be in its cgroup namespace (ENOENT). The writer is the file's opener,
+// with the credentials and cgroup namespace it opened it with, as Linux
+// checks them (since 5.16), not whoever it handed the descriptor to.
+func (s *cgStore) moveProc(g *cgGroup, w *dguest, by *opener, v string) lxErrno {
 	ps, e := s.target(w, v)
 	if e != 0 {
 		return e
@@ -592,13 +594,17 @@ func (s *cgStore) moveProc(g *cgGroup, w *dguest, v string) lxErrno {
 	for !src.under(com) {
 		com = com.parent
 	}
-	if c, ok := dacCredOf(&w.ps.cred); ok {
+	if by.dac {
 		a := com.fileAttr("cgroup.procs", 0o644)
-		if !dacPermits(&c, a.uid, a.gid, a.mode, false, mayWrite) {
+		if !dacPermits(&by.cred, a.uid, a.gid, a.mode, false, mayWrite) {
 			return lxEACCES
 		}
 	}
-	if ns := s.cgNsOf(w.ps); !g.under(ns) || !src.under(ns) {
+	ns := by.cgns
+	if ns == nil {
+		ns = s.root
+	}
+	if !g.under(ns) || !src.under(ns) {
 		return lxENOENT
 	}
 	ps.cg = g
@@ -611,7 +617,7 @@ func (s *cgStore) moveProc(g *cgGroup, w *dguest, v string) lxErrno {
 // moveThread is a write to cgroup.threads: in a domain cgroup a thread moves
 // only with its process, so a thread already in g stays and any other is
 // refused, as Linux refuses it.
-func (s *cgStore) moveThread(g *cgGroup, w *dguest, v string) lxErrno {
+func (s *cgStore) moveThread(g *cgGroup, w *dguest, _ *opener, v string) lxErrno {
 	ps, e := s.target(w, v)
 	if e != 0 {
 		return e
@@ -650,7 +656,7 @@ func (s *cgStore) pidsMaxOf(g *cgGroup, _ *dguest) string {
 	return fmt.Sprintf("%d\n", g.pidsMax)
 }
 
-func (s *cgStore) setPidsMax(g *cgGroup, _ *dguest, v string) lxErrno {
+func (s *cgStore) setPidsMax(g *cgGroup, _ *dguest, _ *opener, v string) lxErrno {
 	if g.fixed {
 		return lxEPERM
 	}

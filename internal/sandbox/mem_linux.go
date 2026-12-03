@@ -47,7 +47,7 @@ type memProc struct {
 	vm         vmaSet       // the guest's mappings: execve's teardown, the memory cap and placement
 	noWrite    vmaSet       // the mapped ranges the guest cannot write (mapped or protected without PROT_WRITE)
 	shMaps     []shMap      // this address space's mappings of non-host files (shmaps_linux.go, pager_linux.go)
-	fileMaps   []fileMap    // its shared mappings of host-backed files (shmaps_linux.go)
+	fileMaps   []fileMap    // its mappings of host-backed files (shmaps_linux.go)
 	hadLazy    atomic.Bool  // shMaps has held a lazy mapping
 	lazyOpens  uint64       // lazy pages opened so far: a fault taken before one opened may be stale (pager_linux.go)
 	forker     *dguest      // the thread forking it, from the child's copy of its mappings until the host fork (pager_linux.go)

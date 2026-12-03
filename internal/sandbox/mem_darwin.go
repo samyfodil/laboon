@@ -30,7 +30,7 @@ const (
 	lcShmGone     = 0x4c430005 // (cookie): no part of the attachment is mapped
 	lcCodeFile    = 0x4c430006 // (open-file id): the stub maps that file shared and executable
 	lcSyncFile    = 0x4c430007 // (open-file id): msync of a non-host file's MAP_SHARED mapping; write its backing back
-	lcUnmapFile   = 0x4c430008 // (open-file id): the stub's last MAP_SHARED mapping of that non-host file is unmapped
+	lcUnmapFile   = 0x4c430008 // (open-file id): the stub's last mapping of that file is unmapped
 
 	kindZero   = 1
 	kindLazy   = 2 // a non-host file's backing, filled on demand (pager_darwin.go)
@@ -214,12 +214,11 @@ func (g *dguest) mmapFd(fd int64, shared, wshared, code bool) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
-	if shared {
-		// Held until the stub's last mapping of it goes (lcUnmapFile).
-		g.mp.mu.Lock()
-		g.mp.holdFileLocked(stubFiles.id(d, g.mp), d)
-		g.mp.mu.Unlock()
-	}
+	// Held until the stub's last mapping of it goes (lcUnmapFile), shared or
+	// private, as a Linux VMA holds its file.
+	g.mp.mu.Lock()
+	g.mp.holdFileLocked(stubFiles.id(d, g.mp), d)
+	g.mp.mu.Unlock()
 	return int64(sfd)
 }
 
