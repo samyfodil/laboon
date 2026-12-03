@@ -3,6 +3,7 @@ package bind
 import (
 	"errors"
 	"runtime"
+	"strings"
 	"syscall"
 
 	. "github.com/samyfodil/laboon/core"
@@ -86,4 +87,28 @@ func (b *bindFS) ReachSocket(n Node, op func(addr string) error) error {
 		return ErrSocketUnsupported
 	}
 	return s.ReachSocket(n, op)
+}
+
+// Locate is where fs finds n now, below the bind's root.
+func (b *bindFS) Locate(n Node) (string, bool) {
+	l, ok := b.fs.(Locator)
+	if !ok {
+		return "", false
+	}
+	p, ok := l.Locate(n)
+	if !ok {
+		return "", false
+	}
+	r, ok := l.Locate(b.root)
+	switch {
+	case !ok:
+		return "", false
+	case r == "":
+		return p, true
+	case p == r:
+		return "", true
+	case strings.HasPrefix(p, r+"/"):
+		return p[len(r)+1:], true
+	}
+	return "", false
 }

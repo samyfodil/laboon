@@ -18,8 +18,8 @@ import (
 // writable layer, in a host bind and in an in-memory mount: a directory
 // descriptor lists the directory it opened after it, or a directory above
 // it, is renamed and an impostor takes its name, also when the rename goes
-// through a second mount of the tree, which moves no name the descriptor was
-// opened by, and when the directory lies in the image's lower layer, which
+// through a second mount of the tree (a guest bind mount of the image root's
+// too), which moves no name the descriptor was opened by, and when the directory lies in the image's lower layer, which
 // the rename copies up. One of a directory the guest removes stats with no
 // links and lists nothing, and so do ones of a reaped child's /proc/<pid>.
 func TestDirListFollowsRename(t *testing.T) {
@@ -32,6 +32,7 @@ func TestDirListFollowsRename(t *testing.T) {
 		{"/mem"},
 		{"/mem", "alias=/mem2"},
 		{"/tmp", "lower=/low"},
+		{"/tmp", "bind=/mnt"},
 		{"/tmp", "proc"},
 	} {
 		root, prog := guestRoot(t, "dirlist")

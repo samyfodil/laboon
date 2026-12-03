@@ -448,6 +448,20 @@ func (f *overlay) copyUp(n *overlayNode) (Node, error) {
 	return tn, nil
 }
 
+// Locate is where n is now: where the top layer finds its copy there, else
+// the path renames through the overlay moved a held n to.
+func (f *overlay) Locate(n Node) (string, bool) {
+	on := n.(*overlayNode)
+	if tn := f.topOf(on); tn != nil {
+		if l, ok := f.top().(Locator); ok {
+			if p, ok := l.Locate(tn); ok {
+				return p, true
+			}
+		}
+	}
+	return on.path(), true
+}
+
 // topOf is n's node in the top layer, nil while it has none.
 func (f *overlay) topOf(n *overlayNode) Node {
 	return n.ls().nodes[len(f.layers)-1]

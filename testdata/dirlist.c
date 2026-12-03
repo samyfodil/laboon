@@ -5,6 +5,7 @@
 // own inode and ".." its parent's now. With argv[2]:
 //   alias=DIR  DIR is a second mount of argv[1]'s tree: the rename is made
 //              through it, so no path the descriptor was opened by moves.
+//   bind=DIR   the same, with DIR a bind mount of argv[1] the guest makes.
 //   lower=DIR  DIR is a directory of the image's lower layer holding "lo":
 //              renaming it copies it up, and the descriptor lists "lo" and a
 //              name made through it after.
@@ -23,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -224,6 +226,14 @@ int main(int argc, char **argv) {
 	} else if (strncmp(mode, "alias=", 6) == 0) {
 		char mv[PATH_MAX];
 		snprintf(mv, sizeof mv, "%s/dirlist", mode + 6);
+		moved(mv);
+	} else if (strncmp(mode, "bind=", 5) == 0) {
+		char mv[PATH_MAX];
+		if (mount(argc > 1 ? argv[1] : "/tmp", mode + 5, NULL, MS_BIND, NULL) != 0) {
+			perror("mount");
+			return 1;
+		}
+		snprintf(mv, sizeof mv, "%s/dirlist", mode + 5);
 		moved(mv);
 	} else if (strcmp(mode, "proc") == 0) {
 		reaped();
