@@ -198,6 +198,9 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 	}
 	// The rest of the run goes with pid 1, as a pid namespace's does.
 	windows.TerminateJobObject(job, 128+9)
+	if runEndHook != nil {
+		runEndHook()
+	}
 	fs.wg.Wait() // let the serve goroutines unwind before the section is unmapped
 	close(done)
 	if perr := fs.faulted(); perr != nil {
@@ -1026,6 +1029,8 @@ func (g *wguest) syscall(dg *dguest, nr uint64, a [6]uint64) int64 {
 		return dg.syncBacking(a[0], a[1], a[2])
 	case lcDropBacking:
 		return dg.dropBacking(a[0])
+	case lcDropName:
+		return dg.dropName(a[0])
 	case lcFutex:
 		return dg.futex.serve(dg, a)
 	case lcCodeSize:

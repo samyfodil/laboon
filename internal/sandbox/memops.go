@@ -124,7 +124,7 @@ func (g *dguest) memPut(m *memFile, addr uint64, n int64) int64 {
 		if err != nil {
 			return sErr(lxEFAULT)
 		}
-		if e := m.n.put(g, b); e != 0 {
+		if e := m.n.put(g, &m.by, b); e != 0 {
 			return sErr(e)
 		}
 	}

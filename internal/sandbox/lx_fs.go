@@ -92,6 +92,7 @@ type dfs struct {
 	slots    indexPool
 	backed   int                   // slots taken so far: [0, backed) (takeSlot)
 	slotPin  map[int]bool          // slots an exec awaits (takeOverGroup); true once freed, put back at unpinSlot
+	ending   bool                  // killAll has taken its snapshot: no thread registers from here (cloneRefused)
 	backSlot func(int) bool        // backs a slot's pages of the shared region, nil where they back themselves
 	hops     hopTable              // each stub process's host-op entry (Linux)
 	exited   map[int]chan struct{} // host pid -> closed once that stub process has ended (watchStub)
@@ -667,6 +668,7 @@ func (fs *dfs) wakeServed(tid int) {
 // goroutine outlives the run. Used on teardown.
 func (fs *dfs) killAll() {
 	fs.mu.Lock()
+	fs.ending = true
 	ps := make([]*dproc, 0, len(fs.procs))
 	tids := make([]int, 0, len(fs.procs))
 	for tid, p := range fs.procs {
@@ -675,6 +677,9 @@ func (fs *dfs) killAll() {
 	}
 	fs.cond.Broadcast()
 	fs.mu.Unlock()
+	if killAllHook != nil {
+		killAllHook()
+	}
 	for i, p := range ps {
 		if p.ospid > 0 {
 			osKill(p.ospid)

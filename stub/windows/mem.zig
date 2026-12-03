@@ -132,6 +132,7 @@ pub const LC_COOL: u64 = 0x4c430032;
 const LC_CODEFILE: u64 = 0x4c430033;
 const LC_SYNCBACKING: u64 = 0x4c430036; // (key): msync of a non-host file's MAP_SHARED mapping; write its backing back to the file
 const LC_DROPBACKING: u64 = 0x4c430037; // (key): a MAP_SHARED mapping of a non-host file is unmapped; release its backing
+const LC_DROPNAME: u64 = 0x4c43003a; // (name): no mapping of that file is left; let go of the file its mappings held
 // SysV shmat: (shmid) -> duplicated section handle | pages << 32; args[0] the
 // futex key. LC_SHMATTACHED (shmid) -> attachment cookie; LC_SHMGONE (cookie)
 // when a segment's last mapping is dropped.
@@ -738,16 +739,28 @@ fn unmapRange(lo: u64, hi: u64) bool {
         const drop = (regs[i].kind == .view or regs[i].kind == .eof) and regs[i].file;
         const key = regs[i].key;
         const fh = regs[i].fh;
+        const name = regs[i].name;
         if (!release(i, s, end)) {
             ok = false;
             break;
         }
         if (drop and !fileMapped(key)) _ = root.request(LC_DROPBACKING, .{ key, 0, 0, 0, 0, 0 });
+        nameGone(name);
         if (fh != 0) closeFileIfUnused(fh);
         a = end;
     }
     if (code_freed) sweepTramps();
     return ok;
+}
+
+// nameGone tells the supervisor once no region maps the file name names any
+// more, so it lets go of the file, as a Linux VMA's last reference does.
+fn nameGone(name: u64) void {
+    if (name == 0) return;
+    for (regs[0..nreg]) |r| {
+        if (r.kind != .free and r.name == name) return;
+    }
+    _ = root.request(LC_DROPNAME, .{ name, 0, 0, 0, 0, 0 });
 }
 
 fn sweepTramps() void {
@@ -886,6 +899,7 @@ fn mapData(lo: u64, len: u64, prot: u64, fd: u64, off: u64) u64 {
         const i = find(lo);
         if (!release(i, lo, lo + len)) {
             if (r != 0) _ = NtClose(r);
+            nameGone(root.slot().args[5]);
             return neg(ENOMEM);
         }
         return mapSectionAt(carve(lo, lo + len).?, lo, len, prot, r, off, false, LAZY_PRIV);
@@ -1067,7 +1081,11 @@ fn mmap(hint: u64, len0: u64, prot: u64, flags: u64, fd: u64, off: u64) u64 {
         return r;
     }
     const lz: u8 = if (root.slot().args[4] != 0) LAZY_SH else 0;
+    const key = root.slot().args[0];
     const m = mapSectionAt(i, lo, len, prot, r, if (anon) 0 else off, anon, lz);
+    // What the supervisor holds for the file's views here goes with the last
+    // of them: one that did not take may have been the only one.
+    if (!anon and @as(i64, @bitCast(m)) < 0 and !fileMapped(key)) _ = root.request(LC_DROPBACKING, .{ key, 0, 0, 0, 0, 0 });
     // A lazy view mapped executable runs as shared code does, filled first
     // (protect).
     if (lz != 0 and prot & PROT_EXEC != 0 and @as(i64, @bitCast(m)) >= 0 and !protect(lo, lo + len, prot)) {
@@ -1091,11 +1109,13 @@ fn mapSectionAt(i: usize, lo: u64, len: u64, prot: u64, r: u64, voff: u64, anon:
     if (vlen < len) {
         if (vlen != 0 and !splitFree(i, lo + vlen)) {
             _ = NtClose(r);
+            nameGone(name);
             return neg(ENOMEM);
         }
         const t = if (vlen != 0) i + 1 else i;
         if (!allocAnon(t, 0)) {
             if (r != 0) _ = NtClose(r);
+            nameGone(name);
             return neg(ENOMEM);
         }
         regs[t].kind = .eof;
@@ -1113,6 +1133,7 @@ fn mapSectionAt(i: usize, lo: u64, len: u64, prot: u64, r: u64, voff: u64, anon:
     if (!mapView(i, r, voff, prot, key, size, wmax, lz)) {
         _ = NtClose(r);
         _ = unmapRange(lo, lo + len);
+        nameGone(name);
         return neg(EACCES);
     }
     regs[i].file = !anon;
@@ -1299,8 +1320,8 @@ fn mremap(old: u64, oldlen0: u64, newlen0: u64, flags: u64, newaddr: u64) u64 {
     if (prot & PROT_READ == 0) _ = protect(old, old + oldlen, PROT_READ);
     const n = @min(oldlen, newlen);
     @memcpy(@as([*]u8, @ptrFromInt(dst))[0..n], @as([*]const u8, @ptrFromInt(old))[0..n]);
-    _ = unmapRange(old, old + oldlen);
     if (name != 0) nameRange(dst, dst + newlen, name, off);
+    _ = unmapRange(old, old + oldlen);
     if (prot != PROT_READ | PROT_WRITE) _ = protect(dst, dst + newlen, prot);
     return dst;
 }
@@ -2049,7 +2070,12 @@ fn snapView(i: usize) bool {
     closeIfUnused(r.sec);
     if (r.fh != 0) closeFileIfUnused(r.fh);
     if (!fileMapped(r.key)) _ = root.request(LC_DROPBACKING, .{ r.key, 0, 0, 0, 0, 0 });
-    if (!allocAnon(i, PROT_READ | PROT_WRITE)) return false;
+    if (!allocAnon(i, PROT_READ | PROT_WRITE)) {
+        nameGone(r.name);
+        return false;
+    }
+    regs[i].name = r.name;
+    regs[i].off = r.off;
     @memcpy(@as([*]u8, @ptrFromInt(r.lo))[0..len], tmp[0..len]);
     if (r.prot != PROT_READ | PROT_WRITE) {
         b = r.lo;

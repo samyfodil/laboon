@@ -210,7 +210,7 @@ func utsFile(domain bool) *pnode {
 			}
 			return []byte(node + "\n")
 		},
-		put: func(w *dguest, b []byte) lxErrno {
+		put: func(w *dguest, _ *opener, b []byte) lxErrno {
 			if !w.ps.cred.capable(capSysAdmin) {
 				return lxEPERM
 			}

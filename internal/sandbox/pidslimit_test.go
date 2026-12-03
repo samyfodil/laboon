@@ -88,3 +88,43 @@ self: 0::/
 		t.Errorf("got:\n%s\nwant:\n%s", out, want)
 	}
 }
+
+// TestCgroupDelegation checks cgroup v2 delegation: chown of a cgroup's
+// directory and files keeps the owner stat shows, a uid-1000 delegatee creates
+// cgroups it owns below its delegated cgroup and moves itself between them,
+// but cannot write the delegated cgroup's resource files, move out through a
+// common ancestor it cannot write, or chown what it does not own; a cgroup
+// namespace's root keeps its resource files from the processes inside; a
+// write is checked with the credentials its file was opened with.
+func TestCgroupDelegation(t *testing.T) {
+	root, exe := guestRoot(t, "cgdeleg")
+	code, out, errb := runGuest(t, root, exe)
+	if code != 0 {
+		t.Fatalf("exit %d: %s%s", code, out, errb)
+	}
+	want := `mkdir d: ok, e: ok
+d: 0:0 755
+chown d: ok, procs: ok, threads: ok
+chown e: ok, procs: ok
+d: 1000:1000 755, procs 1000:1000 644, threads 1000:1000 644, pids.max 0:0 644, subtree_control 0:0 644
+join d: ok
+as 1000: mkdir d/w1 ok, d/w2 ok
+d/w1: 1000:1000 755, d/w2: 1000:1000 700, d/w1/pids.max: 1000:1000 644
+join d/w1: ok, 0::/d/w1
+join d/w2: ok, 0::/d/w2
+d/w1 pids.max: ok
+d pids.max: Permission denied, d subtree_control: Permission denied
+join e: Permission denied, the root: Permission denied, 0::/d/w2
+chown d/pids.max: Operation not permitted, d/w1 to 2000: Operation not permitted, d/cgroup.procs to root: Operation not permitted, d/w1 group 1000: ok
+mkdir at the root: Permission denied, rmdir d/w1: ok
+d/w2: 1000:1000 700
+join d/w2: ok, unshare: ok, 0::/
+root of its namespace: pids.max Operation not permitted, cgroup.max.depth Operation not permitted, cgroup.subtree_control ok, cgroup.procs ok
+mkdir d/w2/y: ok, its pids.max ok
+opened as 1000, written as root: Permission denied, 0::/
+as root: d pids.max ok, rmdir d/w2 ok, d ok, e ok
+`
+	if out != want {
+		t.Errorf("got:\n%s\nwant:\n%s", out, want)
+	}
+}
