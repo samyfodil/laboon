@@ -18,6 +18,7 @@ import (
 	"github.com/samyfodil/laboon/filesystems/bind"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
 	"github.com/samyfodil/laboon/filesystems/overlayfs"
+	"github.com/samyfodil/laboon/filesystems/quota"
 	"github.com/samyfodil/laboon/filesystems/readonly"
 	"github.com/samyfodil/laboon/internal/namespace"
 )
@@ -147,7 +148,9 @@ type dproc struct {
 // (HostRoot) runs through the confined host-overlay machinery with a writable
 // upper (upper kept after the run if set, else a fresh one under tmp); any other
 // backend (in-memory, custom) is used as the root directly, with no host path.
-func newDfs(rootFS core.FileSystem, upper string, mem []byte, done <-chan struct{}, tmp string) (*dfs, error) {
+// disk, if not 0, caps the writable layer of a host-directory or private root
+// in bytes, as a container runtime's --storage-opt size does.
+func newDfs(rootFS core.FileSystem, upper string, disk uint64, mem []byte, done <-chan struct{}, tmp string) (*dfs, error) {
 	fs := &dfs{
 		mem: mem, done: done, tmpDir: tmp,
 		slots:    indexPool{limit: maxSlots},
@@ -192,11 +195,13 @@ func newDfs(rootFS core.FileSystem, upper string, mem []byte, done <-chan struct
 		if err := t.Root().SetAttr(core.AttrUpdate{Mode: &mode}); err != nil {
 			return nil, err
 		}
-		fs.rootFS = t
+		if fs.rootFS, err = diskCapped(t, disk); err != nil {
+			return nil, err
+		}
 		fs.buildNS()
 		return fs, nil
 	}
-	if err := fs.mountHostImage(root, upper); err != nil {
+	if err := fs.mountHostImage(root, upper, disk); err != nil {
 		return nil, err
 	}
 	return fs, nil
@@ -208,7 +213,7 @@ func newDfs(rootFS core.FileSystem, upper string, mem []byte, done <-chan struct
 // and the image's owner/mode sidecar hydrated into it. It is the host-storage
 // setup the run-root uses; the generic fs routing (newDfs) only invokes it, so
 // the host paths and host I/O for the root live here, not in the routing layer.
-func (fs *dfs) mountHostImage(root, upper string) error {
+func (fs *dfs) mountHostImage(root, upper string, disk uint64) error {
 	abs, err := filepath.Abs(root)
 	if err != nil {
 		return err
@@ -253,10 +258,22 @@ func (fs *dfs) mountHostImage(root, upper string) error {
 	fs.own(ud)
 	ud.SetMeta(fs.ov.store)
 	ud.LoadSidecar()
+	if up, err = diskCapped(up, disk); err != nil {
+		return err
+	}
 	fs.upper = up
 	fs.overlay = overlayfs.OverlayFS(lower, up)
 	fs.buildNS()
 	return nil
+}
+
+// diskCapped is the writable layer w capped at disk bytes (w itself for 0):
+// a file takes its size and every object a block, and statfs reports the cap.
+func diskCapped(w core.FileSystem, disk uint64) (core.FileSystem, error) {
+	if disk == 0 {
+		return w, nil
+	}
+	return quota.Wrap(w, quota.Options{Bytes: disk, ObjectBytes: quota.PageSize, HostCounts: true})
 }
 
 // buildNS composes the guest's filesystem as a vfs Namespace with the root

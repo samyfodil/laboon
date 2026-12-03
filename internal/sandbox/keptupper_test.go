@@ -20,7 +20,7 @@ func TestKeptUpperMetaAcrossRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	setOwner := func(p string, uid uint32) {
-		fs, err := newDfs(HostRoot(root), upper, nil, nil, t.TempDir())
+		fs, err := newDfs(HostRoot(root), upper, 0, nil, nil, t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -35,7 +35,7 @@ func TestKeptUpperMetaAcrossRuns(t *testing.T) {
 		fs.close()
 	}
 	owner := func(p string) uint32 {
-		fs, err := newDfs(HostRoot(root), upper, nil, nil, t.TempDir())
+		fs, err := newDfs(HostRoot(root), upper, 0, nil, nil, t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -75,7 +75,7 @@ func TestEmbedderUnionPersistsTop(t *testing.T) {
 		t.Fatal(err)
 	}
 	upper := t.TempDir()
-	fs, err := newDfs(overlayfs.OverlayFS(lower, hostfs.NewDiskFS(upper)), "", nil, nil, t.TempDir())
+	fs, err := newDfs(overlayfs.OverlayFS(lower, hostfs.NewDiskFS(upper)), "", 0, nil, nil, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestKeptUpperSidecarNotStale(t *testing.T) {
 		t.Fatal(err)
 	}
 	run := func(op func(fs *dfs)) {
-		fs, err := newDfs(HostRoot(root), upper, nil, nil, t.TempDir())
+		fs, err := newDfs(HostRoot(root), upper, 0, nil, nil, t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}

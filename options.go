@@ -148,6 +148,16 @@ func WithPageCache(bytes int64) Option {
 	return func(o *options) { o.cfg.PageCache = bytes }
 }
 
+// WithMaxDisk caps the run's writable root layer in bytes (0, the default, is
+// unlimited), as docker run --storage-opt size does: what the guest writes over
+// its image, or to its private root when it has none. A file takes its size,
+// sparse or not, plus a 4 KiB block, and any other object a block; a write
+// past the cap fails with ENOSPC, one that partly fits is short, and statfs of
+// / reports the cap. A tmpfs the guest mounts is bounded by its own size=.
+func WithMaxDisk(bytes uint64) Option {
+	return func(o *options) { o.cfg.MaxDisk = bytes }
+}
+
 // WithNet enables networking: guest sockets are proxied to host sockets.
 // Without it the guest has loopback only, as Linux has with no network. The
 // guest reaches public addresses only: private, CGNAT, link-local (cloud

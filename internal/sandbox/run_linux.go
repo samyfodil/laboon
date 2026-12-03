@@ -90,7 +90,7 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 	}
 	defer os.RemoveAll(tmp)
 	done := make(chan struct{})
-	fs, err := newDfs(cfg.RootFS, cfg.Upper, mem, done, tmp)
+	fs, err := newDfs(cfg.RootFS, cfg.Upper, cfg.MaxDisk, mem, done, tmp)
 	if err != nil {
 		return 0, err
 	}

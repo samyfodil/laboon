@@ -151,6 +151,13 @@ type Config struct {
 	// mapped address space together on Linux and macOS, its stubs' committed
 	// memory on Windows (the job's limit).
 	MaxBytes uint64
+	// MaxDisk caps the run's writable root layer in bytes (0 = unlimited),
+	// as a container runtime's --storage-opt size does: the upper layer over a
+	// host-directory root, or the private root of a run with none. A file takes
+	// its size, sparse or not, and every object a 4 KiB block; a write past
+	// it fails with ENOSPC (one that partly fits is short), and statfs of the
+	// root reports it. A tmpfs mount has its own size= instead.
+	MaxDisk uint64
 	// PageCache bounds the memory that mappings of files not on the host
 	// (an in-memory or overlay file system's) hold in the supervisor: past
 	// it, pages no mapping has changed are dropped and read from the file

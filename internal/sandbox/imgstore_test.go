@@ -262,7 +262,7 @@ func TestOpenReadStable(t *testing.T) {
 	if _, err := mem.Create(mem.Root(), "p", core.CreateSpec{Kind: core.Reg, Mode: 0o755}); err != nil {
 		t.Fatal(err)
 	}
-	fs, err := newDfs(HostRoot(root), upper, nil, nil, t.TempDir())
+	fs, err := newDfs(HostRoot(root), upper, 0, nil, nil, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
