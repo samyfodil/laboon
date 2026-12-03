@@ -114,7 +114,7 @@ func (d *dfile) useVn(busy *textBusy) {
 	d.vuse.follow = core.Follow(d.vn)
 	if !d.fx.memfd && d.writable() {
 		d.vuse.busy, d.vuse.id = busy, d.vn.ID()
-		busy.add(d.vuse.id)
+		busy.add(&d.vuse, namespace.Loc{FS: d.nfs, Node: d.vn})
 	}
 }
 
@@ -150,39 +150,59 @@ func (d *dfile) unuseVn() {
 		}
 	}
 	if busy != nil {
-		busy.done(d.vuse.id)
+		busy.done(&d.vuse, d.vuse.id)
 	}
 }
 
 // textBusy counts, by object, the regular files open for writing, which
-// execve refuses to run with ETXTBSY, as Linux's deny_write_access does.
+// execve refuses to run with ETXTBSY, as Linux's deny_write_access does. A
+// writer in a filesystem whose nodes of one object can differ in ID (a
+// core.Samer: an overlay's from before a copy-up, and one found at a name
+// only the copy has) is kept by its node too, which its filesystem keeps
+// current, for busy to ask the filesystem.
 type textBusy struct {
 	mu sync.Mutex
 	n  map[core.NodeID]int
+	w  map[*vnUse]namespace.Loc
 }
 
-func (t *textBusy) add(id core.NodeID) {
+func (t *textBusy) add(u *vnUse, l namespace.Loc) {
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	if t.n == nil {
 		t.n = map[core.NodeID]int{}
 	}
-	t.n[id]++
-	t.mu.Unlock()
+	t.n[l.Node.ID()]++
+	if _, ok := l.FS.(core.Samer); ok {
+		if t.w == nil {
+			t.w = map[*vnUse]namespace.Loc{}
+		}
+		t.w[u] = l
+	}
 }
 
-func (t *textBusy) done(id core.NodeID) {
+func (t *textBusy) done(u *vnUse, id core.NodeID) {
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	if t.n[id]--; t.n[id] <= 0 {
 		delete(t.n, id)
 	}
-	t.mu.Unlock()
+	delete(t.w, u)
 }
 
-// busy is whether a file open for writing has id's object open.
-func (t *textBusy) busy(id core.NodeID) bool {
+// busy is whether a file open for writing has l's object open.
+func (t *textBusy) busy(l namespace.Loc) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.n[id] > 0
+	if t.n[l.Node.ID()] > 0 {
+		return true
+	}
+	for _, w := range t.w {
+		if namespace.SameObject(l, w) {
+			return true
+		}
+	}
+	return false
 }
 
 // fsFile is d's filesystem handle: a host-backed object's, or a non-host

@@ -716,6 +716,9 @@ func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
 				return sErr(osErrno(err)), true
 			}
 		}
+		if d != n.fd {
+			return g.installD(d, flags), true
+		}
 	case pLink:
 		// A magic namespace link (net:[inode], user:[inode], ...) opens like the
 		// kernel's nsfs: a handle to the namespace, not a path to follow. A plain

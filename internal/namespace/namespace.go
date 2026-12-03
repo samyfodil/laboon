@@ -528,7 +528,7 @@ func (ns *Namespace) Locate(l Loc) (Loc, bool) {
 	if l.Node == nil {
 		return l, true
 	}
-	if r, err := ns.Resolve(l.Path, false); err == nil && sameObject(r, l) {
+	if r, err := ns.Resolve(l.Path, false); err == nil && SameObject(r, l) {
 		r.Path = absPath(r.Path)
 		return r, true
 	}
@@ -551,7 +551,7 @@ func (ns *Namespace) Locate(l Loc) (Loc, bool) {
 	}
 	for _, mp := range at {
 		p := mp + "/" + rel
-		if r, err := ns.Resolve(p, false); err == nil && sameObject(r, l) {
+		if r, err := ns.Resolve(p, false); err == nil && SameObject(r, l) {
 			r.Path = absPath(strings.TrimSuffix(r.Path, "/"))
 			return r, true
 		}
@@ -592,9 +592,9 @@ func sameLoc(a, b Loc) bool {
 	return a.Node != nil && (b.FS == nil || a.FS == b.FS) && a.Node.ID() == b.Node.ID()
 }
 
-// sameObject is sameLoc, or a's filesystem knows a reaches b's object (a
-// Samer).
-func sameObject(a, b Loc) bool {
+// SameObject is whether a reaches the object held at b, by its ID or as a's
+// filesystem knows (a Samer).
+func SameObject(a, b Loc) bool {
 	if sameLoc(a, b) {
 		return true
 	}

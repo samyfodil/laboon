@@ -306,11 +306,11 @@ func (g *dguest) descExec(d *dfile) (progOpen, lxErrno) {
 			e = lxEACCES
 		}
 	}
-	n := d.vn
-	if n == nil {
-		n = d.path.Node
+	l := namespace.Loc{FS: d.nfs, Node: d.vn}
+	if l.Node == nil {
+		l = d.path
 	}
-	if e == 0 && n != nil && g.dfs.busy.busy(n.ID()) {
+	if e == 0 && l.Node != nil && g.dfs.busy.busy(l) {
 		e = lxETXTBSY
 	}
 	if e != 0 {
@@ -323,7 +323,7 @@ func (g *dguest) descExec(d *dfile) (progOpen, lxErrno) {
 // pathBusy is ETXTBSY when the program at gp is open for writing, which
 // Linux's execve refuses to run (deny_write_access).
 func (g *dguest) pathBusy(gp string) lxErrno {
-	if loc, err := g.vns().Resolve(gp, false); err == nil && g.dfs.busy.busy(loc.Node.ID()) {
+	if loc, err := g.vns().Resolve(gp, false); err == nil && g.dfs.busy.busy(loc) {
 		return lxETXTBSY
 	}
 	return 0

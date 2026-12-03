@@ -5,9 +5,12 @@
 // the descriptor's own access; a followed stat reports it; readlink shows its
 // name, its new one,
 // or the old one marked " (deleted)". The same holds for a file of the image
-// root's read-only layer (/fdjump-lower, /fdjump-lower2). execve of a file,
-// by its name or its link, fails with ETXTBSY while a file is open on it for
-// writing. Runs below the directory given as argv[1] (default /tmp). Prints
+// root's read-only layer (/fdjump-lower, /fdjump-lower2), except that one
+// whose last name is gone opens for writing no more (EEXIST: its copy-up
+// finds the whiteout at its name, as Linux's does). execve of a file, by its
+// name or its link, fails with ETXTBSY while a file is open on it for
+// writing, a program of the image renamed after its copy-up (/fdjump-lowexe)
+// and an unnamed file reopened for writing too. Runs below the directory given as argv[1] (default /tmp). Prints
 // the failed checks and "done fails=N".
 #define _GNU_SOURCE
 #include <errno.h>
@@ -153,7 +156,46 @@ static void lower(void) {
 	CHECK(r >= 0 && pread(r, buf, sizeof buf - 1, 0) == 4 && strcmp(buf, "low2") == 0, "the link of an unlinked file of the image: %s", buf);
 	close(r);
 	CHECK(strcmp(shown(fd), "/fdjump-lower2 (deleted)") == 0, "link of an unlinked file of the image: %s", shown(fd));
+	r = open(link_of(fd), O_RDWR);
+	CHECK(r < 0 && errno == EEXIST, "open the link of an unlinked file of the image for writing: %d", r);
+	if (r >= 0)
+		close(r);
 	close(fd);
+
+	int w = open("/fdjump-lowexe", O_WRONLY);
+	CHECK(w >= 0, "open a program of the image for writing");
+	int e = runs("/fdjump-lowexe");
+	CHECK(e == -ETXTBSY, "exec a program of the image open for writing: %d", e);
+	CHECK(rename("/fdjump-lowexe", "/fdjump-lowexe2") == 0, "rename a program of the image");
+	e = runs("/fdjump-lowexe2");
+	CHECK(e == -ETXTBSY, "exec a renamed program of the image open for writing: %d", e);
+	close(w);
+	e = runs("/fdjump-lowexe2");
+	CHECK(e == 7, "exec a renamed program of the image with no writer: %d", e);
+	unlink("/fdjump-lowexe2");
+}
+
+// tmpbusy checks that a writable reopen of an unnamed file's link counts as
+// a writer of it.
+static void tmpbusy(void) {
+	int src = open("/proc/self/exe", O_RDONLY);
+	int t = open(base, O_TMPFILE | O_RDWR, 0755);
+	CHECK(src >= 0 && t >= 0, "open the program and an unnamed file");
+	char buf[65536];
+	ssize_t n;
+	while ((n = read(src, buf, sizeof buf)) > 0)
+		CHECK(write(t, buf, n) == n, "copy the program");
+	close(src);
+	int ro = open(link_of(t), O_RDONLY);
+	int rw = open(link_of(t), O_RDWR);
+	CHECK(ro >= 0 && rw >= 0, "reopen the unnamed file's link");
+	close(t);
+	int e = runs(link_of(ro));
+	CHECK(e == -ETXTBSY, "exec an unnamed file reopened for writing: %d", e);
+	close(rw);
+	e = runs(link_of(ro));
+	CHECK(e == 7, "exec an unnamed file with no writer: %d", e);
+	close(ro);
 }
 
 int main(int argc, char **argv) {
@@ -204,6 +246,7 @@ int main(int argc, char **argv) {
 	close(u);
 
 	busy();
+	tmpbusy();
 	lower();
 	rmdir(base);
 	printf("done fails=%d\n", fails);
