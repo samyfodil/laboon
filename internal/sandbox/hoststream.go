@@ -340,6 +340,9 @@ func (g *dguest) reopenHost(d *dfile, flags int64) (*dfile, lxErrno) {
 	if d.dirIDok && strings.HasPrefix(nd.gp, "/") {
 		g.ov.trackFile(nd)
 	}
+	if d.dirNode != nil {
+		nd.dirNode, nd.dirFS, nd.dirRel = d.dirNode, d.dirFS, core.Hold(d.dirNode)
+	}
 	if d.sn != nil {
 		// A special (a device served by a host one): the new description is of
 		// the same guest object, so it keeps its node and a handle of its own on

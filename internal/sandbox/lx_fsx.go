@@ -418,23 +418,30 @@ func (g *dguest) pathArgLoc(dirfd int64, addr uint64, follow bool, flags int64) 
 		return l, d, 0
 	case d.dirNode != nil && d.dirFS != nil:
 		return namespace.Loc{FS: d.dirFS, Node: d.dirNode, Path: d.name()}, d, 0
+	case d.vn != nil && d.nfs != nil:
+		return namespace.Loc{FS: d.nfs, Node: d.vn, Path: d.name()}, d, 0
+	case d.sn != nil && d.nfs != nil:
+		return namespace.Loc{FS: d.nfs, Node: d.sn, Path: d.name()}, d, 0
 	}
 	return namespace.Loc{Path: d.name()}, d, 0
 }
 
-// nodeAt is the object at loc: the one the walk found or the description
-// holds, or for a description known only by its name, what the name reaches
-// now.
-func (g *dguest) nodeAt(loc namespace.Loc, follow bool) (namespace.Loc, lxErrno) {
+// nodeAt is the object at loc: the one the walk found or the description d
+// holds, or for a description that keeps no node, the object its name
+// reaches while that is still d's.
+func (g *dguest) nodeAt(loc namespace.Loc, d *dfile) (namespace.Loc, lxErrno) {
 	switch {
 	case loc.Node != nil:
 		return loc, 0
-	case loc.Dir != nil || loc.Path == "":
+	case d == nil || loc.Dir != nil || loc.Path == "":
 		return namespace.Loc{}, lxENOENT
 	}
-	l, err := g.vns().Resolve(loc.Path, follow)
+	l, err := g.vns().Resolve(loc.Path, false)
 	if err != nil {
 		return namespace.Loc{}, osErrno(err)
+	}
+	if !g.sameObject(d, l) {
+		return namespace.Loc{}, lxENOENT
 	}
 	return l, 0
 }
@@ -729,6 +736,9 @@ func (g *dguest) linkat(odfd int64, oaddr uint64, ndfd int64, naddr uint64, flag
 	}
 	if sfi.IsDir() {
 		return sErr(lxEPERM)
+	}
+	if a, err := sloc.Node.Stat(); err == nil && a.Nlink == 0 {
+		return sErr(lxENOENT)
 	}
 	var err error
 	// A /proc/<pid>/fd/<n> source names an already-open file: the O_TMPFILE
@@ -1029,7 +1039,7 @@ func (g *dguest) fchmodat(dirfd int64, pathAddr uint64, mode uint32, flags int64
 		// the sub-floor override runs in the backend. Without AT_SYMLINK_NOFOLLOW the
 		// final symlink is followed (chmod operates on the target) -- including a
 		// /proc/<pid>/fd/<n> magic link, how a runtime chmods a device it holds open.
-		loc, e := g.nodeAt(at, flags&lxAtSymlinkNofollow == 0)
+		loc, e := g.nodeAt(at, d)
 		if e != 0 {
 			return sErr(e)
 		}
@@ -1125,7 +1135,7 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 		// non-symlink; a -1 id leaves that id unchanged. Without AT_SYMLINK_NOFOLLOW
 		// the final symlink is followed (incl. a /proc/<pid>/fd magic link, how a
 		// runtime chowns a device it holds open).
-		loc, e := g.nodeAt(at, flags&lxAtSymlinkNofollow == 0)
+		loc, e := g.nodeAt(at, d)
 		if e != 0 {
 			return sErr(e)
 		}
@@ -1228,7 +1238,7 @@ func (g *dguest) utimensat(dirfd int64, pathAddr, timesAddr uint64, flags int64)
 		return 0 // stub-served stdio
 	}
 	if omit[0] && omit[1] {
-		if _, e := g.nodeAt(at, false); e != 0 && d == nil {
+		if _, e := g.nodeAt(at, d); e != 0 && d == nil {
 			return sErr(e)
 		}
 		return 0
@@ -1253,7 +1263,7 @@ func (g *dguest) utimensat(dirfd int64, pathAddr, timesAddr uint64, flags int64)
 		// A pathname (or lower-backed fd) utimes routes through the overlay
 		// Namespace: resolve the node and set its times (copy-up and the host
 		// utimes run in the backend). An omitted time the backend keeps.
-		loc, e := g.nodeAt(at, false)
+		loc, e := g.nodeAt(at, d)
 		if e != 0 {
 			return sErr(e)
 		}
@@ -1528,6 +1538,20 @@ func (g *dguest) faccessat2(dirfd int64, pathAddr uint64, mode, flags int64) int
 	}
 	if d != nil && !d.held() && !d.fx.opath {
 		return 0
+	}
+	if d != nil && loc.Node == nil {
+		if h := d.metaFile(); h != nil {
+			fi, err := h.Stat()
+			if err != nil {
+				return sErr(osErrno(err))
+			}
+			return sErr(g.dacAccessInfo(fi, mode, flags))
+		}
+		l, e := g.nodeAt(loc, d)
+		if e != 0 {
+			return sErr(e)
+		}
+		loc = l
 	}
 	fi, e := g.lstatFound(loc)
 	if e != 0 {
