@@ -173,6 +173,7 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 
 	fs.run = &runInfo{stubFile: stubFile, chanFile: chanFile, life: lifeline, entryOff: entryOff,
 		pgid: cmd.Process.Pid, xfer: xferSup}
+	defer fs.run.closeImages()
 	exe := path.Clean("/" + prog)
 	fs.initProcfs(cmd.Process.Pid, exe, cfg.Args, cfg.Env, std.files)
 	fs.newInitProc(cmd.Process.Pid, prog, cfg.User)
