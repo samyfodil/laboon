@@ -782,7 +782,9 @@ func removedDir(n Node) bool {
 // joined to from's cannot stand in for it, since the directory may be renamed
 // between the lookup of its path and that of the rest.
 func (ns *Namespace) walkFrom(o *walkOpts, from Loc, p string, followLast bool) (Loc, error) {
-	if o.plain() {
+	if o.plain() && !IsPathBound(from.Node) {
+		// For a path-bound directory a miss would walk the joined path
+		// through the host as well, so only the walk from the node runs.
 		if loc, ok := ns.heldFast(from, from.Path, p, followLast); ok {
 			loc.Path = absPath(loc.Path)
 			return loc, nil
