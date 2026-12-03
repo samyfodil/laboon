@@ -69,6 +69,11 @@ type dfs struct {
 	fifoMu sync.Mutex              // guards fifos
 	fifos  map[core.NodeID]*fifoRv // FIFO open rendezvous, by the FIFO object
 
+	// mountMu orders a mount's placement against the renames and removals
+	// that move or detach mount points: a mount holds it to find its point and
+	// record the mount, a rename or rmdir holds it shared from its mount-point
+	// check to carrying the mounts along.
+	mountMu   sync.RWMutex
 	dynMu     sync.Mutex    // guards dynMounts
 	dynMounts []dynMount    // mount(2) mounts, replayed into each guest namespace
 	dynGen    atomic.Uint64 // bumped on every dynMounts change; a guest rebuilds its view when its stamp is stale
@@ -78,9 +83,6 @@ type dfs struct {
 
 	cgroups *cgStore      // the sandbox's shared writable cgroup v2 hierarchy
 	disk    *quota.Budget // the run's disk (Config.MaxDisk) its writable layers share; nil is unbounded
-
-	nsBindMu sync.Mutex // guards nsBinds
-	nsBinds  []nsBind   // namespace files bind-mounted, each with the network namespace it pins
 
 	shMu    sync.Mutex                 // guards shared
 	shared  map[core.NodeID]*shBacking // the one MAP_SHARED backing per non-host file, keyed by vnode (sharedback.go)
@@ -475,7 +477,7 @@ func (fs *dfs) close() {
 	for _, p := range tmp {
 		os.Remove(p)
 	}
-	fs.dropNsBinds()
+	fs.dropMounts()
 	if fs.net != nil {
 		fs.net.close()
 	}
@@ -791,6 +793,7 @@ type dfile struct {
 	tfd      *timerfd // set for a timerfd (f is its readiness pipe's read end)
 	pty      *ptmx    // set for any end of a supervisor terminal (tty.go)
 	mem      *memFile // set for a synthetic /proc or /sys file (no host file)
+	netPin   nsHold   // set for a bound network namespace file: the namespace it holds
 	pipe     *pipeObj // set for a pipe end: both ends, for reopening via /proc/<pid>/fd
 	fifo     *fifoRv  // set for a named-pipe end: its open rendezvous, to drop its count on close
 	sk       *dsock   // set for a socket (f is the host socket)
@@ -1253,8 +1256,8 @@ func (g *dguest) walkLoc(dirfd int64, p string, followLast, parent bool) (namesp
 	return loc, 0
 }
 
-// walkedHook, when set, sees what the walk of an exec, mount, umount or bind
-// source found, before the call acts on it.
+// walkedHook, when set, sees what the walk of an open, exec, interpreter,
+// mount, umount or bind source found, before the call acts on it.
 var walkedHook func(g *dguest, op string, loc namespace.Loc)
 
 func walked(g *dguest, op string, loc namespace.Loc) {

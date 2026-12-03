@@ -464,14 +464,10 @@ func (g *dguest) execTarget(dirfd int64, pathAddr, argvAddr uint64, flags int64)
 		}
 		prefix = np
 		filename = interp
-		iloc, e := g.walkLocAt(lxAtFdcwd, interp, true)
-		if e != 0 {
+		if fexec, e = g.openProgAt(lxAtFdcwd, interp); e != 0 {
 			return fail(e)
 		}
-		if fexec, e = g.openProgLoc(iloc); e != 0 {
-			return fail(e)
-		}
-		cur = iloc.Path
+		cur = fexec.loc.Path
 	}
 	t.gp, t.prefix, t.skip = gp, prefix, skip
 	return t, 0

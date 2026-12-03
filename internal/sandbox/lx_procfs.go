@@ -64,6 +64,8 @@ type pnode struct {
 	write  bool                              // pFile: writes accepted (and dropped unless put)
 	put    func(w *dguest, b []byte) lxErrno // pFile: applies a write
 	owned  bool                              // owned by root, its perm checked against the opener (cgroupfs)
+	netns  int32                             // a "net:[...]" pLink: the network namespace it names
+	pins   bool                              // a bound network namespace file: an open of it holds netns
 }
 
 type pchild struct {
@@ -727,6 +729,9 @@ func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
 			return sErr(lxELOOP), true
 		}
 		d = &dfile{gp: gp, stub: -1, mem: &memFile{n: n, id: loc.Node.ID(), name: path.Base(gp), rd: true}}
+		if n.pins {
+			d.netPin.set(g.dfs, n.netns)
+		}
 	default:
 		return sErr(lxELOOP), true
 	}

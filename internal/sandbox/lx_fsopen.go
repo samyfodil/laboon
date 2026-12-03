@@ -298,6 +298,7 @@ func (g *dguest) openOnce(dirfd int64, p string, how *openHow) (fd int64) {
 	if e != 0 {
 		return sErr(e)
 	}
+	walked(g, "open", wloc)
 	gp := wloc.Path
 	if wloc.Node != nil {
 		how.found = wloc.Node.ID()

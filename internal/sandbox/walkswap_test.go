@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"path"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -44,6 +47,12 @@ func renameIn(g *dguest, op, np string) error {
 // at, the renames in swaps are made before the call goes on.
 func runSwapped(t *testing.T, op, at string, swaps [][2]string, script string) string {
 	t.Helper()
+	return runSwappedIn(t, busyboxRoot(t), op, at, swaps, script)
+}
+
+// runSwappedIn is runSwapped in the busybox root root.
+func runSwappedIn(t *testing.T, root, op, at string, swaps [][2]string, script string) string {
+	t.Helper()
 	var once sync.Once
 	var herr error
 	hit := false
@@ -66,7 +75,7 @@ func runSwapped(t *testing.T, op, at string, swaps [][2]string, script string) s
 	code, err := Run(context.Background(), "/bin/busybox", Config{
 		Args:   []string{"sh", "-c", "/bin/busybox --install -s /bin; " + script},
 		Env:    []string{"PATH=/bin"},
-		Stdout: &o, Stderr: &o, RootFS: HostRoot(busyboxRoot(t)),
+		Stdout: &o, Stderr: &o, RootFS: HostRoot(root),
 	})
 	if err != nil || code != 0 || herr != nil || !hit {
 		t.Fatalf("code=%d err=%v swap hit=%v err=%v out=%q", code, err, hit, herr, o.String())
@@ -95,12 +104,48 @@ func TestMountWalkedSwap(t *testing.T) {
 	}
 }
 
-// A bind mounts the source its walk found.
+// A bind mounts the source its walk found, also when a namespace file took
+// its name: what is bound, and how, is decided by the one walk.
 func TestBindWalkedSwap(t *testing.T) {
-	out := runSwapped(t, "bind", "/t/src", [][2]string{{"/t/src", "/t/moved"}, {"/t/decoy", "/t/src"}},
-		`mkdir -p /t/src /t/decoy /t/mp && touch /t/src/orig /t/decoy/decoyfile && mount --bind /t/src /t/mp && ls /t/mp`)
-	if out != "orig\n" {
-		t.Fatalf("out = %q, want the walked source bound", out)
+	for _, decoy := range []string{"mkdir /t/decoy && touch /t/decoy/decoyfile", "ln -s /proc/self/ns/net /t/decoy"} {
+		out := runSwapped(t, "bind", "/t/src", [][2]string{{"/t/src", "/t/moved"}, {"/t/decoy", "/t/src"}},
+			`mkdir -p /t/src /t/mp && touch /t/src/orig && `+decoy+` && mount --bind /t/src /t/mp && ls /t/mp`)
+		if out != "orig\n" {
+			t.Fatalf("decoy %q: out = %q, want the walked source bound", decoy, out)
+		}
+	}
+}
+
+// A #! script runs under the interpreter its walk found, though another file
+// took the interpreter's name before it was opened.
+func TestInterpWalkedSwap(t *testing.T) {
+	out := runSwapped(t, "interp", "/t/sh", [][2]string{{"/t/sh", "/t/orig"}, {"/t/decoy", "/t/sh"}},
+		`mkdir /t && cp /bin/busybox /t/sh && printf '#!/bin/sh\necho DECOY\n' >/t/decoy && chmod 755 /t/decoy && `+
+			`printf '#!/t/sh\necho ORIG\n' >/t/script && chmod 755 /t/script && /t/script; echo end`)
+	if out != "ORIG\nend\n" {
+		t.Fatalf("out = %q, want the walked interpreter's", out)
+	}
+}
+
+// A dynamic program is loaded by the PT_INTERP loader its walk found, though
+// another file took the loader's name before it was opened.
+func TestPTInterpWalkedSwap(t *testing.T) {
+	root := busyboxRoot(t)
+	ld := "/lib/ld-musl-" + map[string]string{"amd64": "x86_64", "arm64": "aarch64"}[runtime.GOARCH] + ".so.1"
+	for at, member := range map[string]string{"/dyn/busybox": "./bin/busybox", ld: "." + ld} {
+		b := apkFile(t, alpinePins[runtime.GOARCH][0], member)
+		dst := filepath.Join(root, filepath.FromSlash(at))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, b, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := runSwappedIn(t, root, "interp", ld, [][2]string{{ld, "/lib/orig"}, {"/lib/decoy", ld}},
+		`ln -s busybox /dyn/echo && printf 'not a loader' >/lib/decoy && /dyn/echo ORIG; echo end`)
+	if out != "ORIG\nend\n" {
+		t.Fatalf("out = %q, want the program loaded by the walked loader", out)
 	}
 }
 
@@ -112,6 +157,33 @@ func TestUmountWalkedSwap(t *testing.T) {
 			`touch /t/a/m/A /t/b/m/B && umount /t/a/m && ls /t/x/m && echo -- && ls /t/a/m`)
 	if out != "--\nB\n" {
 		t.Fatalf("out = %q, want the walked mount detached", out)
+	}
+}
+
+// setns through a bound namespace file joins the namespace bound on the file
+// its open walked to, though a rename between the walk and the open put an
+// unbound file at that name.
+func TestSetnsWalkedSwap(t *testing.T) {
+	out := runSwapped(t, "open", "/t/nst/x", [][2]string{{"/t/nst", "/t/old"}, {"/t/new", "/t/nst"}},
+		`mkdir -p /t/a /t/new && touch /t/a/x /t/new/x && mv /t/a /t/nst && mount --bind /proc/self/ns/net /t/nst/x && `+
+			`readlink /proc/self/ns/net && nsenter --net=/t/nst/x readlink /proc/self/ns/net && nsenter --net=/t/nst/x readlink /proc/self/ns/net`)
+	l := strings.Split(strings.TrimSpace(out), "\n")
+	if len(l) != 3 || l[0] != l[1] || l[2] == l[0] {
+		t.Fatalf("out = %q, want the walked file's namespace the bound one and the new file's another", out)
+	}
+}
+
+// A namespace bind is a mount on the name it was made on, as on Linux: its
+// target is not opened (a FIFO target does not block it), another hard link
+// to the file is not the namespace file and can be removed, and the bound
+// name cannot be until it is unmounted.
+func TestNsBindOnName(t *testing.T) {
+	code, out := runBusybox(t, `mkdir /t && mkfifo /t/f && mount --bind /proc/self/ns/net /t/f && stat -f -c %t /t/f && umount /t/f && `+
+		`touch /t/a && ln /t/a /t/b && mount --bind /proc/self/ns/net /t/a && stat -f -c %t /t/a && stat -f -c %t /t/b && `+
+		`rm /t/b && echo removed && { rm /t/a 2>/dev/null || echo busy; } && umount /t/a && rm /t/a && ls /t`)
+	l := strings.Split(out, "\n")
+	if code != 0 || len(l) != 7 || l[0] != "6e736673" || l[1] != "6e736673" || l[2] == "6e736673" || strings.Join(l[3:], "\n") != "removed\nbusy\nf\n" {
+		t.Fatalf("code = %d, out = %q", code, out)
 	}
 }
 

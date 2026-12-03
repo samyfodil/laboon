@@ -54,13 +54,15 @@ func (g *dguest) openProgPath(gp string) (progOpen, lxErrno) {
 }
 
 // openProgAt opens the program the guest path p names, relative to dirfd, from
-// the node its walk finds: a rename or a swapped symlink after the walk does
-// not change what runs.
+// the node its walk finds, held until it is open: a rename or a swapped
+// symlink after the walk does not change what runs.
 func (g *dguest) openProgAt(dirfd int64, p string) (progOpen, lxErrno) {
 	loc, e := g.walkLocAt(dirfd, p, true)
 	if e != 0 {
 		return progOpen{}, e
 	}
+	defer core.Hold(loc.Node)()
+	walked(g, "interp", loc)
 	return g.openProgLoc(loc)
 }
 
