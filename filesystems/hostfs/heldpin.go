@@ -260,6 +260,25 @@ func (n *HostNode) truncate(f *os.File, flags int) error {
 	return w.Truncate(0)
 }
 
+// replaceDir removes the directory rel, reached at tp (through r where set),
+// that a rename of the directory at fp onto it replaces, when it is held by
+// identity, as removeDir does, for the rename to take its name; false when
+// the rename removes no held directory.
+func (p *heldPins) replaceDir(f *HostDirFS, fp, tp, rel string, r *idRel, up *HostNode) (bool, error) {
+	if holdDirOpen || p.n.Load() == 0 {
+		return false, nil
+	}
+	tfi, err := f.h.hLstat(tp)
+	if err != nil || HostKind(tfi) != core.Dir || !p.holds(fileID(tfi)) {
+		return false, nil
+	}
+	ffi, err := f.h.hLstat(fp)
+	if err != nil || HostKind(ffi) != core.Dir || fileID(ffi) == fileID(tfi) {
+		return false, nil
+	}
+	return true, p.removeDir(f, rel, tp, r, up)
+}
+
 // removeDir removes the directory rel, reached at hp (through r where set),
 // from the directory up. Held by identity, it keeps a descriptor once it is
 // gone, and holds up as the directory ".." from it goes to, as a Linux

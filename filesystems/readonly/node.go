@@ -213,3 +213,5 @@ func wrapFile(f File) File {
 }
 
 func (n roNode) Hold() func() { return Hold(n.Node) }
+
+func (n roNode) Follow() func() { return Follow(n.Node) }

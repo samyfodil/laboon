@@ -306,11 +306,27 @@ func (g *dguest) descExec(d *dfile) (progOpen, lxErrno) {
 			e = lxEACCES
 		}
 	}
+	n := d.vn
+	if n == nil {
+		n = d.path.Node
+	}
+	if e == 0 && n != nil && g.dfs.busy.busy(n.ID()) {
+		e = lxETXTBSY
+	}
 	if e != 0 {
 		po.release()
 		return progOpen{}, e
 	}
 	return po, 0
+}
+
+// pathBusy is ETXTBSY when the program at gp is open for writing, which
+// Linux's execve refuses to run (deny_write_access).
+func (g *dguest) pathBusy(gp string) lxErrno {
+	if loc, err := g.vns().Resolve(gp, false); err == nil && g.dfs.busy.busy(loc.Node.ID()) {
+		return lxETXTBSY
+	}
+	return 0
 }
 
 // execTarget resolves an execve's program within the root, following #!
@@ -397,6 +413,11 @@ func (g *dguest) execTarget(dirfd int64, pathAddr, argvAddr uint64, flags int64)
 		var po progOpen
 		if depth == 0 {
 			po, fexec = fexec, progOpen{}
+		}
+		if po.f == nil {
+			if e := g.pathBusy(cur); e != 0 {
+				return fail(e)
+			}
 		}
 		s, e := g.execSource(cur, po)
 		if e != 0 {

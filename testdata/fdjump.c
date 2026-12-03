@@ -4,8 +4,11 @@
 // unlinked, for writing too when the file's permissions allow it, whatever
 // the descriptor's own access; a followed stat reports it; readlink shows its
 // name, its new one,
-// or the old one marked " (deleted)". Runs below the directory given as
-// argv[1] (default /tmp). Prints the failed checks and "done fails=N".
+// or the old one marked " (deleted)". The same holds for a file of the image
+// root's read-only layer (/fdjump-lower, /fdjump-lower2). execve of a file,
+// by its name or its link, fails with ETXTBSY while a file is open on it for
+// writing. Runs below the directory given as argv[1] (default /tmp). Prints
+// the failed checks and "done fails=N".
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -13,6 +16,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int fails;
@@ -71,7 +75,90 @@ static void reached(int fd, int flags, const char *want, const char *when) {
 	close(r);
 }
 
+// runs runs p in a child: its exit status, or -errno where execve failed.
+static int runs(const char *p) {
+	int pfd[2];
+	if (pipe2(pfd, O_CLOEXEC) != 0)
+		return -1000;
+	pid_t c = fork();
+	if (c == 0) {
+		char *av[] = {"fdjump", "-run", 0};
+		execv(p, av);
+		int e = errno;
+		write(pfd[1], &e, sizeof e);
+		_exit(99);
+	}
+	close(pfd[1]);
+	int e = 0, st = 0;
+	ssize_t n = read(pfd[0], &e, sizeof e);
+	close(pfd[0]);
+	waitpid(c, &st, 0);
+	if (n == sizeof e)
+		return -e;
+	return WIFEXITED(st) ? WEXITSTATUS(st) : -2000;
+}
+
+// busy checks that a program open for writing does not run, by its name or
+// by its link, until its writer is closed.
+static void busy(void) {
+	int src = open("/proc/self/exe", O_RDONLY);
+	int w = open(at("x"), O_CREAT | O_WRONLY | O_TRUNC, 0755);
+	CHECK(src >= 0 && w >= 0, "open the program and x");
+	char buf[65536];
+	ssize_t n;
+	while ((n = read(src, buf, sizeof buf)) > 0)
+		CHECK(write(w, buf, n) == n, "copy the program");
+	close(src);
+	int r = open(at("x"), O_RDONLY);
+	CHECK(r >= 0, "open x");
+	int e = runs(link_of(w));
+	CHECK(e == -ETXTBSY, "exec the link of a file open for writing: %d", e);
+	e = runs(at("x"));
+	CHECK(e == -ETXTBSY, "exec a file open for writing: %d", e);
+	e = runs(link_of(r));
+	CHECK(e == -ETXTBSY, "exec the read-only link of a file open for writing: %d", e);
+	close(w);
+	e = runs(link_of(r));
+	CHECK(e == 7, "exec the link of a file with no writer: %d", e);
+	e = runs(at("x"));
+	CHECK(e == 7, "exec a file with no writer: %d", e);
+	close(r);
+	unlink(at("x"));
+}
+
+// lower checks the links of files of the image root's read-only layer.
+static void lower(void) {
+	int fd = open("/fdjump-lower", O_RDONLY);
+	CHECK(fd >= 0, "open a file of the image");
+	CHECK(rename("/fdjump-lower", "/fdjump-moved") == 0, "rename a file of the image");
+	CHECK(strcmp(shown(fd), "/fdjump-moved") == 0, "link of a renamed file of the image: %s", shown(fd));
+	int r = open(link_of(fd), O_RDWR);
+	CHECK(r >= 0, "open the link of a renamed file of the image for writing");
+	char buf[16] = {0};
+	CHECK(r >= 0 && pread(r, buf, sizeof buf - 1, 0) == 3 && strcmp(buf, "low") == 0, "its content: %s", buf);
+	CHECK(r >= 0 && pwrite(r, "W", 1, 0) == 1, "write through its link");
+	close(r);
+	r = open("/fdjump-moved", O_RDONLY);
+	memset(buf, 0, sizeof buf);
+	CHECK(r >= 0 && pread(r, buf, sizeof buf - 1, 0) == 3 && strcmp(buf, "Wow") == 0, "the write reached its new name: %s", buf);
+	close(r);
+	close(fd);
+	unlink("/fdjump-moved");
+
+	fd = open("/fdjump-lower2", O_RDONLY);
+	CHECK(fd >= 0, "open another file of the image");
+	CHECK(unlink("/fdjump-lower2") == 0, "unlink a file of the image");
+	r = open(link_of(fd), O_RDONLY);
+	memset(buf, 0, sizeof buf);
+	CHECK(r >= 0 && pread(r, buf, sizeof buf - 1, 0) == 4 && strcmp(buf, "low2") == 0, "the link of an unlinked file of the image: %s", buf);
+	close(r);
+	CHECK(strcmp(shown(fd), "/fdjump-lower2 (deleted)") == 0, "link of an unlinked file of the image: %s", shown(fd));
+	close(fd);
+}
+
 int main(int argc, char **argv) {
+	if (argc > 1 && strcmp(argv[1], "-run") == 0)
+		return 7;
 	snprintf(base, sizeof base, "%s/fdjump", argc > 1 ? argv[1] : "/tmp");
 	mkdir(base, 0755);
 	int fd = open(at("f"), O_CREAT | O_RDWR | O_TRUNC, 0644);
@@ -106,6 +193,18 @@ int main(int argc, char **argv) {
 	CHECK(n > 10 && strcmp(s + n - 10, " (deleted)") == 0, "link of an unlinked file: %s", s);
 	close(ro);
 	close(fd);
+
+	int u = open(at("u"), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+	CHECK(u >= 0 && write(u, "uuu", 3) == 3, "create u");
+	close(u);
+	u = open(at("u"), O_RDONLY);
+	CHECK(u >= 0, "open u");
+	CHECK(unlink(at("u")) == 0, "unlink u");
+	reached(u, O_RDWR, "uuu", "unlinked before its link was used, for writing through a read-only descriptor's link");
+	close(u);
+
+	busy();
+	lower();
 	rmdir(base);
 	printf("done fails=%d\n", fails);
 	return fails != 0;

@@ -252,6 +252,23 @@ func Hold(n Node) (release func()) {
 	return func() {}
 }
 
+// A Follower is a node its filesystem keeps current with its object's renames
+// and copy-up while it is followed, as it does a held node, without holding
+// what backs the object: a File open on it does that. Its release is called
+// exactly once.
+type Follower interface {
+	Follow() (release func())
+}
+
+// Follow follows n when its filesystem tracks the nodes of open files, and
+// returns the release, which does nothing for a node that needs none.
+func Follow(n Node) (release func()) {
+	if f, ok := n.(Follower); ok {
+		return f.Follow()
+	}
+	return func() {}
+}
+
 // A NodePinner is a File that keeps the node it was opened through reaching
 // the object it has open, through its own descriptor: until the release, the
 // node opens and stats that object after its names are renamed, removed or
@@ -296,6 +313,13 @@ func IsPathBound(n Node) bool {
 // ("" for the root), false once it is removed or no longer below the root.
 type Locator interface {
 	Locate(n Node) (string, bool)
+}
+
+// A Samer is a FileSystem that knows when two of its nodes with different IDs
+// reach one object: an overlay's node kept from before a copy-up, and one
+// found where only the copy is.
+type Samer interface {
+	Same(a, b Node) bool
 }
 
 // A FileSystem owns a tree of objects and the single-component operations on

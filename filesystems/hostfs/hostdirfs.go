@@ -46,6 +46,7 @@ type HostDirFS struct {
 	rootH  atomic.Pointer[hostHandle]
 	held   heldPins // set where nodes reach their objects by path
 	ir     idRooted // set where the host reaches a directory by its identity
+	opens  openRegs // the regular files open on each object, where removing a name pins it
 }
 
 // dirGens versions an owned tree's names: one counter per directory path hash,
@@ -618,6 +619,9 @@ func (f *HostDirFS) linkH(dir, target *HostNode, name, p string) (core.Node, err
 
 func (f *HostDirFS) Remove(dir core.Node, name string, isDir bool) error {
 	dn := dir.(*HostNode)
+	if !isDir {
+		f.pinOpen(dn, name)
+	}
 	defer f.changing(dn)()
 	if dn.ref != nil {
 		d, err := dn.handle()
@@ -653,10 +657,18 @@ func (f *HostDirFS) RenameExchange(fromDir core.Node, from string, toDir core.No
 }
 
 func (f *HostDirFS) rename(fd *HostNode, from string, td *HostNode, to string, exchange bool) error {
+	if !exchange {
+		f.pinOpen(td, to)
+	}
 	defer f.changing(fd, td)()
 	if fd.ref == nil || td.ref == nil {
 		fp, _ := f.cpath(fd, from)
-		tp, _ := f.cpath(td, to)
+		tp, r := f.cpath(td, to)
+		if !exchange {
+			if ok, err := f.held.replaceDir(f, fp, tp, path.Join(td.p, to), r, td); ok && err != nil {
+				return err
+			}
+		}
 		return f.h.hRename(fp, tp, exchange)
 	}
 	fh, err := fd.handle()
@@ -933,6 +945,9 @@ func (n *HostNode) Open(flags int) (core.File, error) {
 	hf := hostFile{File: f, meta: n.fs.meta, name: n.p}
 	if n.kind == core.Reg {
 		hf.node, hf.write = n, flags&(os.O_WRONLY|os.O_RDWR) != 0
+		if n.fs.pinsByID() {
+			hf.reg = n.fs.opens.add(n.id)
+		}
 	}
 	return hf, nil
 }
@@ -944,13 +959,14 @@ func (n *HostNode) Open(flags int) (core.File, error) {
 // one call (core.Mapper). meta is
 // the backend's guest-metadata authority, for Stat's overrides. node is the
 // regular file's node it was opened through, opened for writing when write
-// is set.
+// is set; reg counts it open on its object where that may need a pin.
 type hostFile struct {
 	*os.File
 	meta  *core.MetaStore
 	name  string
 	node  *HostNode
 	write bool
+	reg   *openReg
 }
 
 // PinNode keeps the node h was opened through reaching h's object, through
@@ -1054,7 +1070,21 @@ func (h hostFile) Dup() (core.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return hostFile{File: f, meta: h.meta, name: h.name, node: h.node, write: h.write}, nil
+	d := hostFile{File: f, meta: h.meta, name: h.name, node: h.node, write: h.write}
+	if h.reg != nil {
+		d.reg = h.reg.again()
+	}
+	return d, nil
+}
+
+// Close closes the descriptor, and counts the file closed for its object's
+// pin (openRegs).
+func (h hostFile) Close() error {
+	err := h.File.Close()
+	if h.reg != nil && !errors.Is(err, os.ErrClosed) {
+		h.reg.done()
+	}
+	return err
 }
 
 // Inherited is f, a regular file opened outside the sandbox (a caller's

@@ -3,9 +3,10 @@
 // last in, wherever that directory is now. A rename before the removal moves
 // it; a rename of the parent after the removal is followed; from a removed
 // directory whose parent was removed too, ".." is that parent and "../.."
-// its parent. Checked from the working directory, an O_PATH descriptor and an
-// opened directory. Runs below the directory given as argv[1] (default
-// /tmp). Prints the failed checks and "done fails=N".
+// its parent. A directory a rename replaced is removed as well. Checked from
+// the working directory, an O_PATH descriptor and an opened directory. Runs
+// below the directory given as argv[1] (default /tmp). Prints the failed
+// checks and "done fails=N".
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -107,7 +108,27 @@ int main(int argc, char **argv) {
 	CHECK(fstatat(dfd, "../x", &(struct stat){0}, 0) < 0 && errno == ENOENT, "a name below the removed parent resolves");
 	up(pfd, dfd, "../..", base, "with its parent removed too");
 
+	CHECK(mkdir(at("r1"), 0755) == 0 && mkdir(at("r1/d"), 0755) == 0, "mkdir r1/d");
+	CHECK(mkdir(at("s1"), 0755) == 0 && mkdir(at("s1/d"), 0755) == 0, "mkdir s1/d");
+	held(at("r1/d"), &pfd, &dfd);
+	CHECK(rename(at("s1/d"), at("r1/d")) == 0, "rename s1/d onto r1/d");
+	CHECK(rename(at("r1"), at("r2")) == 0, "rename r1 r2");
+	up(pfd, dfd, "..", at("r2"), "after a rename replaced it and its parent moved");
+
+	CHECK(mkdir(at("t1"), 0755) == 0 && mkdir(at("t1/d"), 0755) == 0, "mkdir t1/d");
+	CHECK(mkdir(at("u1"), 0755) == 0 && mkdir(at("u1/d"), 0755) == 0, "mkdir u1/d");
+	held(at("t1/d"), &pfd, &dfd);
+	CHECK(rename(at("u1/d"), at("t1/d")) == 0, "rename u1/d onto t1/d");
+	CHECK(rename(at("t1/d"), at("u1/e")) == 0, "rename its replacement to u1/e");
+	up(pfd, dfd, "..", at("t1"), "after a rename replaced it and its replacement moved away");
+
 	CHECK(chdir("/") == 0, "chdir /");
+	rmdir(at("r2/d"));
+	rmdir(at("r2"));
+	rmdir(at("s1"));
+	rmdir(at("u1/e"));
+	rmdir(at("u1"));
+	rmdir(at("t1"));
 	rmdir(at("m"));
 	rmdir(at("p"));
 	rmdir(at("q"));

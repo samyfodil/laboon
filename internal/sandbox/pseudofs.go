@@ -186,6 +186,9 @@ func (n *pnodeNode) Jump() (namespace.Loc, bool) {
 	if n.n.jump == nil {
 		return namespace.Loc{}, false
 	}
+	if n.n.pin {
+		n.n.fd.pinVn()
+	}
 	return *n.n.jump, true
 }
 

@@ -528,7 +528,7 @@ func (ns *Namespace) Locate(l Loc) (Loc, bool) {
 	if l.Node == nil {
 		return l, true
 	}
-	if r, err := ns.Resolve(l.Path, false); err == nil && sameLoc(r, l) {
+	if r, err := ns.Resolve(l.Path, false); err == nil && sameObject(r, l) {
 		r.Path = absPath(r.Path)
 		return r, true
 	}
@@ -551,7 +551,7 @@ func (ns *Namespace) Locate(l Loc) (Loc, bool) {
 	}
 	for _, mp := range at {
 		p := mp + "/" + rel
-		if r, err := ns.Resolve(p, false); err == nil && sameLoc(r, l) {
+		if r, err := ns.Resolve(p, false); err == nil && sameObject(r, l) {
 			r.Path = absPath(strings.TrimSuffix(r.Path, "/"))
 			return r, true
 		}
@@ -590,6 +590,16 @@ func (ns *Namespace) up(cur Loc) (Loc, bool) {
 // sameLoc is whether a reaches the object held at b.
 func sameLoc(a, b Loc) bool {
 	return a.Node != nil && (b.FS == nil || a.FS == b.FS) && a.Node.ID() == b.Node.ID()
+}
+
+// sameObject is sameLoc, or a's filesystem knows a reaches b's object (a
+// Samer).
+func sameObject(a, b Loc) bool {
+	if sameLoc(a, b) {
+		return true
+	}
+	s, ok := a.FS.(Samer)
+	return ok && a.Node != nil && (b.FS == nil || a.FS == b.FS) && s.Same(a.Node, b.Node)
 }
 
 // A Jumper is a magic link to a held object (a process's root or working

@@ -3,6 +3,8 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -12,23 +14,31 @@ import (
 
 // TestFdLinkJumps runs testdata/fdjump.c in the image root's writable layer,
 // in a host bind and in an in-memory mount: /proc/self/fd/N of a regular file
-// reopens the open file itself after it is renamed, replaced or unlinked.
+// reopens the open file itself after it is renamed, replaced or unlinked, a
+// file of the image's read-only layer too, and a program open for writing
+// does not run.
 func TestFdLinkJumps(t *testing.T) {
-	runInMounts(t, "fdjump")
+	runInMounts(t, "fdjump", map[string]string{"fdjump-lower": "low", "fdjump-lower2": "low2"})
 }
 
 // TestDotDotFromRemoved runs testdata/dotdotheld.c in the same three places:
 // ".." from a removed working directory, O_PATH descriptor or opened
 // directory goes to the directory it was last in, wherever that is now.
 func TestDotDotFromRemoved(t *testing.T) {
-	runInMounts(t, "dotdotheld")
+	runInMounts(t, "dotdotheld", nil)
 }
 
 // runInMounts runs the guest name below /tmp, a host bind at /bind and an
-// in-memory mount at /mem, and wants it to report no failed check.
-func runInMounts(t *testing.T, name string) {
+// in-memory mount at /mem, with the files image in its image root, and wants
+// it to report no failed check.
+func runInMounts(t *testing.T, name string, image map[string]string) {
 	for _, dir := range []string{"/tmp", "/bind", "/mem"} {
 		root, prog := guestRoot(t, name)
+		for f, s := range image {
+			if err := os.WriteFile(filepath.Join(root, f), []byte(s), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
 		cfg := Config{
 			Args:   []string{name, dir},
 			RootFS: HostRoot(root),

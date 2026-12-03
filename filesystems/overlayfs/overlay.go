@@ -496,6 +496,19 @@ func (f *overlay) Locate(n Node) (string, bool) {
 	return on.path(), true
 }
 
+// Same is whether a and b reach one object: one with a node kept from before
+// its copy-up, which keeps the ID of its lower object, and one found where
+// only the copy is, which has the copy's.
+func (f *overlay) Same(a, b Node) bool {
+	x, ok := a.(*overlayNode)
+	y, ok2 := b.(*overlayNode)
+	if !ok || !ok2 {
+		return false
+	}
+	tx, ty := f.topOf(x), f.topOf(y)
+	return x.ID() == y.ID() || tx != nil && ty != nil && tx.ID() == ty.ID()
+}
+
 // topOf is n's node in the top layer, nil while it has none.
 func (f *overlay) topOf(n *overlayNode) Node {
 	return n.ls().nodes[len(f.layers)-1]
@@ -1041,13 +1054,20 @@ func (n *overlayNode) InPlace() bool {
 
 // Hold holds the object in each layer that backs n, and keeps n current
 // with the object's copy-up and renames until the release.
-func (n *overlayNode) Hold() func() {
+func (n *overlayNode) Hold() func() { return n.track(true) }
+
+// Follow keeps n current with the object's copy-up and renames until the
+// release, holding only a copy made after it: the File open on n holds what
+// it was opened on.
+func (n *overlayNode) Follow() func() { return n.track(false) }
+
+func (n *overlayNode) track(hold bool) func() {
 	f := n.fs
 	id := n.ID()
 	h := &heldNode{n: n}
 	f.heldMu.Lock()
 	for _, b := range n.ls().nodes {
-		if b != nil {
+		if hold && b != nil {
 			h.rel = append(h.rel, Hold(b))
 		}
 	}

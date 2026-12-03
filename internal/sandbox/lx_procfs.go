@@ -60,7 +60,8 @@ type pnode struct {
 	target string                            // pLink, and the readlink text of a pFdObj
 	jump   *namespace.Loc                    // pLink: the held object a walk through it continues at
 	rdev   uint64                            // pDev Linux device number
-	fd     *dfile                            // pFdObj
+	fd     *dfile                            // pFdObj; a pLink to an open regular file
+	pin    bool                              // pLink: a walk through it pins fd's node, which no name reaches, first
 	write  bool                              // pFile: writes accepted (and dropped unless put)
 	put    func(w *dguest, b []byte) lxErrno // pFile: applies a write
 	owned  bool                              // owned by root, its perm checked against the opener (cgroupfs)
@@ -994,16 +995,17 @@ func (t *dguest) fdNode(d *dfile) *pnode {
 		}
 		if l, ok := d.fileLoc(name); ok {
 			// The kernel's magic link to the file's inode: a walk through it
-			// continues at the node the file was opened through, which the
-			// description pins, wherever its names have gone, even once none
-			// is left.
+			// continues at the node the file was opened through, which its
+			// filesystem follows wherever its names go and, once none is
+			// left, the walk pins through the description's File.
 			var n *pnode
 			if at, ok := t.vns().Locate(l); ok {
 				// A name still reaches it: the node found there, the object's
 				// own, which a node bound to the path it was found at needs.
 				n = jlink(at.Path, at)
 			} else {
-				n = jlink(t.shownAt(name, l), l)
+				n = jlink(name+" (deleted)", l)
+				n.pin = true
 			}
 			n.fd = d
 			return n

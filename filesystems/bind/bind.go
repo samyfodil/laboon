@@ -89,6 +89,11 @@ func (b *bindFS) ReachSocket(n Node, op func(addr string) error) error {
 	return s.ReachSocket(n, op)
 }
 
+func (b *bindFS) Same(x, y Node) bool {
+	s, ok := b.fs.(Samer)
+	return ok && s.Same(x, y)
+}
+
 // Locate is where fs finds n now, below the bind's root.
 func (b *bindFS) Locate(n Node) (string, bool) {
 	l, ok := b.fs.(Locator)

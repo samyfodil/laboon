@@ -54,6 +54,7 @@ type dfs struct {
 	emptyPath string          // the run's empty directory (openEmpty)
 	emptyErr  error
 	appendMu  sync.Mutex // serializes O_APPEND writes to a backing that cannot append itself
+	busy      textBusy   // the objects regular files are open for writing on, which execve refuses
 
 	fault atomic.Pointer[handlerPanic] // the run's first handler panic (contain)
 	abort func()                       // kills every stub of the run, taking no lock
@@ -784,7 +785,7 @@ type dfile struct {
 	fx       fileX                     // status flags, O_PATH, memfd seals, inotify, locks
 	path     namespace.Loc             // O_PATH: the object it names, held until the last reference goes
 	pathRel  func()                    // releases path's hold
-	vpin     vnPin                     // vn pinned by vf, once a /proc/<pid>/fd link jumps to it
+	vuse     vnUse                     // what it keeps of vn: followed, pinned once needed, counted as a writer
 	dirNode  core.Node                 // a directory's node as its open found it, which fchdir enters
 	dirFS    core.FileSystem
 	dirRel   func()   // releases a directory description's hold of dirNode
