@@ -263,8 +263,7 @@ func (d *hostHandle) lookupLocked(name string, epoch *atomic.Uint64) (*hostHandl
 // when it is of the same object, else a new one in its place.
 func (d *hostHandle) insertLocked(name string, fd int, fi os.FileInfo, epoch *atomic.Uint64) *hostHandle {
 	k := d.kids[name]
-	id := fileID(fi)
-	if k != nil && k.id == id && !k.gone.Load() {
+	if k != nil && k.id == fileID(fi) && !k.gone.Load() {
 		k.adopt(fd)
 		k.stamp(epoch)
 		return k
@@ -272,19 +271,104 @@ func (d *hostHandle) insertLocked(name string, fd int, fi os.FileInfo, epoch *at
 	if k != nil {
 		d.dropKidLocked(name, k)
 	}
-	k = &hostHandle{hh: d.hh, fd: fd, id: id, kind: HostKind(fi), idx: -1, fdless: fd < 0}
-	k.link.Store(&hlink{parent: d, name: name})
+	k = d.newKidLocked(name, fd, fi, epoch, fd < 0)
 	k.refs.Store(1)
 	k.used.Store(true)
+	if fd >= 0 {
+		handles.add(k)
+	}
+	return k
+}
+
+func (d *hostHandle) newKidLocked(name string, fd int, fi os.FileInfo, epoch *atomic.Uint64, fdless bool) *hostHandle {
+	k := &hostHandle{hh: d.hh, fd: fd, id: fileID(fi), kind: HostKind(fi), idx: -1, fdless: fdless}
+	k.link.Store(&hlink{parent: d, name: name})
 	k.stamp(epoch)
 	if d.kids == nil {
 		d.kids = map[string]*hostHandle{}
 	}
 	d.kids[name] = k
-	if fd >= 0 {
-		handles.add(k)
-	}
 	return k
+}
+
+// A namedStater is a handleHost that stats a name in a directory without
+// opening it.
+type namedStater interface {
+	statAt(dir *hostHandle, name string) (os.FileInfo, error)
+}
+
+// leaf is the handle of name in the directory d, which the caller has
+// referenced, for a tree nothing but laboon changes (epoch): referenced once
+// when its descriptor is open, else left unpinned, as an evicted handle is,
+// so a name that is only looked up and stated costs no descriptor. Its next
+// use that needs one reopens it by name, accepting only the same object. An
+// unpinned handle is returned counted as named, which keeps it in the tree
+// until the caller's node names it (walkDone).
+func (d *hostHandle) leaf(ns namedStater, name string, epoch *atomic.Uint64) (*hostHandle, bool, error) {
+	d.kmu.RLock()
+	if k := d.kids[name]; k != nil && k.seen.Load() == epoch.Load()+1 && !k.gone.Load() {
+		refd := k.tryRef()
+		if !refd {
+			k.nodes.Add(1)
+		}
+		d.kmu.RUnlock()
+		return k, refd, nil
+	}
+	d.kmu.RUnlock()
+	d.kmu.Lock()
+	defer d.kmu.Unlock()
+	k := d.kids[name]
+	fi, err := ns.statAt(d, name)
+	if err != nil {
+		if k != nil {
+			d.dropKidLocked(name, k)
+		}
+		return nil, false, err
+	}
+	if k != nil && k.id == fileID(fi) && !k.gone.Load() {
+		k.stamp(epoch)
+		if k.tryRef() {
+			return k, true, nil
+		}
+	} else {
+		if k != nil {
+			d.dropKidLocked(name, k)
+		}
+		k = d.newKidLocked(name, -1, fi, epoch, false)
+		k.refs.Store(-1)
+	}
+	k.nodes.Add(1)
+	return k, false, nil
+}
+
+// walkDone ends a walk's hold on the handle it returned once a node names it:
+// its reference, or the count leaf keeps on one left unpinned.
+func walkDone(h *hostHandle, refd bool) {
+	if refd {
+		h.unref()
+	} else {
+		unnamed(h)
+	}
+}
+
+// statUnpinned stats h, whose descriptor is closed, by its name without
+// pinning it, if that name still reaches it; nil otherwise. A symlink, whose
+// target is read through its descriptor, is not stated here.
+func (f *HostDirFS) statUnpinned(h *hostHandle) os.FileInfo {
+	ns, ok := f.hh.(namedStater)
+	if !ok || h.kind == core.Symlink {
+		return nil
+	}
+	dir, name, err := h.named()
+	if err != nil {
+		return nil
+	}
+	fi, err := ns.statAt(dir, name)
+	dir.unref()
+	if err != nil || fileID(fi) != h.id {
+		return nil
+	}
+	return fi
 }
 
 // deepOpener is a handleHost that pins the object a whole relative path
@@ -664,17 +748,20 @@ func (f *HostDirFS) trusted() *atomic.Uint64 {
 }
 
 // walkH looks the plain names rel up one at a time below the directory
-// handle d; the handle it returns is referenced once.
-func (f *HostDirFS) walkH(d *hostHandle, rel string) (*hostHandle, error) {
-	if f.trusted() == nil {
+// handle d; the handle it returns is referenced once where refd is set, and
+// otherwise is a trusted tree's last name left unpinned (leaf).
+func (f *HostDirFS) walkH(d *hostHandle, rel string) (h *hostHandle, refd bool, err error) {
+	epoch := f.trusted()
+	if epoch == nil {
 		if h, done, err := f.deepH(d, rel); done {
-			return h, err
+			return h, err == nil, err
 		}
 	}
+	ns, _ := f.hh.(namedStater)
 	if err := d.acquire(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	cur := d
+	cur, refd := d, true
 	for rel != "" && rel != "." {
 		name := rel
 		if i := strings.IndexByte(rel, '/'); i >= 0 {
@@ -684,19 +771,24 @@ func (f *HostDirFS) walkH(d *hostHandle, rel string) (*hostHandle, error) {
 		}
 		if cur.kind != core.Dir {
 			cur.unref()
-			return nil, syscall.ENOTDIR
+			return nil, false, syscall.ENOTDIR
 		}
 		l := makingLockH(cur, name)
 		l.RLock()
-		k, err := cur.child(name, f.trusted())
+		var k *hostHandle
+		if rel == "" && epoch != nil && ns != nil {
+			k, refd, err = cur.leaf(ns, name, epoch)
+		} else {
+			k, err = cur.child(name, epoch)
+		}
 		l.RUnlock()
 		cur.unref()
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		cur = k
 	}
-	return cur, nil
+	return cur, refd, nil
 }
 
 // makingLockH holds a lookup of name in the directory d back while a create
