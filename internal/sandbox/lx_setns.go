@@ -62,19 +62,20 @@ func (g *dguest) setns(fd, nstype int64) int64 {
 	return 0
 }
 
-// nsBind is a namespace file's bind-mount: the file it is on, held while
-// bound, and the network namespace it pins. id is the identity a descriptor of
-// the file stats with, which finds the bind from a descriptor with no node.
+// nsBind is a namespace file's bind-mount: the object it is on, by its
+// filesystem and identity (a bound file cannot be removed, so the identity is
+// not reused while bound), and the network namespace it pins. fid is the
+// identity a descriptor of the file stats with, which finds the bind from a
+// descriptor with no node.
 type nsBind struct {
-	at      namespace.Loc
-	id      core.NodeID
+	fs      core.FileSystem
+	id, fid core.NodeID
 	netns   int32
-	release func()
 }
 
 // on is whether b is on the object at.
 func (b nsBind) on(at namespace.Loc) bool {
-	return at.Node != nil && (at.FS == nil || at.FS == b.at.FS) && at.Node.ID() == b.at.Node.ID()
+	return at.Node != nil && (at.FS == nil || at.FS == b.fs) && at.Node.ID() == b.id
 }
 
 // ofDesc is whether b is on the file d has open.
@@ -86,7 +87,7 @@ func (b nsBind) ofDesc(d *dfile) bool {
 		return false
 	}
 	fi, err := d.hf.Stat()
-	return err == nil && fi.ID() == b.id
+	return err == nil && fi.ID() == b.fid
 }
 
 // addNsBind records that a namespace file was bind-mounted onto the file at,
@@ -94,10 +95,10 @@ func (b nsBind) ofDesc(d *dfile) bool {
 // runtime checks the magic before joining it) and setns through the file
 // enters that namespace.
 func (fs *dfs) addNsBind(at namespace.Loc, netns int32) {
-	b := nsBind{at: at, id: at.Node.ID(), netns: netns, release: core.Hold(at.Node)}
+	b := nsBind{fs: at.FS, id: at.Node.ID(), fid: at.Node.ID(), netns: netns}
 	if f, err := at.Node.Open(os.O_RDONLY); err == nil {
 		if fi, err := f.Stat(); err == nil {
-			b.id = fi.ID()
+			b.fid = fi.ID()
 		}
 		f.Close()
 	}
@@ -118,10 +119,7 @@ func (fs *dfs) addNsBind(at namespace.Loc, netns int32) {
 	}
 }
 
-func (b nsBind) drop(fs *dfs) {
-	b.release()
-	fs.netRelease(b.netns)
-}
+func (b nsBind) drop(fs *dfs) { fs.netRelease(b.netns) }
 
 // rmNsBind detaches the namespace bind-mount on the file at, if it has one.
 func (fs *dfs) rmNsBind(at namespace.Loc) bool {

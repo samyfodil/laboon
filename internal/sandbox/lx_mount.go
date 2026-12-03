@@ -95,6 +95,7 @@ func (g *dguest) mount(srcAddr, tgtAddr, fsAddr, flags, dataAddr uint64) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
+	defer core.Hold(tloc.Node)()
 	walked(g, "mount", tloc)
 	pt, e := g.mountPoint(tloc)
 	if e != 0 {
@@ -581,10 +582,11 @@ func (g *dguest) mountBind(srcAddr uint64, pt namespace.Loc) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
-	walked(g, "bind", loc)
 	if loc.Node == nil {
 		return sErr(lxENOENT)
 	}
+	defer core.Hold(loc.Node)()
+	walked(g, "bind", loc)
 	return g.mountOn(pt, bind.Bind(loc.FS, loc.Node))
 }
 

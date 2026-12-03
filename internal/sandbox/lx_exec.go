@@ -366,6 +366,7 @@ func (g *dguest) execTarget(dirfd int64, pathAddr, argvAddr uint64, flags int64)
 		if e != 0 {
 			return fail(e)
 		}
+		defer core.Hold(loc.Node)()
 		walked(g, "exec", loc)
 		d := fdOfPseudo(loc.Node)
 		switch {
