@@ -15,7 +15,7 @@ import (
 // darwin has no O_PATH: a directory's handle is an O_SEARCH descriptor of it,
 // and any other object is reached by its identity through volfs (byID), or,
 // on a volume volfs does not serve, through a descriptor opened by its name
-// in its directory's handle and checked to be it (objectFlags).
+// in its directory's handle and checked to be it (objectOpens).
 
 const darwinDirOpen = unix.O_SEARCH | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
 
@@ -230,7 +230,7 @@ func (fs *DarwinFS) readlinkH(h *hostHandle) (string, error) {
 // darwin keeps no descriptor of, where it is pinned; else act runs on the
 // object by its identity (byID); else, on a volume volfs does not serve, op
 // runs on a descriptor opened by the object's checked name and checked to be
-// it, where the object's kind can be opened so (objectFlags).
+// it, where the object's kind can be opened so (objectOpens).
 func withObject(h *hostHandle, op func(fd int) error, act func(path string) error) error {
 	if p := h.pinned(); p != nil {
 		return op(int(p.Fd()))
@@ -239,7 +239,7 @@ func withObject(h *hostHandle, op func(fd int) error, act func(path string) erro
 	if err != errNoVolfs {
 		return err
 	}
-	if _, err := objectFlags(h.kind); err != nil {
+	if _, err := objectOpens(h.kind); err != nil {
 		return err
 	}
 	return withName(h, func(dir int, name string, _ *HostInfo) error {

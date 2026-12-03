@@ -63,7 +63,13 @@ func TestNoVolfsActsOnObject(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	nodes := lookupAll(t, f, "r", "l", "d", "p", "s")
+	for name, m := range map[string]os.FileMode{"w": 0o200, "x": 0o100} {
+		mustWrite(t, at(name), "x")
+		if err := os.Chmod(at(name), m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nodes := lookupAll(t, f, "r", "l", "d", "p", "s", "w", "x")
 
 	for name, n := range nodes {
 		a, err := n.Stat()
@@ -103,6 +109,33 @@ func TestNoVolfsActsOnObject(t *testing.T) {
 		if err := x.Removexattr("user.k"); err != nil {
 			t.Errorf("%s: removexattr: %v", name, err)
 		}
+	}
+
+	// A file its owner may not read is reached with the access the host
+	// grants: write, else execute.
+	if err := nodes["w"].(*HostNode).Setxattr("user.k", []byte("w"), 0); err != nil {
+		t.Errorf("w: setxattr: %v", err)
+	}
+	readable := uint32(0o644)
+	for _, name := range []string{"w", "x"} {
+		n := nodes[name]
+		if err := n.SetAttr(core.AttrUpdate{Mtime: &mtime}); err != nil {
+			t.Errorf("%s: utimes: %v", name, err)
+		}
+		if err := n.SetAttr(core.AttrUpdate{Mode: &readable}); err != nil {
+			t.Errorf("%s: chmod: %v", name, err)
+		}
+		fi, err := os.Lstat(at(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o644 || fi.ModTime().Unix() != 12345 {
+			t.Errorf("%s: mode %v mtime %v", name, fi.Mode().Perm(), fi.ModTime().Unix())
+		}
+	}
+	b := make([]byte, 8)
+	if n, err := unix.Getxattr(at("w"), "user.k", b); err != nil || string(b[:n]) != "w" {
+		t.Errorf("w: xattr %q %v", b[:max(n, 0)], err)
 	}
 
 	for _, name := range []string{"p", "s"} {
@@ -182,9 +215,6 @@ func TestNoVolfsNameSwap(t *testing.T) {
 			t.Error("no name check ran")
 		}
 		for _, name := range swapped {
-			if name == "" {
-				continue
-			}
 			if err := os.Rename(at(name), at("imp-"+name)); err != nil {
 				t.Fatal(err)
 			}
@@ -232,7 +262,6 @@ func TestNoVolfsNameSwap(t *testing.T) {
 	}
 
 	a, err := nodes["r"].Stat()
-	swapped = append(swapped, "")
 	unswap()
 	if err == nil && a.Size != 1 {
 		t.Errorf("stat across a swap reached the object swapped in: size %d", a.Size)
@@ -256,21 +285,47 @@ func fileIDOf(t *testing.T, p string) core.NodeID {
 	return fileID(fi)
 }
 
+// readerSpy is a host layer that reports an open through it that leaves
+// fifo with a reader: a writer's nonblocking open of a fifo succeeds only
+// while it has one.
+type readerSpy struct {
+	HostFS
+	t    *testing.T
+	fifo string
+}
+
+func (s readerSpy) hOpen(p string, flag int, perm os.FileMode) (*os.File, error) {
+	f, err := s.HostFS.hOpen(p, flag, perm)
+	if w, werr := unix.Open(s.fifo, unix.O_WRONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0); werr == nil {
+		unix.Close(w)
+		s.t.Errorf("open of %s (%#x) counted as the fifo's reader", p, flag)
+	}
+	return f, err
+}
+
 // TestPathBoundXattrByID: a confined layer whose nodes keep no handle reaches
-// a fifo's attributes by its identity, without an open that would count as
-// its reader, and refuses them on a volume volfs does not serve; a regular
-// file is reached there through a descriptor checked to be it.
+// a fifo's attributes by its identity, without an open that counts as its
+// reader, and refuses them on a volume volfs does not serve; a regular file,
+// a symlink and a directory are reached there through a descriptor checked
+// to be the object, the symlink's being the link itself.
 func TestPathBoundXattrByID(t *testing.T) {
 	root, _ := handleTree(t)
 	at := func(n string) string { return filepath.Join(root, n) }
 	mustWrite(t, at("r"), "x")
+	if err := os.Symlink("r", at("l")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(at("d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := unix.Mkfifo(at("p"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	f := NewHostDirFS(root, struct{ HostFS }{NewRawHostFS(root)})
+	f := NewHostDirFS(root, readerSpy{NewRawHostFS(root), t, at("p")})
 	f.SetConfine(true)
+	names := []string{"r", "l", "d", "p"}
 	nodes := map[string]*HostNode{}
-	for _, n := range []string{"r", "p"} {
+	for _, n := range names {
 		nd, err := f.Lookup(f.Root(), n)
 		if err != nil {
 			t.Fatal(err)
@@ -279,21 +334,38 @@ func TestPathBoundXattrByID(t *testing.T) {
 			t.Fatalf("%s: node keeps a handle, want path-bound", n)
 		}
 	}
-	for _, n := range []string{"r", "p"} {
-		if err := nodes[n].Setxattr("user.k", []byte(n), 0); err != nil {
-			t.Fatalf("%s: setxattr: %v", n, err)
+	hostXattr := func(n string) string {
+		b := make([]byte, 64)
+		k, err := unix.Lgetxattr(at(n), "user.k", b)
+		if err != nil {
+			t.Fatalf("%s: host getxattr: %v", n, err)
 		}
-		if v, err := nodes[n].Getxattr("user.k"); err != nil || string(v) != n {
-			t.Errorf("%s: getxattr: %q %v", n, v, err)
+		return string(b[:k])
+	}
+	set := func(suffix string) {
+		t.Helper()
+		for _, n := range names {
+			if n == "p" && suffix != "" {
+				continue
+			}
+			v := n + suffix
+			if err := nodes[n].Setxattr("user.k", []byte(v), 0); err != nil {
+				t.Fatalf("%s: setxattr: %v", n, err)
+			}
+			if got, err := nodes[n].Getxattr("user.k"); err != nil || string(got) != v {
+				t.Errorf("%s: getxattr: %q %v", n, got, err)
+			}
+			if got := hostXattr(n); got != v {
+				t.Errorf("%s: host has %q, want %q", n, got, v)
+			}
 		}
 	}
+	set("")
 
 	dev := darwinDevOf(fileIDOf(t, root).Dev)
 	noVolfs.Store(dev, true)
 	defer noVolfs.Delete(dev)
-	if v, err := nodes["r"].Getxattr("user.k"); err != nil || string(v) != "r" {
-		t.Errorf("r: getxattr without volfs: %q %v", v, err)
-	}
+	set("-novolfs")
 	if _, err := nodes["p"].Getxattr("user.k"); !errors.Is(err, unix.EOPNOTSUPP) {
 		t.Errorf("p: getxattr without volfs: %v, want EOPNOTSUPP", err)
 	}

@@ -2,7 +2,13 @@
 
 package hostfs
 
-import "golang.org/x/sys/unix"
+import (
+	"os"
+	"path/filepath"
+
+	"github.com/samyfodil/laboon/core"
+	"golang.org/x/sys/unix"
+)
 
 // xattrOp runs an xattr call on n's host object. A held node is reached
 // through its handle, wherever it is now; a confined (writable,
@@ -35,19 +41,38 @@ func (n *HostNode) xattrOp(byFd func(int) error, byPath func(string) error) erro
 	if err != errNoVolfs {
 		return err
 	}
-	fl, err := objectFlags(HostKind(fi))
+	o, err := f.openObject(hp, HostKind(fi))
 	if err != nil {
 		return err
 	}
-	fd, err := f.h.hOpen(hp, fl, 0)
+	defer o.Close()
+	if err := sameObject(int(o.Fd()), id); err != nil {
+		return err
+	}
+	return byFd(int(o.Fd()))
+}
+
+// openObject opens the object of kind k at hp as objectOpens does: a
+// directory itself, anything else by its name in its directory, as an open
+// that follows no symlink (hOpen's) refuses a final one even with O_SYMLINK.
+func (f *HostDirFS) openObject(hp string, k core.Kind) (*os.File, error) {
+	const dirOpen = unix.O_SEARCH | unix.O_DIRECTORY
+	if k == core.Dir {
+		return f.h.hOpen(hp, dirOpen, 0)
+	}
+	if _, err := objectOpens(k); err != nil {
+		return nil, err
+	}
+	d, err := f.h.hOpen(filepath.Dir(hp), dirOpen, 0)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer fd.Close()
-	if err := sameObject(int(fd.Fd()), id); err != nil {
-		return err
+	defer d.Close()
+	fd, err := openObject(int(d.Fd()), filepath.Base(hp), k)
+	if err != nil {
+		return nil, err
 	}
-	return byFd(int(fd.Fd()))
+	return os.NewFile(uintptr(fd), hp), nil
 }
 
 // xattrH runs an xattr call on h's object: a directory through its own
