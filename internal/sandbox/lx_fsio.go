@@ -99,7 +99,7 @@ func ioErrno(err error) lxErrno {
 }
 
 func (d *dfile) sealCheckWrite(off int64, n int) lxErrno {
-	if !d.fx.memfd || d.fx.seals.Load() == 0 {
+	if d.fx.sealBits() == 0 {
 		return 0
 	}
 	_, size, err := d.hostStat()

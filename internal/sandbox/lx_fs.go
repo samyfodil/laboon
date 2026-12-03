@@ -1707,7 +1707,7 @@ func (g *dguest) fcntl(fd, cmd int64, arg uint64) int64 {
 		if !d.fx.memfd {
 			return sErr(lxEINVAL)
 		}
-		return int64(d.fx.seals.Load())
+		return int64(d.fx.sealBits())
 	}
 	return sErr(lxEINVAL)
 }

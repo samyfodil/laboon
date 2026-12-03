@@ -112,7 +112,7 @@ func (d *dfile) useVn(busy *textBusy) {
 		return
 	}
 	d.vuse.follow = core.Follow(d.vn)
-	if !d.fx.memfd && d.writable() {
+	if !d.fx.pseudo && d.writable() {
 		d.vuse.busy, d.vuse.id = busy, d.vn.ID()
 		busy.add(&d.vuse, namespace.Loc{FS: d.nfs, Node: d.vn})
 	}

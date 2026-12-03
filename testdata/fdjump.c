@@ -10,7 +10,8 @@
 // finds the whiteout at its name, as Linux's does). execve of a file, by its
 // name or its link, fails with ETXTBSY while a file is open on it for
 // writing, a program of the image renamed after its copy-up (/fdjump-lowexe)
-// and an unnamed file reopened for writing too. Runs below the directory given as argv[1] (default /tmp). Prints
+// an unnamed file or a memfd reopened for writing too, and a memfd's
+// reopen shares its seals. Runs below the directory given as argv[1] (default /tmp). Prints
 // the failed checks and "done fails=N".
 #define _GNU_SOURCE
 #include <errno.h>
@@ -18,6 +19,7 @@
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -198,6 +200,35 @@ static void tmpbusy(void) {
 	close(ro);
 }
 
+// memfdbusy checks that a memfd reopened through its link shares its seals
+// and, unlike the memfd itself, counts as a writer of it.
+static void memfdbusy(void) {
+	int src = open("/proc/self/exe", O_RDONLY);
+	int m = memfd_create("prog", 0);
+	CHECK(src >= 0 && m >= 0, "open the program and a memfd");
+	char buf[65536];
+	ssize_t n;
+	while ((n = read(src, buf, sizeof buf)) > 0)
+		CHECK(write(m, buf, n) == n, "copy the program");
+	close(src);
+	int rw = open(link_of(m), O_RDWR);
+	CHECK(rw >= 0, "reopen the memfd's link");
+	CHECK(fcntl(rw, F_GET_SEALS) == F_SEAL_SEAL, "seals of a reopened memfd: %d", fcntl(rw, F_GET_SEALS));
+	CHECK(fcntl(rw, F_ADD_SEALS, F_SEAL_GROW) == -1 && errno == EPERM, "seal a reopened memfd made without sealing");
+	int e = runs(link_of(m));
+	CHECK(e == -ETXTBSY, "exec a memfd reopened for writing: %d", e);
+	close(rw);
+	e = runs(link_of(m));
+	CHECK(e == 7, "exec a memfd with no reopened writer: %d", e);
+	close(m);
+	int s = memfd_create("seal", MFD_ALLOW_SEALING);
+	int r = open(link_of(s), O_RDWR);
+	CHECK(s >= 0 && r >= 0 && fcntl(r, F_ADD_SEALS, F_SEAL_GROW) == 0, "seal a sealable memfd through its link");
+	CHECK(fcntl(s, F_GET_SEALS) == F_SEAL_GROW, "seals the memfd sees: %d", fcntl(s, F_GET_SEALS));
+	close(r);
+	close(s);
+}
+
 int main(int argc, char **argv) {
 	if (argc > 1 && strcmp(argv[1], "-run") == 0)
 		return 7;
@@ -247,6 +278,7 @@ int main(int argc, char **argv) {
 
 	busy();
 	tmpbusy();
+	memfdbusy();
 	lower();
 	rmdir(base);
 	printf("done fails=%d\n", fails);
