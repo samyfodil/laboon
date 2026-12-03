@@ -344,7 +344,8 @@ func (f *overlay) topDir(p string) (Node, error) {
 		return nil, err
 	}
 	a := Attr{Kind: Dir, Mode: 0o755}
-	if sn, err := f.resolve(p); err == nil {
+	sn, serr := f.resolve(p)
+	if serr == nil {
 		if sa, e := sn.Stat(); e == nil {
 			a = sa
 		}
@@ -362,6 +363,9 @@ func (f *overlay) topDir(p string) (Node, error) {
 		return nil, err
 	}
 	l.Unlock()
+	if serr == nil {
+		f.setTop(sn, c)
+	}
 	f.changed(parent)
 	return c, nil
 }
@@ -904,7 +908,43 @@ func (n *overlayNode) Open(flags int) (File, error) {
 		}
 		return tn.Open(flags)
 	}
-	return n.nodes[n.owner].Open(flags)
+	f, err := n.nodes[n.owner].Open(flags)
+	if err != nil || n.kind != Dir {
+		return f, err
+	}
+	if _, ok := f.(Mapper); !ok {
+		return f, nil
+	}
+	return unionDir{File: f, n: n}, nil
+}
+
+// unionDir is an open directory of the union: it stats as n, and a change
+// through it copies n up first, as one through any of its names does. A held
+// n follows its copy-up, so the handle stays the directory's.
+type unionDir struct {
+	File
+	n *overlayNode
+}
+
+func (d unionDir) Stat() (Info, error) {
+	a, err := d.n.Stat()
+	if err != nil {
+		return nil, err
+	}
+	return FileInfo(path.Base(d.n.path()), a, d.n.ID()), nil
+}
+
+func (d unionDir) SetAttr(u AttrUpdate) error { return d.n.SetAttr(u) }
+
+func (d unionDir) WithMapping(write bool, fn func(MapObject) error) error {
+	return d.File.(Mapper).WithMapping(write, fn)
+}
+
+func (d unionDir) Sync() error {
+	if s, ok := d.File.(interface{ Sync() error }); ok {
+		return s.Sync()
+	}
+	return nil
 }
 
 // InPlace reports whether n lies in the top layer, itself writable there.
