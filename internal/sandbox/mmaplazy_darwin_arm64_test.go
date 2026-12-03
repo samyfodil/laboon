@@ -43,6 +43,8 @@ func TestMmapLazyHvf(t *testing.T) {
 		{"sigbus", 16, "LAZY-OK"},
 		{"trunccross", 16, "LAZY-OK"},
 		{"growhole", 4, "LAZY-OK"},
+		{"busheld", 4, "LAZY-OK"},
+		{"bighole", 4, "LAZY-OK"},
 	} {
 		t.Run(m.mode, func(t *testing.T) {
 			c := patternFS(m.pages)
@@ -50,6 +52,11 @@ func TestMmapLazyHvf(t *testing.T) {
 			switch m.mode {
 			case "reuse":
 				checkReuse(t, c)
+			case "busheld":
+				checkNoRewrite(t, c)
+				if wbSize(c) != 100 || wbData(c, 0, 1) != "h" {
+					t.Fatalf("file %d bytes, %q, want 100 and the store", wbSize(c), wbData(c, 0, 1))
+				}
 			case "sigbus":
 				if n := wbSize(c); n != 100 {
 					t.Fatalf("size %d, want 100", n)

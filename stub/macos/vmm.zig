@@ -640,9 +640,10 @@ pub const Vmm = struct {
                 if (prot & 2 == 0) desc |= PTE_RO; // no PROT_WRITE -> read-only
                 if (prot & 4 == 0) desc |= PTE_XN; // no PROT_EXEC -> execute-never
             }
-            v.put64(l3e, desc);
+            const d: *u64 = @ptrCast(@alignCast(v.ram + l3e));
+            if (@atomicLoad(u64, d, .monotonic) & HOLE != 0) desc = (desc & ~@as(u64, 1)) | HOLE;
+            @atomicStore(u64, d, desc, .release);
         }
-        lazyReHole(v, addr & ~@as(u64, 0xfff), end);
         v.flushTlb();
         return 0;
     }
@@ -2189,7 +2190,9 @@ var g_lazy: std.ArrayListUnmanaged(LazyVma) = .{};
 var g_lazy_mu: std.Thread.Mutex = .{};
 var g_lazy_any = std.atomic.Value(bool).init(false);
 
-const LazyAsk = struct { at: u64, id: u64, off: u64, op: u64 };
+// store: the answer opens the page for the store (a shared page's held
+// writable only when op is PG_WRITE).
+const LazyAsk = struct { at: u64, id: u64, off: u64, op: u64, store: bool };
 const Need = enum { none, fault, bus, ask }; // bus: past the end of the file as last heard; asked again
 const Let = struct { id: u64, off: u64, n: u64 };
 
@@ -2234,8 +2237,14 @@ fn lazyNeedLocked(a: u64, store: bool, force: bool, out: *LazyAsk) Need {
     const p: u64 = (st >> 4) & 7;
     if (store and e.shared and (e.ro or (force and p & PROT_WRITE == 0))) return .fault;
     if (!force and p & (if (store) PROT_WRITE else PROT_READ) == 0) return .fault;
-    out.* = .{ .at = a, .id = e.id, .off = e.boff + i * HP, .op = if (store and e.shared) PG_WRITE else PG_READ };
+    out.* = .{ .at = a, .id = e.id, .off = e.boff + i * HP, .op = if (store and e.shared) PG_WRITE else PG_READ, .store = store };
     const past = pastEof(e, a);
+    // Past the end only the end is asked for: a store there is asked again,
+    // to hold its page, once the end is known to have moved past it.
+    if (past and e.shared) {
+        out.op = PG_READ;
+        out.store = false;
+    }
     if (st & (LST_R | LST_W | LST_COPY) == 0) {
         if (e.fill) out.off = fillAt(e, i).a + @as(u64, if (st & LST_LO == 0) 0 else HP);
         return if (past) .bus else .ask;
@@ -2398,20 +2407,78 @@ fn holesLocked(v: *Vmm, e: *LazyVma, h: u64) void {
     }
 }
 
-// l3 is the stage-1 descriptor of the guest page at va: the page tables map
-// 4 KiB pages in the first GiB only.
-fn l3(v: *Vmm, va: u64) ?*u64 {
-    if (va < MMAP_MIN or va >= L3_BASE) return null;
-    return @ptrCast(@alignCast(v.ram + @as(usize, @intCast(L3_BASE + (va >> 21) * 0x1000 + ((va >> 12) & 0x1ff) * 8))));
+// The stage-1 tables that split the extended window's 1 GiB blocks, where a
+// lazy mapping's end of file needs 4 KiB pages (l3Make), come from a pool
+// above the vector page, counted at POOL_USED; both live in the RAM a fork
+// child copies. A split stays: when the pool is spent, a mapping whose end
+// falls in a block not split yet faults at the host page there.
+const POOL_LO: u64 = VBAR + 0x1000;
+const POOL_HI: u64 = EXT_BASE;
+const POOL_USED: u64 = L0_IPA + 0x1000;
+const BLOCK_2M: u64 = 0x20_0000;
+
+fn ram64(v: *Vmm, ipa: u64) *u64 {
+    return @ptrCast(@alignCast(v.ram + @as(usize, @intCast(ipa))));
 }
 
-// takePage makes the guest page at va a hole; true when it was mapped.
+// tableAt is the pool table descriptor d points at, if it is one.
+fn tableAt(d: u64) ?u64 {
+    if (d & 3 != 3) return null;
+    const t = d & 0x0000_ffff_ffff_f000;
+    return if (t >= POOL_LO and t < POOL_HI) t else null;
+}
+
+// l3 is the stage-1 descriptor of the guest page at va: the page tables map
+// 4 KiB pages in the first GiB, and in the 2 MiB blocks of the extended
+// window l3Make split.
+fn l3(v: *Vmm, va: u64) ?*u64 {
+    if (va < MMAP_MIN) return null;
+    if (va < L3_BASE) return ram64(v, L3_BASE + (va >> 21) * 0x1000 + ((va >> 12) & 0x1ff) * 8);
+    if (va < EXT_BASE or va >= EXT_TOP) return null;
+    const l2 = tableAt(@atomicLoad(u64, ram64(v, L1_IPA + (va >> 30) * 8), .acquire)) orelse return null;
+    const t = tableAt(@atomicLoad(u64, ram64(v, l2 + ((va >> 21) & 0x1ff) * 8), .acquire)) orelse return null;
+    return ram64(v, t + ((va >> 12) & 0x1ff) * 8);
+}
+
+// poolTable takes a page of the pool for a table.
+fn poolTable(v: *Vmm) ?u64 {
+    const used = ram64(v, POOL_USED);
+    const n = used.*;
+    if (n >= (POOL_HI - POOL_LO) / 0x1000) return null;
+    used.* = n + 1;
+    return POOL_LO + n * 0x1000;
+}
+
+// l3Make is l3, splitting the extended window's blocks over va into 4 KiB
+// pages first: the 1 GiB block into 2 MiB ones, the 2 MiB one into pages,
+// each mapping what the block did. g_lazy_mu held.
+fn l3Make(v: *Vmm, va: u64) ?*u64 {
+    if (l3(v, va)) |d| return d;
+    if (va < EXT_BASE or va >= EXT_TOP) return null;
+    const l1e = ram64(v, L1_IPA + (va >> 30) * 8);
+    const l2 = tableAt(l1e.*) orelse blk: {
+        const t = poolTable(v) orelse return null;
+        const g = va & ~(EXT_BASE - 1);
+        for (0..512) |k| ram64(v, t + k * 8).* = (g + k * BLOCK_2M) | BLOCK_RWX;
+        @atomicStore(u64, l1e, t | 0x3, .release);
+        break :blk t;
+    };
+    const t = poolTable(v) orelse return null;
+    const b = va & ~(BLOCK_2M - 1);
+    for (0..512) |j| ram64(v, t + j * 8).* = (b + j * 0x1000) | PAGE_RWX;
+    @atomicStore(u64, ram64(v, l2 + ((va >> 21) & 0x1ff) * 8), t | 0x3, .release);
+    return ram64(v, t + ((va >> 12) & 0x1ff) * 8);
+}
+
+// takePage makes the guest page at va a hole; true when it was mapped. A
+// page mprotect left with no access is a hole too, for its next protection
+// to keep (vmProtect).
 fn takePage(v: *Vmm, va: u64) bool {
-    const d = l3(v, va) orelse return false;
+    const d = l3Make(v, va) orelse return false;
     const x = @atomicLoad(u64, d, .monotonic);
-    if (x & 1 == 0) return false;
+    if (x & HOLE != 0) return false;
     @atomicStore(u64, d, (x & ~@as(u64, 1)) | HOLE, .release);
-    return true;
+    return x & 1 != 0;
 }
 
 fn holeAt(v: *Vmm, va: u64) bool {
@@ -2419,27 +2486,20 @@ fn holeAt(v: *Vmm, va: u64) bool {
     return @atomicLoad(u64, d, .monotonic) & HOLE != 0;
 }
 
-// givePage maps the hole at va again.
+// givePage maps the hole at va again, with no access if mprotect left it so.
 fn givePage(v: *Vmm, va: u64) void {
     const d = l3(v, va) orelse return;
     const x = @atomicLoad(u64, d, .monotonic);
-    if (x & HOLE != 0) @atomicStore(u64, d, (x & ~HOLE) | 1, .release);
+    if (x & HOLE != 0) @atomicStore(u64, d, if (x == HOLE) 0 else (x & ~HOLE) | 1, .release);
 }
 
 fn giveRange(v: *Vmm, lo: u64, hi: u64) void {
-    var a = lo & ~(GP - 1);
-    while (a < @min(hi, L3_BASE)) : (a += GP) givePage(v, a);
-}
-
-// lazyReHole takes the holes of the lazy mappings in [lo, hi) away again,
-// after mprotect wrote their descriptors.
-fn lazyReHole(v: *Vmm, lo: u64, hi: u64) void {
-    if (!g_lazy_any.load(.acquire)) return;
-    g_lazy_mu.lock();
-    defer g_lazy_mu.unlock();
-    for (g_lazy.items) |*e| {
-        const h = eofPage(e) orelse continue;
-        if (h < hi and h + HP > lo) holesLocked(v, e, h);
+    var a = @max(lo & ~(GP - 1), MMAP_MIN);
+    while (a < hi and a < EXT_TOP) {
+        if (l3(v, a) != null) {
+            givePage(v, a);
+            a += GP;
+        } else a = if (a < EXT_BASE) EXT_BASE else (a & ~(BLOCK_2M - 1)) + BLOCK_2M;
     }
 }
 
@@ -2535,7 +2595,7 @@ fn lazyTouch(v: *Vmm, ch: *chan.Chan, addr: u64, n: u64, store: bool, force: boo
             .bus, .ask => {},
         }
         const res = if (k.op == PG_NONE) 0 else lcCall(v, ch, LC_PAGER, .{ k.id, k.off, k.op, HP, 0, 0 }, exchange);
-        if (isErrU(res) or !lazyApply(v, k.at, k.off, res, store)) return false;
+        if (isErrU(res) or !lazyApply(v, k.at, k.off, res, k.store)) return false;
     }
 }
 
@@ -3034,7 +3094,7 @@ fn lazyTouchAt(v: *Vmm, ch: *chan.Chan, a: u64, exec: bool, store: bool, exchang
         .bus, .ask => {},
     }
     const res = if (k.op == PG_NONE) 0 else lcCall(v, ch, LC_PAGER, .{ k.id, k.off, k.op, HP, 0, 0 }, exchange);
-    if (isErrU(res) or !lazyApply(v, a, k.off, res, store)) return .bus;
+    if (isErrU(res) or !lazyApply(v, a, k.off, res, k.store)) return .bus;
     if (exec) v.syncCode();
     return .open;
 }
@@ -3055,17 +3115,27 @@ fn lazyFault(v: *Vmm, ch: *chan.Chan, fl: Fault, exchange: ExchangeFn) bool {
 
 // holeFault serves the guest's own translation fault on a hole: the pager,
 // asked again, may find the file grown there, and the access runs again;
-// else it faults the signal Linux would. False: no hole there.
+// else it faults the signal Linux would. A TLB conflict, a block split into
+// pages (l3Make) still held by the TLB, runs again on a flushed TLB. False:
+// neither.
 fn holeFault(v: *Vmm, ch: *chan.Chan, fl: Fault, exchange: ExchangeFn) bool {
-    if (fl.iss & 0x3c != 0x04 or !holeAt(v, fl.far)) return false;
-    const exec = fl.ec == 0x21;
-    const store = !exec and (fl.iss >> 6) & 1 != 0;
-    switch (lazyTouchAt(v, ch, fl.far, exec, store, exchange)) {
-        .none => givePage(v, fl.far),
-        .open => {},
-        .maperr => return v.raise(ch, SIGSEGV, SEGV_MAPERR, fl.far, fl, exchange),
-        .accerr => return v.raise(ch, SIGSEGV, SEGV_ACCERR, fl.far, fl, exchange),
-        .bus => return v.raise(ch, SIGBUS, BUS_ADRERR, fl.far, fl, exchange),
+    const exec = switch (fl.ec) {
+        0x20, 0x21 => true,
+        0x24, 0x25 => false,
+        else => return false,
+    };
+    if (fl.iss & 0x3f == 0x30) {
+        v.flushTlb();
+    } else {
+        if (fl.iss & 0x3c != 0x04 or !holeAt(v, fl.far)) return false;
+        const store = !exec and (fl.iss >> 6) & 1 != 0;
+        switch (lazyTouchAt(v, ch, fl.far, exec, store, exchange)) {
+            .none => givePage(v, fl.far),
+            .open => {},
+            .maperr => return v.raise(ch, SIGSEGV, SEGV_MAPERR, fl.far, fl, exchange),
+            .accerr => return v.raise(ch, SIGSEGV, SEGV_ACCERR, fl.far, fl, exchange),
+            .bus => return v.raise(ch, SIGBUS, BUS_ADRERR, fl.far, fl, exchange),
+        }
     }
     var ps: u64 = 0;
     _ = hv_vcpu_get_sys_reg(v.vcpu, SR_SPSR_EL1, &ps);

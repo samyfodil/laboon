@@ -227,6 +227,17 @@ func TestMmapLazyFixed(t *testing.T) {
 // checkWrittenOnce fails when a page of c's file was written back twice.
 func checkWrittenOnce(t *testing.T, c *wbFS) {
 	t.Helper()
+	checkNoRewrite(t, c)
+	c.file.mu.Lock()
+	defer c.file.mu.Unlock()
+	if string(c.file.data[0:1]) != "h" || string(c.file.data[8192:8193]) != "i" {
+		t.Fatalf("stores not written back")
+	}
+}
+
+// checkNoRewrite fails when a page of c was written back twice.
+func checkNoRewrite(t *testing.T, c *wbFS) {
+	t.Helper()
 	c.file.mu.Lock()
 	defer c.file.mu.Unlock()
 	n := map[int64]int{}
@@ -236,9 +247,6 @@ func checkWrittenOnce(t *testing.T, c *wbFS) {
 				t.Fatalf("page at %d written back twice: %v", o, c.file.wrote)
 			}
 		}
-	}
-	if string(c.file.data[0:1]) != "h" || string(c.file.data[8192:8193]) != "i" {
-		t.Fatalf("stores not written back")
 	}
 }
 

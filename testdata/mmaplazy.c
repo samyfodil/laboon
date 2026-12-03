@@ -6,7 +6,14 @@
 //            and once the last page before it opened
 //   growhole: a page past the end opens once a write grows the file over
 //            it, through shared and private mappings, a private copy made
-//            before the growth too; mprotect leaves one past the end faulting
+//            before the growth too; mprotect leaves one past the end faulting,
+//            also through PROT_NONE and a cut made while it had no access
+//   busheld: stores and a read() past the end through a writable shared
+//            mapping fault (SIGBUS, EFAULT) and leave no page held: once
+//            the mapping is gone a later msync writes each back once, not
+//            again on the next (the test counts)
+//   bighole: sigbus and growhole on mappings over 1 GiB, and on one placed
+//            with MAP_FIXED inside a reservation that large
 //   copy:    write() from a mapped page never touched yet
 //   threads: threads touching the same untouched pages at once
 //   regrow:  a store after a truncate shrinks and grows the file stays
@@ -167,6 +174,96 @@ static int sigbus(void) {
 	return 0;
 }
 
+static int poke(volatile char *p) {
+	if (sigsetjmp(jb, 1) == 0) {
+		*p = 'z';
+		return 0;
+	}
+	return 1;
+}
+
+static int busheld(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0)
+		return bad("open");
+	signal(SIGBUS, onbus);
+	long ps = sysconf(_SC_PAGESIZE);
+	if (ftruncate(fd, 100) != 0)
+		return bad("ftruncate");
+	char *q = mmap(0, 4 * ps, PROT_READ, MAP_SHARED, fd, 0);
+	char *p = mmap(0, 4 * ps, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED || q == MAP_FAILED)
+		return bad("mmap");
+	p[0] = 'h';
+	for (int i = 0; i < 8; i++)
+		if (!poke(p + ps) || !poke(p + 3 * ps))
+			return bad("no SIGBUS storing past the end");
+	for (int i = 0; i < 8; i++)
+		if (pread(fd, p + ps, 10, 0) != -1 || errno != EFAULT)
+			return bad("read() past the end");
+	if (munmap(p, 4 * ps) != 0)
+		return bad("munmap");
+	if (q[0] != 'h' || msync(q, 4 * ps, MS_SYNC) != 0 || msync(q, 4 * ps, MS_SYNC) != 0)
+		return bad("msync");
+	printf("LAZY-OK\n");
+	return 0;
+}
+
+// holes checks the pages past the end of a 100-byte file through shared s
+// and private p, then grows the file over the third.
+static int holes(int fd, long ps, char *s, char *p) {
+	p[0] = 'p';
+	if (s[0] != 'A' || p[1] != 'A' || !touch(s + ps) || !touch(p + ps) || !touch(s + 3 * ps))
+		return bad("no SIGBUS past the end");
+	for (int i = 0; i < 4; i++)
+		if (!poke(s + ps) || !poke(p + 2 * ps))
+			return bad("no SIGBUS storing past the end");
+	if (pwrite(fd, "GROWN", 5, 2 * ps) != 5)
+		return bad("pwrite");
+	if (touch(s + 2 * ps) || memcmp(s + 2 * ps, "GROWN", 5) != 0)
+		return bad("shared page the file grew over");
+	if (touch(p + 2 * ps) || memcmp(p + 2 * ps, "GROWN", 5) != 0)
+		return bad("private page the file grew over");
+	if (touch(p + ps) || p[ps] != 0 || p[0] != 'p')
+		return bad("private pages before");
+	if (!touch(s + 3 * ps) || !touch(p + 3 * ps))
+		return bad("no SIGBUS past the new end");
+	if (ftruncate(fd, 100) != 0)
+		return bad("shrink");
+	return 0;
+}
+
+static int bighole(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0)
+		return bad("open");
+	signal(SIGBUS, onbus);
+	long ps = sysconf(_SC_PAGESIZE);
+	if (ftruncate(fd, 100) != 0)
+		return bad("ftruncate");
+	size_t big = (size_t)3 << 29;
+	char *s = mmap(0, big, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	char *p = mmap(0, big, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+	if (s == MAP_FAILED || p == MAP_FAILED)
+		return bad("mmap");
+	if (holes(fd, ps, s, p))
+		return 1;
+	if (munmap(s, big) != 0 || munmap(p, big) != 0)
+		return bad("munmap");
+	char *r = mmap(0, big, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (r == MAP_FAILED)
+		return bad("reserve");
+	char *at = (char *)(((unsigned long)r + (big >> 1) + 0xffff) & ~0xfffful);
+	s = mmap(at, 4 * ps, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+	p = mmap(at + 0x40000, 4 * ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0);
+	if (s != at || p != at + 0x40000)
+		return bad("mmap fixed");
+	if (holes(fd, ps, s, p))
+		return 1;
+	printf("LAZY-OK\n");
+	return 0;
+}
+
 static int growhole(void) {
 	int fd = open("/data/f", O_RDWR);
 	if (fd < 0)
@@ -184,6 +281,8 @@ static int growhole(void) {
 		return bad("no SIGBUS past the end");
 	if (mprotect(s, 4 * ps, PROT_READ) != 0 || !touch(s + 2 * ps))
 		return bad("no SIGBUS past the end after mprotect");
+	if (mprotect(s, 4 * ps, PROT_NONE) != 0 || mprotect(s, 4 * ps, PROT_READ) != 0 || !touch(s + 2 * ps))
+		return bad("no SIGBUS past the end after PROT_NONE");
 	if (pwrite(fd, "GROWN", 5, 2 * ps) != 5)
 		return bad("pwrite");
 	if (touch(s + 2 * ps) || memcmp(s + 2 * ps, "GROWN", 5) != 0)
@@ -194,6 +293,9 @@ static int growhole(void) {
 		return bad("private pages before");
 	if (!touch(s + 3 * ps) || !touch(p + 3 * ps))
 		return bad("no SIGBUS past the new end");
+	if (ftruncate(fd, 4 * ps) != 0 || touch(s + 3 * ps) || mprotect(s, 4 * ps, PROT_NONE) != 0 || ftruncate(fd, 100) != 0 ||
+	    mprotect(s, 4 * ps, PROT_READ) != 0 || !touch(s + ps) || touch(s))
+		return bad("no SIGBUS past an end cut while the page had no access");
 	printf("LAZY-OK\n");
 	return 0;
 }
@@ -977,6 +1079,10 @@ int main(int argc, char **argv) {
 		return copy();
 	if (!strcmp(m, "growhole"))
 		return growhole();
+	if (!strcmp(m, "busheld"))
+		return busheld();
+	if (!strcmp(m, "bighole"))
+		return bighole();
 	if (!strcmp(m, "threads"))
 		return threads();
 	if (!strcmp(m, "regrow"))
