@@ -51,7 +51,7 @@ func TestOpenProgMapper(t *testing.T) {
 	if err := os.WriteFile(p, []byte("\x7fELF"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	fs, err := newDfs(HostRoot(t.TempDir()), "", nil, nil, t.TempDir())
+	fs, err := newDfs(HostRoot(t.TempDir()), "", 0, nil, nil, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

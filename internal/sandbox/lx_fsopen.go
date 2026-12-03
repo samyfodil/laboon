@@ -780,7 +780,7 @@ func pathDesc(loc namespace.Loc, gp string) *dfile {
 // opened read-write: what an O_TMPFILE, a memfd and a private copy are on Linux
 // (an inode of an internal tmpfs). Its space goes with its last handle.
 func (fs *dfs) anonFile(spec core.CreateSpec) (core.Node, core.File, error) {
-	fs.anonOnce.Do(func() { fs.anonFS, fs.anonErr = fs.tmpLayer() })
+	fs.anonOnce.Do(func() { fs.anonFS, fs.anonErr = fs.anonLayer() })
 	if fs.anonErr != nil {
 		return nil, nil, fs.anonErr
 	}

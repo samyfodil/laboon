@@ -106,6 +106,8 @@ type pstate struct {
 	netns       atomic.Int32  // network namespace id; 0 is the host network, nonzero an isolated empty one
 	uts         *utsState     // UTS namespace (node/domain names); shared until CLONE_NEWUTS
 	mntns       int           // mount namespace id; 0 is the root, nonzero a CLONE_NEWNS one whose mounts drop when it empties
+	cg          *cgGroup      // its cgroup; nil is the root (cgroupfs.go)
+	cgns        *cgGroup      // the root of its cgroup namespace; nil is the hierarchy's
 }
 
 // newInitProc registers pid 1, the run's first process, and records its stub's
@@ -134,6 +136,7 @@ func (p *pstate) forkState(tgid, ppid, exitSignal int) *pstate {
 		cred: p.cred.clone(), rlim: p.rlim, sched: p.sched.forked(), hvf: p.hvf,
 		personality: p.personality, dumpable: p.dumpable, noNewPrivs: p.noNewPrivs,
 		seccompProg: p.seccompProg, ns: p.ns, uts: p.uts, mntns: p.mntns,
+		cg: p.cg, cgns: p.cgns,
 	}
 	ps.cpus.Store(p.cpus.Load())
 	ps.seccomp.Store(p.seccomp.Load())

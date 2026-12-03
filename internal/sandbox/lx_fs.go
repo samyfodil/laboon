@@ -18,6 +18,7 @@ import (
 	"github.com/samyfodil/laboon/filesystems/bind"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
 	"github.com/samyfodil/laboon/filesystems/overlayfs"
+	"github.com/samyfodil/laboon/filesystems/quota"
 	"github.com/samyfodil/laboon/filesystems/readonly"
 	"github.com/samyfodil/laboon/internal/namespace"
 )
@@ -75,8 +76,8 @@ type dfs struct {
 	bindOnce sync.Once  // builds the Config.Mounts file binds once
 	binds    []dynMount // Config.Mounts host-directory binds (a host dir at a guest path), shared by every guest
 
-	cgOnce  sync.Once // builds cgroups on first /sys/fs/cgroup use
-	cgroups *cgStore  // the sandbox's shared writable cgroup v2 hierarchy
+	cgroups *cgStore      // the sandbox's shared writable cgroup v2 hierarchy
+	disk    *quota.Budget // the run's disk (Config.MaxDisk) its writable layers share; nil is unbounded
 
 	nsBindMu sync.Mutex       // guards nsBinds
 	nsBinds  map[string]int32 // namespace bind-mount path -> pinned network namespace
@@ -112,7 +113,7 @@ type dfs struct {
 	net     *dnet // sockets' shared state, set up on first use
 
 	anonOnce sync.Once       // makes anonFS
-	anonFS   hostfs.OwnedDir // the run-private layer unnamed files live on (anonFile)
+	anonFS   core.FileSystem // the run-private layer unnamed files live on (anonFile)
 	anonErr  error           // anonFS could not be made
 	anonSeq  atomic.Uint64   // names the files while they are made
 
@@ -147,7 +148,9 @@ type dproc struct {
 // (HostRoot) runs through the confined host-overlay machinery with a writable
 // upper (upper kept after the run if set, else a fresh one under tmp); any other
 // backend (in-memory, custom) is used as the root directly, with no host path.
-func newDfs(rootFS core.FileSystem, upper string, mem []byte, done <-chan struct{}, tmp string) (*dfs, error) {
+// disk, if not 0, caps the writable layer of a host-directory or private root
+// in bytes, as a container runtime's --storage-opt size does.
+func newDfs(rootFS core.FileSystem, upper string, disk uint64, mem []byte, done <-chan struct{}, tmp string) (*dfs, error) {
 	fs := &dfs{
 		mem: mem, done: done, tmpDir: tmp,
 		slots:    indexPool{limit: maxSlots},
@@ -159,6 +162,10 @@ func newDfs(rootFS core.FileSystem, upper string, mem []byte, done <-chan struct
 		pt:       map[int]*pstate{},
 	}
 	fs.cond = sync.NewCond(&fs.mu)
+	fs.cgroups = newCGStore(fs)
+	if disk > 0 {
+		fs.disk = quota.NewBudget(disk)
+	}
 	fs.ov.store = core.NewMetaStore() // inode-keyed guest metadata, shared with the overlay backend
 	if fs.takeSlot() != 0 {           // slot 0 is the main process
 		return nil, errors.New("sandbox: no memory for the channel")
@@ -192,11 +199,13 @@ func newDfs(rootFS core.FileSystem, upper string, mem []byte, done <-chan struct
 		if err := t.Root().SetAttr(core.AttrUpdate{Mode: &mode}); err != nil {
 			return nil, err
 		}
-		fs.rootFS = t
+		if fs.rootFS, err = fs.diskCapped(t, disk); err != nil {
+			return nil, err
+		}
 		fs.buildNS()
 		return fs, nil
 	}
-	if err := fs.mountHostImage(root, upper); err != nil {
+	if err := fs.mountHostImage(root, upper, disk); err != nil {
 		return nil, err
 	}
 	return fs, nil
@@ -208,7 +217,7 @@ func newDfs(rootFS core.FileSystem, upper string, mem []byte, done <-chan struct
 // and the image's owner/mode sidecar hydrated into it. It is the host-storage
 // setup the run-root uses; the generic fs routing (newDfs) only invokes it, so
 // the host paths and host I/O for the root live here, not in the routing layer.
-func (fs *dfs) mountHostImage(root, upper string) error {
+func (fs *dfs) mountHostImage(root, upper string, disk uint64) error {
 	abs, err := filepath.Abs(root)
 	if err != nil {
 		return err
@@ -253,10 +262,24 @@ func (fs *dfs) mountHostImage(root, upper string) error {
 	fs.own(ud)
 	ud.SetMeta(fs.ov.store)
 	ud.LoadSidecar()
+	if up, err = fs.diskCapped(up, disk); err != nil {
+		return err
+	}
 	fs.upper = up
 	fs.overlay = overlayfs.OverlayFS(lower, up)
 	fs.buildNS()
 	return nil
+}
+
+// diskCapped is the writable root layer w capped at disk bytes (w itself for
+// 0): a file takes its size and every object a block, and statfs reports the
+// cap. Its space is drawn from the run's disk, which its tmpfs mounts and
+// unnamed files share.
+func (fs *dfs) diskCapped(w core.FileSystem, disk uint64) (core.FileSystem, error) {
+	if disk == 0 {
+		return w, nil
+	}
+	return quota.Wrap(w, quota.Options{Bytes: disk, ObjectBytes: quota.PageSize, HostCounts: true, Shared: fs.disk})
 }
 
 // buildNS composes the guest's filesystem as a vfs Namespace with the root
@@ -294,9 +317,8 @@ func (g *dguest) vns() *namespace.Namespace {
 
 // guestNS builds a guest's namespace: the shared root backend plus this guest's
 // own /proc and /sys pseudo mounts and the /dev synthetic∪overlay union.
-// cgStore returns the sandbox's shared cgroup v2 hierarchy, built on first use.
+// cgStore returns the sandbox's shared cgroup v2 hierarchy.
 func (fs *dfs) cgStore() *cgStore {
-	fs.cgOnce.Do(func() { fs.cgroups = newCGStore() })
 	return fs.cgroups
 }
 
@@ -306,7 +328,7 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 	// points.
 	ns.MountShadow("/proc", newPnodeFS(g.procRoot(), devProc, procMagic, "/proc"))
 	ns.MountShadow("/sys", newPnodeFS(sysRoot(fs.cgStore()), devSys, sysfsMagic, "/sys"))
-	ns.MountShadow(cgRoot, newPnodeFS(cgroupDir(fs.cgStore()), devSys, cgroupMagic, cgRoot))
+	ns.MountShadow(cgRoot, newCgroupFS(fs.cgStore(), cgRoot, cgRoot))
 	// /dev unions the synthetic device nodes over the overlay's own /dev.
 	var ovDev core.Node
 	if loc, err := fs.ns.Resolve("/dev", true); err == nil {

@@ -90,12 +90,13 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 	}
 	defer os.RemoveAll(tmp)
 	done := make(chan struct{})
-	fs, err := newDfs(cfg.RootFS, cfg.Upper, mem, done, tmp)
+	fs, err := newDfs(cfg.RootFS, cfg.Upper, cfg.MaxDisk, mem, done, tmp)
 	if err != nil {
 		return 0, err
 	}
 	defer fs.close()
 	fs.pc.init(cfg.PageCache, cfg.pagePeak)
+	fs.cgStore().setMaxTasks(cfg.MaxTasks)
 	if cfg.RootFS == nil {
 		if prog, err = fs.bindProgram(prog); err != nil {
 			return 0, fmt.Errorf("laboon: program: %w", err)

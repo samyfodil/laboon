@@ -302,6 +302,7 @@ func (g *dguest) cloneThread(r cloneReq, cfg Config) int {
 		return fail(lxEINTR)
 	}
 	g.ps.threads++
+	fs.cgStore().charged(r.slot)
 	g.ps.ns.register(tid)
 	nsTid := g.ps.ns.localOf(tid)
 	g.ps.comm[tid] = g.ps.comm[g.pid]
@@ -399,7 +400,7 @@ func (g *dguest) cloneVMProc(r cloneReq, cfg Config) int {
 		ppid, sig = g.ps.ppid, g.ps.exitSignal
 	}
 	ps := g.ps.forkState(gpid, ppid, sig)
-	g.cloneNamespaces(ps, gpid, r.flags)
+	g.cloneNamespaces(ps, gpid, r)
 	parentPid := g.ps.ns.seen(ps) // the child's pid as the parent's namespace sees it
 	ps.shared, ps.ospid, ps.checkedIn = true, g.ps.ospid, true
 	ps.ft = ft
@@ -504,7 +505,7 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 		ppid, sig = g.ps.ppid, g.ps.exitSignal
 	}
 	ps := g.ps.forkState(gpid, ppid, sig)
-	g.cloneNamespaces(ps, gpid, r.flags)
+	g.cloneNamespaces(ps, gpid, r)
 	parentPid := g.ps.ns.seen(ps)
 	ps.ft = child.ft
 	ps.comm[gpid] = g.ps.comm[g.pid]

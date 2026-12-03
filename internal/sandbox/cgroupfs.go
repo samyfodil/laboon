@@ -5,40 +5,232 @@ package sandbox
 import (
 	"fmt"
 	"path"
+	"slices"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 )
 
 // cgStore is the sandbox's writable cgroup v2 hierarchy under /sys/fs/cgroup. A
 // container runtime (crun under podman) creates the container's cgroup with
-// mkdir and configures it through its control files. laboon enforces no real
-// limits, so the hierarchy is virtual: mkdir/rmdir add and remove cgroups, a
-// control-file write is recorded and read back, and nothing is throttled. It is
-// one hierarchy shared by every process of the sandbox — a cgroup one process
-// creates is seen by the others — so it is guarded for concurrent syscalls and
-// lives in the shared dfs rather than a per-guest namespace.
+// mkdir, configures it through its control files and moves the container's
+// process into it through cgroup.procs. Every process belongs to one cgroup
+// (pstate.cg), which fork and clone inherit and /proc/<pid>/cgroup reports.
+// The pids controller is real: pids.current counts a cgroup's subtree's tasks
+// and pids.max bounds them at fork and clone. The other controllers' files
+// are recorded and read back, and nothing is throttled. It is one hierarchy
+// shared by every process of the sandbox, guarded for concurrent syscalls,
+// and lives in the shared dfs rather than a per-guest namespace. Its lock is
+// taken after dfs.mu, which guards the processes' membership.
 type cgStore struct {
-	mu   sync.Mutex
-	dirs map[string]*cgGroup // by guest path; cgRoot is the hierarchy root
+	fs     *dfs
+	mu     sync.Mutex
+	dirs   map[string]*cgGroup // by guest path; cgRoot is the hierarchy root
+	root   *cgGroup
+	nextID int
 }
 
 type cgGroup struct {
-	subdirs map[string]bool   // child cgroup names
+	path    string
+	id      int // names its cgroup namespace, for one rooted here
+	parent  *cgGroup
+	subdirs map[string]*cgGroup
 	files   map[string]string // control-file values the guest wrote
+	pidsMax int64             // pids.max; -1 is "max"
+	fixed   bool              // pids.max was set by the run, not the guest's to change
+	events  uint64            // pids.events max: forks refused by this cgroup's or a descendant's pids.max
+	pending int               // forks and clones by its processes not yet done
 }
 
 const cgRoot = "/sys/fs/cgroup"
 
-func newCGStore() *cgStore {
-	return &cgStore{dirs: map[string]*cgGroup{
-		cgRoot: {subdirs: map[string]bool{}, files: map[string]string{}},
-	}}
+// cgDirPerm is a cgroup directory's mode; it and its control files are root's.
+const cgDirPerm = 0o755
+
+func newCGStore(fs *dfs) *cgStore {
+	root := newCGGroup(cgRoot, nil, 0)
+	return &cgStore{fs: fs, dirs: map[string]*cgGroup{cgRoot: root}, root: root, nextID: 1}
+}
+
+func newCGGroup(p string, parent *cgGroup, id int) *cgGroup {
+	return &cgGroup{path: p, id: id, parent: parent, subdirs: map[string]*cgGroup{}, files: map[string]string{}, pidsMax: -1}
+}
+
+// rel is g's path in the hierarchy as seen from the cgroup namespace rooted
+// at ns, as /proc/<pid>/cgroup shows it: "/.." climbs above that root.
+func (g *cgGroup) rel(ns *cgGroup) string {
+	up := ""
+	for b := ns.path; b != "/"; b = path.Dir(b) {
+		if g.path == b {
+			return "/" + strings.TrimSuffix(up, "/")
+		}
+		if strings.HasPrefix(g.path, b+"/") {
+			return "/" + up + g.path[len(b)+1:]
+		}
+		up += "../"
+	}
+	return "/"
+}
+
+func (g *cgGroup) under(a *cgGroup) bool {
+	for c := g; c != nil; c = c.parent {
+		if c == a {
+			return true
+		}
+	}
+	return false
+}
+
+// cgOf is ps's cgroup. The caller holds dfs.mu.
+func (s *cgStore) cgOf(ps *pstate) *cgGroup {
+	if ps.cg == nil {
+		return s.root
+	}
+	return ps.cg
+}
+
+// cgOfLocked is cgOf for a caller not holding dfs.mu.
+func (s *cgStore) cgOfLocked(ps *pstate) *cgGroup {
+	s.fs.mu.Lock()
+	defer s.fs.mu.Unlock()
+	return s.cgOf(ps)
+}
+
+// cgroupOfFd is the cgroup a descriptor of its directory on a cgroup2 mount
+// names, for CLONE_INTO_CGROUP; EBADF for any other descriptor.
+func (g *dguest) cgroupOfFd(fd uint64) (*cgGroup, lxErrno) {
+	d, ok := g.ft.get(int(fd))
+	if !ok || !d.isDir {
+		return nil, lxEBADF
+	}
+	p := d.name()
+	at, mfs := g.vns().MountOf(p)
+	root, ok := cgroupFS(mfs)
+	if !ok {
+		return nil, lxEBADF
+	}
+	s := g.dfs.cgStore()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cg := s.dirs[root+strings.TrimSuffix(p[len(at):], "/")]
+	if cg == nil {
+		return nil, lxENODEV
+	}
+	return cg, 0
+}
+
+// cgNsOf is the root of ps's cgroup namespace. The caller holds dfs.mu.
+func (s *cgStore) cgNsOf(ps *pstate) *cgGroup {
+	if ps.cgns == nil {
+		return s.root
+	}
+	return ps.cgns
+}
+
+// tasks is how many tasks ps counts as in a pids cgroup: its threads, a
+// leader that exited before them, or the zombie it is until it is reaped.
+// The caller holds dfs.mu.
+func tasks(ps *pstate) int {
+	switch {
+	case ps.zombie:
+		return 1
+	case ps.leaderGone:
+		return ps.threads + 1
+	}
+	return max(ps.threads, 1)
+}
+
+// counts is the tasks in each cgroup's subtree, those of clones in flight
+// with them. The caller holds dfs.mu and s.mu.
+func (s *cgStore) counts() map[*cgGroup]int {
+	m := map[*cgGroup]int{}
+	for _, ps := range s.fs.pt {
+		n := tasks(ps)
+		for g := s.cgOf(ps); g != nil; g = g.parent {
+			m[g] += n
+		}
+	}
+	for _, g := range s.dirs {
+		if g.pending > 0 {
+			for a := g; a != nil; a = a.parent {
+				m[a] += g.pending
+			}
+		}
+	}
+	return m
+}
+
+// taskSlot is a place reserveTask holds for a task being created.
+type taskSlot struct {
+	g    *cgGroup
+	held bool
+}
+
+// reserveTask holds a place for a task ps is about to create, in its cgroup
+// (or into, CLONE_INTO_CGROUP's) and each above it, as the pids controller
+// charges a fork: past a pids.max on the way it fails, and that cgroup and
+// those above it count the refusal in pids.events. The place is given up by
+// charged, in the critical section that registers the new task, so the task
+// counts once, or once the clone failed.
+func (fs *dfs) reserveTask(ps *pstate, into *cgGroup) (*taskSlot, bool) {
+	s := fs.cgStore()
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g := s.cgOf(ps)
+	if into != nil {
+		g = into
+	}
+	limited := false
+	for a := g; a != nil; a = a.parent {
+		limited = limited || a.pidsMax >= 0
+	}
+	if limited {
+		m := s.counts()
+		for a := g; a != nil; a = a.parent {
+			if a.pidsMax >= 0 && int64(m[a])+1 > a.pidsMax {
+				for b := a; b != nil; b = b.parent {
+					b.events++
+				}
+				return nil, false
+			}
+		}
+	}
+	g.pending++
+	return &taskSlot{g: g, held: true}, true
+}
+
+// charged gives up t's place, once its task is registered or its clone failed.
+func (s *cgStore) charged(t *taskSlot) {
+	if t == nil {
+		return
+	}
+	s.mu.Lock()
+	if t.held {
+		t.held = false
+		t.g.pending--
+	}
+	s.mu.Unlock()
+}
+
+// setMaxTasks sets the root cgroup's pids.max for the run (Config.MaxTasks).
+func (s *cgStore) setMaxTasks(n int) {
+	if n <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.root.pidsMax, s.root.fixed = int64(n), true
+	s.mu.Unlock()
 }
 
 // change creates (mkdir) or removes (rmdir) the cgroup at gp, a proper path
-// under cgRoot.
+// under cgRoot. A cgroup with a live process in it is busy, as Linux's is.
 func (s *cgStore) change(gp string, create bool) lxErrno {
 	parent, name := path.Dir(gp), path.Base(gp)
+	s.fs.mu.Lock()
+	defer s.fs.mu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.dirs[parent]
@@ -46,19 +238,26 @@ func (s *cgStore) change(gp string, create bool) lxErrno {
 		return lxENOENT // the parent cgroup does not exist
 	}
 	if create {
-		if p.subdirs[name] {
+		if p.subdirs[name] != nil {
 			return lxEEXIST
 		}
-		p.subdirs[name] = true
-		s.dirs[gp] = &cgGroup{subdirs: map[string]bool{}, files: map[string]string{}}
+		g := newCGGroup(gp, p, s.nextID)
+		s.nextID++
+		p.subdirs[name] = g
+		s.dirs[gp] = g
 		return 0
 	}
-	g := s.dirs[gp]
-	if g == nil || !p.subdirs[name] {
+	g := p.subdirs[name]
+	if g == nil {
 		return lxENOENT
 	}
 	if len(g.subdirs) != 0 {
 		return lxENOTEMPTY
+	}
+	for _, ps := range s.fs.pt {
+		if !ps.zombie && s.cgOf(ps) == g {
+			return lxEBUSY
+		}
 	}
 	delete(p.subdirs, name)
 	delete(s.dirs, gp)
@@ -72,7 +271,7 @@ func cgroupDir(s *cgStore) *pnode { return s.dirNode(cgRoot) }
 
 func (s *cgStore) dirNode(gp string) *pnode {
 	return &pnode{
-		kind: pDir, perm: 0o555,
+		kind: pDir, perm: cgDirPerm, owned: true,
 		look: func(name string) *pnode { return s.child(gp, name) },
 		kids: func() []pchild { return s.children(gp) },
 	}
@@ -81,7 +280,7 @@ func (s *cgStore) dirNode(gp string) *pnode {
 func (s *cgStore) child(gp, name string) *pnode {
 	s.mu.Lock()
 	g := s.dirs[gp]
-	sub := g != nil && g.subdirs[name]
+	sub := g != nil && g.subdirs[name] != nil
 	s.mu.Unlock()
 	if sub {
 		return s.dirNode(path.Join(gp, name))
@@ -115,12 +314,22 @@ func (s *cgStore) children(gp string) []pchild {
 func (s *cgStore) fileNode(gp, name string) *pnode {
 	spec := cgFiles[name]
 	perm := uint32(0o444)
-	if spec.write {
+	if spec.write || spec.put != nil {
 		perm = 0o644
 	}
-	n := &pnode{kind: pFile, perm: perm, write: spec.write}
-	n.gen = func(*dguest) []byte {
-		if spec.gen != nil {
+	n := &pnode{kind: pFile, perm: perm, write: spec.write || spec.put != nil, owned: true}
+	n.gen = func(r *dguest) []byte {
+		switch {
+		case spec.live != nil:
+			s.fs.mu.Lock()
+			defer s.fs.mu.Unlock()
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if g := s.dirs[gp]; g != nil {
+				return []byte(spec.live(s, g, r))
+			}
+			return nil
+		case spec.gen != nil:
 			return []byte(spec.gen())
 		}
 		s.mu.Lock()
@@ -132,7 +341,20 @@ func (s *cgStore) fileNode(gp, name string) *pnode {
 		}
 		return []byte(spec.def)
 	}
-	if spec.write {
+	switch {
+	case spec.put != nil:
+		n.put = func(w *dguest, b []byte) lxErrno {
+			s.fs.mu.Lock()
+			defer s.fs.mu.Unlock()
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			g := s.dirs[gp]
+			if g == nil {
+				return lxENODEV
+			}
+			return spec.put(s, g, w, strings.TrimSpace(string(b)))
+		}
+	case spec.write:
 		n.put = func(_ *dguest, b []byte) lxErrno {
 			s.mu.Lock()
 			if g := s.dirs[gp]; g != nil {
@@ -146,22 +368,25 @@ func (s *cgStore) fileNode(gp, name string) *pnode {
 }
 
 // cgFile is a cgroup v2 control file: its default content, whether the guest
-// may write it (a written value is recorded and read back), and a generator
-// for host-derived values.
+// may write it (a written value is recorded and read back), a generator for
+// host-derived values, and for a file of the process tree's state (live,
+// put) its reader and writer, run under dfs.mu and the store's lock.
 type cgFile struct {
 	def   string
 	write bool
 	gen   func() string
+	live  func(s *cgStore, g *cgGroup, r *dguest) string
+	put   func(s *cgStore, g *cgGroup, w *dguest, v string) lxErrno
 }
 
 var cgFiles = map[string]cgFile{
 	"cgroup.controllers":     {def: "cpuset cpu io memory pids\n"},
 	"cgroup.subtree_control": {write: true},
 	"cgroup.type":            {def: "domain\n"},
-	"cgroup.procs":           {write: true},
-	"cgroup.threads":         {write: true},
-	"cgroup.events":          {def: "populated 0\nfrozen 0\n"},
-	"cgroup.stat":            {def: "nr_descendants 0\nnr_dying_descendants 0\n"},
+	"cgroup.procs":           {live: (*cgStore).procsOf, put: (*cgStore).moveProc},
+	"cgroup.threads":         {live: (*cgStore).threadsOf, put: (*cgStore).moveThread},
+	"cgroup.events":          {live: (*cgStore).eventsOf},
+	"cgroup.stat":            {live: (*cgStore).statOf},
 	"cgroup.freeze":          {def: "0\n", write: true},
 	"cgroup.max.depth":       {def: "max\n", write: true},
 	"cgroup.max.descendants": {def: "max\n", write: true},
@@ -182,9 +407,9 @@ var cgFiles = map[string]cgFile{
 	"memory.current":         {gen: func() string { return fmt.Sprintf("%d\n", memStats().anon) }},
 	"memory.events":          {def: "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n"},
 	"memory.stat":            {def: "anon 0\nfile 0\nkernel_stack 0\nslab 0\nsock 0\n"},
-	"pids.max":               {def: "max\n", write: true},
-	"pids.current":           {def: "0\n"},
-	"pids.events":            {def: "max 0\n"},
+	"pids.max":               {live: (*cgStore).pidsMaxOf, put: (*cgStore).setPidsMax},
+	"pids.current":           {live: (*cgStore).pidsCurrentOf},
+	"pids.events":            {live: func(_ *cgStore, g *cgGroup, _ *dguest) string { return fmt.Sprintf("max %d\n", g.events) }},
 	"cpuset.cpus":            {write: true},
 	"cpuset.mems":            {write: true},
 	"cpuset.cpus.effective":  {gen: func() string { return cpuList(hostCPUInfo().n) + "\n" }},
@@ -199,3 +424,174 @@ var cgFileNames = func() []string {
 	sort.Strings(names)
 	return names
 }()
+
+func pidLines(ids []int) string {
+	slices.Sort(ids)
+	var b strings.Builder
+	for _, id := range ids {
+		fmt.Fprintf(&b, "%d\n", id)
+	}
+	return b.String()
+}
+
+// procsOf lists the live processes in g, as r's pid namespace numbers them.
+func (s *cgStore) procsOf(g *cgGroup, r *dguest) string {
+	var ids []int
+	for _, ps := range s.fs.pt {
+		if !ps.zombie && s.cgOf(ps) == g {
+			if id := r.ps.ns.seen(ps); id != 0 {
+				ids = append(ids, id)
+			}
+		}
+	}
+	return pidLines(ids)
+}
+
+// threadsOf lists the live threads of the processes in g.
+func (s *cgStore) threadsOf(g *cgGroup, r *dguest) string {
+	var ids []int
+	for tid, p := range s.fs.procs {
+		if p.ps != nil && !p.ps.zombie && s.cgOf(p.ps) == g && r.ps.ns.ancestorOf(p.ps.ns) {
+			if id := r.ps.ns.localOf(tid); id != 0 {
+				ids = append(ids, id)
+			}
+		}
+	}
+	return pidLines(ids)
+}
+
+// target is the live process a pid written to cgroup.procs or cgroup.threads
+// names, in w's pid namespace (0 is w itself): a thread's names its process.
+func (s *cgStore) target(w *dguest, v string) (*pstate, lxErrno) {
+	id, err := strconv.Atoi(v)
+	if err != nil || id < 0 {
+		return nil, lxEINVAL
+	}
+	if id == 0 {
+		return w.ps, 0
+	}
+	global := w.ps.ns.globalOf(id)
+	var ps *pstate
+	if p := s.fs.procs[global]; p != nil {
+		ps = p.ps
+	} else {
+		ps = s.fs.pt[global]
+	}
+	if ps == nil || ps.zombie || !w.ps.ns.ancestorOf(ps.ns) {
+		return nil, lxESRCH
+	}
+	return ps, 0
+}
+
+// moveProc moves the process a pid names into g, as writing cgroup.procs
+// does; pids.max does not hold a move back, as Linux's does not. Both its
+// cgroup and g must be in the writer's cgroup namespace. Write access to the
+// common ancestor's cgroup.procs, which Linux also asks, is the access to
+// this one checked at open, as every cgroup's is root's 0644.
+func (s *cgStore) moveProc(g *cgGroup, w *dguest, v string) lxErrno {
+	ps, e := s.target(w, v)
+	if e != 0 {
+		return e
+	}
+	if ns := s.cgNsOf(w.ps); !g.under(ns) || !s.cgOf(ps).under(ns) {
+		return lxENOENT
+	}
+	ps.cg = g
+	if g == s.root {
+		ps.cg = nil
+	}
+	return 0
+}
+
+// moveThread is a write to cgroup.threads: in a domain cgroup a thread moves
+// only with its process, so a thread already in g stays and any other is
+// refused, as Linux refuses it.
+func (s *cgStore) moveThread(g *cgGroup, w *dguest, v string) lxErrno {
+	ps, e := s.target(w, v)
+	if e != 0 {
+		return e
+	}
+	if s.cgOf(ps) != g {
+		return lxEOPNOTSUPP
+	}
+	return 0
+}
+
+func (s *cgStore) eventsOf(g *cgGroup, _ *dguest) string {
+	populated := 0
+	for _, ps := range s.fs.pt {
+		if !ps.zombie && s.cgOf(ps).under(g) {
+			populated = 1
+			break
+		}
+	}
+	return fmt.Sprintf("populated %d\nfrozen 0\n", populated)
+}
+
+func (s *cgStore) statOf(g *cgGroup, _ *dguest) string {
+	n := 0
+	for _, d := range s.dirs {
+		if d != g && d.under(g) {
+			n++
+		}
+	}
+	return fmt.Sprintf("nr_descendants %d\nnr_dying_descendants 0\n", n)
+}
+
+func (s *cgStore) pidsMaxOf(g *cgGroup, _ *dguest) string {
+	if g.pidsMax < 0 {
+		return "max\n"
+	}
+	return fmt.Sprintf("%d\n", g.pidsMax)
+}
+
+func (s *cgStore) setPidsMax(g *cgGroup, _ *dguest, v string) lxErrno {
+	if g.fixed {
+		return lxEPERM
+	}
+	if v == "max" {
+		g.pidsMax = -1
+		return 0
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 0 {
+		return lxEINVAL
+	}
+	g.pidsMax = n
+	return 0
+}
+
+func (s *cgStore) pidsCurrentOf(g *cgGroup, _ *dguest) string {
+	return fmt.Sprintf("%d\n", s.counts()[g])
+}
+
+// procCgroup is /proc/<pid>/cgroup of p as r reads it: p's cgroup's path from
+// r's cgroup namespace's root.
+func (g *dguest) procCgroup(p *dguest) []byte {
+	s := g.dfs.cgStore()
+	g.dfs.mu.Lock()
+	defer g.dfs.mu.Unlock()
+	return []byte("0::" + s.cgOf(p.ps).rel(s.cgNsOf(g.ps)) + "\n")
+}
+
+// cgNsID is the inode of ps's cgroup namespace, for /proc/<pid>/ns/cgroup.
+// The caller holds dfs.mu.
+func (s *cgStore) cgNsID(ps *pstate) uint64 {
+	if ps.cgns == nil {
+		return 4026531835 // the initial cgroup namespace
+	}
+	return 4026540000 + 0x10000 + uint64(ps.cgns.id)
+}
+
+// newCgroupNs roots ps's cgroup namespace at its cgroup, as clone or unshare
+// with CLONE_NEWCGROUP does. The caller holds dfs.mu.
+func (s *cgStore) newCgroupNs(ps *pstate) { ps.cgns = s.cgOf(ps) }
+
+// cgroupMountRoot is the cgroup a cgroup2 mount by g shows as its root: its
+// cgroup namespace's.
+func (g *dguest) cgroupMountRoot() string {
+	s := g.dfs.cgStore()
+	g.dfs.mu.Lock()
+	defer g.dfs.mu.Unlock()
+	return s.cgNsOf(g.ps).path
+}

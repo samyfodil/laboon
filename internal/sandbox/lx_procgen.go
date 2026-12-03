@@ -437,7 +437,7 @@ func (g *dguest) pidDir(t *dguest, task bool) *pnode {
 			{"oom_score_adj", ints("0")},
 			{"oom_adj", ints("0")},
 			{"oom_score", pstr("666\n")},
-			{"cgroup", pstr("0::/\n")},
+			{"cgroup", pfileR(func(r *dguest) []byte { return r.procCgroup(p) })},
 			{"loginuid", ints("4294967295")},
 			{"sessionid", pstr("4294967295")},
 			{"uid_map", pmap("         0          0 4294967295\n", idMapPut(false))},
@@ -519,12 +519,13 @@ func (g *dguest) nsDir(p *dguest) *pnode {
 		if p.ps.childPidNs != nil {
 			childns = uint64(initNs+1) + uint64(p.ps.childPidNs.id)*0x10000
 		}
+		cgns := g.dfs.cgStore().cgNsID(p.ps)
 		g.dfs.mu.Unlock()
 		link := func(name string, ino uint64) pchild {
 			return pchild{name, plink(fmt.Sprintf("%s:[%d]", name, ino))}
 		}
 		return []pchild{
-			link("cgroup", initNs+0),
+			{"cgroup", plink(fmt.Sprintf("cgroup:[%d]", cgns))},
 			link("ipc", initNs+4),
 			link("mnt", initNs+6),
 			link("net", initNs+5),

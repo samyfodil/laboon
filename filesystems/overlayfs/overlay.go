@@ -853,16 +853,15 @@ func (f *overlay) resolve(p string) (*overlayNode, error) {
 	return n.(*overlayNode), nil
 }
 
-// StatFS forwards to the layer that owns n, so statfs reports the filesystem
-// actually backing the node rather than the union abstraction.
+// StatFS reports the top layer's filesystem for every node, as Linux's
+// overlayfs reports its upper's: the space a write would take is there.
 func (f *overlay) StatFS(n Node) (StatFS, error) {
 	on := n.(*overlayNode)
-	ls := on.ls()
-	sf, ok := f.layers[ls.owner].(StatFSer)
+	sf, ok := f.top().(StatFSer)
 	if !ok {
 		return StatFS{}, &fs.PathError{Op: "statfs", Path: on.path(), Err: fs.ErrInvalid}
 	}
-	return sf.StatFS(ls.own())
+	return sf.StatFS(f.top().Root())
 }
 
 // Getxattr/Listxattr read from the layer that owns n; Setxattr/Removexattr copy

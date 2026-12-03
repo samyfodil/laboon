@@ -14,6 +14,7 @@ import (
 	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
 	"github.com/samyfodil/laboon/filesystems/overlayfs"
+	"github.com/samyfodil/laboon/filesystems/quota"
 	"github.com/samyfodil/laboon/internal/namespace"
 )
 
@@ -204,7 +205,11 @@ func TestTmpfsWalkCached(t *testing.T) {
 		makeDeep(t, tl.RootDir())
 		ns, at := namespace.NewNamespace(tl), "/"
 		if mounted {
-			ns, at = mountNS(t, tmpfsFS{tl}), "/m/"
+			q, err := quota.NewOwned(tl, quota.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ns, at = mountNS(t, tmpfsFS{q}), "/m/"
 		}
 		leaf := at + deepRel
 		mustStat(t, ns, leaf, core.Reg)
