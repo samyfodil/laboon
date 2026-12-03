@@ -44,6 +44,25 @@ Writable-plus-executable guest memory is allowed by default for JITs such as V8;
 limits mapped address space on Linux and macOS, and stub-process committed
 memory on Windows. The cap covers all of the run's processes together.
 
+## Disk
+
+There is no default cap on what the guest writes. `WithMaxDisk` (`laboon
+-disk`) caps the run's writable root layer, as `docker run --storage-opt size`
+does: a file takes its size, sparse or not, and every object a 4 KiB block; a
+write past the cap fails with `ENOSPC`, one that partly fits is short, and
+`statfs` of `/` reports the cap. A `tmpfs` the guest mounts, and `/dev/shm`,
+is bounded by its own `size=` and `nr_inodes=` (by default half of RAM, as
+Linux's), which a remount can change.
+
+## Processes
+
+`/sys/fs/cgroup` is a cgroup v2 hierarchy whose pids controller is enforced:
+`pids.max` bounds a cgroup's threads and unreaped processes together, and a
+fork or clone past it fails with `EAGAIN`. There is no default cap;
+`WithMaxTasks` (`laboon -pids`) sets the root cgroup's `pids.max`, as `docker
+run --pids-limit` does, and the guest cannot raise it. A runtime inside the
+guest (crun under podman) creates cgroups below it with limits of their own.
+
 These controls and their semantics are documented in
 [../options.go](../options.go) and
 [../internal/sandbox/config.go](../internal/sandbox/config.go).
