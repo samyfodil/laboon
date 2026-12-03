@@ -24,12 +24,26 @@ func (g *dguest) fsCred() (dacCred, bool) {
 	fs := g.dfs
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	c := &g.ps.cred
+	return dacCredOf(&g.ps.cred)
+}
+
+// dacCredOf is fsCred of c. The caller holds dfs.mu.
+func dacCredOf(c *creds) (dacCred, bool) {
 	const all = 1<<capDacOverride | 1<<capDacReadSearch | 1<<capFowner
-	if c.fsuid == 0 && c.capEff&all == all {
-		return dacCred{}, false
+	d := dacCred{uid: c.fsuid, gid: c.fsgid, groups: slices.Clone(c.groups), caps: c.capEff}
+	return d, c.fsuid != 0 || c.capEff&all != all
+}
+
+// mayChown is whether the caller may give an inode whose ids cur holds the
+// owner uid and group gid (noChange leaves one alone): EPERM if not.
+func (g *dguest) mayChown(cur lxStat, uid, gid uint32) lxErrno {
+	g.dfs.mu.Lock()
+	c, _ := dacCredOf(&g.ps.cred)
+	g.dfs.mu.Unlock()
+	if !dacChownOK(&c, cur.uid, cur.gid, uid, gid) {
+		return lxEPERM
 	}
-	return dacCred{uid: c.fsuid, gid: c.fsgid, groups: slices.Clone(c.groups), caps: c.capEff}, true
+	return 0
 }
 
 // ownerOf returns a host inode's guest owner and its Linux permission bits

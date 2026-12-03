@@ -541,6 +541,12 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 	unix.Kill(-fs.run.pgid, unix.SIGKILL) // kill the whole stub process group
 	closeStop(stop)
 	fs.killAll() // wake any serve goroutine parked in os_sync on a now-dead stub
+	if runEndHook != nil {
+		go func() {
+			<-done // mainGone's sweep too
+			runEndHook()
+		}()
+	}
 	fs.wg.Wait() // let the child serve goroutines unwind
 	<-done
 	if perr := fs.faulted(); perr != nil {

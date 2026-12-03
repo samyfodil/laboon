@@ -30,7 +30,7 @@ const (
 	lcShmGone     = 0x4c430005 // (cookie): no part of the attachment is mapped
 	lcCodeFile    = 0x4c430006 // (open-file id): the stub maps that file shared and executable
 	lcSyncFile    = 0x4c430007 // (open-file id): msync of a non-host file's MAP_SHARED mapping; write its backing back
-	lcUnmapFile   = 0x4c430008 // (open-file id): the stub's last MAP_SHARED mapping of that non-host file is unmapped
+	lcUnmapFile   = 0x4c430008 // (open-file id): the stub's last mapping of that file is unmapped
 
 	kindZero   = 1
 	kindLazy   = 2 // a non-host file's backing, filled on demand (pager_darwin.go)
@@ -101,7 +101,9 @@ func init() {
 		if r != nil {
 			g.mp.letGoLocked(a[0], r.sb)
 		}
+		h := g.mp.unholdFileLocked(a[0])
 		g.mp.mu.Unlock()
+		dropHolds(h)
 		if r != nil {
 			g.dfs.release(r.sb, int64(r.refs))
 		}
@@ -212,6 +214,11 @@ func (g *dguest) mmapFd(fd int64, shared, wshared, code bool) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
+	// Held until the stub's last mapping of it goes (lcUnmapFile), shared or
+	// private, as a Linux VMA holds its file.
+	g.mp.mu.Lock()
+	g.mp.holdFileLocked(stubFiles.id(d, g.mp), d)
+	g.mp.mu.Unlock()
 	return int64(sfd)
 }
 
@@ -283,6 +290,7 @@ type memProc struct {
 	semadj map[int]map[uint16]int // SEM_UNDO adjustments, by set and semaphore
 
 	backing map[uint64]*backingRef     // open-file id -> the backing the stub maps for it (sharedback.go)
+	files   map[uint64]*fileHold       // open-file id -> the host-backed file the stub maps shared (filehold_stub.go)
 	held    map[uint64]map[int64]int32 // open-file id -> backing page -> its mappings here holding it writable (pager_stub.go)
 	hadLazy atomic.Bool                // the stub has mapped a backing filled on demand
 
@@ -346,6 +354,7 @@ func (m *memProc) release(g *dguest) {
 	ids := m.sent
 	ipc := len(m.shm) > 0 || len(m.semadj) > 0
 	var refs []*backingRef
+	var files []*fileHold
 	if last {
 		m.sent, m.sentf = nil, nil
 		unix.Close(m.sock)
@@ -354,11 +363,13 @@ func (m *memProc) release(g *dguest) {
 			refs = append(refs, r)
 		}
 		m.backing = nil
+		files = m.takeFilesLocked()
 	}
 	m.mu.Unlock()
 	if !last {
 		return
 	}
+	dropHolds(files...)
 	for _, r := range refs {
 		g.dfs.release(r.sb, int64(r.refs)) // the address space is gone: drop its backings
 	}
@@ -502,6 +513,7 @@ func (m *memProc) adopt(c *memProc, g *dguest, held bool) error {
 		c.backing[id] = &backingRef{sb: r.sb, refs: r.refs} // the child inherits the mappings
 		r.sb.reserve(int64(r.refs))                         // and keeps their backings live
 	}
+	m.forkFilesLocked(c)
 	if held {
 		m.adoptHeld(c)
 	}

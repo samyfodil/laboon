@@ -1,5 +1,7 @@
 package sandbox
 
+import "slices"
+
 // Tracking of a guest address space's MAP_SHARED mappings of non-host files, so
 // the per-vnode backing (sharedback.go) can be written back and released once
 // nothing maps it any more, rather than living for the whole run.
@@ -9,8 +11,9 @@ package sandbox
 // segment, keyed to the backing it maps. Each backing counts its live mapped
 // pages across all address spaces; the last page removed evicts it. A mapping's
 // pages are reserved under fs.shMu when it is made (sharedBacking), so the count
-// can never reach zero while a mapping is being established. All of these run
-// under g.mp.mu, which the mmap/munmap/mremap/fork/execve paths already hold.
+// can never reach zero while a mapping is being established. A mapped
+// host-backed file, shared or private, is held the same way, by its mapped
+// pages (fileMap). All of these run under g.mp.mu, which the mmap/munmap/mremap/fork/execve paths already hold.
 
 // shMap is one MAP_SHARED mapping of a non-host file in an address space.
 type shMap struct {
@@ -46,43 +49,104 @@ func (m *memProc) addShMap(lo, hi uint64, off int64, sb *shBacking, fs *dfs) {
 
 // removeShMap drops [lo, hi) from the shared mappings, releasing the pages each
 // overlapped mapping loses (splitting one that is only partly covered); a
-// backing that loses its last mapped page is written back and released.
+// backing that loses its last mapped page is written back and released, and a
+// host-backed file its last mapped page is let go of.
 func (m *memProc) removeShMap(lo, hi uint64, fs *dfs) {
 	m.releaseShMaps(m.takeShMaps(lo, hi), fs)
 }
 
+// takenMaps are the shared mappings of a range taken out of the table.
+type takenMaps struct {
+	sh    []shMap
+	files []fileMap
+}
+
 // takeShMaps takes the parts of the mappings in [lo, hi) out of the table,
 // for the caller to release once their range is gone, or put back.
-func (m *memProc) takeShMaps(lo, hi uint64) []shMap {
-	if lo >= hi || len(m.shMaps) == 0 {
-		return nil
+func (m *memProc) takeShMaps(lo, hi uint64) takenMaps {
+	var t takenMaps
+	if lo >= hi {
+		return t
 	}
-	var kept, taken []shMap
-	for _, s := range m.shMaps {
-		if s.hi <= lo || s.lo >= hi { // no overlap
-			kept = append(kept, s)
-			continue
+	if len(m.shMaps) > 0 {
+		var kept []shMap
+		for _, s := range m.shMaps {
+			if s.hi <= lo || s.lo >= hi { // no overlap
+				kept = append(kept, s)
+				continue
+			}
+			ol, oh := max(lo, s.lo), min(hi, s.hi) // the covered part
+			if s.lo < ol {
+				kept = append(kept, s.piece(s.lo, ol))
+			}
+			if oh < s.hi {
+				kept = append(kept, s.piece(oh, s.hi))
+			}
+			t.sh = append(t.sh, s.piece(ol, oh))
 		}
-		ol, oh := max(lo, s.lo), min(hi, s.hi) // the covered part
-		if s.lo < ol {
-			kept = append(kept, s.piece(s.lo, ol))
-		}
-		if oh < s.hi {
-			kept = append(kept, s.piece(oh, s.hi))
-		}
-		taken = append(taken, s.piece(ol, oh))
+		m.shMaps = kept
 	}
-	m.shMaps = kept
-	return taken
+	if len(m.fileMaps) > 0 {
+		var kept []fileMap
+		for _, f := range m.fileMaps {
+			if f.hi <= lo || f.lo >= hi {
+				kept = append(kept, f)
+				continue
+			}
+			ol, oh := max(lo, f.lo), min(hi, f.hi)
+			if f.lo < ol {
+				kept = append(kept, fileMap{f.lo, ol, f.h})
+			}
+			if oh < f.hi {
+				kept = append(kept, fileMap{oh, f.hi, f.h})
+			}
+			t.files = append(t.files, fileMap{ol, oh, f.h})
+		}
+		m.fileMaps = kept
+	}
+	return t
+}
+
+func (t takenMaps) empty() bool { return len(t.sh) == 0 && len(t.files) == 0 }
+
+// putBack returns mappings taken out of the table whose range stayed.
+func (m *memProc) putBack(t takenMaps) {
+	m.shMaps = append(m.shMaps, t.sh...)
+	m.fileMaps = append(m.fileMaps, t.files...)
 }
 
 // releaseShMaps lets go of mappings taken out of the table: each backing that
 // loses its last mapped page is written back and released.
-func (m *memProc) releaseShMaps(taken []shMap, fs *dfs) {
-	for _, f := range taken {
+func (m *memProc) releaseShMaps(t takenMaps, fs *dfs) {
+	for _, f := range t.sh {
 		f.dropWritable()
 		fs.release(f.sb, int64((f.hi-f.lo)/pageSize))
 	}
+	for _, f := range t.files {
+		f.h.drop(int64((f.hi - f.lo) / pageSize))
+	}
+}
+
+// fileMap is one mapping of a host-backed file in an address space, holding
+// the file while its pages are mapped.
+type fileMap struct {
+	lo, hi uint64
+	h      *fileHold
+}
+
+// addFileMap records [lo, hi) as a mapping holding h by its pages.
+func (m *memProc) addFileMap(lo, hi uint64, h *fileHold) {
+	m.fileMaps = append(m.fileMaps, fileMap{lo, hi, h})
+}
+
+// fileMapAt is the hold of the host-backed file mapped at addr, or nil.
+func (m *memProc) fileMapAt(addr uint64) *fileHold {
+	for _, f := range m.fileMaps {
+		if addr >= f.lo && addr < f.hi {
+			return f.h
+		}
+	}
+	return nil
 }
 
 // shMapAt returns the backing mapped at addr and the file offset there, or nil:
@@ -99,6 +163,11 @@ func (m *memProc) shMapAt(addr uint64) (*shBacking, int64) {
 // dropShMaps releases every shared mapping of this address space (execve's
 // teardown and process exit), evicting each backing that nothing else maps.
 func (m *memProc) dropShMaps(fs *dfs) {
+	files := m.fileMaps
+	m.fileMaps = nil
+	for _, f := range files {
+		f.h.drop(int64((f.hi - f.lo) / pageSize))
+	}
 	if len(m.shMaps) == 0 {
 		return
 	}
@@ -119,6 +188,10 @@ func (m *memProc) dropShMaps(fs *dfs) {
 // child's m.mu is not yet shared, so no lock is taken here. fs.shMu is taken per
 // backing to make the reservation race-free against eviction.
 func (c *memProc) forkShMaps(parent *memProc, fs *dfs) {
+	c.fileMaps = slices.Clone(parent.fileMaps)
+	for _, f := range c.fileMaps {
+		f.h.add(int64((f.hi - f.lo) / pageSize))
+	}
 	if len(parent.shMaps) == 0 {
 		return
 	}
