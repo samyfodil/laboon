@@ -51,6 +51,18 @@ func dacPermits(c *dacCred, owner, group, mode uint32, isDir bool, want int) boo
 	return want == mayRead && c.has(capDacReadSearch)
 }
 
+// dacChownOK is chown_ok and chgrp_ok: an inode's owner may give it a group
+// it is in, CAP_CHOWN either id; noChange leaves an id alone.
+func dacChownOK(c *dacCred, owner, group, uid, gid uint32) bool {
+	if c.has(capChown) {
+		return true
+	}
+	if uid != noChange && (c.uid != owner || uid != owner) {
+		return false
+	}
+	return gid == noChange || c.uid == owner && (gid == group || c.inGroup(gid))
+}
+
 // dacStickyOK is the sticky-directory rule for unlink and rename: in a +t
 // directory only the file's owner, the directory's owner or CAP_FOWNER may
 // remove an entry.
