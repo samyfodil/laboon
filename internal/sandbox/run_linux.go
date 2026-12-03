@@ -170,6 +170,12 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 	}()
 	defer func() { <-reaped }()
 	defer unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
+	if stubStartHook != nil {
+		stubStartHook(func() {
+			unix.Kill(cmd.Process.Pid, unix.SIGKILL)
+			<-reaped
+		})
+	}
 
 	fs.run = &runInfo{stubFile: stubFile, chanFile: chanFile, life: lifeline, entryOff: entryOff,
 		pgid: cmd.Process.Pid, xfer: xferSup}
@@ -224,6 +230,13 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 	fs.addProc(1, &dproc{ospid: cmd.Process.Pid, ch: ch, ps: dg.ps, g: dg})
 	defer dg.release()
 	fs.attachConsole(dg, fs.con)
+	// A stub reaped before pid 1 was registered found nothing to end.
+	select {
+	case <-done:
+		fs.hopGone(cmd.Process.Pid, false)
+		fs.stubGone(cmd.Process.Pid)
+	default:
+	}
 
 	src, argv, e := initProgram(dg, exe, cfg.Args)
 	if e != 0 {

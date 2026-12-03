@@ -277,6 +277,11 @@ func (fs *dfs) endProcess(g *dguest, code int, err error) {
 // reported to its parent, after its exit-time cleanup.
 var exitNotifyHook func(g *dguest)
 
+// stubStartHook, when set, is called once a run's main stub runs, before the
+// run serves it (on Linux, before it registers pid 1), with kill, which kills
+// that stub and returns once the run has seen it end.
+var stubStartHook func(kill func())
+
 // superseded reports whether g, a process leader, was replaced by a thread
 // that exec'd: the registry's entry for its pid now serves another channel.
 func (fs *dfs) superseded(g *dguest) bool {
