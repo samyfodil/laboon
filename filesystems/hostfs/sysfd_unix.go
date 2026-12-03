@@ -19,6 +19,11 @@ func hostFd(f *os.File) int {
 
 func closeHandleFd(fd int) { unix.Close(fd) }
 
+// dupHandleFd is a descriptor of f's object for a handle to own.
+func dupHandleFd(f *os.File) (int, error) {
+	return unix.FcntlInt(fdOf(f), unix.F_DUPFD_CLOEXEC, 0)
+}
+
 // nofileLimit is the process's soft descriptor limit.
 func nofileLimit() int {
 	var r unix.Rlimit

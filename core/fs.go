@@ -252,6 +252,32 @@ func Hold(n Node) (release func()) {
 	return func() {}
 }
 
+// A NodePinner is a File that keeps the node it was opened through reaching
+// the object it has open, through its own descriptor: until the release, the
+// node opens and stats that object after its names are renamed, removed or
+// given to another object, as a held node does, without opening the object
+// again.
+type NodePinner interface {
+	PinNode() (release func())
+}
+
+// PinNode pins the node f was opened through when f can, and returns the
+// release, which does nothing for a File that needs no pin.
+func PinNode(f File) (release func()) {
+	if p, ok := f.(NodePinner); ok {
+		return p.PinNode()
+	}
+	return func() {}
+}
+
+// A Parenter is a FileSystem that knows the directory a directory was last
+// in, as a Linux dentry's d_parent: the one its last rename through the
+// filesystem put it in, kept once the directory is removed. false for the
+// root, or where the filesystem does not know.
+type Parenter interface {
+	Parent(n Node) (Node, bool)
+}
+
 // A PathBound node reaches its object through the path it was found at, not
 // the object itself (a host filesystem that keeps no descriptor of it): an
 // operation on it acts on whatever that path names now.

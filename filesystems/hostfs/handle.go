@@ -78,6 +78,11 @@ type hostHandle struct {
 	kmu  sync.RWMutex
 	kids map[string]*hostHandle // the looked-up names in a directory, under kmu
 
+	// up is, for a directory laboon removed while something referenced it,
+	// the directory it was removed from, referenced until h's last reference
+	// goes, as a Linux dentry pins its parent.
+	up atomic.Pointer[hostHandle]
+
 	// pin is, while pins holds of an object the host pins no descriptor of
 	// are kept, a descriptor of it opened through its checked name, so it is
 	// reached after its name is removed; under mu.
@@ -88,6 +93,8 @@ type hostHandle struct {
 // A pinner is a handleHost where a held object needs a descriptor of its own.
 type pinner interface {
 	pinH(h *hostHandle)
+	// pinFileH is pinH taking the descriptor from f, open on h's object.
+	pinFileH(h *hostHandle, f *os.File)
 	unpinH(h *hostHandle)
 }
 
@@ -114,7 +121,35 @@ func (h *hostHandle) tryRef() bool {
 	}
 }
 
-func (h *hostHandle) unref() { h.refs.Add(-1) }
+func (h *hostHandle) unref() {
+	if h.refs.Add(-1) == 0 && h.up.Load() != nil {
+		h.dropUp()
+	}
+}
+
+// keepUp has h, a directory laboon just removed from d (which the caller
+// references), keep d referenced while anything references h.
+func (h *hostHandle) keepUp(d *hostHandle) {
+	if h.kind != core.Dir || !h.tryRef() {
+		return
+	}
+	if d.tryRef() && !h.up.CompareAndSwap(nil, d) {
+		d.unref()
+	}
+	h.unref()
+}
+
+// dropUp releases the directory a removed h kept, once nothing references h,
+// and closes h's descriptor.
+func (h *hostHandle) dropUp() {
+	h.closeIdle()
+	if h.refs.Load() > 0 {
+		return
+	}
+	if d := h.up.Swap(nil); d != nil {
+		d.unref()
+	}
+}
 
 // reopen gives h, whose descriptor was closed, its object's descriptor again
 // through its name, referenced once, or fails ENOENT where the name no longer
@@ -392,6 +427,7 @@ func moved(fd *hostHandle, from string, td *hostHandle, to string, exchange bool
 		return
 	}
 	r.removed.Store(true)
+	r.keepUp(td)
 	r.gone.Store(true)
 	r.closeIdle()
 }
@@ -613,6 +649,53 @@ func (n *HostNode) Hold() func() {
 	if p != nil {
 		p.pinH(h)
 	}
+	return holdRelease(h, p)
+}
+
+// pinFrom holds n's object as Hold does until the release, taking what the
+// hold needs from f, a descriptor of the object open for writing when write
+// is set, rather than reaching the object again, which once its names are
+// gone may no longer be possible.
+func (n *HostNode) pinFrom(f *os.File, write bool) func() {
+	if n.ref == nil {
+		return n.fs.held.holdFile(n, f, write)
+	}
+	h := n.ref.h
+	if !h.adoptFrom(f) {
+		return func() {}
+	}
+	p, _ := n.fs.hh.(pinner)
+	if p != nil {
+		p.pinFileH(h, f)
+	}
+	return holdRelease(h, p)
+}
+
+// adoptFrom references h, giving it a descriptor of f's where its own was
+// closed; false when f is not of h's object.
+func (h *hostHandle) adoptFrom(f *os.File) bool {
+	if h.tryRef() {
+		return true
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.tryRef() {
+		return true
+	}
+	st, err := FstatOf(f)
+	if err != nil || (core.NodeID{Dev: st.dev, Ino: st.ino}) != h.id {
+		return false
+	}
+	fd, err := dupHandleFd(f)
+	if err != nil {
+		return false
+	}
+	h.install(fd)
+	return true
+}
+
+// holdRelease releases a hold of h, referenced and pinned by p where set.
+func holdRelease(h *hostHandle, p pinner) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {

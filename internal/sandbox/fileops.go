@@ -471,7 +471,7 @@ func (regOps) reopen(g *dguest, d *dfile, flags int64) (*dfile, lxErrno) {
 	if err != nil {
 		return nil, osErrno(err)
 	}
-	nd := &dfile{gp: d.gp, stub: -1, vf: nf, vn: d.vn, fs: d.fs}
+	nd := &dfile{gp: d.gp, stub: -1, vf: nf, vn: d.vn, nfs: d.nfs, fs: d.fs}
 	if d.hf != nil {
 		nd.hf = nf
 	}

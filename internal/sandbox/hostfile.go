@@ -5,9 +5,11 @@ package sandbox
 import (
 	"io"
 	"os"
+	"sync"
 
 	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
+	"github.com/samyfodil/laboon/internal/namespace"
 )
 
 // hostBacked reports whether f is an open host object's handle, which follows
@@ -88,6 +90,41 @@ func (d *dfile) mapObj(fn func(fd int)) bool {
 // backing or an open file of any kind but O_PATH.
 func (d *dfile) held() bool {
 	return d.vf != nil || d.ops != nil && !d.fx.opath
+}
+
+// vnPin is a regular file description's pin of the node it was opened
+// through, taken by its File (core.NodePinner) the first time a link jumps to
+// the node, and released with the description.
+type vnPin struct {
+	mu   sync.Mutex
+	rel  func()
+	done bool
+}
+
+// fileLoc is the node the regular file d was opened through, pinned so it
+// reaches d's object after its names are renamed, removed or given to another
+// object, with its filesystem; false for a description with none.
+func (d *dfile) fileLoc(name string) (namespace.Loc, bool) {
+	if d.vf == nil || d.vn == nil || d.nfs == nil || d.fx.unnamed {
+		return namespace.Loc{}, false
+	}
+	d.vpin.mu.Lock()
+	if !d.vpin.done && d.vpin.rel == nil {
+		d.vpin.rel = core.PinNode(d.vf)
+	}
+	d.vpin.mu.Unlock()
+	return namespace.Loc{FS: d.nfs, Node: d.vn, Path: name}, true
+}
+
+// unpin releases d's pin of its node, for good.
+func (d *dfile) unpin() {
+	d.vpin.mu.Lock()
+	rel := d.vpin.rel
+	d.vpin.rel, d.vpin.done = nil, true
+	d.vpin.mu.Unlock()
+	if rel != nil {
+		rel()
+	}
 }
 
 // fsFile is d's filesystem handle: a host-backed object's, or a non-host

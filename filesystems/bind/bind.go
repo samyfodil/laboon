@@ -112,3 +112,12 @@ func (b *bindFS) Locate(n Node) (string, bool) {
 	}
 	return "", false
 }
+
+// Parent is the directory fs says n was last in; false for the bind's root.
+func (b *bindFS) Parent(n Node) (Node, bool) {
+	p, ok := b.fs.(Parenter)
+	if !ok || n.ID() == b.root.ID() {
+		return nil, false
+	}
+	return p.Parent(n)
+}

@@ -120,8 +120,9 @@ func (f *overlay) Layer(n Node) (FileSystem, Node) {
 // where absent); the owner is the top-most layer that has it.
 type overlayNode struct {
 	fs   *overlay
-	p    atomic.Pointer[string] // where it is now: a rename through the overlay moves a held node's along
-	gone atomic.Bool            // a held directory since removed: it has no names, and no names below it
+	p    atomic.Pointer[string]      // where it is now: a rename through the overlay moves a held node's along
+	gone atomic.Bool                 // a held directory since removed: it has no names, and no names below it
+	up   atomic.Pointer[overlayNode] // a gone directory's: the directory it was removed from
 	set  atomic.Pointer[layerSet]
 	kind Kind
 }
@@ -231,13 +232,25 @@ func (f *overlay) moved(from, to string, exchange bool) {
 }
 
 // removed marks every held node of the directory n, which a remove or a
-// rename onto its name ended, as gone.
-func (f *overlay) removed(n *overlayNode) {
+// rename onto its name in the directory up ended, as gone.
+func (f *overlay) removed(n, up *overlayNode) {
 	f.heldMu.Lock()
 	defer f.heldMu.Unlock()
 	for _, h := range f.held[n.ID()] {
+		h.n.up.Store(up)
 		h.n.gone.Store(true)
 	}
+}
+
+// Parent is the directory a held directory n was removed from, once it is
+// gone; a live one is found where it is (Locate).
+func (f *overlay) Parent(n Node) (Node, bool) {
+	on, ok := n.(*overlayNode)
+	if !ok || !on.gone.Load() {
+		return nil, false
+	}
+	up := on.up.Load()
+	return up, up != nil
 }
 
 // layerPath is the node at the cleaned path p in L, one component at a time.
@@ -670,7 +683,7 @@ func (f *overlay) Remove(dir Node, name string, isDir bool) (err error) {
 	if isDir {
 		defer func() {
 			if err == nil {
-				f.removed(c)
+				f.removed(c, d)
 			}
 		}()
 	}
@@ -770,7 +783,7 @@ func (f *overlay) Rename(fromDir Node, from string, toDir Node, to string) (err 
 	if dst, lerr := f.Lookup(toDir, to); lerr == nil && dst.Kind() == Dir && dst.ID() != src.ID() {
 		defer func() {
 			if err == nil {
-				f.removed(dst.(*overlayNode))
+				f.removed(dst.(*overlayNode), td)
 			}
 		}()
 	}

@@ -992,6 +992,22 @@ func (t *dguest) fdNode(d *dfile) *pnode {
 		if !d.held() {
 			return plink(name) // a memfd named by a path: no host object to reopen
 		}
+		if l, ok := d.fileLoc(name); ok {
+			// The kernel's magic link to the file's inode: a walk through it
+			// continues at the node the file was opened through, which the
+			// description pins, wherever its names have gone, even once none
+			// is left.
+			var n *pnode
+			if at, ok := t.vns().Locate(l); ok {
+				// A name still reaches it: the node found there, the object's
+				// own, which a node bound to the path it was found at needs.
+				n = jlink(at.Path, at)
+			} else {
+				n = jlink(t.shownAt(name, l), l)
+			}
+			n.fd = d
+			return n
+		}
 		if t.sameObject(d, namespace.Loc{Path: name}) {
 			return plink(name)
 		}

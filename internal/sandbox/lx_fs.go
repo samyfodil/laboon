@@ -784,6 +784,7 @@ type dfile struct {
 	fx       fileX                     // status flags, O_PATH, memfd seals, inotify, locks
 	path     namespace.Loc             // O_PATH: the object it names, held until the last reference goes
 	pathRel  func()                    // releases path's hold
+	vpin     vnPin                     // vn pinned by vf, once a /proc/<pid>/fd link jumps to it
 	dirNode  core.Node                 // a directory's node as its open found it, which fchdir enters
 	dirFS    core.FileSystem
 	dirRel   func()   // releases a directory description's hold of dirNode

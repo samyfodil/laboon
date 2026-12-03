@@ -360,13 +360,13 @@ func (g *dguest) execTarget(dirfd int64, pathAddr, argvAddr uint64, flags int64)
 		if e != 0 {
 			return fail(e)
 		}
-		// A /proc/<pid>/fd/<n> (or /dev/fd/<n>) that names an open file with no
-		// path of its own — a memfd or an unlinked file — is run from the
-		// descriptor, as execve of that magic link does on Linux. This is how
+		// A /proc/<pid>/fd/<n> (or /dev/fd/<n>) is run from the descriptor,
+		// as execve of that magic link does on Linux, whatever its file's
+		// names are now: a memfd, an unlinked or a renamed file. This is how
 		// laboon's own stub is launched (memfd + exec /proc/self/fd/N), so it
 		// lets a guest run laboon under laboon.
 		if loc, rerr := g.vns().Resolve(lp, false); rerr == nil {
-			if d := fdOfPseudo(loc.Node); d != nil {
+			if d := fdOfLink(loc.Node); d != nil {
 				po, e := g.descExec(d)
 				if e != 0 {
 					return fail(e)

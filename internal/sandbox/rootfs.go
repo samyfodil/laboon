@@ -67,3 +67,11 @@ func (h *hostRoot) Locate(n core.Node) (string, bool) {
 	}
 	return l.Locate(n)
 }
+
+func (h *hostRoot) Parent(n core.Node) (core.Node, bool) {
+	p, ok := h.backend().(core.Parenter)
+	if !ok {
+		return nil, false
+	}
+	return p.Parent(n)
+}

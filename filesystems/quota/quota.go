@@ -514,6 +514,18 @@ func (q *FS) Locate(n core.Node) (string, bool) {
 	return "", false
 }
 
+func (q *FS) Parent(n core.Node) (core.Node, bool) {
+	p, ok := q.inner.(core.Parenter)
+	if !ok {
+		return nil, false
+	}
+	pn, ok := p.Parent(unwrap(n))
+	if !ok {
+		return nil, false
+	}
+	return q.wrap(pn), true
+}
+
 func (q *FS) LooseNames() bool {
 	l, ok := q.inner.(core.LooseNames)
 	return ok && l.LooseNames()

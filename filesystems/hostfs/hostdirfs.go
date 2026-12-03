@@ -632,13 +632,14 @@ func (f *HostDirFS) Remove(dir core.Node, name string, isDir bool) error {
 		}
 		if k := d.kids[name]; k != nil {
 			k.removed.Store(true)
+			k.keepUp(d)
 			d.dropKidLocked(name, k)
 		}
 		return nil
 	}
 	hp, r := f.cpath(dn, name)
 	if isDir {
-		return f.held.removeDir(f, path.Join(dn.p, name), hp, r)
+		return f.held.removeDir(f, path.Join(dn.p, name), hp, r, dn)
 	}
 	return f.h.hUnlink(hp, isDir)
 }
@@ -929,7 +930,11 @@ func (n *HostNode) Open(flags int) (core.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return hostFile{File: f, meta: n.fs.meta, name: n.p}, nil
+	hf := hostFile{File: f, meta: n.fs.meta, name: n.p}
+	if n.kind == core.Reg {
+		hf.node, hf.write = n, flags&(os.O_WRONLY|os.O_RDWR) != 0
+	}
+	return hf, nil
 }
 
 // hostFile is a host file opened through a Node, as a core.File. The descriptor
@@ -937,11 +942,24 @@ func (n *HostNode) Open(flags int) (core.File, error) {
 // (Stat is fstat on the handle) and never by asserting the concrete type past
 // the interface. A mapping takes the host object through WithMapping, for that
 // one call (core.Mapper). meta is
-// the backend's guest-metadata authority, for Stat's overrides.
+// the backend's guest-metadata authority, for Stat's overrides. node is the
+// regular file's node it was opened through, opened for writing when write
+// is set.
 type hostFile struct {
 	*os.File
-	meta *core.MetaStore
-	name string
+	meta  *core.MetaStore
+	name  string
+	node  *HostNode
+	write bool
+}
+
+// PinNode keeps the node h was opened through reaching h's object, through
+// h's own descriptor, until the release (core.NodePinner).
+func (h hostFile) PinNode() func() {
+	if h.node == nil {
+		return func() {}
+	}
+	return h.node.pinFrom(h.File, h.write)
 }
 
 // Stat is the open handle's attributes in Linux terms, as a core.Info: an fstat
@@ -1036,7 +1054,7 @@ func (h hostFile) Dup() (core.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return hostFile{File: f, meta: h.meta, name: h.name}, nil
+	return hostFile{File: f, meta: h.meta, name: h.name, node: h.node, write: h.write}, nil
 }
 
 // Inherited is f, a regular file opened outside the sandbox (a caller's
