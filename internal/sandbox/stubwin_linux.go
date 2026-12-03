@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"fmt"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -42,19 +43,51 @@ func chooseStub() []byte {
 	return stubBinary
 }
 
+// window is whether the stub window is known: the first run's stub reports
+// it, and runs started meanwhile wait for it, so none reads it as it is set.
+var window struct {
+	mu    sync.Mutex
+	known bool
+}
+
+// windowHold is a run's hold on the unknown window, which it releases once
+// its stub has reported the base or it has failed before that.
+type windowHold struct{ held bool }
+
+// holdWindow returns once the window is known, or holding it for the
+// caller's stub to report.
+func holdWindow() *windowHold {
+	window.mu.Lock()
+	if window.known {
+		window.mu.Unlock()
+		return &windowHold{}
+	}
+	return &windowHold{held: true}
+}
+
+func (h *windowHold) release() {
+	if h.held {
+		h.held = false
+		window.mu.Unlock()
+	}
+}
+
 // adoptWindow sets the Go-side window to the base the stub reported at ready
 // (its own load base): the primary for the top-level ET_EXEC, or the free high
-// window the outer placed the PIE at. Called once, before any guest loads, so
-// slot addressing and the [stubLo,stubHi) exclusion use the live base.
-func adoptWindow(base uint64) {
-	// Every run in a process reports the same base; writing it again would
-	// race with the runs already reading it.
-	if base == stubLo {
-		return
+// window the outer placed the PIE at. The first stub's base is every run's,
+// since slot addressing and the [stubLo,stubHi) exclusion are the process's.
+func adoptWindow(base uint64) error {
+	if window.known {
+		if base != stubLo {
+			return fmt.Errorf("stub protocol: stub at %#x, outside the window at %#x", base, stubLo)
+		}
+		return nil
 	}
 	slotsAddr = base + 0x1000000000
 	stubLo = base
 	stubHi = base + stubWinSize
+	window.known = true
+	return nil
 }
 
 // windowFree reports whether the stub window at lo is unused in this process.
