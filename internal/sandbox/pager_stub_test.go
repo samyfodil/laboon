@@ -32,7 +32,7 @@ func TestPageCacheAnswerPinned(t *testing.T) {
 		sb.pg[p] = pgReady | pgRef
 	}
 	fs.shared[core.NodeID{}] = sb
-	g := &dguest{dfs: fs, mp: &memProc{backing: map[uint64]*backingRef{1: {sb: sb, refs: 1}}}}
+	g := &dguest{dfs: fs, ps: &pstate{}, mp: &memProc{backing: map[uint64]*backingRef{1: {sb: sb, refs: 1}}}}
 	const at = 100
 	res := g.pagerServe(1, uint64(at*bpage), pgOpRead, 0)
 	if res < 0 || res&pagerBus != 0 {

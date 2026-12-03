@@ -2,10 +2,20 @@ package sandbox
 
 import "testing"
 
+// BenchmarkMmapLazyFaultHvf is BenchmarkMmapLazyFault under HVF, whose
+// stage-2 faults open the pages.
+func BenchmarkMmapLazyFaultHvf(b *testing.B) {
+	if !hvfAvailable() {
+		b.Skip(errNoHvf)
+	}
+	benchLazyFault(b, "mmaplazy4k")
+}
+
 // TestMmapLazyHvf runs mmaplazy linked for 4 KiB pages, which the HVF stub
 // runs: its mappings of a non-host file map the one backing, filled on
 // demand page by page, and see the file, each other and the supervisor's
-// copies as on Linux.
+// copies as on Linux. A guest page past the file's end faults SIGBUS though
+// the 16 KiB host page holding it holds the end.
 func TestMmapLazyHvf(t *testing.T) {
 	needHvf(t)
 	exe := guestPath(t, "mmaplazy4k")
@@ -30,6 +40,11 @@ func TestMmapLazyHvf(t *testing.T) {
 		{"stubmem", 16, "LAZY-OK"},
 		{"reuse", 64, "LAZY-OK"},
 		{"stoptrunc", 16, "LAZY-OK"},
+		{"sigbus", 16, "LAZY-OK"},
+		{"trunccross", 16, "LAZY-OK"},
+		{"growhole", 4, "LAZY-OK"},
+		{"busheld", 4, "LAZY-OK"},
+		{"bighole", 4, "LAZY-OK"},
 	} {
 		t.Run(m.mode, func(t *testing.T) {
 			c := patternFS(m.pages)
@@ -37,6 +52,15 @@ func TestMmapLazyHvf(t *testing.T) {
 			switch m.mode {
 			case "reuse":
 				checkReuse(t, c)
+			case "busheld":
+				checkNoRewrite(t, c)
+				if wbSize(c) != 100 || wbData(c, 0, 1) != "h" {
+					t.Fatalf("file %d bytes, %q, want 100 and the store", wbSize(c), wbData(c, 0, 1))
+				}
+			case "sigbus":
+				if n := wbSize(c); n != 100 {
+					t.Fatalf("size %d, want 100", n)
+				}
 			case "sparse":
 				if got := wbData(c, 3000*4096, 6); got != "STORED" {
 					t.Fatalf("store not written back: %q", got)

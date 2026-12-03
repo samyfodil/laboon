@@ -79,15 +79,7 @@ func (sb *shBacking) fillLocked(lo, hi int64) error {
 
 // readPagesLocked fills pages [p, q) from the file, all of them or none.
 func (sb *shBacking) readPagesLocked(p, q int64) error {
-	off := p * bpage
-	end := min(q*bpage, sb.eof)
-	buf := make([]byte, end-off)
-	n, err := sb.vf.ReadAt(buf, off)
-	if err != nil && err != io.EOF {
-		return err
-	}
-	clear(buf[n:])
-	if _, err := sb.f.WriteAt(buf, off); err != nil {
+	if err := sb.readInLocked(p*bpage, min(q*bpage, sb.eof)); err != nil {
 		return err
 	}
 	for ; p < q; p++ {
@@ -97,6 +89,19 @@ func (sb *shBacking) readPagesLocked(p, q int64) error {
 		sb.pg[p] |= pgReady | pgRef
 	}
 	return nil
+}
+
+// copyInLocked reads [off, end) of the file into the object through a
+// buffer, zero past what the file holds. sb.mu held.
+func (sb *shBacking) copyInLocked(off, end int64) error {
+	buf := make([]byte, end-off)
+	n, err := sb.vf.ReadAt(buf, off)
+	if err != nil && err != io.EOF {
+		return err
+	}
+	clear(buf[n:])
+	_, err = sb.f.WriteAt(buf, off)
+	return err
 }
 
 // faultLocked makes page p ready for a guest fault: its aligned fault-around

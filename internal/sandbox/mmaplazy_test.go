@@ -1,6 +1,9 @@
 package sandbox
 
 import (
+	"bytes"
+	"context"
+	"fmt"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -79,6 +82,13 @@ func TestMmapLazySigbus(t *testing.T) {
 	if n := wbSize(c); n != 100 {
 		t.Fatalf("size %d, want 100", n)
 	}
+}
+
+// A page past the end of a non-host file opens once a write grows the file
+// over it, showing what the write put there, through shared and private
+// mappings; mprotect leaves one past the end faulting SIGBUS.
+func TestMmapLazyGrowHole(t *testing.T) {
+	runMmapGuest(t, guestPath(t, "mmaplazy"), patternFS(4), "LAZY-OK", "growhole")
 }
 
 // The supervisor's copies from and into guest memory (write() from a mapped
@@ -217,6 +227,17 @@ func TestMmapLazyFixed(t *testing.T) {
 // checkWrittenOnce fails when a page of c's file was written back twice.
 func checkWrittenOnce(t *testing.T, c *wbFS) {
 	t.Helper()
+	checkNoRewrite(t, c)
+	c.file.mu.Lock()
+	defer c.file.mu.Unlock()
+	if string(c.file.data[0:1]) != "h" || string(c.file.data[8192:8193]) != "i" {
+		t.Fatalf("stores not written back")
+	}
+}
+
+// checkNoRewrite fails when a page of c was written back twice.
+func checkNoRewrite(t *testing.T, c *wbFS) {
+	t.Helper()
 	c.file.mu.Lock()
 	defer c.file.mu.Unlock()
 	n := map[int64]int{}
@@ -226,9 +247,6 @@ func checkWrittenOnce(t *testing.T, c *wbFS) {
 				t.Fatalf("page at %d written back twice: %v", o, c.file.wrote)
 			}
 		}
-	}
-	if string(c.file.data[0:1]) != "h" || string(c.file.data[8192:8193]) != "i" {
-		t.Fatalf("stores not written back")
 	}
 }
 
@@ -248,5 +266,40 @@ func TestMmapLazyStopSync(t *testing.T) {
 	defer c.file.mu.Unlock()
 	if c.file.data[0] != 't' {
 		t.Fatalf("store not written back: %q", c.file.data[0])
+	}
+}
+
+// BenchmarkMmapLazyFault reports the mean time of a touch that opens a page
+// of a non-host file's mapping (testdata/mmaplazy.c faultcost): cold (the
+// file read first) and warm (its pages cached), one per fault-around window,
+// and of a store every 16 KiB through a shared mapping and a private one.
+func BenchmarkMmapLazyFault(b *testing.B) { benchLazyFault(b, "mmaplazy") }
+
+func benchLazyFault(b *testing.B, name string) {
+	root, prog := guestRoot(b, name)
+	ns := map[string]float64{}
+	for range b.N {
+		var out bytes.Buffer
+		cfg := Config{
+			Args:   []string{prog, "faultcost"},
+			RootFS: HostRoot(root),
+			Mounts: []Mount{{Guest: "/data", FS: patternFS(16384)}},
+			Stdout: &out,
+			Stderr: &out,
+		}
+		code, err := Run(context.Background(), prog, cfg)
+		if err != nil || code != 0 || !strings.Contains(out.String(), "LAZY-OK") {
+			b.Fatalf("code=%d err=%v out=%q", code, err, out.String())
+		}
+		for _, l := range strings.Split(out.String(), "\n") {
+			var kind string
+			var t float64
+			if n, _ := fmt.Sscanf(l, "FAULT %s %g ns", &kind, &t); n == 2 {
+				ns[kind] += t
+			}
+		}
+	}
+	for kind, t := range ns {
+		b.ReportMetric(t/float64(b.N), kind+"-ns/fault")
 	}
 }
