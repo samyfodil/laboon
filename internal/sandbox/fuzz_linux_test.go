@@ -79,6 +79,6 @@ func FuzzCmsg(f *testing.F) {
 		}
 		parseGuestCred(ctl)
 		g := &dguest{ft: newFtable()}
-		g.hostControl(ctl)
+		g.hostControl(ctl, 1)
 	})
 }

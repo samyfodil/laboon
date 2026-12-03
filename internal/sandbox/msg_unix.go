@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"errors"
 	"net"
 	"os"
 	"sort"
@@ -132,7 +133,11 @@ func (g *dguest) sendIov(d *dfile, iovs [][2]uint64, dest, ctl []byte, flags uin
 	if len(ctl) > 0 {
 		var tokens []int
 		var e lxErrno
-		if oob, tokens, e = g.hostControl(ctl); e != 0 {
+		msgLen := total
+		if sk.typ == lxSockStream {
+			msgLen = min(total, sendChunk)
+		}
+		if oob, tokens, e = g.hostControl(ctl, msgLen); e != 0 {
 			sweepTokens()
 			return sErr(e)
 		}
@@ -211,6 +216,7 @@ type lent struct {
 	d   *dfile
 	w   int
 	run *dnet // the run that sent it, the only one that may receive it
+	n   int   // the length of the message it was sent with
 }
 
 // inFlight holds every run's tokens, so a socket's last close releases what
@@ -228,9 +234,9 @@ func fdKey(fd int) ([2]uint64, bool) {
 	return [2]uint64{uint64(st.Dev), st.Ino}, true
 }
 
-// lend registers d for sending and returns the token fd to send; the caller
-// closes it once the message is sent (or not).
-func (n *dnet) lend(d *dfile) (int, lxErrno) {
+// lend registers d for sending in a message of size bytes and returns the
+// token fd to send; the caller closes it once the message is sent (or not).
+func (n *dnet) lend(d *dfile, size int) (int, lxErrno) {
 	sweepTokens()
 	var p [2]int
 	if err := unix.Pipe(p[:]); err != nil {
@@ -243,7 +249,7 @@ func (n *dnet) lend(d *dfile) (int, lxErrno) {
 	k, _ := fdKey(p[0])
 	d.refs.Add(1)
 	inFlight.mu.Lock()
-	inFlight.lent[k] = lent{d: d, w: p[1], run: n}
+	inFlight.lent[k] = lent{d: d, w: p[1], run: n, n: size}
 	inFlight.mu.Unlock()
 	return p[0], 0
 }
@@ -273,6 +279,28 @@ func sweepTokens() {
 		_, err := unix.Write(l.w, []byte{0})
 		return err == unix.EPIPE
 	})
+}
+
+// rightsLen is the length of the message whose received host control
+// messages oob carry tokens, or -1 if they carry none.
+func rightsLen(oob []byte) int {
+	msgs, _ := unix.ParseSocketControlMessage(oob)
+	for i := range msgs {
+		if msgs[i].Header.Level != unix.SOL_SOCKET || msgs[i].Header.Type != unix.SCM_RIGHTS || len(msgs[i].Data) < 4 {
+			continue
+		}
+		k, ok := fdKey(int(int32(le32(msgs[i].Data))))
+		if !ok {
+			continue
+		}
+		inFlight.mu.Lock()
+		l, ok := inFlight.lent[k]
+		inFlight.mu.Unlock()
+		if ok {
+			return l.n
+		}
+	}
+	return -1
 }
 
 // claimToken trades a received token for the description it names, with one
@@ -388,10 +416,11 @@ func (g *dguest) received(fd int, peek bool) *dfile {
 }
 
 // hostControl converts the guest's Linux control messages to the host's:
-// SCM_RIGHTS, each guest fd as a token from lend (the caller closes the
-// returned fds after sending), and the IP options of cmsgTypes;
-// SCM_CREDENTIALS is dropped, as Darwin has no equivalent to attach.
-func (g *dguest) hostControl(ctl []byte) ([]byte, []int, lxErrno) {
+// SCM_RIGHTS, each guest fd as a token from lend for a message of size bytes
+// (the caller closes the returned fds after sending), and the IP options of
+// cmsgTypes; SCM_CREDENTIALS is dropped, as Darwin has no equivalent to
+// attach.
+func (g *dguest) hostControl(ctl []byte, size int) ([]byte, []int, lxErrno) {
 	var fds []int
 	var extra []byte
 	for off := 0; off+16 <= len(ctl); {
@@ -412,7 +441,7 @@ func (g *dguest) hostControl(ctl []byte) ([]byte, []int, lxErrno) {
 					closeAll(fds)
 					return nil, nil, lxEBADF
 				}
-				t, e := g.netState().lend(d)
+				t, e := g.netState().lend(d, size)
 				if e != 0 {
 					closeAll(fds)
 					return nil, nil, e
@@ -552,17 +581,29 @@ func (g *dguest) recv(d *dfile, n, oobCap int, flags uint32) (recvResult, lxErrn
 				// a peek and its hold.
 				sk.rmu.Lock()
 				defer sk.rmu.Unlock()
-				if got == 0 {
-					if r, ok := sk.takeHeld(n, peek); ok {
-						held = &r
-						return nil
+				if got > 0 {
+					if _, ok := sk.heldLen(); ok {
+						return errHeldNext // a peek held what comes next: this read ends here
 					}
+				} else if r, ok := sk.takeHeld(n, peek); ok {
+					held = &r
+					return nil
 				}
 			}
 			var err error
 			m, oobn, rflags, from, err = unix.Recvmsg(h, buf[got:], oob, dwFlags)
 			if err != nil && m > 0 && from == nil {
 				err = nil // an unparseable sender address; keep the data
+			}
+			if err == nil && holds && !peek && sk.typ == lxSockStream && oobn > 0 {
+				// The host stream joins what follows a message with
+				// descriptors to it; Linux ends the read at its end.
+				if l := rightsLen(oob[:oobn]); l >= 0 && m > l {
+					sk.mu.Lock()
+					sk.held = &heldMsg{data: append([]byte(nil), buf[got+l:got+m]...)}
+					sk.mu.Unlock()
+					m = l
+				}
 			}
 			if err == nil && holds && peek && hasRights(oob[:oobn]) {
 				r, err := g.holdPeeked(d, h, n, m)
@@ -631,13 +672,17 @@ func (g *dguest) recv(d *dfile, n, oobCap int, flags uint32) (recvResult, lxErrn
 	return r, 0
 }
 
-// heldMsg is a message holdPeeked took off its host socket.
+// heldMsg is a message holdPeeked took off its host socket, or the bytes a
+// stream receive found joined to a message with descriptors.
 type heldMsg struct {
 	data   []byte
 	from   []byte
 	oob    []byte   // its host control messages but SCM_RIGHTS
 	rights []*dfile // a reference to each description its SCM_RIGHTS named
+	cut    int      // a stream's: the bytes of data that are the message with them; the rest follows it
 }
+
+var errHeldNext = errors.New("a held message is next")
 
 func hasRights(oob []byte) bool {
 	msgs, _ := unix.ParseSocketControlMessage(oob)
@@ -663,6 +708,9 @@ func (g *dguest) holdPeeked(d *dfile, h, n, full int) (recvResult, error) {
 		return recvResult{}, err
 	}
 	hm := &heldMsg{data: buf[:m]}
+	if l := rightsLen(oob[:oobn]); sk.typ == lxSockStream && l >= 0 && l < m {
+		hm.cut = l
+	}
 	if from != nil {
 		hm.from = g.guestFrom(sk, from)
 	}
@@ -700,6 +748,9 @@ func (sk *dsock) takeHeld(n int, peek bool) (recvResult, bool) {
 		return recvResult{}, false
 	}
 	k := min(n, len(h.data))
+	if h.cut > 0 {
+		k = min(k, h.cut)
+	}
 	r := recvResult{data: append([]byte(nil), h.data[:k]...), full: len(h.data), from: h.from, oob: h.oob, rights: h.rights}
 	switch {
 	case sk.typ == lxSockStream:
@@ -713,7 +764,7 @@ func (sk *dsock) takeHeld(n int, peek bool) (recvResult, bool) {
 			d.refs.Add(1)
 		}
 	case sk.typ == lxSockStream && k < len(h.data):
-		h.data, h.oob, h.rights = h.data[k:], nil, nil
+		h.data, h.oob, h.rights, h.cut = h.data[k:], nil, nil, 0
 	default:
 		sk.held = nil
 	}
