@@ -157,7 +157,7 @@ func (p *bufferPipe) poll(mode int64, w *waiter) uint16 {
 	var m uint16
 	if mode != lxOWronly {
 		queue(&p.q[0], w)
-		if p.used > 0 || p.writers == 0 {
+		if p.used > 0 {
 			m |= pollInSet
 		}
 		if p.writers == 0 {
