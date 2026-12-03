@@ -7,11 +7,11 @@ import (
 	"testing"
 )
 
-// A path-mutating syscall acts inside the chroot its path resolved under:
-// swapping a path component for a symlink to the namespace root while a mkdir
-// (mutateIn) or chmod (mutateAt) runs does not create or modify a file outside
-// the jail. The guest watches the namespace root through a pre-chroot dirfd and
-// reports an escape; a bounded re-walk refuses the swapped-in link.
+// A path syscall acts inside the chroot its path resolved under: swapping a
+// path component for a symlink to the namespace root while a mkdir, chmod or
+// stat runs does not reach a file outside the jail, since each acts on what its
+// one walk found. The guest watches the namespace root through a pre-chroot
+// dirfd and reports an escape.
 func TestMutateSwapRace(t *testing.T) {
 	for _, mode := range []string{"mkdir", "chmod", "stat"} {
 		t.Run(mode, func(t *testing.T) {
