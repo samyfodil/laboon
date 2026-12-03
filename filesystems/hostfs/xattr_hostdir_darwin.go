@@ -36,10 +36,13 @@ func (n *HostNode) xattrOp(byFd func(int) error, byPath func(string) error) erro
 }
 
 // xattrH runs an xattr call on h's object: a directory through a readable
-// descriptor of its own, anything else as withObject reaches it, by its bare
-// name in its directory where it cannot be opened.
+// descriptor of its own, anything else as withObject reaches it, by its
+// identity where it cannot be opened.
 func xattrH(h *hostHandle, byFd func(int) error, byPath func(string) error) error {
 	byName := func(dir int, name string) error {
+		if dir == unix.AT_FDCWD {
+			return byPath(name)
+		}
 		return inDirFd(dir, func() error { return byPath(name) })
 	}
 	if h.fd < 0 {
@@ -53,7 +56,7 @@ func xattrH(h *hostHandle, byFd func(int) error, byPath func(string) error) erro
 	if err != unix.EACCES && err != unix.EPERM {
 		return err
 	}
-	return withName(h, func(dir int, name string, _ *HostInfo) error { return byName(dir, name) })
+	return byID(h, byName)
 }
 
 func (n *HostNode) Getxattr(name string) ([]byte, error) {

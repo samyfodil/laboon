@@ -291,7 +291,10 @@ func (fs *DarwinFS) bindSockH(d *hostHandle, name string, bind func(addr string)
 }
 
 func (fs *DarwinFS) reachSockH(h *hostHandle, op func(addr string) error) error {
-	return withName(h, func(dir int, name string, _ *HostInfo) error {
+	return byID(h, func(dir int, name string) error {
+		if dir == unix.AT_FDCWD {
+			return op(name)
+		}
 		return inDirFd(dir, func() error { return op(name) })
 	})
 }
