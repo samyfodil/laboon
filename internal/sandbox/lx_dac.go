@@ -59,31 +59,32 @@ func (g *dguest) dacCheck(gp string, want int) lxErrno {
 }
 
 // dacOpen checks an open, with Linux open flags, of what its walk found at
-// loc: the object, or for a create the directory the name is missing from.
-func (g *dguest) dacOpen(loc namespace.Loc, flags int64) lxErrno {
+// loc: the object, stated as fi, or for a create the directory the name is
+// missing from. An object whose stat failed is left to the caller, which
+// fails the open with that error.
+func (g *dguest) dacOpen(loc namespace.Loc, fi os.FileInfo, flags int64) lxErrno {
 	const oPath = 0x200000
 	c, ok := g.fsCred()
 	if !ok {
 		return 0
 	}
-	if loc.Node == nil {
-		if flags&lxOCreat == 0 {
+	if fi == nil {
+		if loc.Node != nil || flags&lxOCreat == 0 {
 			return 0
 		}
 		if loc.Dir == nil {
 			return g.dacCheck(path.Dir(loc.Path), mayWrite|mayExec)
 		}
 		a, err := loc.Dir.Stat()
-		if err != nil || g.dacFile(&c, core.FileInfo(path.Base(path.Dir(loc.Path)), a, loc.Dir.ID()), mayWrite|mayExec) {
+		if err != nil {
+			return osErrno(err)
+		}
+		if g.dacFile(&c, core.FileInfo(path.Base(path.Dir(loc.Path)), a, loc.Dir.ID()), mayWrite|mayExec) {
 			return 0
 		}
 		return lxEACCES
 	}
 	if flags&oPath != 0 {
-		return 0
-	}
-	fi, le := g.lstatLoc(loc)
-	if le != 0 {
 		return 0
 	}
 	want := 0

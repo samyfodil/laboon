@@ -284,13 +284,13 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 	if (creat || flags&lxOAccmod != lxORdonly || flags&lxOTrunc != 0) && g.readOnlyMount(gp) {
 		return sErr(lxEROFS)
 	}
-	if de := g.dacOpen(wloc, flags); de != 0 {
-		return sErr(de)
-	}
 	var fi os.FileInfo
 	se := lxENOENT
 	if wloc.Node != nil {
 		fi, se = g.lstatLoc(wloc)
+	}
+	if de := g.dacOpen(wloc, fi, flags); de != 0 {
+		return sErr(de)
 	}
 	if se != 0 {
 		if se != lxENOENT || !creat {
