@@ -169,7 +169,20 @@ func (w *Rewriter) Patch(code []byte, vaddr uint64) {
 func (w *Rewriter) Apply(p Plan, code []byte, vaddr uint64) {
 	for _, s := range p.Sites {
 		off := int(s.Off)
-		if off+2 > len(code) || code[off] != 0x0f || code[off+1] != 0x05 || int(s.Steal) > off {
+		if off+2 > len(code) || int(s.Steal) > off {
+			continue
+		}
+		if in := x86decode(code[off:]); in.syscall && in.len > 2 {
+			// Prefixed: they become nops and 0f 05 the trap, which resumes past it.
+			for i := off; i < off+in.len-2; i++ {
+				code[i] = 0x90
+			}
+			off += in.len - 2
+			code[off], code[off+1] = 0x0f, 0x0b
+			w.Sites = append(w.Sites, vaddr+uint64(off))
+			continue
+		}
+		if code[off] != 0x0f || code[off+1] != 0x05 {
 			continue // not this code: never patch blindly
 		}
 		code[off], code[off+1] = 0x0f, 0x0b

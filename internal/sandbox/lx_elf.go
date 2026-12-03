@@ -5,6 +5,7 @@ package sandbox
 import (
 	"bytes"
 	"debug/elf"
+	"errors"
 	"io"
 	"os"
 	"syscall"
@@ -34,6 +35,13 @@ const darwinPage = 0x4000
 // file content, and in front of that by f's identity from its stat fi, so a
 // file seen before is neither read nor hashed.
 func computeSitesFile(c *rewrite.Cache, f io.ReaderAt, fi os.FileInfo) ([]uint32, error) {
+	// The macOS stub maps what this vets: refuse an image it would place
+	// over its own pages.
+	if ef, err := elf.NewFile(f); err != nil {
+		return nil, err
+	} else if loadWraps(ef, 0) {
+		return nil, errSegmentWraps
+	}
 	read := func() ([]uint32, error) {
 		b, err := io.ReadAll(io.NewSectionReader(f, 0, 1<<62))
 		if err != nil {
@@ -76,6 +84,25 @@ func computeSitesBytes(c *rewrite.Cache, b []byte) ([]uint32, error) {
 		return computeSitesELF(f)
 	})
 }
+
+// loadWraps reports whether a PT_LOAD of f, placed at bias, ends past
+// maxLoadEnd or wraps the address space. debug/elf checks a segment's file
+// bytes but not its memsz, and a wrapped end shrinks the image's bounds past
+// every check of where it may go.
+func loadWraps(f *elf.File, bias uint64) bool {
+	for _, p := range f.Progs {
+		if a := bias + p.Vaddr; p.Type == elf.PT_LOAD && (a < p.Vaddr || a+p.Memsz < a || a+p.Memsz > maxLoadEnd) {
+			return true
+		}
+	}
+	return false
+}
+
+// maxLoadEnd is above every user address on the platforms laboon runs on, and
+// far enough below 2^64 that no page round-up of an end below it wraps.
+const maxLoadEnd = 1 << 63
+
+var errSegmentWraps = errors.New("segment wraps the address space")
 
 // imageBase is the page of the lowest PT_LOAD: a site's place in the image is
 // its vaddr less this.

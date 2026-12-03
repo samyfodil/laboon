@@ -13,7 +13,19 @@ import (
 
 var calibOnce sync.Once
 
-func ensureCalibrated() { calibOnce.Do(func() { parkCostCy.Store(calibrateParkCost()) }) }
+// ensureCalibrated leaves the park cost zero, so that neither side ever spins,
+// when this process may run on one CPU only: there the peer cannot answer
+// until the spinner gives the CPU up.
+func ensureCalibrated() {
+	calibOnce.Do(func() {
+		if runtime.NumCPU() == 1 {
+			return
+		}
+		c := calibrateParkCost()
+		parkCalCy.Store(c)
+		parkCostCy.Store(c)
+	})
+}
 
 // calibrateParkCost measures, in cputicks, the cost of parking on a futex and
 // being woken. Two OS threads bounce a word back and forth; the per-round-trip

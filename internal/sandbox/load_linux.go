@@ -311,6 +311,9 @@ func (g *dguest) prepareELF(pf *progFile, dynBias uint64) (img *image, err error
 	default:
 		return nil, errors.New("not an executable")
 	}
+	if loadWraps(f, img.bias) {
+		return nil, errSegmentWraps
+	}
 	img.entry = img.bias + f.Entry
 	img.lo = ^uint64(0)
 	for _, p := range f.Progs {

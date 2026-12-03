@@ -172,8 +172,8 @@ func main() {
 			pprof.StartCPUProfile(f) // stopped before os.Exit, which skips defers
 		}
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	defer stop()
+	ctx, cancel := context.WithCancel(context.Background())
+	started := relaySignals(cancel)
 	// The run puts a terminal it is started on in raw mode (WithHostTerminal)
 	// and gives it back as it ends; laboon makes sure of it however it leaves,
 	// a panic included.
@@ -260,19 +260,24 @@ func main() {
 		}
 	}
 
-	var code int
+	var p *laboon.Process
 	var err error
 	if *image != "" {
 		if flag.NArg() > 0 {
 			opts = append(opts, laboon.WithArgs(flag.Args()...))
 		}
-		code, err = laboon.RunImage(ctx, *image, opts...)
+		p, err = laboon.StartImage(ctx, *image, opts...)
 	} else {
 		if flag.NArg() < 1 {
 			flag.Usage()
 			os.Exit(2)
 		}
-		code, err = laboon.Run(ctx, flag.Arg(0), append(opts, laboon.WithArgs(flag.Args()[1:]...))...)
+		p, err = laboon.Start(ctx, flag.Arg(0), append(opts, laboon.WithArgs(flag.Args()[1:]...))...)
+	}
+	started <- p
+	code := 0
+	if err == nil {
+		code, err = p.Wait()
 	}
 	if os.Getenv("LABOON_CPUPROFILE") != "" {
 		pprof.StopCPUProfile() // flush before any error exit, so a signal-stopped run still profiles
@@ -283,6 +288,31 @@ func main() {
 	}
 	restoreTerminal()
 	os.Exit(code)
+}
+
+// relaySignals passes the first SIGINT, SIGTERM or SIGHUP to the guest, so its
+// own handler decides how to stop; a second one, or one that arrives before
+// the guest runs, cancels the run. The caller sends the started Process, or
+// nil, on the returned channel.
+func relaySignals(cancel context.CancelFunc) chan<- *laboon.Process {
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	started := make(chan *laboon.Process, 1)
+	go func() {
+		var p *laboon.Process
+		forwarded := false
+		for {
+			select {
+			case p = <-started:
+			case sig := <-sigs:
+				if p == nil || forwarded || p.Signal(sig) != nil {
+					cancel()
+				}
+				forwarded = true
+			}
+		}
+	}()
+	return started
 }
 
 // planCache keeps rewrite plans in the user cache directory, so a later run

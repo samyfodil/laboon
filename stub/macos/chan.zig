@@ -70,9 +70,20 @@ pub const SLOT_SIZE: usize = 4096;
 pub const MAX_SLOTS: usize = 1 << 22; // PID_MAX_LIMIT, sandbox/slots_darwin.go
 
 
-// SPIN mirrors the Linux stub: poll before falling back to os_sync sleep. The
+// spin mirrors the Linux stub: poll before falling back to os_sync sleep. The
 // hot path never sleeps; see PERF.md (spin round-trip ~90-100 ns on the M4).
-pub const SPIN: usize = 4000;
+// On one CPU the supervisor cannot answer while the stub polls, so it sleeps
+// at once (setSpin).
+pub var spin: usize = 4000;
+
+extern "c" fn sysctlbyname(name: [*:0]const u8, old: ?*anyopaque, oldlen: ?*usize, new: ?*anyopaque, newlen: usize) c_int;
+
+// setSpin reads hw.activecpu; it must run before Seatbelt, which denies sysctl.
+pub fn setSpin() void {
+    var n: u32 = 0;
+    var len: usize = @sizeOf(u32);
+    if (sysctlbyname("hw.activecpu", &n, &len, null, 0) == 0 and n == 1) spin = 0;
+}
 
 // Chan is one channel slot. Byte-for-byte identical to chanPage (chanabi.go);
 // the asserts below pin the offsets. On arm64 `rip` holds the trapping pc,
@@ -191,7 +202,7 @@ pub fn exchange(ch: *Chan) void {
         _ = os_sync_wake_by_address_any(&ch.state, 4, OS_SYNC_SHARED);
     }
     var i: usize = 0;
-    while (i < SPIN) : (i += 1) {
+    while (i < spin) : (i += 1) {
         if (answered(ch)) return;
         std.atomic.spinLoopHint();
     }

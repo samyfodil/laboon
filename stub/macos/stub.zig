@@ -1150,9 +1150,15 @@ fn rewriteSite(isl: *Islands, pc: u64) void {
         // which onFault traps and serves (serveTrap), and only a ud2 placed so:
         // the program's own raises SIGILL. No islands, no sysreg rewrites
         // (x86-64 TLS is arch_prctl, a serviced syscall). The rewrite precedes
-        // guest execution, so no icache flush is needed.
-        const u: *align(1) u16 = @ptrFromInt(pc);
-        if (u.* == 0x050f and !mem.raw_svc and @import("wx.zig").trapFile(pc)) u.* = 0x0b0f;
+        // guest execution, so no icache flush is needed. A site with prefixes
+        // (41 0f 05) is sent at its first byte: they become nops, so the trap
+        // is where the syscall's 0f 05 was.
+        var at = pc;
+        while (at - pc < 14 and x86Prefix(@as(*const u8, @ptrFromInt(at)).*)) at += 1;
+        const u: *align(1) u16 = @ptrFromInt(at);
+        if (u.* != 0x050f or mem.raw_svc or !@import("wx.zig").trapFile(at)) return;
+        @memset(@as([*]u8, @ptrFromInt(pc))[0 .. at - pc], 0x90);
+        u.* = 0x0b0f;
         return;
     }
     const w: *u32 = @ptrFromInt(pc);
@@ -1180,6 +1186,13 @@ fn rewriteSite(isl: *Islands, pc: u64) void {
     }
     w.* = encB(pc, at);
     syncCode(pc, 4);
+}
+
+fn x86Prefix(b: u8) bool {
+    return switch (b) {
+        0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf0, 0xf2, 0xf3, 0x40...0x4f => true,
+        else => false,
+    };
 }
 
 // Islands places sites' islands in arenas within b range of each site: a site
@@ -2531,6 +2544,7 @@ pub fn main() void {
     sig.g_restorer = buildRestorer();
     jit.initThread();
     hwcap.init();
+    chan.setSpin();
     fdlink.init();
     mem.init();
     stdio.init();

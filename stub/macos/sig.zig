@@ -214,13 +214,16 @@ extern "c" fn pthread_setspecific(key: c_ulong, value: ?*const anyopaque) c_int;
 extern "c" fn pthread_getspecific(key: c_ulong) ?*anyopaque;
 extern "c" fn getsegmentdata(mhp: *const anyopaque, segname: [*:0]const u8, size: *u64) ?[*]u8;
 extern const _mh_execute_header: u8;
+extern "c" fn _dyld_get_shared_cache_range(length: *usize) ?*const anyopaque;
 extern fn lc_tc_busy() callconv(.C) void;
 
 // lc_busy_tsd is the byte offset, from a thread's TSD base, of the slot that
 // holds its tl.busy, which tramp_common sets as it enters the stub.
 export var lc_busy_tsd: u64 = 0;
-// g_text is the stub's own __TEXT segment.
+// g_text is the stub's own __TEXT segment, g_libs the shared cache that holds
+// the system libraries it calls.
 var g_text: [2]u64 = .{ 0, 0 };
+var g_libs: [2]u64 = .{ 0, 0 };
 
 // g_sigtramp is libSystem's signal trampoline. Rosetta can build a frame for
 // an asynchronous signal (a kick) and then deliver a guest fault pending at
@@ -577,6 +580,9 @@ pub fn install(chan_base: [*]u8) void {
     var n: u64 = 0;
     const text = getsegmentdata(&_mh_execute_header, "__TEXT", &n) orelse _exit(126);
     g_text = .{ @intFromPtr(text), @intFromPtr(text) + n };
+    var ln: usize = 0;
+    const libs = _dyld_get_shared_cache_range(&ln) orelse _exit(126);
+    g_libs = .{ @intFromPtr(libs), @intFromPtr(libs) + ln };
     const block: u32 = (1 << (DW_SIGUSR1 - 1)) | (1 << (DW_SIGUSR2 - 1));
     const flags = DW_SA_SIGINFO | DW_SA_ONSTACK;
     const fault = DwSigaction{ .handler = onFault, .mask = block, .flags = flags };
@@ -626,9 +632,16 @@ pub fn endThread() void {
 }
 
 // enterGuest marks the thread as running guest code: from here a kick may
-// redirect it.
+// redirect it. A thread starting at the state leaveTo recorded takes there a
+// signal whose kick came while it was busy starting, as a syscall's return does.
 pub fn enterGuest() void {
-    tl.busy = false;
+    setBusy(&tl, false);
+    unmasked();
+    if (!tstate.arm64 or !tl.leaving or pendingAllowed(~ld(&thr().mask)) == 0) return;
+    setBusy(&tl, true);
+    fromLeave(&tl.switch_ctx);
+    tl.first_sig = 0;
+    switchNow();
 }
 
 pub fn enter() void {
@@ -743,6 +756,13 @@ fn cpCancel(mc: *std.c.mcontext_t) void {
 
 // setBusy orders busy against this thread's own signal handlers only, which
 // needs a compiler barrier, not a hardware one.
+// unmasked orders this thread's mask stores before its look at what is
+// pending: the router (onRoute) kicks a thread only for a signal its mask
+// lets in, so the two must not each see the other's old value.
+inline fn unmasked() void {
+    @fence(.seq_cst);
+}
+
 inline fn setBusy(s: *Tls, on: bool) void {
     asm volatile ("" ::: "memory");
     @atomicStore(bool, &s.busy, on, .monotonic);
@@ -1442,6 +1462,7 @@ pub fn afterSyscall(frame: [*]u64, r0: u64) ?u64 {
         // that came earlier found busy set, but its signal is visible now.
         if (tstate.arm64) leaveTo(frame, r0, proc.guestSp(frame));
         setBusy(s, false);
+        unmasked();
         const t = s.rec;
         const pend = @atomicLoad(u64, &t.pending, .monotonic) | @atomicLoad(u64, &s.prec.pending, .monotonic);
         if (pend & ~@atomicLoad(u64, &t.mask, .monotonic) == 0 and @atomicLoad(u32, &t.saved, .monotonic) == 0) return r0;
@@ -1521,6 +1542,7 @@ noinline fn pendingAfter(frame: [*]u64, r_in: u64) ?u64 {
         }
         if (tstate.arm64) leaveTo(frame, r0, proc.guestSp(frame));
         setBusy(&tl, false);
+        unmasked();
         if (pendingAllowed(~ld(&thr().mask)) == 0) return r0;
         setBusy(&tl, true);
     }
@@ -1531,7 +1553,8 @@ noinline fn pendingAfter(frame: [*]u64, r_in: u64) ?u64 {
 // guestState loads the guest state a kick delivers onto, or reports the
 // thread on its way into the stub. Out of busy sections a thread can still be
 // in transit between the guest and the stub: in an island, in tramp_common,
-// or in the stub on its way back. Its registers then are partly the stub's,
+// or in the stub on its way back, its own code or a system library's (every
+// threadlocal access calls dyld's tlv_get_addr). Its registers then are partly the stub's,
 // so the guest state comes from where the transit keeps it: the frame it
 // returns from, or the island's own saves. A thread on its way in leaves the
 // signal to the syscall it enters.
@@ -1541,7 +1564,7 @@ fn guestState(mc: *std.c.mcontext_t, c: *Ctx) bool {
         return true;
     }
     const pc = mc.ss.pc;
-    if (pc >= g_text[0] and pc < g_text[1]) {
+    if (pc >= g_text[0] and pc < g_text[1] or pc >= g_libs[0] and pc < g_libs[1]) {
         if (pc >= @intFromPtr(&@import("root").tramp_common) and pc < @intFromPtr(&lc_tc_busy)) return false;
         if (!tl.leaving) return false;
         fromLeave(c);
