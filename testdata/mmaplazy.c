@@ -41,6 +41,10 @@
 //            itself; the parent's msync of the file returns while it is
 //            stopped, and the store the child makes once continued reaches
 //            the file (the test checks it)
+//   faultcost: prints the mean time of a touch that opens a page, cold (the
+//            file read first) and warm (the file's pages cached), one per
+//            256 KiB, a fault-around window of 16 KiB pages; and of a store
+//            every 16 KiB through a shared mapping and a private one
 // build: -static-pie -pthread
 #define _GNU_SOURCE
 #include <fcntl.h>
@@ -888,6 +892,44 @@ static int forksync(int n) {
 	return 0;
 }
 
+static long nsSince(struct timespec *a) {
+	struct timespec b;
+	clock_gettime(CLOCK_MONOTONIC, &b);
+	return (b.tv_sec - a->tv_sec) * 1000000000L + b.tv_nsec - a->tv_nsec;
+}
+
+// touchCost prints the mean time of a touch (a store if store) every step
+// bytes through a new mapping of the n-byte file fd.
+static int touchCost(int fd, long n, long step, int flags, int store, const char *kind) {
+	char *p = mmap(0, n, store ? PROT_READ | PROT_WRITE : PROT_READ, flags, fd, 0);
+	if (p == MAP_FAILED)
+		return bad("mmap");
+	long k = 0;
+	struct timespec a;
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	for (long o = 0; o < n; o += step, k++) {
+		if (store)
+			p[o] = 'A' + o / PG % 26;
+		else if (p[o] != 'A' + o / PG % 26)
+			return bad("page");
+	}
+	printf("FAULT %s %ld ns\n", kind, nsSince(&a) / k);
+	munmap(p, n);
+	return 0;
+}
+
+static int faultcost(void) {
+	int fd = open("/data/f", O_RDWR);
+	if (fd < 0)
+		return bad("open");
+	long n = lseek(fd, 0, SEEK_END), win = 256 * 1024, hp = 16 * 1024;
+	if (touchCost(fd, n, win, MAP_SHARED, 0, "cold") || touchCost(fd, n, win, MAP_SHARED, 0, "warm") ||
+	    touchCost(fd, n, hp, MAP_SHARED, 1, "store") || touchCost(fd, n, hp, MAP_PRIVATE, 1, "copy"))
+		return 1;
+	printf("LAZY-OK\n");
+	return 0;
+}
+
 int main(int argc, char **argv) {
 	setvbuf(stdout, 0, _IONBF, 0);
 	const char *m = argc > 1 ? argv[1] : "sparse";
@@ -933,5 +975,7 @@ int main(int argc, char **argv) {
 		return stoptrunc();
 	if (!strcmp(m, "fixedfill"))
 		return fixedfill();
+	if (!strcmp(m, "faultcost"))
+		return faultcost();
 	return bad("mode");
 }

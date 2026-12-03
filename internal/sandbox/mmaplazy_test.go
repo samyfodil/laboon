@@ -1,6 +1,9 @@
 package sandbox
 
 import (
+	"bytes"
+	"context"
+	"fmt"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -248,5 +251,40 @@ func TestMmapLazyStopSync(t *testing.T) {
 	defer c.file.mu.Unlock()
 	if c.file.data[0] != 't' {
 		t.Fatalf("store not written back: %q", c.file.data[0])
+	}
+}
+
+// BenchmarkMmapLazyFault reports the mean time of a touch that opens a page
+// of a non-host file's mapping (testdata/mmaplazy.c faultcost): cold (the
+// file read first) and warm (its pages cached), one per fault-around window,
+// and of a store every 16 KiB through a shared mapping and a private one.
+func BenchmarkMmapLazyFault(b *testing.B) { benchLazyFault(b, "mmaplazy") }
+
+func benchLazyFault(b *testing.B, name string) {
+	root, prog := guestRoot(b, name)
+	ns := map[string]float64{}
+	for range b.N {
+		var out bytes.Buffer
+		cfg := Config{
+			Args:   []string{prog, "faultcost"},
+			RootFS: HostRoot(root),
+			Mounts: []Mount{{Guest: "/data", FS: patternFS(16384)}},
+			Stdout: &out,
+			Stderr: &out,
+		}
+		code, err := Run(context.Background(), prog, cfg)
+		if err != nil || code != 0 || !strings.Contains(out.String(), "LAZY-OK") {
+			b.Fatalf("code=%d err=%v out=%q", code, err, out.String())
+		}
+		for _, l := range strings.Split(out.String(), "\n") {
+			var kind string
+			var t float64
+			if n, _ := fmt.Sscanf(l, "FAULT %s %g ns", &kind, &t); n == 2 {
+				ns[kind] += t
+			}
+		}
+	}
+	for kind, t := range ns {
+		b.ReportMetric(t/float64(b.N), kind+"-ns/fault")
 	}
 }

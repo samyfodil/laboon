@@ -2,6 +2,15 @@ package sandbox
 
 import "testing"
 
+// BenchmarkMmapLazyFaultHvf is BenchmarkMmapLazyFault under HVF, whose
+// stage-2 faults open the pages.
+func BenchmarkMmapLazyFaultHvf(b *testing.B) {
+	if !hvfAvailable() {
+		b.Skip(errNoHvf)
+	}
+	benchLazyFault(b, "mmaplazy4k")
+}
+
 // TestMmapLazyHvf runs mmaplazy linked for 4 KiB pages, which the HVF stub
 // runs: its mappings of a non-host file map the one backing, filled on
 // demand page by page, and see the file, each other and the supervisor's
