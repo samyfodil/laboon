@@ -63,7 +63,17 @@ type pnode struct {
 	fd     *dfile                            // pFdObj
 	write  bool                              // pFile: writes accepted (and dropped unless put)
 	put    func(w *dguest, b []byte) lxErrno // pFile: applies a write
-	owned  bool                              // owned by root, its perm checked against the opener (cgroupfs)
+	owned  bool                              // its owner and mode checked against the opener (cgroupfs)
+	attr   func() (uid, gid, mode uint32)    // an owned node's owner and permission bits, if not root's and perm
+	chown  func(uid, gid uint32) error       // gives an owned node another owner and group
+}
+
+// owner is n's owner, group and permission bits.
+func (n *pnode) owner() (uid, gid, mode uint32) {
+	if n.attr != nil {
+		return n.attr()
+	}
+	return 0, 0, n.perm
 }
 
 type pchild struct {
@@ -141,7 +151,8 @@ func (f pfi) Size() int64 {
 	return 0
 }
 func (f pfi) Mode() os.FileMode {
-	m := os.FileMode(f.n.perm & 0o777)
+	_, _, perm := f.n.owner()
+	m := os.FileMode(perm & 0o777)
 	switch f.n.kind {
 	case pDir:
 		m |= os.ModeDir
@@ -150,7 +161,7 @@ func (f pfi) Mode() os.FileMode {
 	case pDev:
 		m |= os.ModeDevice | os.ModeCharDevice
 	}
-	if f.n.perm&0o1000 != 0 {
+	if perm&0o1000 != 0 {
 		m |= os.ModeSticky
 	}
 	return m
@@ -500,15 +511,12 @@ func (g *dguest) pseudoStat(gp string) (os.FileInfo, lxErrno, bool) {
 	return pfi{name: path.Base(gp), n: n, id: id}, 0, true
 }
 
-// pseudoChange answers mkdir (create) or unlink of a synthetic path, which
-// procfs and sysfs refuse; handled is false for overlay paths.
-func (g *dguest) pseudoChange(gp string, create bool) (int64, bool) {
+// pseudoChange answers mkdir (create, of mode) or unlink of a synthetic path,
+// which procfs and sysfs refuse; handled is false for overlay paths.
+func (g *dguest) pseudoChange(gp string, create bool, mode uint32) (int64, bool) {
 	if at, mfs := g.vns().MountOf(gp); gp != at {
 		if cg, ok := cgroupFS(mfs); ok {
-			if c, ok := g.fsCred(); ok && !dacPermits(&c, 0, 0, cgDirPerm, true, mayWrite|mayExec) {
-				return sErr(lxEACCES), true
-			}
-			return sErr(g.cgStore().change(cg+gp[len(at):], create)), true // a cgroup mkdir/rmdir
+			return sErr(g.cgStore().change(g, cg+gp[len(at):], create, mode)), true // a cgroup mkdir/rmdir
 		}
 	}
 	_, e, handled := g.pseudo(gp)
@@ -683,8 +691,16 @@ func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
 		if wr && !n.write {
 			return sErr(lxEACCES), true
 		}
-		if wr && n.owned {
-			if c, ok := g.fsCred(); ok && !dacPermits(&c, 0, 0, n.perm, false, mayWrite) {
+		if n.owned {
+			want := mayRead
+			switch flags & lxOAccmod {
+			case lxOWronly:
+				want = mayWrite
+			case lxORdwr:
+				want |= mayWrite
+			}
+			uid, gid, perm := n.owner()
+			if c, ok := g.fsCred(); ok && !dacPermits(&c, uid, gid, perm, false, want) {
 				return sErr(lxEACCES), true
 			}
 		}

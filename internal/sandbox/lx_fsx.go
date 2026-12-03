@@ -490,7 +490,7 @@ func (g *dguest) unlinkat(dirfd int64, pathAddr uint64, flags int64) int64 {
 		// refuse to remove it until it is unmounted.
 		return sErr(lxEBUSY)
 	}
-	if r, ok := g.pseudoChange(gp, false); ok {
+	if r, ok := g.pseudoChange(gp, false, 0); ok {
 		return r
 	}
 	ploc, e := g.dirOf(loc)
@@ -543,7 +543,7 @@ func (g *dguest) mkdirat(dirfd int64, pathAddr uint64, mode int64) int64 {
 		return sErr(errno)
 	}
 	gp := loc.Path
-	if r, ok := g.pseudoChange(gp, true); ok {
+	if r, ok := g.pseudoChange(gp, true, g.createPerm(mode)); ok {
 		return r
 	}
 	ploc, e := g.createIn(loc)
@@ -1144,6 +1144,9 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 		if ce != 0 {
 			return sErr(ce)
 		}
+		if e := g.mayChown(cur, uid, gid); e != 0 {
+			return sErr(e)
+		}
 		isSym := loc.Node.Kind() == core.Symlink
 		perm := cur.mode & 0o7777
 		if loc.Node.Kind() != core.Dir && !isSym {
@@ -1173,6 +1176,9 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 		return sErr(e)
 	}
 	cur := g.linuxStat(t.fi)
+	if e := g.mayChown(cur, uid, gid); e != 0 {
+		return sErr(e)
+	}
 	perm := cur.mode & 0o7777
 	if !t.fi.IsDir() && t.fi.Mode()&os.ModeSymlink == 0 {
 		// chown clears set-user-ID, and set-group-ID when group-executable.

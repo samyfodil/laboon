@@ -104,6 +104,9 @@ func (g *dguest) linuxStat(fi os.FileInfo) lxStat {
 		if fi.IsDir() {
 			s.nlink = procDirNlink(fi)
 		}
+		if pn, ok := fi.Sys().(*pnode); ok {
+			s.uid, s.gid, _ = pn.owner()
+		}
 		t := syscall.NsecToTimespec(fi.ModTime().UnixNano())
 		s.atime, s.mtime, s.ctime, s.btime = t, t, t, t
 		return s
