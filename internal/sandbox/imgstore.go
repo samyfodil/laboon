@@ -143,12 +143,16 @@ func isImgName(s string) bool {
 	return true
 }
 
-// writeImgAtomic writes a then b to path through a temporary in its directory.
+// writeImgAtomic writes a then b to path through a temporary in its
+// directory, keeping a file already at path: a run may have it mapped, and
+// Windows drops the data of a file a rename replaces while a section still
+// maps it. An entry's name fixes its contents, so the file there is as good.
 func writeImgAtomic(path string, a, b []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), imgTempPfx+"*")
 	if err != nil {
 		return err
 	}
+	defer os.Remove(f.Name())
 	_, err = f.Write(a)
 	if err == nil {
 		_, err = f.Write(b)
@@ -157,10 +161,10 @@ func writeImgAtomic(path string, a, b []byte) error {
 		err = cerr
 	}
 	if err == nil {
-		err = os.Rename(f.Name(), path)
+		err = os.Link(f.Name(), path)
 	}
-	if err != nil {
-		os.Remove(f.Name())
+	if errors.Is(err, fs.ErrExist) {
+		return nil
 	}
 	return err
 }
