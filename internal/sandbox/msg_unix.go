@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"sort"
+	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -131,7 +132,7 @@ func (g *dguest) sendIov(d *dfile, iovs [][2]uint64, dest, ctl []byte, flags uin
 		var tokens []int
 		var e lxErrno
 		if oob, tokens, e = g.hostControl(ctl); e != 0 {
-			g.netState().sweep()
+			sweepTokens()
 			return sErr(e)
 		}
 		defer closeAll(tokens)
@@ -196,17 +197,27 @@ func (g *dguest) sendIov(d *dfile, iovs [][2]uint64, dest, ctl []byte, flags uin
 // ---- descriptor passing ----------------------------------------------------------
 
 // An fd sent over SCM_RIGHTS travels as a token: the read end of a fresh host
-// pipe, whose inode names the sender's open-file description in dnet.lent
+// pipe, whose inode names the sender's open-file description in inFlight
 // (which holds a reference to it). The receiver trades the token back for
 // that same description, so every kind of fd crosses (stdio served in the
 // stub, eventfd, epoll, a directory with its guest path) and the description
-// is shared as on Linux, O_NONBLOCK and offset included. The supervisor keeps
-// the write end to notice a token that dies unreceived (its socket closed
-// with the message queued): a write then fails with EPIPE.
+// is shared as on Linux, O_NONBLOCK and offset included. A socket's last
+// close takes the tokens still queued for it and releases their descriptions
+// (dropQueued), as Linux purges a released socket's queue. The supervisor
+// keeps each token's write end to notice one that dies elsewhere (sent out of
+// the sandbox and closed there): a write then fails with EPIPE.
 type lent struct {
-	d *dfile
-	w int
+	d   *dfile
+	w   int
+	run *dnet // the run that sent it, the only one that may receive it
 }
+
+// inFlight holds every run's tokens, so a socket's last close releases what
+// it held whichever run sent it.
+var inFlight = struct {
+	mu   sync.Mutex
+	lent map[[2]uint64]lent
+}{lent: map[[2]uint64]lent{}}
 
 func fdKey(fd int) ([2]uint64, bool) {
 	var st unix.Stat_t
@@ -219,9 +230,7 @@ func fdKey(fd int) ([2]uint64, bool) {
 // lend registers d for sending and returns the token fd to send; the caller
 // closes it once the message is sent (or not).
 func (n *dnet) lend(d *dfile) (int, lxErrno) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	n.sweepLocked()
+	sweepTokens()
 	var p [2]int
 	if err := unix.Pipe(p[:]); err != nil {
 		return -1, osErrno(err)
@@ -232,54 +241,124 @@ func (n *dnet) lend(d *dfile) (int, lxErrno) {
 	pipeNoSigpipe(p[1])
 	k, _ := fdKey(p[0])
 	d.refs.Add(1)
-	n.lent[k] = lent{d: d, w: p[1]}
+	inFlight.mu.Lock()
+	inFlight.lent[k] = lent{d: d, w: p[1], run: n}
+	inFlight.mu.Unlock()
 	return p[0], 0
 }
 
-// sweepLocked releases the descriptions whose tokens no longer exist.
-func (n *dnet) sweepLocked() {
-	for k, l := range n.lent {
-		if _, err := unix.Write(l.w, []byte{0}); err == unix.EPIPE {
-			l.d.unref()
+// releaseTokens drops the tokens for which drop is true, releasing their
+// descriptions outside the registry's lock: a description's release may
+// drop tokens of its own.
+func releaseTokens(drop func(k [2]uint64, l lent) bool) {
+	var gone []*dfile
+	inFlight.mu.Lock()
+	for k, l := range inFlight.lent {
+		if drop(k, l) {
+			gone = append(gone, l.d)
 			unix.Close(l.w)
-			delete(n.lent, k)
+			delete(inFlight.lent, k)
 		}
+	}
+	inFlight.mu.Unlock()
+	for _, d := range gone {
+		d.unref()
 	}
 }
 
-func (n *dnet) sweep() {
-	n.mu.Lock()
-	n.sweepLocked()
-	n.mu.Unlock()
+// sweepTokens releases the descriptions whose tokens no longer exist.
+func sweepTokens() {
+	releaseTokens(func(_ [2]uint64, l lent) bool {
+		_, err := unix.Write(l.w, []byte{0})
+		return err == unix.EPIPE
+	})
 }
 
-// claim trades a received token for the description it names, with one
+// claimToken trades a received token for the description it names, with one
 // reference for the caller. A peek leaves the token valid for the real
-// receive. nil means fd is not a token (a host fd from outside the sandbox).
-func (n *dnet) claim(fd int, peek bool) *dfile {
+// receive. nil means fd is not a token run sent (a host fd from outside the
+// sandbox); a nil run takes any run's.
+func claimToken(fd int, run *dnet, peek bool) *dfile {
 	k, ok := fdKey(fd)
 	if !ok {
 		return nil
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	l, ok := n.lent[k]
-	if !ok {
+	inFlight.mu.Lock()
+	defer inFlight.mu.Unlock()
+	l, ok := inFlight.lent[k]
+	if !ok || (run != nil && l.run != run) {
 		return nil
 	}
 	if peek {
 		l.d.refs.Add(1)
 		return l.d
 	}
-	delete(n.lent, k)
+	delete(inFlight.lent, k)
 	unix.Close(l.w)
 	return l.d
+}
+
+// dropQueued is the last close of the AF_UNIX socket d: the descriptions in
+// flight to it, in the messages it holds and in those of the connections
+// waiting in its listen queue, are released, as Linux's unix_release_sock
+// purges them.
+func (d *dfile) dropQueued() {
+	if d.sk == nil || d.sk.family != lxAFUnix || d.sk.adopted || d.f == nil {
+		return
+	}
+	h := hostFd(d.f)
+	if !d.sk.listening {
+		dropRights(h)
+		return
+	}
+	unix.SetNonblock(h, true)
+	for {
+		c, _, err := unix.Accept(h)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return
+		}
+		dropRights(c)
+		unix.Close(c)
+	}
+}
+
+// dropRights receives every message queued on the host socket h and
+// releases the descriptions its tokens name.
+func dropRights(h int) {
+	typ, _ := unix.GetsockoptInt(h, unix.SOL_SOCKET, unix.SO_TYPE)
+	buf := make([]byte, 64<<10)
+	oob := make([]byte, 4096)
+	for {
+		m, oobn, _, _, err := unix.Recvmsg(h, buf, oob, unix.MSG_DONTWAIT)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil || (m == 0 && oobn == 0 && typ != unix.SOCK_DGRAM) {
+			return
+		}
+		msgs, _ := unix.ParseSocketControlMessage(oob[:oobn])
+		for i := range msgs {
+			fds, err := unix.ParseUnixRights(&msgs[i])
+			if err != nil {
+				continue
+			}
+			for _, fd := range fds {
+				if d := claimToken(fd, nil, false); d != nil {
+					d.unref()
+				}
+				unix.Close(fd)
+			}
+		}
+	}
 }
 
 // received turns a host fd from SCM_RIGHTS into a description with one
 // reference for the caller, consuming fd.
 func (g *dguest) received(fd int, peek bool) *dfile {
-	if d := g.netState().claim(fd, peek); d != nil {
+	if d := claimToken(fd, g.netState(), peek); d != nil {
 		unix.Close(fd)
 		return d
 	}
@@ -425,6 +504,12 @@ func (g *dguest) recv(d *dfile, n, oobCap int, flags uint32) (recvResult, lxErrn
 		size = min(max(n, floor), dgramMax)
 	}
 	buf := g.rbufOf(size) // reused per-thread; the data is scattered to the guest before return
+	// Rights the caller takes no control data for are still received, and
+	// closed, as Linux's scm_recv drops them.
+	unwanted := oobCap == 0 && sk.family == lxAFUnix
+	if unwanted {
+		oobCap = recvOobCap(sk)
+	}
 	var oob []byte
 	if oobCap > 0 {
 		oob = make([]byte, oobCap)
@@ -483,6 +568,10 @@ func (g *dguest) recv(d *dfile, n, oobCap int, flags uint32) (recvResult, lxErrn
 		got = n
 	}
 	r.data = buf[:got]
+	if unwanted && r.oob != nil {
+		g.guestControl(r.oob, 0, false, flags&lxMsgPeek != 0)
+		r.oob = nil
+	}
 	return r, 0
 }
 
@@ -643,6 +732,7 @@ func adoptRecvFd(fd int) *dfile {
 			}
 		}
 		d := newSockFile(fd, fam, typ, 0)
+		d.sk.adopted = true
 		if v, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ACCEPTCONN); err == nil && v != 0 {
 			d.sk.listening = true
 		}
