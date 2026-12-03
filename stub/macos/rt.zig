@@ -21,6 +21,7 @@ const std = @import("std");
 const abi = @import("rtabi.zig");
 const Box = abi.Box;
 const PX_SANDBOX = abi.PX_SANDBOX;
+const PX_MONO = abi.PX_MONO;
 
 const MAP_TRANSLATED_ALLOW_EXECUTE: c_int = 0x20000;
 const MAP_JIT: c_int = 0x800;
@@ -308,6 +309,7 @@ export fn rt_entry(box: *Box) callconv(.C) noreturn {
     const t = newTcb(0) orelse sysExit(120);
     bindThread(t);
     environ = @ptrFromInt(box.envp);
+    calibrateMono();
     _ = task_get_special_port(g_task, 4, &bootstrap_port);
     const argv: [*][*:0]u8 = @ptrFromInt(box.argv);
     sysExit(@intCast(main(@intCast(box.argc), argv, environ) & 0xff));
@@ -707,29 +709,36 @@ export fn getsegmentdata(mh: *const MachHeader, name: [*:0]const u8, size: *u64)
 }
 
 // clock_gettime: the realtime clock from gettimeofday, the others from the
-// counter the kernel's mach_absolute_time reads, at its 125/3 ns per tick.
-// CLOCK_MONOTONIC is Darwin's continuous clock, which also counts system
-// sleep; here it does not.
+// counter mach_absolute_time reads, at the frequency cntfrq_el0 gives (a
+// translated task sees it count nanoseconds), moved onto Darwin's clock when
+// the runtime starts. CLOCK_MONOTONIC is Darwin's continuous clock, which
+// also counts system sleep: a sleep after the start is not counted here.
 const Timespec = extern struct { sec: i64, nsec: i64 };
-var g_tick_off: u64 = 0;
-var g_tick_once: u32 = 0;
 
-inline fn counter() u64 {
-    return asm volatile ("isb\n mrs %[o], cntvct_el0"
-        : [o] "=r" (-> u64),
-    );
+// g_mono_off moves the counter's time onto Darwin's CLOCK_MONOTONIC, which
+// the supervisor reads: the translated task's counter has an offset of its
+// own. calibrateMono reads both, the launcher's thread reading Darwin's.
+var g_mono_off: u64 = 0;
+
+fn calibrateMono() void {
+    const a = counterNs();
+    const d: u64 = @bitCast(proxyCall(PX_MONO, .{ 0, 0, 0, 0, 0, 0 }));
+    const b = counterNs();
+    g_mono_off = d -% (a + (b - a) / 2);
 }
 
-fn absTicks() u64 {
-    if (@atomicLoad(u32, &g_tick_once, .acquire) == 0) {
-        var tv: [2]u64 = undefined;
-        var abs: u64 = 0;
-        const before = counter();
-        _ = sys(SYS_gettimeofday, @intFromPtr(&tv), 0, @intFromPtr(&abs), 0, 0, 0);
-        if (abs != 0) g_tick_off = before -% abs;
-        @atomicStore(u32, &g_tick_once, 1, .release);
-    }
-    return counter() -% g_tick_off;
+fn monoNs() u64 {
+    return counterNs() +% g_mono_off;
+}
+
+fn counterNs() u64 {
+    const t = asm volatile ("isb\n mrs %[o], cntvct_el0"
+        : [o] "=r" (-> u64),
+    );
+    const f = asm volatile ("mrs %[o], cntfrq_el0"
+        : [o] "=r" (-> u64),
+    );
+    return t / f * 1_000_000_000 + t % f * 1_000_000_000 / f;
 }
 
 export fn clock_gettime(clk: c_int, ts: *Timespec) c_int {
@@ -742,7 +751,7 @@ export fn clock_gettime(clk: c_int, ts: *Timespec) c_int {
             ts.* = .{ .sec = tv[0], .nsec = tv[1] * 1000 };
         },
         4, 5, 6, 8, 9 => {
-            const ns = absTicks() * 125 / 3;
+            const ns = monoNs();
             ts.* = .{ .sec = @intCast(ns / 1_000_000_000), .nsec = @intCast(ns % 1_000_000_000) };
         },
         else => {

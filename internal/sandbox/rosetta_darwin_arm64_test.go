@@ -36,3 +36,29 @@ func TestRosettaHostBackstop(t *testing.T) {
 		t.Fatalf("code=%d err=%v out=%q, want ErrKilled", code, err, out.String())
 	}
 }
+
+// TestRosettaHostThreads runs futexq, linked for 4 KiB pages, in the Rosetta
+// host: its threads, futex queues on private and shared memory, a timed wait
+// against the supervisor's clock and a signal that ends a wait.
+func TestRosettaHostThreads(t *testing.T) {
+	for _, args := range [][]string{{"futexq4k"}, {"futexq4k", "shared"}} {
+		root, prog := guestRoot(t, args[0])
+		var out bytes.Buffer
+		code, err := Run(context.Background(), prog, Config{Args: args, Stdout: &out, Stderr: &out, RootFS: HostRoot(root), RosettaHost: true})
+		if err != nil || code != 0 || !strings.Contains(out.String(), "done fails=0") {
+			t.Fatalf("%v: code=%d err=%v\n%s", args, code, err, out.String())
+		}
+	}
+}
+
+// TestRosettaHostExecStack runs a program that asks for an executable stack
+// in the Rosetta host, where no memory is writable and executable at once:
+// the trampolines it writes on its stacks run once rewritten.
+func TestRosettaHostExecStack(t *testing.T) {
+	root, prog := guestRoot(t, "execstack4k")
+	var out bytes.Buffer
+	code, err := Run(context.Background(), prog, Config{Args: []string{"execstack"}, Stdout: &out, Stderr: &out, RootFS: HostRoot(root), RosettaHost: true})
+	if err != nil || code != 0 || out.String() != "execstack ok\n" {
+		t.Fatalf("code=%d err=%v\n%s", code, err, out.String())
+	}
+}

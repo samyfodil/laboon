@@ -26,6 +26,7 @@ extern "c" fn _exit(code: c_int) noreturn;
 extern "c" fn pthread_sigmask(how: c_int, set: ?*const u32, old: ?*u32) c_int;
 extern "c" fn __ulock_wait(op: u32, addr: *anyopaque, value: u64, timeout_us: u32) c_int;
 extern "c" fn __ulock_wake(op: u32, addr: *anyopaque, wake_value: u64) c_int;
+extern "c" fn clock_gettime_nsec_np(clock: c_int) u64;
 extern "c" var environ: [*:null]?[*:0]u8;
 
 fn mapAt(addr: u64, len: u64, prot: c_int) void {
@@ -82,6 +83,7 @@ fn proxy(box: *rt.Box) void {
         }
         p.ret = switch (p.op) {
             rt.PX_SANDBOX => @intFromBool(sbcache.apply(@ptrFromInt(p.a[0]), @ptrFromInt(p.a[1]))),
+            rt.PX_MONO => @bitCast(clock_gettime_nsec_np(6)),
             else => -1,
         };
         @atomicStore(u32, &p.state, 2, .release);

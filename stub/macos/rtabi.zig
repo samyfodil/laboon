@@ -25,7 +25,7 @@ pub const Box = extern struct {
 };
 
 // Proxy is the mailbox of the launcher's x86-64 thread, which makes the calls
-// that need the x86-64 libSystem (libsandbox).
+// that need the x86-64 libSystem (libsandbox, the commpage's clocks).
 pub const Proxy = extern struct {
     state: u32, // 0 idle, 1 asked, 2 answered
     op: u32,
@@ -33,3 +33,4 @@ pub const Proxy = extern struct {
     ret: i64,
 };
 pub const PX_SANDBOX: u32 = 1;
+pub const PX_MONO: u32 = 2; // Darwin's CLOCK_MONOTONIC, in ns

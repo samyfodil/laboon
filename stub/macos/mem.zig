@@ -298,8 +298,13 @@ pub fn freeNear(pc: u64, n: u64, reach: u64) ?u64 {
     return best;
 }
 
+// In the Rosetta host's translated task, arm64 code runs only from a mapping
+// made with MAP_TRANSLATED_ALLOW_EXECUTE, and there is no MAP_JIT.
+const D_TRANSLATED_ALLOW_EXECUTE: u64 = 0x20000;
+
 fn sys(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) i64 {
-    return fdlink.sys(nr, a0, a1, a2, a3, a4, a5);
+    const flags = if (tstate.rosetta and nr == SYS_mmap) a3 & ~D_JIT | D_TRANSLATED_ALLOW_EXECUTE else a3;
+    return fdlink.sys(nr, a0, a1, a2, flags, a4, a5);
 }
 
 // lx turns a raw Darwin result (-errno on failure) into the Linux one.
