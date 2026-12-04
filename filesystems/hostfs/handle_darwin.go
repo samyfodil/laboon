@@ -13,9 +13,10 @@ import (
 )
 
 // darwin has no O_PATH: a directory's handle is an O_SEARCH descriptor of it,
-// and any other object is reached by its identity through volfs (byID), or,
-// on a volume volfs does not serve, through a descriptor opened by its name
-// in its directory's handle and checked to be it (objectOpens).
+// and any other object is reached through a descriptor of it pinned while it
+// is held, else by its name in its directory's handle, checked to reach it
+// (withName), or through a descriptor opened by that name and checked to be
+// it (objectOpens).
 
 const darwinDirOpen = unix.O_SEARCH | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
 
@@ -89,17 +90,17 @@ func withName(h *hostHandle, op func(dir int, name string, fi *HostInfo) error) 
 // operation.
 var nameCheckedHook func(name string)
 
-// pinH opens a held regular file by its identity, read-write where the host
-// allows it, so the file is still reached once the name is removed.
+// pinH opens a held regular file by its checked name, read-write where the
+// host allows it, so the file is still reached once the name is removed.
 func (fs *DarwinFS) pinH(h *hostHandle) {
-	pinWith(h, func() (int, error) { return pinByID(h) })
+	pinWith(h, func() (int, error) { return pinByName(h) })
 }
 
-// pinByID opens the regular file h by its identity, read-write where the
-// host allows it.
-func pinByID(h *hostHandle) (int, error) {
+// pinByName opens the regular file h by its checked name, read-write where
+// the host allows it.
+func pinByName(h *hostHandle) (int, error) {
 	var fd int
-	err := openByID(h, func(dir int, name string) error {
+	err := withName(h, func(dir int, name string, _ *HostInfo) error {
 		var err error
 		for _, acc := range []int{unix.O_RDWR, unix.O_RDONLY} {
 			if fd, err = openAtRetry(dir, name, acc|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC); err == nil {
@@ -121,7 +122,7 @@ func pinByID(h *hostHandle) (int, error) {
 // it any more, through a duplicate of f, open on it.
 func (fs *DarwinFS) pinFileH(h *hostHandle, f *os.File) {
 	pinWith(h, func() (int, error) {
-		if fd, err := pinByID(h); err == nil {
+		if fd, err := pinByName(h); err == nil {
 			return fd, nil
 		}
 		fd, err := dupHandleFd(f)
@@ -208,17 +209,10 @@ func (fs *DarwinFS) statH(h *hostHandle) (os.FileInfo, error) {
 		return darwinStatFd(int(pin.Fd()))
 	}
 	var out *HostInfo
-	err := byID(h, func(p string) error {
-		var err error
-		out, err = darwinStatAt(unix.AT_FDCWD, p)
-		return err
+	err := withName(h, func(_ int, _ string, fi *HostInfo) error {
+		out = fi
+		return nil
 	})
-	if err == errNoVolfs {
-		err = withName(h, func(_ int, _ string, fi *HostInfo) error {
-			out = fi
-			return nil
-		})
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -249,29 +243,26 @@ func (fs *DarwinFS) readlinkH(h *hostHandle) (string, error) {
 		var err error
 		s, err = read(func(b []byte) (int, error) { return freadlink(fd, b) })
 		return err
-	}, func(p string) error {
+	}, func(dir int, name string) error {
 		var err error
-		s, err = read(func(b []byte) (int, error) { return unix.Readlinkat(unix.AT_FDCWD, p, b) })
+		s, err = read(func(b []byte) (int, error) { return unix.Readlinkat(dir, name, b) })
 		return err
 	})
 	return s, err
 }
 
 // withObject runs op on a descriptor of h's object itself, a non-directory
-// darwin keeps no descriptor of, where it is pinned; else act runs on the
-// object by its identity (byID); else, on a volume volfs does not serve, op
-// runs on a descriptor opened by the object's checked name and checked to be
-// it, where the object's kind can be opened so (objectOpens).
-func withObject(h *hostHandle, op func(fd int) error, act func(path string) error) error {
+// darwin keeps no descriptor of: its pin where it is pinned, else one opened
+// by its checked name and checked to be it. A fifo, a socket or a device
+// cannot be opened so (objectOpens): act runs on its checked name in its
+// directory's handle instead, so another object renamed over it between the
+// check and the act is the one acted on.
+func withObject(h *hostHandle, op func(fd int) error, act func(dir int, name string) error) error {
 	if p := h.pinned(); p != nil {
 		return op(int(p.Fd()))
 	}
-	err := byID(h, act)
-	if err != errNoVolfs {
-		return err
-	}
 	if _, err := objectOpens(h.kind); err != nil {
-		return err
+		return withName(h, func(dir int, name string, _ *HostInfo) error { return act(dir, name) })
 	}
 	return withName(h, func(dir int, name string, _ *HostInfo) error {
 		fd, err := openObject(dir, name, h.kind)
@@ -305,7 +296,7 @@ func (fs *DarwinFS) openH(h *hostHandle, flags int) (*os.File, error) {
 	} else {
 		// Nonblocking, so a fifo's open does not wait for its peer; a
 		// truncation waits until the descriptor is known to be h's.
-		err = openByID(h, func(dir int, name string) error {
+		err = withName(h, func(dir int, name string, _ *HostInfo) error {
 			if fd, err = openAtRetry(dir, name, of&^unix.O_TRUNC|unix.O_NONBLOCK); err != nil {
 				return err
 			}
@@ -371,8 +362,8 @@ func (fs *DarwinFS) chmodH(h *hostHandle, mode uint32) error {
 	if h.fd >= 0 {
 		return unix.Fchmodat(h.fd, ".", mode, 0)
 	}
-	return withObject(h, func(fd int) error { return unix.Fchmod(fd, mode) }, func(p string) error {
-		return unix.Fchmodat(unix.AT_FDCWD, p, mode, unix.AT_SYMLINK_NOFOLLOW)
+	return withObject(h, func(fd int) error { return unix.Fchmod(fd, mode) }, func(dir int, name string) error {
+		return unix.Fchmodat(dir, name, mode, unix.AT_SYMLINK_NOFOLLOW)
 	})
 }
 
@@ -383,8 +374,8 @@ func (fs *DarwinFS) utimesH(h *hostHandle, atime, mtime syscall.Timespec) error 
 	}
 	return withObject(h, func(fd int) error {
 		return futimens(fd, &[2]syscall.Timespec{atime, mtime})
-	}, func(p string) error {
-		return unix.UtimesNanoAt(unix.AT_FDCWD, p, ts, unix.AT_SYMLINK_NOFOLLOW)
+	}, func(dir int, name string) error {
+		return unix.UtimesNanoAt(dir, name, ts, unix.AT_SYMLINK_NOFOLLOW)
 	})
 }
 
@@ -481,29 +472,11 @@ func (fs *DarwinFS) renameAt(from *hostHandle, fname string, to *hostHandle, tna
 	return unix.RenameatxNp(from.fd, fname, to.fd, tname, fl)
 }
 
-// linkAt links the target by its identity, or, on a volume volfs does not
-// serve, by its name, checked to reach it, undoing a link that another
-// object took the name for in between: a link needs a name to link from.
+// linkAt links the target's name, checked to reach it, and undoes a link
+// that another object took the name for in between.
 func (fs *DarwinFS) linkAt(target, dir *hostHandle, name string) error {
 	if target.fd >= 0 {
 		return unix.EPERM
-	}
-	var linked error
-	err := byID(target, func(p string) error {
-		linked = unix.Linkat(unix.AT_FDCWD, p, dir.fd, name, 0)
-		if linked == unix.ENOENT {
-			// The directory linked into is gone, not the target.
-			if _, err := darwinStatAt(unix.AT_FDCWD, p); err == nil {
-				return nil
-			}
-		}
-		return linked
-	})
-	if err == nil {
-		return linked
-	}
-	if err != errNoVolfs {
-		return err
 	}
 	return withName(target, func(td int, tname string, _ *HostInfo) error {
 		if err := unix.Linkat(td, tname, dir.fd, name, 0); err != nil {

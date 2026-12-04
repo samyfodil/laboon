@@ -1,7 +1,6 @@
 package hostfs
 
 import (
-	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -11,17 +10,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// noVolfsTree is handleTree on a volume treated as one volfs does not serve.
-func noVolfsTree(t *testing.T) (string, *HostDirFS) {
+func objectTree(t *testing.T) (string, *HostDirFS) {
 	t.Helper()
 	root, f := handleTree(t)
-	fi, err := os.Lstat(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dev := darwinDevOf(fileID(fi).Dev)
-	noVolfs.Store(dev, true)
-	t.Cleanup(func() { noVolfs.Delete(dev) })
 	return root, f.(*HostDirFS)
 }
 
@@ -41,12 +32,12 @@ func lookupAll(t *testing.T, f *HostDirFS, names ...string) map[string]core.Node
 	return out
 }
 
-// TestNoVolfsActsOnObject: on a volume volfs does not serve, a regular file,
-// a symlink and a directory are acted on through a descriptor of the object
-// itself; a fifo, which an open would count a reader of, and a socket, which
-// cannot be opened, refuse a change by name loudly.
-func TestNoVolfsActsOnObject(t *testing.T) {
-	root, f := noVolfsTree(t)
+// TestActsOnObject: a regular file, a symlink and a directory are acted on
+// through a descriptor of the object itself; a fifo, which an open would
+// count a reader of, and a socket, which cannot be opened, by their checked
+// names.
+func TestActsOnObject(t *testing.T) {
+	root, f := objectTree(t)
 	at := func(n string) string { return filepath.Join(root, n) }
 	mustWrite(t, at("r"), "x")
 	if err := os.Symlink("tgt", at("l")); err != nil {
@@ -140,11 +131,21 @@ func TestNoVolfsActsOnObject(t *testing.T) {
 
 	for _, name := range []string{"p", "s"} {
 		n := nodes[name]
-		if err := n.SetAttr(core.AttrUpdate{Mode: &mode}); !errors.Is(err, unix.EOPNOTSUPP) {
-			t.Errorf("%s: chmod by name: %v, want EOPNOTSUPP", name, err)
+		if err := n.SetAttr(core.AttrUpdate{Mode: &mode, Mtime: &mtime}); err != nil {
+			t.Errorf("%s: setattr by name: %v", name, err)
 		}
-		if err := n.(*HostNode).Setxattr("user.k", nil, 0); !errors.Is(err, unix.EOPNOTSUPP) {
-			t.Errorf("%s: setxattr by name: %v, want EOPNOTSUPP", name, err)
+		fi, err := os.Lstat(at(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o600 || fi.ModTime().Unix() != 12345 {
+			t.Errorf("%s: mode %v mtime %v", name, fi.Mode().Perm(), fi.ModTime().Unix())
+		}
+		if err := n.(*HostNode).Setxattr("user.k", []byte(name), 0); err != nil {
+			t.Errorf("%s: setxattr by name: %v", name, err)
+		}
+		if v, err := n.(*HostNode).Getxattr("user.k"); err != nil || string(v) != name {
+			t.Errorf("%s: getxattr by name: %q %v", name, v, err)
 		}
 	}
 	err = f.ReachSocket(nodes["s"], func(addr string) error {
@@ -154,8 +155,8 @@ func TestNoVolfsActsOnObject(t *testing.T) {
 		}
 		return err
 	})
-	if !errors.Is(err, unix.EOPNOTSUPP) {
-		t.Errorf("connect by name: %v, want EOPNOTSUPP", err)
+	if err != nil {
+		t.Errorf("connect by name: %v", err)
 	}
 
 	h, err := nodes["p"].Open(os.O_RDONLY | HostONonblock)
@@ -176,11 +177,10 @@ func TestNoVolfsActsOnObject(t *testing.T) {
 	}
 }
 
-// TestNoVolfsNameSwap swaps another object in at the name between its check
-// and the act: the act reaches the checked object or fails, never the one
-// swapped in.
-func TestNoVolfsNameSwap(t *testing.T) {
-	root, f := noVolfsTree(t)
+// TestNameSwap swaps another object in at the name between its check and the
+// act: the act reaches the checked object or fails, never the one swapped in.
+func TestNameSwap(t *testing.T) {
+	root, f := objectTree(t)
 	at := func(n string) string { return filepath.Join(root, n) }
 	mustWrite(t, at("r"), "x")
 	if err := os.Symlink("tgt", at("l")); err != nil {
@@ -303,12 +303,11 @@ func (s readerSpy) hOpen(p string, flag int, perm os.FileMode) (*os.File, error)
 	return f, err
 }
 
-// TestPathBoundXattrByID: a confined layer whose nodes keep no handle reaches
-// a fifo's attributes by its identity, without an open that counts as its
-// reader, and refuses them on a volume volfs does not serve; a regular file,
-// a symlink and a directory are reached there through a descriptor checked
-// to be the object, the symlink's being the link itself.
-func TestPathBoundXattrByID(t *testing.T) {
+// TestPathBoundXattr: a confined layer whose nodes keep no handle reaches a
+// regular file, a symlink and a directory through a descriptor checked to be
+// the object, the symlink's being the link itself, and a fifo's attributes by
+// its checked name, without an open that counts as its reader.
+func TestPathBoundXattr(t *testing.T) {
 	root, _ := handleTree(t)
 	at := func(n string) string { return filepath.Join(root, n) }
 	mustWrite(t, at("r"), "x")
@@ -342,31 +341,15 @@ func TestPathBoundXattrByID(t *testing.T) {
 		}
 		return string(b[:k])
 	}
-	set := func(suffix string) {
-		t.Helper()
-		for _, n := range names {
-			if n == "p" && suffix != "" {
-				continue
-			}
-			v := n + suffix
-			if err := nodes[n].Setxattr("user.k", []byte(v), 0); err != nil {
-				t.Fatalf("%s: setxattr: %v", n, err)
-			}
-			if got, err := nodes[n].Getxattr("user.k"); err != nil || string(got) != v {
-				t.Errorf("%s: getxattr: %q %v", n, got, err)
-			}
-			if got := hostXattr(n); got != v {
-				t.Errorf("%s: host has %q, want %q", n, got, v)
-			}
+	for _, n := range names {
+		if err := nodes[n].Setxattr("user.k", []byte(n), 0); err != nil {
+			t.Fatalf("%s: setxattr: %v", n, err)
 		}
-	}
-	set("")
-
-	dev := darwinDevOf(fileIDOf(t, root).Dev)
-	noVolfs.Store(dev, true)
-	defer noVolfs.Delete(dev)
-	set("-novolfs")
-	if _, err := nodes["p"].Getxattr("user.k"); !errors.Is(err, unix.EOPNOTSUPP) {
-		t.Errorf("p: getxattr without volfs: %v, want EOPNOTSUPP", err)
+		if got, err := nodes[n].Getxattr("user.k"); err != nil || string(got) != n {
+			t.Errorf("%s: getxattr: %q %v", n, got, err)
+		}
+		if got := hostXattr(n); got != n {
+			t.Errorf("%s: host has %q, want %q", n, got, n)
+		}
 	}
 }

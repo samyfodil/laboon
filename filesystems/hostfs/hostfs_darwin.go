@@ -290,15 +290,14 @@ func (fs *DarwinFS) bindSockH(d *hostHandle, name string, bind func(addr string)
 	return inDirFd(d.fd, func() error { return bindExcl(d.fd, name, bind) })
 }
 
-// reachSockH reaches h's socket by its identity. A socket cannot be opened,
-// so on a volume volfs does not serve nothing reaches it but its name, which
-// may reach another object by the connect: that fails EOPNOTSUPP.
+// reachSockH reaches h's socket by its name in its directory's handle,
+// checked to reach it, as bindSockH binds one. A socket cannot be opened, so
+// the connect itself goes by that name: another socket renamed over it
+// between the check and the connect is the one reached.
 func (fs *DarwinFS) reachSockH(h *hostHandle, op func(addr string) error) error {
-	err := byID(h, op)
-	if err == errNoVolfs {
-		return unix.EOPNOTSUPP
-	}
-	return err
+	return withName(h, func(dir int, name string, _ *HostInfo) error {
+		return inDirFd(dir, func() error { return op(name) })
+	})
 }
 
 var sockSeq atomic.Uint64
