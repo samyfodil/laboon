@@ -39,6 +39,7 @@ const (
 	cgroupMagic = 0x63677270
 	tmpfsMagic  = 0x01021994
 	devptsMagic = 0x1cd1
+	nsfsMagic   = 0x6e736673
 )
 
 func (f *pnodeFS) fsType() uint64 { return f.magic }
@@ -152,9 +153,12 @@ func (n *pnodeNode) Stat() (core.Attr, error) {
 
 // pnodeAttr is n's attributes; its times are born.
 func pnodeAttr(n *pnode, born int64) core.Attr {
+	uid, gid, perm := n.owner()
 	a := core.Attr{
 		Kind:  pkindToVfs(n.kind),
-		Mode:  n.perm & 0o7777,
+		Mode:  perm & 0o7777,
+		Uid:   uid,
+		Gid:   gid,
 		Nlink: 1,
 		Rdev:  n.rdev,
 		Atime: born, Mtime: born, Ctime: born,
@@ -169,11 +173,22 @@ func pnodeAttr(n *pnode, born int64) core.Attr {
 	return a
 }
 
-// SetAttr refuses a mode change, as proc_setattr does; an owner or time
-// change is accepted and not kept.
+// SetAttr refuses a mode change, as proc_setattr does; an owner change is
+// kept by a node that keeps its owner (cgroupfs), and an owner or time change
+// is otherwise accepted and not kept.
 func (n *pnodeNode) SetAttr(u core.AttrUpdate) error {
 	if u.Mode != nil {
 		return lxErr(lxEPERM)
+	}
+	if n.n.chown != nil && (u.Uid != nil || u.Gid != nil) {
+		uid, gid, _ := n.n.owner()
+		if u.Uid != nil {
+			uid = *u.Uid
+		}
+		if u.Gid != nil {
+			gid = *u.Gid
+		}
+		return n.n.chown(uid, gid)
 	}
 	return nil
 }
@@ -185,6 +200,9 @@ func (n *pnodeNode) Open(int) (core.File, error) { return nil, errPseudoOpen }
 func (n *pnodeNode) Jump() (namespace.Loc, bool) {
 	if n.n.jump == nil {
 		return namespace.Loc{}, false
+	}
+	if n.n.pin {
+		n.n.fd.pinVn()
 	}
 	return *n.n.jump, true
 }

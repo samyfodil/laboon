@@ -132,6 +132,7 @@ pub const LC_COOL: u64 = 0x4c430032;
 const LC_CODEFILE: u64 = 0x4c430033;
 const LC_SYNCBACKING: u64 = 0x4c430036; // (key): msync of a non-host file's MAP_SHARED mapping; write its backing back to the file
 const LC_DROPBACKING: u64 = 0x4c430037; // (key): a MAP_SHARED mapping of a non-host file is unmapped; release its backing
+const LC_DROPNAME: u64 = 0x4c43003a; // (name): no mapping of that file is left; let go of the file its mappings held
 // SysV shmat: (shmid) -> duplicated section handle | pages << 32; args[0] the
 // futex key. LC_SHMATTACHED (shmid) -> attachment cookie; LC_SHMGONE (cookie)
 // when a segment's last mapping is dropped.
@@ -163,6 +164,7 @@ const Region = struct {
     is_tramp: bool = false,
     pinned: bool = false, // the stub's own (stubPage): the guest never unmaps or changes it
     file: bool = false, // a view of a file, not of shared anonymous memory
+    name: u64 = 0, // a file mapping's id in /proc/<pid>/maps (the supervisor's), its file offset at lo in off
     shm: u64 = 0, // a SysV attachment cookie, for shmdt and exit accounting
     hot: bool = false, // a shadow of a view's page (anon, its view's fields kept): see "code in shared memory"
     vdso: bool = false, // the guest's vDSO (mapVdso)
@@ -493,6 +495,7 @@ fn allocAnon(i: usize, prot: u64) bool {
     }
     regs[i].prot = prot;
     regs[i].file = false;
+    regs[i].name = 0;
     return true;
 }
 
@@ -525,6 +528,7 @@ fn mapView(i: usize, sec: HANDLE, off: u64, prot: u64, key: u64, size: u64, wmax
     if (lz != 0) lazy_any.store(true, .monotonic);
     regs[i].kind = .view;
     regs[i].file = false;
+    regs[i].name = 0;
     regs[i].prot = prot;
     regs[i].sec = sec;
     regs[i].key = key;
@@ -568,6 +572,7 @@ fn release(i: usize, lo: u64, hi: u64) bool {
                 if (carve(r.lo, lo)) |k| {
                     ok = mapView(k, r.sec, r.off, r.prot, r.key, r.size, r.wmax, r.lazy) and ok;
                     regs[k].file = r.file;
+                    regs[k].name = r.name;
                     regs[k].shm = r.shm;
                     regs[k].fh = r.fh;
                     regs[k].paged = r.paged;
@@ -577,6 +582,7 @@ fn release(i: usize, lo: u64, hi: u64) bool {
                 if (carve(hi, r.hi)) |k| {
                     ok = mapView(k, r.sec, r.off + (hi - r.lo), r.prot, r.key, r.size, r.wmax, r.lazy) and ok;
                     regs[k].file = r.file;
+                    regs[k].name = r.name;
                     regs[k].shm = r.shm;
                     regs[k].fh = r.fh;
                     regs[k].paged = r.paged;
@@ -626,6 +632,7 @@ fn toEof(k: usize, r: Region, off: u64) bool {
     regs[k].kind = .eof;
     regs[k].prot = r.prot;
     regs[k].file = true;
+    regs[k].name = r.name;
     regs[k].off = off;
     regs[k].wmax = r.wmax;
     regs[k].key = r.key;
@@ -667,6 +674,7 @@ fn eofGrow(i: usize, page: u64) bool {
         return false;
     }
     regs[k].file = true;
+    regs[k].name = r.name;
     regs[k].fh = r.fh;
     regs[k].paged = r.paged;
     holdPaged(regs[k], 0, r.prot, r.lo, hi);
@@ -731,16 +739,28 @@ fn unmapRange(lo: u64, hi: u64) bool {
         const drop = (regs[i].kind == .view or regs[i].kind == .eof) and regs[i].file;
         const key = regs[i].key;
         const fh = regs[i].fh;
+        const name = regs[i].name;
         if (!release(i, s, end)) {
             ok = false;
             break;
         }
         if (drop and !fileMapped(key)) _ = root.request(LC_DROPBACKING, .{ key, 0, 0, 0, 0, 0 });
+        nameGone(name);
         if (fh != 0) closeFileIfUnused(fh);
         a = end;
     }
     if (code_freed) sweepTramps();
     return ok;
+}
+
+// nameGone tells the supervisor once no region maps the file name names any
+// more, so it lets go of the file, as a Linux VMA's last reference does.
+fn nameGone(name: u64) void {
+    if (name == 0) return;
+    for (regs[0..nreg]) |r| {
+        if (r.kind != .free and r.name == name) return;
+    }
+    _ = root.request(LC_DROPNAME, .{ name, 0, 0, 0, 0, 0 });
 }
 
 fn sweepTramps() void {
@@ -855,6 +875,7 @@ fn mapCode(lo: u64, len: u64, prot: u64, fd: u64, off: u64, sized: ?u64) u64 {
         for (areas[0..n]) |c| _ = unmapRange(c, c + tlen);
         return r;
     }
+    nameRange(lo, lo + len, root.slot().args[5], off);
     for (areas[0..n]) |c| _ = protect(c, c + tlen, PROT_READ | PROT_EXEC);
     mark(lo, lo + len, areas[0], areas[1]); // rewritten already: executable as it is
     _ = protect(lo, lo + len, prot);
@@ -878,12 +899,24 @@ fn mapData(lo: u64, len: u64, prot: u64, fd: u64, off: u64) u64 {
         const i = find(lo);
         if (!release(i, lo, lo + len)) {
             if (r != 0) _ = NtClose(r);
+            nameGone(root.slot().args[5]);
             return neg(ENOMEM);
         }
         return mapSectionAt(carve(lo, lo + len).?, lo, len, prot, r, off, false, LAZY_PRIV);
     }
+    nameRange(lo, lo + len, root.slot().args[5], off);
     if (prot != PROT_READ | PROT_WRITE) _ = protect(lo, lo + len, prot);
     return lo;
+}
+
+// nameRange lists the regions of [lo, hi) in /proc/<pid>/maps as file
+// mapping name from file offset off.
+fn nameRange(lo: u64, hi: u64, name: u64, off: u64) void {
+    var i = find(lo);
+    while (i < nreg and regs[i].lo < hi) : (i += 1) {
+        regs[i].name = name;
+        regs[i].off = off + (regs[i].lo - lo);
+    }
 }
 
 // inArea reports whether all of [lo, hi) lies in the areas.
@@ -1048,7 +1081,11 @@ fn mmap(hint: u64, len0: u64, prot: u64, flags: u64, fd: u64, off: u64) u64 {
         return r;
     }
     const lz: u8 = if (root.slot().args[4] != 0) LAZY_SH else 0;
+    const key = root.slot().args[0];
     const m = mapSectionAt(i, lo, len, prot, r, if (anon) 0 else off, anon, lz);
+    // What the supervisor holds for the file's views here goes with the last
+    // of them: one that did not take may have been the only one.
+    if (!anon and @as(i64, @bitCast(m)) < 0 and !fileMapped(key)) _ = root.request(LC_DROPBACKING, .{ key, 0, 0, 0, 0, 0 });
     // A lazy view mapped executable runs as shared code does, filled first
     // (protect).
     if (lz != 0 and prot & PROT_EXEC != 0 and @as(i64, @bitCast(m)) >= 0 and !protect(lo, lo + len, prot)) {
@@ -1060,27 +1097,31 @@ fn mmap(hint: u64, len0: u64, prot: u64, flags: u64, fd: u64, off: u64) u64 {
 
 // mapSectionAt maps free region i, [lo, lo+len), as the view of section r
 // (0: none of the file is in range) from voff the supervisor's reply named
-// (key, size, file and wmax in args[0..3]), the part past the section's end a
-// past-the-end region.
+// (key, size, file and wmax in args[0..3], the name in args[5]), the part
+// past the section's end a past-the-end region.
 fn mapSectionAt(i: usize, lo: u64, len: u64, prot: u64, r: u64, voff: u64, anon: bool, lz: u8) u64 {
     const key = root.slot().args[0];
     const size = root.slot().args[1];
     const wmax = root.slot().args[3] != 0;
+    const name = if (anon) 0 else root.slot().args[5];
     const fh = adoptFile(key, root.slot().args[2], wmax);
     const vlen = @min(len, up(size -| voff));
     if (vlen < len) {
         if (vlen != 0 and !splitFree(i, lo + vlen)) {
             _ = NtClose(r);
+            nameGone(name);
             return neg(ENOMEM);
         }
         const t = if (vlen != 0) i + 1 else i;
         if (!allocAnon(t, 0)) {
             if (r != 0) _ = NtClose(r);
+            nameGone(name);
             return neg(ENOMEM);
         }
         regs[t].kind = .eof;
         regs[t].prot = prot;
         regs[t].file = true;
+        regs[t].name = name;
         regs[t].off = voff + vlen;
         regs[t].wmax = wmax;
         regs[t].key = key;
@@ -1092,9 +1133,11 @@ fn mapSectionAt(i: usize, lo: u64, len: u64, prot: u64, r: u64, voff: u64, anon:
     if (!mapView(i, r, voff, prot, key, size, wmax, lz)) {
         _ = NtClose(r);
         _ = unmapRange(lo, lo + len);
+        nameGone(name);
         return neg(EACCES);
     }
     regs[i].file = !anon;
+    regs[i].name = name;
     regs[i].fh = fh;
     bornFrozen(i);
     root.ensureService(); // a shared view: the registry may owe this process a freeze
@@ -1239,13 +1282,15 @@ fn mremap(old: u64, oldlen0: u64, newlen0: u64, flags: u64, newaddr: u64) u64 {
     if (regs[i].kind != .anon or regs[i].image) return neg(EINVAL);
     if (regs[i].vdso) return moveVdso(i, old, oldlen, newlen, flags, newaddr);
     const prot = regs[i].prot;
+    const name = regs[i].name;
+    const off = regs[i].off + (old - regs[i].lo);
     // The range may span regions (a mapping grown in place is two): all
     // anonymous, alike, and not code, whose sites branch to fixed trampolines.
     var j = i;
     while (true) : (j += 1) {
         const r = regs[j];
         if (r.kind == .free) return neg(EFAULT);
-        if (r.kind != .anon or r.prot != prot or r.vdso or r.code or r.is_tramp or r.pinned or r.hot) return neg(EINVAL);
+        if (r.kind != .anon or r.prot != prot or r.name != name or r.vdso or r.code or r.is_tramp or r.pinned or r.hot) return neg(EINVAL);
         if (r.hi >= old + oldlen) break;
         if (j + 1 == nreg or regs[j + 1].lo != r.hi) return neg(EINVAL);
     }
@@ -1256,7 +1301,10 @@ fn mremap(old: u64, oldlen0: u64, newlen0: u64, flags: u64, newaddr: u64) u64 {
         }
         if (inArea(old + oldlen, old + newlen) and !anyMapped(old + oldlen, old + newlen)) {
             if (carve(old + oldlen, old + newlen)) |k| {
-                if (allocAnon(k, prot)) return old;
+                if (allocAnon(k, prot)) {
+                    if (name != 0) nameRange(old + oldlen, old + newlen, name, off + oldlen);
+                    return old;
+                }
             }
         }
         if (flags & MREMAP_MAYMOVE == 0) return neg(ENOMEM);
@@ -1272,6 +1320,7 @@ fn mremap(old: u64, oldlen0: u64, newlen0: u64, flags: u64, newaddr: u64) u64 {
     if (prot & PROT_READ == 0) _ = protect(old, old + oldlen, PROT_READ);
     const n = @min(oldlen, newlen);
     @memcpy(@as([*]u8, @ptrFromInt(dst))[0..n], @as([*]const u8, @ptrFromInt(old))[0..n]);
+    if (name != 0) nameRange(dst, dst + newlen, name, off);
     _ = unmapRange(old, old + oldlen);
     if (prot != PROT_READ | PROT_WRITE) _ = protect(dst, dst + newlen, prot);
     return dst;
@@ -1370,6 +1419,7 @@ fn placeView(k: usize, lo: u64, len: u64, sec: HANDLE, size: u64, voff: u64, r: 
     if (vlen == 0) return true;
     if (!mapView(k, sec, voff, r.prot, r.key, size, r.wmax, r.lazy)) return false;
     regs[k].file = r.file;
+    regs[k].name = r.name;
     regs[k].fh = r.fh;
     regs[k].shm = r.shm;
     regs[k].paged = r.paged;
@@ -1436,6 +1486,7 @@ fn aliasView(old: u64, newlen: u64, flags: u64, newaddr: u64) u64 {
         return neg(ENOMEM);
     }
     regs[k].file = r.file;
+    regs[k].name = r.name;
     regs[k].shm = r.shm;
     bornFrozen(k);
     return lo;
@@ -1629,8 +1680,8 @@ pub fn maps(out: [*]MapEnt, cap: usize, from: u64, next: *u64) u64 {
         }
         const view = r.kind == .view or r.kind == .eof or r.hot;
         const shared: u64 = if (view and !r.cow and (r.prot & PROT_WRITE != 0 or !r.file)) 8 else 0;
-        const kind: u64 = if (r.vdso) 8 else if (r.file) 2 else 1;
-        out[n] = .{ .lo = r.lo, .hi = r.hi, .off = if (view) r.off else 0, .aux = 0, .attr = kind << 8 | shared | (r.prot & 7) };
+        const kind: u64 = if (r.vdso) 8 else if (r.file or r.name != 0) 2 else 1;
+        out[n] = .{ .lo = r.lo, .hi = r.hi, .off = if (view or r.name != 0) r.off else 0, .aux = r.name, .attr = kind << 8 | shared | (r.prot & 7) };
         n += 1;
     }
     return n;
@@ -2019,7 +2070,12 @@ fn snapView(i: usize) bool {
     closeIfUnused(r.sec);
     if (r.fh != 0) closeFileIfUnused(r.fh);
     if (!fileMapped(r.key)) _ = root.request(LC_DROPBACKING, .{ r.key, 0, 0, 0, 0, 0 });
-    if (!allocAnon(i, PROT_READ | PROT_WRITE)) return false;
+    if (!allocAnon(i, PROT_READ | PROT_WRITE)) {
+        nameGone(r.name);
+        return false;
+    }
+    regs[i].name = r.name;
+    regs[i].off = r.off;
     @memcpy(@as([*]u8, @ptrFromInt(r.lo))[0..len], tmp[0..len]);
     if (r.prot != PROT_READ | PROT_WRITE) {
         b = r.lo;
@@ -2177,6 +2233,7 @@ fn frozenAt(page: u64) ?usize {
 fn mapPiece(k: usize, r: Region, off: u64) bool {
     if (!mapView(k, r.sec, off, r.prot, r.key, r.size, r.wmax, r.lazy)) return false;
     regs[k].file = r.file;
+    regs[k].name = r.name;
     regs[k].shm = r.shm;
     regs[k].fh = r.fh;
     regs[k].paged = r.paged;

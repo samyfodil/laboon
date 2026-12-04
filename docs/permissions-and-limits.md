@@ -54,7 +54,9 @@ write past the cap fails with `ENOSPC`, one that partly fits is short, and
 is bounded by its own `size=` and `nr_inodes=` (by default half of RAM, as
 Linux's), which a remount can change. laboon keeps a tmpfs, and unnamed files
 (`memfd`, `O_TMPFILE`), on host disk, so they draw on the `WithMaxDisk` cap
-too: with it set, the run's host disk use is bounded as a whole.
+too: with it set, the run's host disk use is bounded as a whole. As on Linux,
+a file unlinked and closed while a process still maps it shared keeps its
+blocks, and its charge, until the last such mapping goes.
 
 ## Processes
 
@@ -64,6 +66,15 @@ fork or clone past it fails with `EAGAIN`. There is no default cap;
 `WithMaxTasks` (`laboon -pids`) sets the root cgroup's `pids.max`, as `docker
 run --pids-limit` does, and the guest cannot raise it. A runtime inside the
 guest (crun under podman) creates cgroups below it with limits of their own.
+
+Cgroup directories and files have owners, so a subtree can be delegated as
+Linux's cgroup v2 delegation does: chown of a cgroup's directory and its
+`cgroup.procs` lets that user create cgroups below it, which it owns, and move
+processes between them, as far as it can write the `cgroup.procs` of their
+common ancestor. The delegated cgroup's resource files (`pids.max`, ...) stay
+with whoever owns them, and a cgroup namespace's root keeps them from the
+processes inside it, as the `nsdelegate` mount option does. chown of any file
+takes `CAP_CHOWN`, or ownership for a no-op owner and a group the caller is in.
 
 These controls and their semantics are documented in
 [../options.go](../options.go) and

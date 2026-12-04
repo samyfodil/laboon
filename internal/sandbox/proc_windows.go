@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"sync"
 	"sync/atomic"
 
@@ -293,6 +294,9 @@ func (g *dguest) cloneThread(r cloneReq, cfg Config) int {
 	child.tgid = g.tgid
 	child.ppid = g.ppid
 	child.ps = g.ps
+	if cloneHook != nil {
+		cloneHook(g)
+	}
 	fs.mu.Lock()
 	if g.cloneRefused() {
 		fs.mu.Unlock()
@@ -492,6 +496,9 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 	gpid := fs.allocPid()
 	child := g.fork(cch, idx, gpid)
 	child.mp = newMemProc()
+	g.mp.mu.Lock()
+	child.mp.names, child.mp.nameID = maps.Clone(g.mp.names), maps.Clone(g.mp.nameID)
+	g.mp.mu.Unlock()
 	cw := &wguest{run: w.run, cfg: w.cfg, cache: w.cache, entry: w.entry, exitEntry: w.exitEntry, segs: w.segs, traps: w.traps.clone()}
 	w.anon.cloneInto(&cw.anon)
 	child.mp.w = cw
@@ -687,6 +694,16 @@ func endWinProcess(child *dguest, code int, err error) {
 	if own {
 		child.mp.w.sp.close()
 	}
+}
+
+// readProgram reads all of the program at gp, an absolute path in the
+// Namespace.
+func (g *dguest) readProgram(gp string) (imageSrc, lxErrno) {
+	po, e := g.openProgPath(gp)
+	if e != 0 {
+		return imageSrc{}, e
+	}
+	return g.readImage(&execSrc{po: po})
 }
 
 // readImage reads all of the program, with its file identity.

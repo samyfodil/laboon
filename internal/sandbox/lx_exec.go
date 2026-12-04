@@ -9,6 +9,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/internal/namespace"
 )
 
@@ -266,11 +267,11 @@ func (g *dguest) execDirSuffix(dirfd int64, prog string) lxErrno {
 			if base == "" {
 				base = "/"
 			}
-			gp, e := g.walkAt(dirfd, base, true)
+			loc, e := g.walkLocAt(dirfd, base, true)
 			if e != 0 {
 				return e
 			}
-			fi, e := g.lstatGuest(gp)
+			fi, e := g.lstatFound(loc)
 			if e != 0 {
 				return e
 			}
@@ -295,22 +296,35 @@ func (g *dguest) descExec(d *dfile) (progOpen, lxErrno) {
 	if e != 0 {
 		return progOpen{}, e
 	}
-	fi, serr := po.f.Stat()
-	switch {
-	case serr != nil:
-		e = osErrno(serr)
-	case !fi.Mode().IsRegular():
-		e = lxEACCES
-	default:
-		if c, ok := g.fsCred(); ok && !g.dacFile(&c, fi, mayExec) {
-			e = lxEACCES
-		}
-	}
-	if e != 0 {
+	if e := g.progExec(po); e != 0 {
 		po.release()
 		return progOpen{}, e
 	}
+	l := namespace.Loc{FS: d.nfs, Node: d.vn}
+	if l.Node == nil {
+		l = d.path
+	}
+	if l.Node != nil && g.dfs.busy.busy(l) {
+		po.release()
+		return progOpen{}, lxETXTBSY
+	}
 	return po, 0
+}
+
+// progExec checks that the open program file po is a regular file the caller
+// may execute, by the file itself rather than by any name of it.
+func (g *dguest) progExec(po progOpen) lxErrno {
+	fi, err := po.f.Stat()
+	switch {
+	case err != nil:
+		return osErrno(err)
+	case !fi.Mode().IsRegular():
+		return lxEACCES
+	}
+	if c, ok := g.fsCred(); ok && !g.dacFile(&c, fi, mayExec) {
+		return lxEACCES
+	}
+	return 0
 }
 
 // execTarget resolves an execve's program within the root, following #!
@@ -356,33 +370,47 @@ func (g *dguest) execTarget(dirfd int64, pathAddr, argvAddr uint64, flags int64)
 		if e := g.execDirSuffix(dirfd, prog); e != 0 {
 			return fail(e)
 		}
-		lp, e := g.walkAt(dirfd, prog, false)
+		// A /proc/<pid>/fd/<n> (or /dev/fd/<n>) names its open file, so it is
+		// found without following it; any other symlink is followed unless
+		// AT_SYMLINK_NOFOLLOW.
+		loc, e := g.walkLocAt(dirfd, prog, false)
 		if e != 0 {
 			return fail(e)
 		}
-		// A /proc/<pid>/fd/<n> (or /dev/fd/<n>) that names an open file with no
-		// path of its own — a memfd or an unlinked file — is run from the
-		// descriptor, as execve of that magic link does on Linux. This is how
-		// laboon's own stub is launched (memfd + exec /proc/self/fd/N), so it
-		// lets a guest run laboon under laboon.
-		if loc, rerr := g.vns().Resolve(lp, false); rerr == nil {
-			if d := fdOfPseudo(loc.Node); d != nil {
-				po, e := g.descExec(d)
-				if e != 0 {
-					return fail(e)
-				}
-				gp, filename, fexec, fexecChecked, from = d.gp, prog, po, true, d
-				break
+		if fdOfLink(loc.Node) == nil && loc.Node != nil && loc.Node.Kind() == core.Symlink && flags&lxAtSymlinkNofollow == 0 {
+			if loc, e = g.walkLocAt(dirfd, prog, true); e != 0 {
+				return fail(e)
 			}
 		}
-		if flags&lxAtSymlinkNofollow != 0 {
-			if _, isLink, _ := g.linkTarget(lp); isLink {
-				return fail(lxELOOP)
-			}
+		defer core.Hold(loc.Node)()
+		walked(g, "exec", loc)
+		d := fdOfLink(loc.Node)
+		switch {
+		case loc.Node == nil:
+			return fail(lxENOENT)
+		case d != nil:
+		case loc.Node.Kind() == core.Symlink && flags&lxAtSymlinkNofollow != 0:
+			return fail(lxELOOP)
+		case loc.Node.Kind() == core.Symlink:
+			return fail(lxEACCES) // a magic link to no file (a namespace's)
 		}
-		if gp, e = g.resolve(lp, true); e != 0 {
+		if d != nil {
+			// A /proc/<pid>/fd/<n> (or /dev/fd/<n>) is run from the descriptor,
+			// as execve of that magic link does on Linux, whatever its file's
+			// names are now: a memfd, an unlinked or a renamed file. This is how
+			// laboon's own stub is launched (memfd + exec /proc/self/fd/N), so it
+			// lets a guest run laboon under laboon.
+			po, e := g.descExec(d)
+			if e != 0 {
+				return fail(e)
+			}
+			gp, filename, fexec, fexecChecked, from = d.gp, prog, po, true, d
+			break
+		}
+		if fexec, e = g.openProgLoc(loc); e != 0 {
 			return fail(e)
 		}
+		gp = loc.Path
 		filename = prog
 		if dirfd != lxAtFdcwd && !path.IsAbs(prog) {
 			filename = fmt.Sprintf("/dev/fd/%d/%s", dirfd, prog)
@@ -394,25 +422,27 @@ func (g *dguest) execTarget(dirfd int64, pathAddr, argvAddr uint64, flags int64)
 	argc0 := g.hasArgv0(argvAddr)
 	cur := gp
 	for depth := 0; ; depth++ {
-		var po progOpen
-		if depth == 0 {
-			po, fexec = fexec, progOpen{}
+		po := fexec
+		fexec = progOpen{}
+		if !(depth == 0 && fexecChecked) {
+			if e := g.progExec(po); e != 0 {
+				po.release()
+				return fail(e)
+			}
+			// Linux's execve refuses a program open for writing
+			// (deny_write_access).
+			if po.loc.Node != nil && g.dfs.busy.busy(po.loc) {
+				po.release()
+				return fail(lxETXTBSY)
+			}
 		}
-		s, e := g.execSource(cur, po)
+		s, e := g.execSource(po)
 		if e != 0 {
 			return fail(e)
 		}
 		failS := func(e lxErrno) (execTarget, lxErrno) {
 			s.release()
 			return fail(e)
-		}
-		if !(depth == 0 && fexecChecked) {
-			// A descriptor source (AT_EMPTY_PATH / proc-fd) was already checked
-			// executable by its own inode; its path may be gone, so do not
-			// re-check it here.
-			if e := g.dacCheck(cur, mayExec); e != 0 {
-				return failS(e)
-			}
 		}
 		head, e := g.execSrcHead(s)
 		if e != 0 {
@@ -431,7 +461,7 @@ func (g *dguest) execTarget(dirfd int64, pathAddr, argvAddr uint64, flags int64)
 			}
 			break
 		}
-		s.release() // a #! interpreter is resolved by path
+		s.release()
 		if depth >= maxInterpDepth {
 			return fail(lxELOOP)
 		}
@@ -456,9 +486,10 @@ func (g *dguest) execTarget(dirfd int64, pathAddr, argvAddr uint64, flags int64)
 		}
 		prefix = np
 		filename = interp
-		if cur, e = g.walkAt(lxAtFdcwd, interp, true); e != 0 {
+		if fexec, e = g.openProgAt(lxAtFdcwd, interp); e != 0 {
 			return fail(e)
 		}
+		cur = fexec.loc.Path
 	}
 	t.gp, t.prefix, t.skip = gp, prefix, skip
 	return t, 0

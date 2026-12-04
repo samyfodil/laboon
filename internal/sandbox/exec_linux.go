@@ -70,11 +70,11 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	defer exe.release()
 	var interp *image
 	if exe.interp != "" {
-		ip, e := dg.walkAt(lxAtFdcwd, exe.interp, true)
+		ipo, e := dg.openProgAt(lxAtFdcwd, exe.interp)
 		if e != 0 {
 			return fail(e)
 		}
-		ipf, err := dg.openProgram(&execSrc{gp: ip})
+		ipf, err := dg.openProgram(&execSrc{po: ipo})
 		if err != nil {
 			return fail(osErrno(err))
 		}
@@ -140,6 +140,8 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	m.vmMu.Unlock()
 	clear(m.ownStack)
 	clear(m.ownMem)
+	clear(m.names)
+	clear(m.nameID)
 	m.reserved = nil
 	m.fileCode = nil
 	m.sites.reset()
@@ -216,6 +218,7 @@ func (dg *dguest) setupImages(exe, interp *image, argv, env []string, lay layout
 		if img == nil {
 			continue
 		}
+		segs := slices.Clone(img.segs) // mapImage releases them
 		if err := dg.mapImage(img, replace); err != nil {
 			return 0, 0, err
 		}
@@ -224,6 +227,15 @@ func (dg *dguest) setupImages(exe, interp *image, argv, env []string, lay layout
 		dg.notePerm(img.lo, img.hi-img.lo, unix.PROT_NONE)
 		for _, p := range img.prots {
 			dg.notePerm(p.lo, p.hi-p.lo, uint64(p.prot))
+		}
+		w := mapWhat{kind: mapMain}
+		if img == interp {
+			w.kind = mapInterp
+		}
+		for _, s := range segs {
+			if lo := s.addr &^ (pageSize - 1); s.filesz > 0 {
+				dg.nameMap(lo, alignUp(s.addr+s.filesz)-lo, w, s.off&^(pageSize-1))
+			}
 		}
 		dg.mp.mu.Unlock()
 	}

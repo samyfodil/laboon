@@ -69,8 +69,10 @@ type fileX struct {
 	opath    bool // O_PATH: names a file, no I/O (f is nil)
 	unnamed  bool // O_TMPFILE or memfd: no name in the guest namespace
 	memfd    bool
-	seals    atomic.Uint32
+	pseudo   bool           // made by memfd_create, which Linux does not count as a writer
+	seals    *atomic.Uint32 // a memfd's seals, shared by every description of it
 	pipeSz   atomic.Int32
+	pipeSeen atomic.Uint64 // a FIFO read end opened non-blocking with no writer: the writer generation then, plus one (darwin's supervisor FIFO)
 	in       *inotify
 	dn       atomic.Pointer[inotify] // F_NOTIFY on a directory
 	sigio    atomic.Int32            // F_SETSIG
@@ -142,10 +144,17 @@ func (d *dfile) writable() bool {
 	return m == lxOWronly || m == lxORdwr
 }
 
+func (x *fileX) sealBits() uint32 {
+	if x.seals == nil {
+		return 0
+	}
+	return x.seals.Load()
+}
+
 // checkSeals enforces memfd seals for a size change from size to newSize (and
 // a data write when write is set).
 func (d *dfile) checkSeals(size, newSize int64, write bool) lxErrno {
-	s := d.fx.seals.Load()
+	s := d.fx.sealBits()
 	if s == 0 {
 		return 0
 	}
@@ -298,6 +307,7 @@ func (g *dguest) openOnce(dirfd int64, p string, how *openHow) (fd int64) {
 	if e != 0 {
 		return sErr(e)
 	}
+	walked(g, "open", wloc)
 	gp := wloc.Path
 	if wloc.Node != nil {
 		how.found = wloc.Node.ID()
@@ -822,6 +832,7 @@ func (g *dguest) installD(d *dfile, flags int64) int64 {
 		d.fx.hasFlags = true
 	}
 	d.nonblock.Store(flags&lxONonblock != 0)
+	d.useVn(&g.dfs.busy)
 	if !d.fx.unnamed && strings.HasPrefix(d.gp, "/") {
 		g.ov.trackFile(d)
 	}
@@ -855,7 +866,7 @@ func (g *dguest) memfdCreate(nameAddr uint64, flags uint32) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
-	d.fx.memfd = true
+	d.fx.memfd, d.fx.pseudo, d.fx.seals = true, true, new(atomic.Uint32)
 	switch {
 	case flags&lxMfdNoexecSeal != 0:
 		d.fx.seals.Store(0x20) // F_SEAL_EXEC

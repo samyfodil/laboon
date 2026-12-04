@@ -198,6 +198,9 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 	}
 	// The rest of the run goes with pid 1, as a pid namespace's does.
 	windows.TerminateJobObject(job, 128+9)
+	if runEndHook != nil {
+		runEndHook()
+	}
 	fs.wg.Wait() // let the serve goroutines unwind before the section is unmapped
 	close(done)
 	if perr := fs.faulted(); perr != nil {
@@ -332,11 +335,11 @@ func (r *procRun) boot(dg *dguest, src imageSrc, argv, env []string, ready func(
 	ranges := [][2]uint64{{img.lo, img.hi}}
 	var interp *wimage
 	if img.interp != "" {
-		ip, e := dg.walkAt(lxAtFdcwd, img.interp, true)
+		ipo, e := dg.openProgAt(lxAtFdcwd, img.interp)
 		if e != 0 {
 			return w, fmt.Errorf("interpreter %s: %w", img.interp, lxErr(e))
 		}
-		isrc, e := dg.readImage(&execSrc{gp: ip})
+		isrc, e := dg.readImage(&execSrc{po: ipo})
 		if e != 0 {
 			return w, fmt.Errorf("interpreter %s: %w", img.interp, lxErr(e))
 		}
@@ -499,7 +502,7 @@ func fileIdentity(f *os.File) (rewrite.FileID, bool) {
 // initProgram reads the first program, following #! scripts to their
 // interpreter as execve does, and returns its bytes and argv.
 func initProgram(dg *dguest, exe string, argv []string) (imageSrc, []string, lxErrno) {
-	src, e := dg.readImage(&execSrc{gp: exe})
+	src, e := dg.readProgram(exe)
 	for depth := 0; e == 0 && bytes.HasPrefix(src.data, []byte("#!")); depth++ {
 		if depth >= maxInterpDepth {
 			return imageSrc{}, nil, lxELOOP
@@ -518,7 +521,7 @@ func initProgram(dg *dguest, exe string, argv []string) (imageSrc, []string, lxE
 		}
 		argv = append(append(np, exe), argv[1:]...)
 		exe = interp
-		src, e = dg.readImage(&execSrc{gp: exe})
+		src, e = dg.readProgram(exe)
 	}
 	if e != 0 {
 		return imageSrc{}, nil, e
@@ -1016,22 +1019,24 @@ func (g *wguest) mapImage(img *wimage, brk bool) error {
 func (g *wguest) syscall(dg *dguest, nr uint64, a [6]uint64) int64 {
 	switch nr {
 	case lcMapFill:
-		return g.mapFill(dg, a[0], a[1], a[2], a[3], a[4])
+		return g.mapName(dg, a[0], g.mapFill(dg, a[0], a[1], a[2], a[3], a[4]))
 	case lcPager:
 		dg.unpin()
 		return dg.pagerServe(a[0], a[1], a[2], a[3])
 	case lcMapSection:
-		return g.mapSection(dg, a[0], a[1], a[2], a[3])
+		return g.mapName(dg, a[0], g.mapSection(dg, a[0], a[1], a[2], a[3]))
 	case lcSyncBacking:
 		return dg.syncBacking(a[0], a[1], a[2])
 	case lcDropBacking:
 		return dg.dropBacking(a[0])
+	case lcDropName:
+		return dg.dropName(a[0])
 	case lcFutex:
 		return dg.futex.serve(dg, a)
 	case lcCodeSize:
 		return g.codeSize(dg, a[0], a[1], a[2], a[3])
 	case lcMapCode:
-		return g.mapCode(dg, a[0], a[1], a[2], a[3], a[4])
+		return g.mapName(dg, a[0], g.mapCode(dg, a[0], a[1], a[2], a[3], a[4]))
 	case lcAnonSites:
 		return g.anonSites(dg, a[0], a[1], a[2], a[3], a[4])
 	case lcIsTrap:

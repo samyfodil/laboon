@@ -442,7 +442,7 @@ func (g *dguest) pidDir(t *dguest, task bool) *pnode {
 			{"sessionid", pstr("4294967295")},
 			{"uid_map", pmap("         0          0 4294967295\n", idMapPut(false))},
 			{"gid_map", pmap("         0          0 4294967295\n", idMapPut(true))},
-			{"setgroups", pmap("allow\n", func(w *dguest, b []byte) lxErrno { return 0 })},
+			{"setgroups", pmap("allow\n", func(*dguest, *opener, []byte) lxErrno { return 0 })},
 			{"ns", goneWith(g.nsDir(p), gone)},
 			{"personality", pstr("00000000\n")},
 			{"wchan", pstr("0")},
@@ -521,6 +521,8 @@ func (g *dguest) nsDir(p *dguest) *pnode {
 		}
 		cgns := g.dfs.cgStore().cgNsID(p.ps)
 		g.dfs.mu.Unlock()
+		netID := p.ps.netns.Load()
+		netns := uint64(initNs+5) + uint64(netID)*0x10000
 		link := func(name string, ino uint64) pchild {
 			return pchild{name, plink(fmt.Sprintf("%s:[%d]", name, ino))}
 		}
@@ -528,7 +530,7 @@ func (g *dguest) nsDir(p *dguest) *pnode {
 			{"cgroup", plink(fmt.Sprintf("cgroup:[%d]", cgns))},
 			link("ipc", initNs+4),
 			link("mnt", initNs+6),
-			link("net", initNs+5),
+			{"net", &pnode{kind: pLink, perm: 0o777, target: fmt.Sprintf("net:[%d]", netns), netns: netID}},
 			link("pid", pidns),
 			{"pid_for_children", plink(fmt.Sprintf("pid:[%d]", childns))},
 			link("time", initNs-1),
@@ -764,11 +766,7 @@ func (g *dguest) interpOf(p *dguest) string {
 	if ip != "" {
 		return ip
 	}
-	rp, e := g.resolve(exe, true)
-	if e != 0 {
-		return ""
-	}
-	po, e := g.openProg(rp)
+	po, e := g.openProgPath(exe)
 	if e != 0 {
 		return ""
 	}
@@ -1136,8 +1134,8 @@ func (g *dguest) mapsLines(p *dguest, es []mapEnt) []string {
 // idMapPut applies a write to /proc/<pid>/uid_map or gid_map: the caller
 // becomes the first (inside) id, root in its user namespace, completing the
 // mapping a Chromium-style unprivileged sandbox sets up after unshare.
-func idMapPut(gid bool) func(w *dguest, b []byte) lxErrno {
-	return func(w *dguest, b []byte) lxErrno {
+func idMapPut(gid bool) func(w *dguest, by *opener, b []byte) lxErrno {
+	return func(w *dguest, _ *opener, b []byte) lxErrno {
 		f := strings.Fields(string(b))
 		if len(f) == 0 {
 			return lxEINVAL

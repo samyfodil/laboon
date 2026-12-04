@@ -47,6 +47,7 @@ type memProc struct {
 	vm         vmaSet       // the guest's mappings: execve's teardown, the memory cap and placement
 	noWrite    vmaSet       // the mapped ranges the guest cannot write (mapped or protected without PROT_WRITE)
 	shMaps     []shMap      // this address space's mappings of non-host files (shmaps_linux.go, pager_linux.go)
+	fileMaps   []fileMap    // its mappings of host-backed files (shmaps_linux.go)
 	hadLazy    atomic.Bool  // shMaps has held a lazy mapping
 	lazyOpens  uint64       // lazy pages opened so far: a fault taken before one opened may be stale (pager_linux.go)
 	forker     *dguest      // the thread forking it, from the child's copy of its mappings until the host fork (pager_linux.go)
@@ -72,14 +73,15 @@ type memProc struct {
 	obsBuf   []run          // obstacles' scratch for the few it gathers per call
 	ownMem   map[int]int64  // by thread: what its ownStack still counts against the memory cap
 
-	names  map[uint64]fileName    // for /proc/<pid>/maps (unused on Linux: the host's maps name files)
+	names  map[uint64]fileName    // what /proc/<pid>/maps shows for a mapped file, by mapWhat.id
+	nameID map[fileName]uint64    // names' keys, by name
 	shm    map[uint64]*shmAttach  // SysV segments attached, by address
 	semadj map[int]map[uint16]int // SEM_UNDO adjustments, by set and semaphore
 }
 
 func newMemProc(pid int) *memProc {
 	m := &memProc{refs: 1, clearTid: map[int]uint64{}, ownStack: map[int]run{}, ownMem: map[int]int64{}, names: map[uint64]fileName{},
-		shm: map[uint64]*shmAttach{}, semadj: map[int]map[uint16]int{}}
+		nameID: map[fileName]uint64{}, shm: map[uint64]*shmAttach{}, semadj: map[int]map[uint16]int{}}
 	m.setStub(pid)
 	return m
 }
@@ -106,12 +108,15 @@ func (m *memProc) share() *memProc {
 }
 
 // release drops a thread's reference; the last one, the process exiting,
-// lets go of its memory and SysV IPC state.
+// lets go of its memory, its shared mappings and SysV IPC state.
 func (m *memProc) release(g *dguest) {
 	m.mu.Lock()
 	m.refs--
 	last := m.refs == 0
 	ipc := len(m.shm) > 0 || len(m.semadj) > 0
+	if last {
+		m.dropShMaps(g.dfs)
+	}
 	m.mu.Unlock()
 	if !last {
 		return
@@ -227,6 +232,20 @@ func (g *dguest) trackAs(addr, n uint64, anon bool) {
 	defer g.mp.vmMu.Unlock()
 	g.addMem(int64(g.mp.vm.add(addr, addr+alignUp(n), anon)))
 	g.mp.noWrite.sub(addr, addr+alignUp(n))
+}
+
+// nameMap records what /proc/<pid>/maps shows for the mapped [addr, addr+n):
+// w from file offset off. g.mp.mu held.
+func (g *dguest) nameMap(addr, n uint64, w mapWhat, off uint64) {
+	g.mp.vmMu.Lock()
+	defer g.mp.vmMu.Unlock()
+	g.mp.vm.name(addr, addr+alignUp(n), w, off)
+}
+
+// fileWhat is what a mapping of d shows: its name and identity. g.mp.mu
+// held.
+func (g *dguest) fileWhat(d *dfile) mapWhat {
+	return mapWhat{kind: mapFile, id: g.fileNameID(d)}
 }
 
 // untrack forgets the guest mappings in [addr, addr+n). g.mp.mu held.
@@ -503,6 +522,38 @@ func (g *dguest) dropHostStack() {
 	}
 }
 
+// namedEnts appends the host's anonymous-looking [lo, hi) at offset off with
+// protection bits prot, cut where the supervisor's record of the guest's
+// mappings shows a file, an image or the heap there: the host names none of
+// them as the guest knows them (a file may be a copy, or a memfd).
+func (m *memProc) namedEnts(out []mapEnt, lo, hi, off, prot uint64) []mapEnt {
+	m.vmMu.RLock()
+	defer m.vmMu.RUnlock()
+	anon := func(a, b uint64) {
+		if a < b {
+			out = append(out, mapEnt{lo: a, hi: b, off: off + (a - lo), attr: prot | mapAnon<<8})
+		}
+	}
+	at := lo
+	r := m.vm.r
+	for i := sort.Search(len(r), func(i int) bool { return r[i].hi > lo }); i < len(r) && r[i].lo < hi; i++ {
+		v := r[i]
+		if v.what == (mapWhat{}) {
+			continue
+		}
+		plo, phi := max(v.lo, lo), min(v.hi, hi)
+		anon(at, plo)
+		e := mapEnt{lo: plo, hi: phi, aux: v.what.id, attr: prot | v.what.kind<<8}
+		if v.what.filed() {
+			e.off = v.off + (plo - v.lo)
+		}
+		out = append(out, e)
+		at = phi
+	}
+	anon(at, hi)
+	return out
+}
+
 // hostMaps lists the guest's mappings from the stub's own, leaving out the
 // stub's.
 func (g *dguest) hostMaps() ([]mapEnt, bool) {
@@ -547,7 +598,11 @@ func (g *dguest) hostMaps() ([]mapEnt, bool) {
 				attr |= 8
 			}
 		}
-		out = append(out, mapEnt{lo: lo, hi: hi, off: off, attr: attr})
+		if kind != mapAnon {
+			out = append(out, mapEnt{lo: lo, hi: hi, off: off, attr: attr})
+			continue
+		}
+		out = g.mp.namedEnts(out, lo, hi, off, attr&^(0xff<<8))
 	}
 	// Carve the guest's real stack out of whatever host VMA now contains it
 	// (the kernel may have merged it with neighbours), labelled [stack] at its

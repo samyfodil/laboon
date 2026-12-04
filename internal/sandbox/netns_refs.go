@@ -21,6 +21,22 @@ func (fs *dfs) netHold(id int32) {
 	fs.netRefMu.Unlock()
 }
 
+// netHoldLive takes a hold on network namespace id if it is still live, as
+// a namespace found by a walk must be to be held: one whose last holder let
+// go has ended, and its id names nothing.
+func (fs *dfs) netHoldLive(id int32) bool {
+	if id == 0 {
+		return true
+	}
+	fs.netRefMu.Lock()
+	defer fs.netRefMu.Unlock()
+	if fs.netRefs[id] <= 0 {
+		return false
+	}
+	fs.netRefs[id]++
+	return true
+}
+
 // netRelease lets go of a hold on id, ending the namespace with its last one.
 func (fs *dfs) netRelease(id int32) {
 	if id == 0 {
@@ -63,6 +79,16 @@ func (h *nsHold) set(fs *dfs, id int32) {
 	fs.netHold(id)
 	h.drop()
 	h.fs, h.id = fs, id
+}
+
+// hold makes h a hold on id, if that namespace is still live.
+func (h *nsHold) hold(fs *dfs, id int32) bool {
+	if !fs.netHoldLive(id) {
+		return false
+	}
+	h.drop()
+	h.fs, h.id = fs, id
+	return true
 }
 
 func (h *nsHold) drop() {

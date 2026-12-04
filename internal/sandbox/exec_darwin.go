@@ -43,11 +43,11 @@ func (g *dguest) execve(dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 		return fail(lxENOENT)
 	}
 	if ip != "" {
-		lgp, e := g.walkAt(lxAtFdcwd, ip, true)
+		po, e := g.openProgAt(lxAtFdcwd, ip)
 		if e != 0 {
 			return fail(lxENOENT) // the ELF's dynamic linker is missing
 		}
-		s, e := g.execSource(lgp, progOpen{})
+		s, e := g.execSource(po)
 		if e != 0 {
 			return fail(lxENOENT)
 		}
@@ -148,20 +148,10 @@ func elfMach(g *dguest) elf.Machine {
 	return elfMachine
 }
 
-// execSource opens the program at guest path gp, or takes po, the open file
-// execveat(AT_EMPTY_PATH) runs, through the Namespace (resolving symlinks,
-// mounts and the overlay there), so no guest path is mapped to a host path
-// outside the Namespace.
-func (g *dguest) execSource(gp string, po progOpen) (execSrc, lxErrno) {
-	if po.f == nil {
-		rp, e := g.resolve(gp, true)
-		if e != 0 {
-			return execSrc{}, e
-		}
-		if po, e = g.openProg(rp); e != 0 {
-			return execSrc{}, e
-		}
-	}
+// execSource takes po, the program an exec runs, opened through the
+// Namespace, over as what the stub loads, so no guest path is mapped to a host
+// path outside the Namespace.
+func (g *dguest) execSource(po progOpen) (execSrc, lxErrno) {
 	s, err := openExecSrc(g.dfs.tmpDir, po, g.dfs.cloneOf)
 	if err == errNotRegular {
 		return execSrc{}, lxEACCES
@@ -323,7 +313,13 @@ func (g *dguest) execRespawn(t *execTarget, main, interp *execSrc, mainSites, in
 		g.ch.reply(repHost)
 		fs.awaitStubGone(old)
 	}
+	if execStubGoneHook != nil {
+		execStubGoneHook(g)
+	}
 	g.takeOverGroup()
+	fs.mu.Lock()
+	g.ps.execing = false
+	fs.mu.Unlock()
 	g.execDone(t.comm)
 	g.noteExec(gp, t.comm, argv, g.exePin(t, namespace.Loc{}))
 

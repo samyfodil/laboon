@@ -61,6 +61,12 @@ func (g *dguest) cloneVMProc(r cloneReq, cfg Config) int {
 	child.mp = g.mp.share()
 
 	fs.mu.Lock()
+	if g.cloneRefused() {
+		fs.mu.Unlock()
+		child.release()
+		fs.freeSlot(idx)
+		return fail(lxEINTR)
+	}
 	ppid, sig := g.ps.tgid, r.exitSignal
 	if r.flags&lxCloneParent != 0 {
 		ppid, sig = g.ps.ppid, g.ps.exitSignal
@@ -282,7 +288,18 @@ func (g *dguest) cloneThread(r cloneReq, cfg Config) int {
 	child.tgid = g.tgid // one thread group: the child's getpid == the process
 	child.ppid = g.ppid
 	child.ps = g.ps
+	if cloneHook != nil {
+		cloneHook(g)
+	}
 	fs.mu.Lock()
+	if g.cloneRefused() {
+		fs.mu.Unlock()
+		child.release()
+		fs.freeSlot(idx)
+		g.ch.page.ret = errno(lxEINTR)
+		g.ch.reply(repResult)
+		return -1
+	}
 	g.ps.threads++
 	fs.cgStore().charged(r.slot)
 	g.ps.ns.register(tid)
@@ -393,12 +410,26 @@ func (g *dguest) forked(gpid, ret int, cch *channel, stop chan struct{}, event i
 		fs.endServe(gpid, stop, cch) // the parent died before it forked
 		return
 	}
+	if forkReportHook != nil {
+		forkReportHook(gpid, false)
+	}
+	// A child that checked in named its stub and watches it (serveChild), and
+	// may since have exec'd into a fresh stub: the pid reported here is then
+	// of the stub that exec ended, which must not name the process again,
+	// or that stub's end would end the process.
 	fs.mu.Lock()
-	if p := fs.procs[gpid]; p != nil && p.ospid == 0 {
+	p := fs.procs[gpid]
+	ran := p != nil && p.ps.checkedIn
+	if p != nil && !ran && p.ospid == 0 {
 		p.ospid = pid
 	}
 	fs.mu.Unlock()
-	fs.watchStub(pid)
+	if !ran {
+		fs.watchStub(pid)
+	}
+	if forkReportHook != nil {
+		forkReportHook(gpid, true)
+	}
 	if !reported {
 		return
 	}

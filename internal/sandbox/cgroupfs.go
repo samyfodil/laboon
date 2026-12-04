@@ -23,6 +23,14 @@ import (
 // shared by every process of the sandbox, guarded for concurrent syscalls,
 // and lives in the shared dfs rather than a per-guest namespace. Its lock is
 // taken after dfs.mu, which guards the processes' membership.
+//
+// Its directories and files keep an owner, as kernfs does, so a subtree can be
+// delegated (Documentation/admin-guide/cgroup-v2.rst, "Delegation"): chown
+// gives a user a cgroup's directory and its cgroup.procs, and that user then
+// creates cgroups below it, which it owns, and moves processes between them,
+// as far as it may write the common ancestor's cgroup.procs. Its mounts are
+// nsdelegate's: a cgroup namespace's root keeps its resource files from the
+// processes inside.
 type cgStore struct {
 	fs     *dfs
 	mu     sync.Mutex
@@ -41,11 +49,29 @@ type cgGroup struct {
 	fixed   bool              // pids.max was set by the run, not the guest's to change
 	events  uint64            // pids.events max: forks refused by this cgroup's or a descendant's pids.max
 	pending int               // forks and clones by its processes not yet done
+	dir     cgAttr            // its directory's owner and mode
+	made    [2]uint32         // its creator's fsuid and fsgid, its files' owner until chowned
+	fattr   map[string]cgAttr // its files chowned since: by name
 }
+
+// cgAttr is a cgroup directory's or control file's owner and mode.
+type cgAttr struct{ uid, gid, mode uint32 }
+
+// fileAttr is the owner and mode of g's control file name, of default mode perm.
+func (g *cgGroup) fileAttr(name string, perm uint32) cgAttr {
+	if a, ok := g.fattr[name]; ok {
+		return a
+	}
+	return cgAttr{g.made[0], g.made[1], perm}
+}
+
+// cgNsDelegatable are the files a cgroup namespace's root keeps writable to
+// the processes in it (CFTYPE_NS_DELEGATABLE).
+var cgNsDelegatable = map[string]bool{"cgroup.procs": true, "cgroup.threads": true, "cgroup.subtree_control": true}
 
 const cgRoot = "/sys/fs/cgroup"
 
-// cgDirPerm is a cgroup directory's mode; it and its control files are root's.
+// cgDirPerm is the root cgroup directory's mode.
 const cgDirPerm = 0o755
 
 func newCGStore(fs *dfs) *cgStore {
@@ -54,7 +80,7 @@ func newCGStore(fs *dfs) *cgStore {
 }
 
 func newCGGroup(p string, parent *cgGroup, id int) *cgGroup {
-	return &cgGroup{path: p, id: id, parent: parent, subdirs: map[string]*cgGroup{}, files: map[string]string{}, pidsMax: -1}
+	return &cgGroup{path: p, id: id, parent: parent, subdirs: map[string]*cgGroup{}, files: map[string]string{}, pidsMax: -1, dir: cgAttr{mode: cgDirPerm}, fattr: map[string]cgAttr{}}
 }
 
 // rel is g's path in the hierarchy as seen from the cgroup namespace rooted
@@ -225,9 +251,11 @@ func (s *cgStore) setMaxTasks(n int) {
 	s.mu.Unlock()
 }
 
-// change creates (mkdir) or removes (rmdir) the cgroup at gp, a proper path
-// under cgRoot. A cgroup with a live process in it is busy, as Linux's is.
-func (s *cgStore) change(gp string, create bool) lxErrno {
+// change creates (mkdir, with mode) or removes (rmdir) the cgroup at gp, a
+// proper path under cgRoot, for w, who must be able to write its parent
+// directory. A new cgroup and its files are w's, as cgroup_kn_set_ugid makes
+// them. A cgroup with a live process in it is busy, as Linux's is.
+func (s *cgStore) change(w *dguest, gp string, create bool, mode uint32) lxErrno {
 	parent, name := path.Dir(gp), path.Base(gp)
 	s.fs.mu.Lock()
 	defer s.fs.mu.Unlock()
@@ -237,11 +265,17 @@ func (s *cgStore) change(gp string, create bool) lxErrno {
 	if p == nil {
 		return lxENOENT // the parent cgroup does not exist
 	}
+	if c, ok := dacCredOf(&w.ps.cred); ok && !dacPermits(&c, p.dir.uid, p.dir.gid, p.dir.mode, true, mayWrite|mayExec) {
+		return lxEACCES
+	}
 	if create {
 		if p.subdirs[name] != nil {
 			return lxEEXIST
 		}
 		g := newCGGroup(gp, p, s.nextID)
+		c := &w.ps.cred
+		g.made = [2]uint32{c.fsuid, c.fsgid}
+		g.dir = cgAttr{c.fsuid, c.fsgid, mode & 0o7777}
 		s.nextID++
 		p.subdirs[name] = g
 		s.dirs[gp] = g
@@ -272,9 +306,56 @@ func cgroupDir(s *cgStore) *pnode { return s.dirNode(cgRoot) }
 func (s *cgStore) dirNode(gp string) *pnode {
 	return &pnode{
 		kind: pDir, perm: cgDirPerm, owned: true,
-		look: func(name string) *pnode { return s.child(gp, name) },
-		kids: func() []pchild { return s.children(gp) },
+		look:  func(name string) *pnode { return s.child(gp, name) },
+		kids:  func() []pchild { return s.children(gp) },
+		attr:  func() (uint32, uint32, uint32) { return s.attrOf(gp, "", cgDirPerm) },
+		chown: func(uid, gid uint32) error { return s.chown(gp, "", cgDirPerm, uid, gid) },
 	}
+}
+
+// attrOf is the owner and mode of gp's directory (name "") or its control
+// file name, of default mode perm.
+func (s *cgStore) attrOf(gp, name string, perm uint32) (uid, gid, mode uint32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := cgAttr{mode: perm}
+	if g := s.dirs[gp]; g != nil {
+		if name == "" {
+			a = g.dir
+		} else {
+			a = g.fileAttr(name, perm)
+		}
+	}
+	return a.uid, a.gid, a.mode
+}
+
+// chown gives gp's directory (name "") or its control file name another
+// owner, the caller having been found allowed to.
+func (s *cgStore) chown(gp, name string, perm, uid, gid uint32) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g := s.dirs[gp]
+	if g == nil {
+		return lxErr(lxENOENT)
+	}
+	if name == "" {
+		g.dir.uid, g.dir.gid = uid, gid
+		return nil
+	}
+	a := g.fileAttr(name, perm)
+	a.uid, a.gid = uid, gid
+	g.fattr[name] = a
+	return nil
+}
+
+// nsRootFile refuses a write to g's file name, opened by by, when g is the
+// root of the cgroup namespace it was opened in and the file is not one the
+// namespace may write (nsdelegate). The caller holds dfs.mu.
+func (s *cgStore) nsRootFile(g *cgGroup, by *opener, name string) lxErrno {
+	if by.cgns == g && !cgNsDelegatable[name] {
+		return lxEPERM
+	}
+	return 0
 }
 
 func (s *cgStore) child(gp, name string) *pnode {
@@ -317,7 +398,10 @@ func (s *cgStore) fileNode(gp, name string) *pnode {
 	if spec.write || spec.put != nil {
 		perm = 0o644
 	}
-	n := &pnode{kind: pFile, perm: perm, write: spec.write || spec.put != nil, owned: true}
+	n := &pnode{kind: pFile, perm: perm, write: spec.write || spec.put != nil, owned: true,
+		attr:  func() (uint32, uint32, uint32) { return s.attrOf(gp, name, perm) },
+		chown: func(uid, gid uint32) error { return s.chown(gp, name, perm, uid, gid) },
+	}
 	n.gen = func(r *dguest) []byte {
 		switch {
 		case spec.live != nil:
@@ -343,7 +427,7 @@ func (s *cgStore) fileNode(gp, name string) *pnode {
 	}
 	switch {
 	case spec.put != nil:
-		n.put = func(w *dguest, b []byte) lxErrno {
+		n.put = func(w *dguest, by *opener, b []byte) lxErrno {
 			s.fs.mu.Lock()
 			defer s.fs.mu.Unlock()
 			s.mu.Lock()
@@ -352,15 +436,25 @@ func (s *cgStore) fileNode(gp, name string) *pnode {
 			if g == nil {
 				return lxENODEV
 			}
-			return spec.put(s, g, w, strings.TrimSpace(string(b)))
+			if e := s.nsRootFile(g, by, name); e != 0 {
+				return e
+			}
+			return spec.put(s, g, w, by, strings.TrimSpace(string(b)))
 		}
 	case spec.write:
-		n.put = func(_ *dguest, b []byte) lxErrno {
+		n.put = func(_ *dguest, by *opener, b []byte) lxErrno {
+			s.fs.mu.Lock()
+			defer s.fs.mu.Unlock()
 			s.mu.Lock()
-			if g := s.dirs[gp]; g != nil {
-				g.files[name] = string(b)
+			defer s.mu.Unlock()
+			g := s.dirs[gp]
+			if g == nil {
+				return lxENODEV
 			}
-			s.mu.Unlock()
+			if e := s.nsRootFile(g, by, name); e != 0 {
+				return e
+			}
+			g.files[name] = string(b)
 			return 0
 		}
 	}
@@ -376,7 +470,7 @@ type cgFile struct {
 	write bool
 	gen   func() string
 	live  func(s *cgStore, g *cgGroup, r *dguest) string
-	put   func(s *cgStore, g *cgGroup, w *dguest, v string) lxErrno
+	put   func(s *cgStore, g *cgGroup, w *dguest, by *opener, v string) lxErrno
 }
 
 var cgFiles = map[string]cgFile{
@@ -484,16 +578,33 @@ func (s *cgStore) target(w *dguest, v string) (*pstate, lxErrno) {
 }
 
 // moveProc moves the process a pid names into g, as writing cgroup.procs
-// does; pids.max does not hold a move back, as Linux's does not. Both its
-// cgroup and g must be in the writer's cgroup namespace. Write access to the
-// common ancestor's cgroup.procs, which Linux also asks, is the access to
-// this one checked at open, as every cgroup's is root's 0644.
-func (s *cgStore) moveProc(g *cgGroup, w *dguest, v string) lxErrno {
+// does; pids.max does not hold a move back, as Linux's does not. The writer
+// must be able to write the cgroup.procs of the nearest cgroup above both the
+// process's and g (EACCES), the containment of a delegated subtree, and both
+// must be in its cgroup namespace (ENOENT). The writer is the file's opener,
+// with the credentials and cgroup namespace it opened it with, as Linux
+// checks them (since 5.16), not whoever it handed the descriptor to.
+func (s *cgStore) moveProc(g *cgGroup, w *dguest, by *opener, v string) lxErrno {
 	ps, e := s.target(w, v)
 	if e != 0 {
 		return e
 	}
-	if ns := s.cgNsOf(w.ps); !g.under(ns) || !s.cgOf(ps).under(ns) {
+	src := s.cgOf(ps)
+	com := g
+	for !src.under(com) {
+		com = com.parent
+	}
+	if by.dac {
+		a := com.fileAttr("cgroup.procs", 0o644)
+		if !dacPermits(&by.cred, a.uid, a.gid, a.mode, false, mayWrite) {
+			return lxEACCES
+		}
+	}
+	ns := by.cgns
+	if ns == nil {
+		ns = s.root
+	}
+	if !g.under(ns) || !src.under(ns) {
 		return lxENOENT
 	}
 	ps.cg = g
@@ -506,7 +617,7 @@ func (s *cgStore) moveProc(g *cgGroup, w *dguest, v string) lxErrno {
 // moveThread is a write to cgroup.threads: in a domain cgroup a thread moves
 // only with its process, so a thread already in g stays and any other is
 // refused, as Linux refuses it.
-func (s *cgStore) moveThread(g *cgGroup, w *dguest, v string) lxErrno {
+func (s *cgStore) moveThread(g *cgGroup, w *dguest, _ *opener, v string) lxErrno {
 	ps, e := s.target(w, v)
 	if e != 0 {
 		return e
@@ -545,7 +656,7 @@ func (s *cgStore) pidsMaxOf(g *cgGroup, _ *dguest) string {
 	return fmt.Sprintf("%d\n", g.pidsMax)
 }
 
-func (s *cgStore) setPidsMax(g *cgGroup, _ *dguest, v string) lxErrno {
+func (s *cgStore) setPidsMax(g *cgGroup, _ *dguest, _ *opener, v string) lxErrno {
 	if g.fixed {
 		return lxEPERM
 	}

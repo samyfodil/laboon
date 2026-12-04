@@ -48,11 +48,19 @@ func (fs *LinuxFS) openDeep(dir *hostHandle, rel string) (int, os.FileInfo, erro
 }
 
 func (fs *LinuxFS) idAt(dir *hostHandle, name string) (core.NodeID, bool) {
-	fi := &HostInfo{}
-	if unix.Fstatat(dir.fd, name, (*unix.Stat_t)(unsafe.Pointer(&fi.st)), unix.AT_SYMLINK_NOFOLLOW) != nil {
+	fi, err := fs.statAt(dir, name)
+	if err != nil {
 		return core.NodeID{}, false
 	}
 	return fileID(fi), true
+}
+
+func (fs *LinuxFS) statAt(dir *hostHandle, name string) (os.FileInfo, error) {
+	fi := &HostInfo{name: name}
+	if err := unix.Fstatat(dir.fd, name, (*unix.Stat_t)(unsafe.Pointer(&fi.st)), unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return nil, &os.PathError{Op: "lookup", Path: name, Err: err}
+	}
+	return fi, nil
 }
 
 func (fs *LinuxFS) statH(h *hostHandle) (os.FileInfo, error) {

@@ -53,7 +53,7 @@ type memNode struct {
 	atime, mtime, ctime int64 // unix nanoseconds
 
 	kids  map[string]*memNode // directory entries
-	up    *memNode            // a directory's parent, nil once it is removed
+	up    *memNode            // a directory's parent: the one it was last in, once it is removed
 	name  string              // a directory's name in up
 	data  []byte              // regular-file content
 	nlink uint32              // names pointing here (a directory's one name)
@@ -200,9 +200,6 @@ func (f *memFS) Remove(dir Node, name string, isDir bool) error {
 		c.nlink--
 		c.ctime = memNow()
 	}
-	if c.kind == Dir {
-		c.up = nil
-	}
 	d.touch()
 	return nil
 }
@@ -240,9 +237,6 @@ func (f *memFS) Rename(fromDir Node, from string, toDir Node, to string) error {
 		if dst.nlink > 0 {
 			dst.nlink--
 		}
-		if dst.kind == Dir {
-			dst.up = nil
-		}
 	}
 	delete(fd.kids, from)
 	td.kids[to] = src
@@ -265,13 +259,25 @@ func (f *memFS) Locate(n Node) (string, bool) {
 	}
 	var names []string
 	for ; m != f.root; m = m.up {
-		if m.up == nil {
+		if m.up == nil || m.nlink == 0 {
 			return "", false
 		}
 		names = append(names, m.name)
 	}
 	slices.Reverse(names)
 	return strings.Join(names, "/"), true
+}
+
+// Parent is the directory the directory n was last in, kept once n is
+// removed; false for the root.
+func (f *memFS) Parent(n Node) (Node, bool) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	m, ok := n.(*memNode)
+	if !ok || m.fs != f || m.kind != Dir || m.up == nil {
+		return nil, false
+	}
+	return m.up, true
 }
 
 // StatFS reports a tmpfs-shaped statfs: the magic a guest expects for tmpfs and

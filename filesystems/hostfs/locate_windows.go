@@ -28,6 +28,42 @@ func (f *HostDirFS) Locate(n core.Node) (string, bool) {
 	if gone || hn.kind != core.Dir && (!pinned || !ok) {
 		return "", false
 	}
+	if hn.kind == core.Dir {
+		return f.locateDir(hn.id)
+	}
+	return f.below(func(windows.Handle) (string, bool) { return at, true })
+}
+
+// Parent is the directory laboon removed the held directory n from, which n
+// holds: found by its file id wherever it is now, or, once it is removed too,
+// that held node. false for a directory laboon did not remove, which is
+// found where it is (Locate).
+func (f *HostDirFS) Parent(n core.Node) (core.Node, bool) {
+	hn, ok := n.(*HostNode)
+	if !ok || hn.fs != f || hn.kind != core.Dir {
+		return nil, false
+	}
+	up, ok := f.held.upOf(hn.id)
+	if !ok {
+		return nil, false
+	}
+	if rel, ok := f.locateDir(up.id); ok {
+		if pn, err := f.node(rel); err == nil && pn.ID() == up.id {
+			return pn, true
+		}
+	}
+	return up, true
+}
+
+// locateDir is where the directory id is now below f's root, found by its
+// file id.
+func (f *HostDirFS) locateDir(id core.NodeID) (string, bool) {
+	return f.below(func(r windows.Handle) (string, bool) { return dirPath(r, id) })
+}
+
+// below is the path below f's root of the host path find reports, given a
+// handle on the root's volume.
+func (f *HostDirFS) below(find func(r windows.Handle) (string, bool)) (string, bool) {
 	p, err := windows.UTF16PtrFromString(f.root)
 	if err != nil {
 		return "", false
@@ -41,10 +77,9 @@ func (f *HostDirFS) Locate(n core.Node) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if hn.kind == core.Dir {
-		if at, ok = dirPath(r, hn.id); !ok {
-			return "", false
-		}
+	at, ok := find(r)
+	if !ok {
+		return "", false
 	}
 	if strings.EqualFold(at, root) {
 		return "", true

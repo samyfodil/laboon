@@ -41,6 +41,10 @@ type dynMount struct {
 	// view places the mount wherever that directory is now.
 	pt      namespace.Loc
 	release func()
+	// keep takes another hold on what the mount keeps alive (its directory,
+	// a bound network namespace) and returns its release, for a copy of the
+	// mount in a new mount namespace.
+	keep func() func()
 }
 
 // on is whether the mount is on the object at.
@@ -68,6 +72,7 @@ func (g *dguest) pivotRoot(newAddr uint64) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
+	walked(g, "pivot_root", loc)
 	g.setRoot(loc)
 	g.pfs.pivoted.Store(true) // the old root is now stacked here, awaiting one umount
 	return 0
@@ -90,23 +95,33 @@ func (g *dguest) mount(srcAddr, tgtAddr, fsAddr, flags, dataAddr uint64) int64 {
 	if !g.ps.cred.capable(capSysAdmin) {
 		return sErr(lxEPERM)
 	}
-	target, e := g.lookup(lxAtFdcwd, tgtAddr, true)
+	pt, e := g.lookupLoc(lxAtFdcwd, tgtAddr, true)
 	if e != 0 {
 		return sErr(e)
 	}
+	if pt.Node == nil {
+		return sErr(lxENOENT)
+	}
+	defer core.Hold(pt.Node)()
+	walked(g, "mount", pt)
+	target := pt.Path
 	if flags&msBind != 0 {
-		if g.nsFile(srcAddr) {
-			// A container runtime persists a network namespace by bind-mounting
-			// /proc/<pid>/ns/net onto a file under /run/netns. laboon models a
-			// namespace as an id, not a bind-mountable nsfs file; the target
-			// already exists, so accept the mount and record it (pinning the
-			// caller's current network namespace, the usual self/thread-self
-			// source) so statfs reports nsfs there, setns through it rejoins that
-			// same namespace, and the file cannot be removed until it is unmounted.
-			g.dfs.addNsBind(target, g.ps.netns.Load())
-			return 0
+		src, e := g.lookupLoc(lxAtFdcwd, srcAddr, true)
+		if e != 0 {
+			return sErr(e)
 		}
-		return g.mountBind(srcAddr, target)
+		if src.Node == nil {
+			return sErr(lxENOENT)
+		}
+		defer core.Hold(src.Node)()
+		walked(g, "bind", src)
+		if n := nsLink(src); n != nil {
+			return g.mountNs(pt, n)
+		}
+		// The target then resolves to the source's node through a bind.Bind
+		// filesystem, on the same confined backend and chokepoint. MS_REC is a
+		// plain bind: submounts under the source are not replicated.
+		return g.mountOn(pt, bind.Bind(src.FS, src.Node), nil, nil)
 	}
 	fstype, err := g.readCStr(fsAddr)
 	if err != nil {
@@ -119,22 +134,22 @@ func (g *dguest) mount(srcAddr, tgtAddr, fsAddr, flags, dataAddr uint64) int64 {
 		// /dev/shm is provisioned host-backed elsewhere, since it needs a real host
 		// fd for MAP_SHARED; a file mmapped MAP_SHARED on this tmpfs gets ENODEV.
 		data, _ := g.readCStr(dataAddr)
-		return g.mountMem(target, data)
+		return g.mountMem(pt, data)
 	case "mqueue":
 		// It needs only a writable mount point here; the container workloads this
 		// serves do not exercise its object semantics.
-		return g.mountFS(target)
+		return g.mountFS(pt)
 	case "devpts":
-		return g.mountPseudo(target, newPnodeFS(g.ptsDir(), devDevtmp, devptsMagic, target))
+		return g.mountOn(pt, newPnodeFS(g.ptsDir(), devDevtmp, devptsMagic, target), nil, nil)
 	case "proc":
-		return g.mountPseudo(target, newPnodeFS(g.procRoot(), devProc, procMagic, target))
+		return g.mountOn(pt, newPnodeFS(g.procRoot(), devProc, procMagic, target), nil, nil)
 	case "sysfs":
-		return g.mountPseudo(target, newPnodeFS(sysRoot(g.cgStore()), devSys, sysfsMagic, target))
+		return g.mountOn(pt, newPnodeFS(sysRoot(g.cgStore()), devSys, sysfsMagic, target), nil, nil)
 	case "cgroup2":
-		return g.mountPseudo(target, newCgroupFS(g.cgStore(), g.cgroupMountRoot(), target))
+		return g.mountOn(pt, newCgroupFS(g.cgStore(), g.cgroupMountRoot(), target), nil, nil)
 	case "overlay":
 		data, _ := g.readCStr(dataAddr)
-		return g.mountOverlay(target, data)
+		return g.mountOverlay(pt, data)
 	default:
 		return sErr(lxENOSYS)
 	}
@@ -148,7 +163,7 @@ func (g *dguest) mount(srcAddr, tgtAddr, fsAddr, flags, dataAddr uint64) int64 {
 // stays inside the guest's own tree. lowerdir is colon-separated,
 // highest-precedence first; overlayFS takes layers lowest first with the
 // writable top last.
-func (g *dguest) mountOverlay(target, data string) int64 {
+func (g *dguest) mountOverlay(pt namespace.Loc, data string) int64 {
 	lower, upper, _ := parseOverlayOpts(data)
 	if len(lower) == 0 && upper == "" {
 		return sErr(lxEINVAL)
@@ -164,7 +179,7 @@ func (g *dguest) mountOverlay(target, data string) int64 {
 		}
 		layers[len(lower)-1-i] = l
 	}
-	return g.mountOn(target, overlayfs.OverlayFS(layers...))
+	return g.mountOn(pt, overlayfs.OverlayFS(layers...), nil, nil)
 }
 
 // overlayLayer presents the directory a guest overlay mount names as a layer as
@@ -173,15 +188,13 @@ func (g *dguest) mountOverlay(target, data string) int64 {
 // layer's files: the whiteout and opaque markers the nested union reads and
 // writes there are then its own, not hidden by the outer union.
 func (g *dguest) overlayLayer(p string) (core.FileSystem, lxErrno) {
-	gp, e := g.walkAt(lxAtFdcwd, p, true)
-	if e != 0 {
+	loc, e := g.walkLocAt(lxAtFdcwd, p, true)
+	switch {
+	case e != 0:
 		return nil, e
-	}
-	loc, err := g.vns().Resolve(gp, true)
-	if err != nil {
-		return nil, osErrno(err)
-	}
-	if loc.Node.Kind() != core.Dir {
+	case loc.Node == nil:
+		return nil, lxENOENT
+	case loc.Node.Kind() != core.Dir:
 		return nil, lxENOTDIR
 	}
 	fsys, n := loc.FS, loc.Node
@@ -218,7 +231,7 @@ func parseOverlayOpts(data string) (lower []string, upper, work string) {
 // them directly. The root is sticky and world-writable unless a mode= option
 // sets its permission bits; size= and nr_inodes= bound it as they bound the
 // kernel's.
-func (g *dguest) mountMem(target, data string) int64 {
+func (g *dguest) mountMem(pt namespace.Loc, data string) int64 {
 	o, e := parseTmpfs(data)
 	if e != 0 {
 		return sErr(e)
@@ -233,7 +246,7 @@ func (g *dguest) mountMem(target, data string) int64 {
 	if err := t.Root().SetAttr(core.AttrUpdate{Mode: &o.mode}); err != nil {
 		return sErr(osErrno(err))
 	}
-	return g.mountPseudo(target, t)
+	return g.mountOn(pt, t, nil, nil)
 }
 
 // remount changes a tmpfs mount's size= and nr_inodes= as the kernel's
@@ -242,13 +255,12 @@ func (g *dguest) remount(tgtAddr, flags, dataAddr uint64) int64 {
 	if flags&msBind != 0 {
 		return 0
 	}
-	target, e := g.lookup(lxAtFdcwd, tgtAddr, true)
+	loc, e := g.lookupLoc(lxAtFdcwd, tgtAddr, true)
 	if e != 0 {
 		return sErr(e)
 	}
-	at, mfs := g.vns().MountOf(target)
-	t, ok := mfs.(tmpfsFS)
-	if at != target || !ok {
+	t, ok := loc.FS.(tmpfsFS)
+	if !ok || loc.Node == nil || loc.Node.ID() != t.Root().ID() {
 		return 0
 	}
 	if !g.ps.cred.capable(capSysAdmin) {
@@ -364,37 +376,145 @@ func (fs *dfs) newTmpfs(o tmpfsOpts) (tmpfsFS, error) {
 	return tmpfsFS{q}, nil
 }
 
-// mountPseudo mounts a synthetic filesystem (proc, sysfs, cgroup2) at target. A
-// container runtime remounts these inside the container after pivot_root; the
-// pseudo content is generated per reading guest, so the single shared instance
-// still reports each reader's own view.
-func (g *dguest) mountPseudo(target string, mfs core.FileSystem) int64 {
-	return g.mountOn(target, mfs)
-}
-
-// mountOn mounts mfs on the directory target names and records the mount
-// in the shared table, holding that directory and tagged with the caller's
-// mount namespace, then bumps the generation so every guest rebuilds its
-// view to include it. Tagging is what lets dropMntnsMounts tear it down when
-// the container that made it exits.
-func (g *dguest) mountOn(target string, mfs core.FileSystem) int64 {
-	pt, err := g.vns().Resolve(target, true)
-	if err != nil {
-		return sErr(osErrno(err))
+// mountOn mounts mfs on the object a mount's walk found at at, wherever a
+// rename has taken it since, and records the mount in the shared table, tagged
+// with the caller's mount namespace, then bumps the generation so every guest
+// rebuilds its view to include it. Tagging is what lets dropMntnsMounts tear
+// it down when the container that made it exits. release, if set, ends with
+// the mount; on a failure it ends now. A synthetic filesystem (proc, sysfs,
+// cgroup2) mounted here generates its content per reading guest, so the
+// single shared instance still reports each reader's own view.
+func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, held func(), keep func() func()) int64 {
+	fs := g.dfs
+	fail := func(e lxErrno) int64 {
+		if held != nil {
+			held()
+		}
+		return sErr(e)
+	}
+	// As Linux's graft_tree, a directory goes only on a directory, and
+	// anything else only on a non-directory.
+	if (at.Node.Kind() == core.Dir) != (mfs.Root().Kind() == core.Dir) {
+		return fail(lxENOTDIR)
+	}
+	fs.mountMu.Lock()
+	defer fs.mountMu.Unlock()
+	pt, ok := g.vns().Locate(at)
+	if !ok {
+		return fail(lxENOENT)
 	}
 	if g.vns().IsMount(pt.Path) {
 		// On another mount's root: each view places that mount at its point
 		// (a guest's own /proc is a filesystem of that view), so this one
-		// stacks on it there.
+		// stacks on it there. A mount point cannot be renamed, and a rename
+		// above it waits for this mount and then carries it (moveMounts).
 		pt = namespace.Loc{Path: pt.Path}
 	}
 	g.vns().MountOn(pt, mfs)
-	fs := g.dfs
+	// A directory is held so the mount stays on it wherever it goes. Another
+	// mount point cannot be renamed or removed while mounted, so only a rename
+	// above it moves it, which moveMounts follows; holding a host file would
+	// also keep an NTFS host from renaming any directory above it.
+	holdDir := func() func() {
+		if pt.Node != nil && pt.Node.Kind() == core.Dir {
+			return core.Hold(pt.Node)
+		}
+		return func() {}
+	}
+	again := func() func() {
+		d := holdDir()
+		if keep == nil {
+			return d
+		}
+		k := keep()
+		return func() {
+			d()
+			k()
+		}
+	}
+	end := holdDir()
+	if held != nil {
+		d := end
+		end = func() {
+			d()
+			held()
+		}
+	}
 	fs.dynMu.Lock()
-	fs.dynMounts = append(fs.dynMounts, dynMount{at: pt.Path, mfs: mfs, ns: g.ps.mntns, pt: pt, release: core.Hold(pt.Node)})
+	fs.dynMounts = append(fs.dynMounts, dynMount{at: pt.Path, mfs: mfs, ns: g.ps.mntns, pt: pt, release: end, keep: again})
 	fs.dynMu.Unlock()
 	fs.dynGen.Add(1)
 	return 0
+}
+
+// mountNs bind-mounts the namespace file n onto the file at, as a container
+// runtime persists a network namespace by binding /proc/<pid>/ns/net onto a
+// file under /run/netns. The mount is a one-file filesystem showing n: statfs
+// reports nsfs there, the file cannot be removed or renamed while mounted, and
+// an open of it holds the network namespace n names (pinned while mounted),
+// which setns through that descriptor joins. The bind may pin only a network
+// namespace its maker could join by opening n (mayEnterNetns), and only one
+// still live: the walk that found n held nothing.
+func (g *dguest) mountNs(at namespace.Loc, n *pnode) int64 {
+	b := &pnode{kind: pLink, perm: n.perm, target: n.target}
+	if !isNetLink(n) {
+		return g.mountOn(at, newPnodeFS(b, devProc, nsfsMagic, at.Path), nil, nil)
+	}
+	fs := g.dfs
+	if !n.pins && !g.mayEnterNetns(n.netns) {
+		return sErr(lxEPERM)
+	}
+	if !fs.netHoldLive(n.netns) {
+		return sErr(lxENOENT)
+	}
+	b.pins, b.netns = true, n.netns
+	release := func() { fs.netRelease(b.netns) }
+	keep := func() func() {
+		fs.netHold(b.netns)
+		return release
+	}
+	return g.mountOn(at, newPnodeFS(b, devProc, nsfsMagic, at.Path), release, keep)
+}
+
+// inheritMounts gives the new mount namespace child a copy of each mount of
+// its parent namespace parent, as CLONE_NEWNS copies the creator's mount
+// tree. A copy is child's own mount, holding what the original holds, so it
+// outlives parent's mounts and an umount in either namespace leaves the
+// other's. The root namespace's mounts are in every view, so a child of it
+// copies nothing.
+func (fs *dfs) inheritMounts(parent, child int) {
+	if parent == 0 {
+		return
+	}
+	fs.dynMu.Lock()
+	var dm []dynMount
+	for _, m := range fs.dynMounts {
+		dm = append(dm, m)
+		if m.ns == parent {
+			c := m
+			c.ns, c.release = child, m.keep()
+			dm = append(dm, c)
+		}
+	}
+	copied := len(dm) != len(fs.dynMounts)
+	if copied {
+		fs.dynMounts = dm
+	}
+	fs.dynMu.Unlock()
+	if copied {
+		fs.dynGen.Add(1)
+	}
+}
+
+// dropMounts ends every mount(2) mount as the run ends.
+func (fs *dfs) dropMounts() {
+	fs.dynMu.Lock()
+	dm := fs.dynMounts
+	fs.dynMounts = nil
+	fs.dynMu.Unlock()
+	for _, m := range dm {
+		m.release()
+	}
 }
 
 // moveMounts carries the mounts below op to np (and below np to op, for an
@@ -440,17 +560,21 @@ func (g *dguest) moveMounts(op, np string, exchange bool) {
 }
 
 // relocated records that a view found the mount of mfs on its directory at
-// p, so the table names where it is now.
+// p, so the table names where it is now (for each namespace's copy of it).
 func (fs *dfs) relocated(mfs core.FileSystem, p string) {
 	fs.dynMu.Lock()
 	defer fs.dynMu.Unlock()
+	var moved []dynMount
 	for i, m := range fs.dynMounts {
 		if m.mfs == mfs && m.at != p {
-			moved := slices.Clone(fs.dynMounts)
+			if moved == nil {
+				moved = slices.Clone(fs.dynMounts)
+			}
 			moved[i].at, moved[i].pt.Path = p, p
-			fs.dynMounts = moved
-			return
 		}
+	}
+	if moved != nil {
+		fs.dynMounts = moved
 	}
 }
 
@@ -492,6 +616,21 @@ func (fs *dfs) detachMounts(gone namespace.Loc) {
 	}
 }
 
+// leftMntns is ps's mount namespace when ps, leaving it, was its last live
+// member, so its mounts are to be dropped; 0 otherwise. fs.mu held.
+func (fs *dfs) leftMntns(ps *pstate) int {
+	ns := ps.mntns
+	if ns == 0 {
+		return 0
+	}
+	for _, p := range fs.pt {
+		if p != ps && !p.zombie && p.mntns == ns {
+			return 0
+		}
+	}
+	return ns
+}
+
 // dropMntnsMounts tears down the mounts a mount namespace created once its last
 // process has exited, as the kernel frees a mount namespace when its final
 // member goes. Without it a container's relocated /proc and tmpfs mounts would
@@ -527,24 +666,16 @@ func (fs *dfs) dropMntnsMounts(ns int) {
 // tracked mount point must report EINVAL (as the kernel does for a non-mount);
 // always reporting success spins that loop forever.
 func (g *dguest) umount2(tgtAddr uint64) int64 {
-	target, e := g.lookup(lxAtFdcwd, tgtAddr, true)
+	root, e := g.lookupLoc(lxAtFdcwd, tgtAddr, true)
 	if e != 0 {
 		return sErr(e)
 	}
+	walked(g, "umount", root)
 	fs := g.dfs
-	if fs.isNsBind(target) {
-		// Detach a persisted namespace bind-mount so the file can then be removed.
-		fs.rmNsBind(target)
-		return 0
-	}
-	var root namespace.Loc
-	if loc, err := g.vns().Resolve(target, true); err == nil && loc.Path == target {
-		root = loc
-	}
 	fs.dynMu.Lock()
 	idx := -1
 	for i, m := range fs.dynMounts {
-		if root.Node != nil && m.mfs == root.FS && root.Node.ID() == m.mfs.Root().ID() {
+		if root.Node != nil && m.mfs == root.FS && root.Node.ID() == m.mfs.Root().ID() && (m.ns == g.ps.mntns || m.ns == 0) {
 			idx = i
 		}
 	}
@@ -568,32 +699,16 @@ func (g *dguest) umount2(tgtAddr uint64) int64 {
 	return sErr(lxEINVAL) // nothing mounted here
 }
 
-// mountBind binds the subtree at source onto target: target then resolves to
-// source's node through a bind.Bind filesystem in the Namespace, so it stays on
-// the same confined backend and chokepoint. MS_REC is treated as a plain bind
-// — submounts under source are not replicated (a single-namespace limitation).
-func (g *dguest) mountBind(srcAddr uint64, target string) int64 {
-	src, e := g.lookup(lxAtFdcwd, srcAddr, true)
-	if e != 0 {
-		return sErr(e)
-	}
-	loc, err := g.vns().Resolve(src, true)
-	if err != nil {
-		return sErr(osErrno(err))
-	}
-	return g.mountOn(target, bind.Bind(loc.FS, loc.Node))
-}
-
 // mountFS mounts a fresh writable filesystem at target, backed by a confined
 // host layer under the run's temp dir (cleaned when the run ends). It is a
 // core.FileSystem in the Namespace, so every path under it resolves through the
 // same chokepoint and confined backend as the rest of the guest's view.
-func (g *dguest) mountFS(target string) int64 {
+func (g *dguest) mountFS(pt namespace.Loc) int64 {
 	backing, err := g.dfs.tmpLayer()
 	if err != nil {
 		return sErr(osErrno(err))
 	}
-	return g.mountPseudo(target, backing)
+	return g.mountOn(pt, backing, nil, nil)
 }
 
 // tmpLayer makes a fresh writable filesystem: a confined host directory under

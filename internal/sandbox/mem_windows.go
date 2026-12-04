@@ -33,6 +33,7 @@ const (
 	lcMapSection  = 0x4c430021 // (fd or -1, off, len, prot) -> section handle in the stub (0 when no byte of the file is past off), key in args[0], section size in args[1], a handle of a host file in the stub in args[2] (else 0)
 	lcSyncBacking = 0x4c430036 // (key): msync of a non-host file's MAP_SHARED mapping; write its backing back to the file
 	lcDropBacking = 0x4c430037 // (key): a MAP_SHARED mapping of a non-host file is unmapped; release its backing
+	lcDropName    = 0x4c43003a // (name): the stub's last mapping of the file it names is unmapped
 	lcCodeSize    = 0x4c430023 // (fd, off, len, addr) -> trampoline bytes
 	lcMapCode     = 0x4c430024 // (fd, off, len, addr, n) -> 0, the n trampoline areas (base, size) in the slot scratch
 	lcIdregs      = 0x4c430035 // () -> the guest's ID_AA64ISAR0/1/2 in args[0..2] (arm64)
@@ -72,6 +73,38 @@ func (g *wguest) mapFile(dg *dguest, fd uint64) (*dfile, lxErrno) {
 		return nil, lxENODEV
 	}
 	return d, 0
+}
+
+// mapName puts in the reply's args[5] the id /proc/<pid>/maps lists the
+// mapping of guest fd just made (r, its result) by: the file's, or 0 for
+// memory no file names (anonymous, /dev/zero, the vDSO). A host-backed file
+// is held under that id, shared or private, as a Linux VMA holds its file,
+// until the stub's last mapping of it goes (lcDropName).
+func (g *wguest) mapName(dg *dguest, fd uint64, r int64) int64 {
+	dg.ch.page.args[5] = 0
+	if r < 0 || fd > 1<<31 {
+		return r
+	}
+	if d, ok := dg.ft.get(int(fd)); ok && !d.isZeroDev() {
+		dg.mp.mu.Lock()
+		id := dg.fileNameID(d)
+		dg.ch.page.args[5] = id
+		if !d.nonHost() {
+			dg.mp.holdFileLocked(id, d)
+		}
+		dg.mp.mu.Unlock()
+	}
+	return r
+}
+
+// dropName lets go of the file the stub's mappings named id held, once the
+// last of them is gone.
+func (dg *dguest) dropName(id uint64) int64 {
+	dg.mp.mu.Lock()
+	h := dg.mp.unholdFileLocked(id)
+	dg.mp.mu.Unlock()
+	dropHolds(h)
+	return 0
 }
 
 // mapFill fills private anonymous memory at addr from [off, off+n) of guest
@@ -433,11 +466,13 @@ func (m *memProc) forkBacking(parent *memProc) {
 		m.backing[key] = &backingRef{sb: r.sb, refs: r.refs}
 		r.sb.reserve(int64(r.refs))
 	}
+	parent.forkFilesLocked(m)
 	parent.adoptHeld(m)
 	m.hadLazy.Store(parent.hadLazy.Load())
 }
 
-// dropBackings releases every backing this address space held, at teardown.
+// dropBackings releases every backing and file this address space held, at
+// teardown.
 func (m *memProc) dropBackings(fs *dfs) {
 	m.mu.Lock()
 	refs := m.backing
@@ -445,7 +480,9 @@ func (m *memProc) dropBackings(fs *dfs) {
 		m.letGoLocked(key, r.sb)
 	}
 	m.backing = map[uint64]*backingRef{}
+	files := m.takeFilesLocked()
 	m.mu.Unlock()
+	dropHolds(files...)
 	for _, r := range refs {
 		fs.release(r.sb, int64(r.refs))
 	}

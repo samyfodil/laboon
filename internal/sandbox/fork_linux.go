@@ -60,6 +60,7 @@ func (m *memProc) forkCopy(fs *dfs, g *dguest) *memProc {
 	c.reserved = slices.Clone(m.reserved)
 	c.fileCode = slices.Clone(m.fileCode)
 	c.vm, c.noWrite = m.vm.clone(), m.noWrite.clone()
+	c.names, c.nameID = maps.Clone(m.names), maps.Clone(m.nameID)
 	c.special = slices.Clone(m.special)
 	c.lay = m.lay
 	c.used = m.used
@@ -295,6 +296,9 @@ func (g *dguest) cloneThread(r cloneReq, cfg Config) int {
 	child.tgid = g.tgid
 	child.ppid = g.ppid
 	child.ps = g.ps
+	if cloneHook != nil {
+		cloneHook(g)
+	}
 	fs.mu.Lock()
 	if g.cloneRefused() {
 		fs.mu.Unlock()

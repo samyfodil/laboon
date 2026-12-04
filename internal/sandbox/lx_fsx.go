@@ -485,12 +485,14 @@ func (g *dguest) unlinkat(dirfd int64, pathAddr uint64, flags int64) int64 {
 		return sErr(errno)
 	}
 	gp := loc.Path
-	if g.dfs.isNsBind(gp) || g.vns().IsMount(gp) {
+	g.dfs.mountMu.RLock()
+	defer g.dfs.mountMu.RUnlock()
+	if g.vns().IsMount(gp) {
 		// A mount point, a namespace file's bind among them; like the kernel,
 		// refuse to remove it until it is unmounted.
 		return sErr(lxEBUSY)
 	}
-	if r, ok := g.pseudoChange(gp, false); ok {
+	if r, ok := g.pseudoChange(gp, false, 0); ok {
 		return r
 	}
 	ploc, e := g.dirOf(loc)
@@ -543,7 +545,7 @@ func (g *dguest) mkdirat(dirfd int64, pathAddr uint64, mode int64) int64 {
 		return sErr(errno)
 	}
 	gp := loc.Path
-	if r, ok := g.pseudoChange(gp, true); ok {
+	if r, ok := g.pseudoChange(gp, true, g.createPerm(mode)); ok {
 		return r
 	}
 	ploc, e := g.createIn(loc)
@@ -578,6 +580,8 @@ func (g *dguest) renameat2(odfd int64, oaddr uint64, ndfd int64, naddr uint64, f
 			return sErr(lxEBUSY)
 		}
 	}
+	g.dfs.mountMu.RLock()
+	defer g.dfs.mountMu.RUnlock()
 	if op == "/" || np == "/" || g.vns().IsMount(op) || g.vns().IsMount(np) {
 		return sErr(lxEBUSY)
 	}
@@ -684,6 +688,16 @@ func (g *dguest) renameat2(odfd int64, oaddr uint64, ndfd int64, naddr uint64, f
 // nil when n is not such a node.
 func fdOfPseudo(n core.Node) *dfile {
 	if pn, ok := n.(*pnodeNode); ok && pn.n != nil && pn.n.kind == pFdObj {
+		return pn.n.fd
+	}
+	return nil
+}
+
+// fdOfLink returns the open file a /proc/<pid>/fd/<n> link names: one
+// fdOfPseudo returns, or a regular file the link jumps to. nil for any other
+// node.
+func fdOfLink(n core.Node) *dfile {
+	if pn, ok := n.(*pnodeNode); ok && pn.n != nil && (pn.n.kind == pFdObj || pn.n.kind == pLink) {
 		return pn.n.fd
 	}
 	return nil
@@ -1124,6 +1138,13 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 		if gid != ^uint32(0) {
 			u.Gid = &gid
 		}
+		cur, e := d.ops.stat(g, d)
+		if e != 0 {
+			return sErr(e)
+		}
+		if e := g.mayChown(cur, uid, gid); e != 0 {
+			return sErr(e)
+		}
 		if u.Uid == nil && u.Gid == nil {
 			return 0
 		}
@@ -1143,6 +1164,9 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 		cur, ce := g.statLoc(loc)
 		if ce != 0 {
 			return sErr(ce)
+		}
+		if e := g.mayChown(cur, uid, gid); e != 0 {
+			return sErr(e)
 		}
 		isSym := loc.Node.Kind() == core.Symlink
 		perm := cur.mode & 0o7777
@@ -1173,6 +1197,9 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 		return sErr(e)
 	}
 	cur := g.linuxStat(t.fi)
+	if e := g.mayChown(cur, uid, gid); e != 0 {
+		return sErr(e)
+	}
 	perm := cur.mode & 0o7777
 	if !t.fi.IsDir() && t.fi.Mode()&os.ModeSymlink == 0 {
 		// chown clears set-user-ID, and set-group-ID when group-executable.
@@ -1366,11 +1393,13 @@ func (g *dguest) statfs(dirfd int64, pathAddr, bufAddr uint64) int64 {
 	var err error
 	var fsp string
 	var fsys core.FileSystem
+	var nsFile bool
 	if pathAddr == 0 {
 		d, ok := g.ft.get(int(dirfd))
 		if !ok {
 			return sErr(lxEBADF)
 		}
+		nsFile = d.isNsFile()
 		fsp = d.name()
 		s, err = g.fdStatfs(d)
 		if !d.held() && !d.fx.opath {
@@ -1384,7 +1413,7 @@ func (g *dguest) statfs(dirfd int64, pathAddr, bufAddr uint64) int64 {
 		if loc.Node == nil {
 			return sErr(lxENOENT)
 		}
-		fsp, fsys = loc.Path, loc.FS
+		fsp, fsys, nsFile = loc.Path, loc.FS, nsLink(loc) != nil
 		s, err = g.statfsLoc(loc)
 	}
 	if err != nil {
@@ -1403,8 +1432,8 @@ func (g *dguest) statfs(dirfd int64, pathAddr, bufAddr uint64) int64 {
 		// real host. Pseudo mounts keep their own magic below.
 		magic = s.Type
 	}
-	if g.dfs.isNsBind(fsp) {
-		magic = 0x6e736673 // NSFS_MAGIC: a persisted namespace file
+	if nsFile {
+		magic = nsfsMagic
 	}
 	put64(b[0:], magic)
 	put64(b[8:], s.Bsize)
@@ -1482,7 +1511,7 @@ func (g *dguest) statfsOf(d *dfile) (core.StatFS, error) {
 		return g.statfsPath(d.name())
 	}
 	switch {
-	case d.pipe != nil:
+	case d.pipe != nil && !d.pipe.named:
 		return core.StatFS{Bsize: 4096, Type: pipefsMagic}, nil
 	case d.sk != nil:
 		return core.StatFS{Bsize: 4096, Type: sockfsMagic}, nil
