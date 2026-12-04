@@ -18,6 +18,18 @@ func BenchmarkMmapLazyFaultHvf(b *testing.B) {
 // the 16 KiB host page holding it holds the end.
 func TestMmapLazyHvf(t *testing.T) {
 	needHvf(t)
+	testMmapLazy4k(t, func(*Config) {})
+}
+
+// TestMmapLazyRosetta runs the same in the Rosetta host, whose pages are 4
+// KiB while the supervisor's backing pages are 16 KiB: a touch of a guest
+// page past the file's end inside the backing's last page faults SIGBUS, and
+// the pages a touch opens are those the supervisor filled.
+func TestMmapLazyRosetta(t *testing.T) {
+	testMmapLazy4k(t, func(c *Config) { c.RosettaHost = true })
+}
+
+func testMmapLazy4k(t *testing.T, set func(*Config)) {
 	exe := guestPath(t, "mmaplazy4k")
 	for _, m := range []struct {
 		mode  string
@@ -48,7 +60,7 @@ func TestMmapLazyHvf(t *testing.T) {
 	} {
 		t.Run(m.mode, func(t *testing.T) {
 			c := patternFS(m.pages)
-			runMmapGuest(t, exe, c, m.want, m.mode)
+			runMmapGuestWith(t, exe, c, m.want, set, m.mode)
 			switch m.mode {
 			case "reuse":
 				checkReuse(t, c)
