@@ -313,6 +313,9 @@ func (g *dguest) execRespawn(t *execTarget, main, interp *execSrc, mainSites, in
 		g.ch.reply(repHost)
 		fs.awaitStubGone(old)
 	}
+	if execStubGoneHook != nil {
+		execStubGoneHook(g)
+	}
 	g.takeOverGroup()
 	fs.mu.Lock()
 	g.ps.execing = false

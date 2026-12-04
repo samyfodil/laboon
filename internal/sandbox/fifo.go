@@ -11,7 +11,10 @@ import "sync"
 // waiting with condWaitIntr so a signal or teardown ends it. Each end then opens
 // the real backend node non-blocking — which succeeds at once, the peer being
 // present — and all data flows through that node with its own end-of-file and
-// SIGPIPE behaviour, so the vfs still owns the pipe.
+// SIGPIPE behaviour, so the vfs still owns the pipe. On darwin, whose poll
+// never reports a FIFO's end of file, the bytes and the counts are a
+// supervisor pipe's instead (fifo_darwin.go), and the node is each end's
+// identity.
 //
 // Only the run's own guest opens count toward the rendezvous. A FIFO shared with
 // a process outside the sandbox (e.g. a bind-mounted one the host also opens)

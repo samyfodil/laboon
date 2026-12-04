@@ -1511,7 +1511,7 @@ func (g *dguest) statfsOf(d *dfile) (core.StatFS, error) {
 		return g.statfsPath(d.name())
 	}
 	switch {
-	case d.pipe != nil:
+	case d.pipe != nil && !d.pipe.named:
 		return core.StatFS{Bsize: 4096, Type: pipefsMagic}, nil
 	case d.sk != nil:
 		return core.StatFS{Bsize: 4096, Type: sockfsMagic}, nil

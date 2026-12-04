@@ -22,7 +22,7 @@ func (n *dnet) fifo(id core.NodeID) *pipeObj {
 	}
 	po := n.fifos[id]
 	if po == nil {
-		po = &pipeObj{io: &bufferPipe{n: n, buf: make([]byte, lxPipeDefSize)}}
+		po = &pipeObj{io: &bufferPipe{n: n, buf: make([]byte, lxPipeDefSize)}, named: true}
 		n.fifos[id] = po
 	}
 	return po

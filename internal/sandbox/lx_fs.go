@@ -67,8 +67,9 @@ type dfs struct {
 	cond *sync.Cond // signalled when a child exits (for wait4)
 	ov   ovState    // ownership/mode side table, inotify watches
 
-	fifoMu sync.Mutex              // guards fifos
-	fifos  map[core.NodeID]*fifoRv // FIFO open rendezvous, by the FIFO object
+	fifoMu sync.Mutex               // guards fifos and fifoPs
+	fifos  map[core.NodeID]*fifoRv  // FIFO open rendezvous, by the FIFO object
+	fifoPs map[core.NodeID]*pipeObj // darwin: each FIFO's supervisor pipe, by the FIFO object
 
 	// mountMu orders a mount's placement against the renames and removals
 	// that move or detach mount points: a mount holds it to find its point and
