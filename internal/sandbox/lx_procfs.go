@@ -67,6 +67,8 @@ type pnode struct {
 	owned  bool                                          // its owner and mode checked against the opener (cgroupfs)
 	attr   func() (uid, gid, mode uint32)                // an owned node's owner and permission bits, if not root's and perm
 	chown  func(uid, gid uint32) error                   // gives an owned node another owner and group
+	netns  int32                                         // a "net:[...]" pLink: the network namespace it names
+	pins   bool                                          // a bound network namespace file: any open of it may hold netns
 }
 
 // owner is n's owner, group and permission bits.
@@ -747,6 +749,9 @@ func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
 			return sErr(lxELOOP), true
 		}
 		d = &dfile{gp: gp, stub: -1, mem: &memFile{n: n, id: loc.Node.ID(), name: path.Base(gp), rd: true}}
+		if isNsLink(n) && isNetLink(n) && (n.pins || g.mayEnterNetns(n.netns)) && !d.netPin.hold(g.dfs, n.netns) {
+			return sErr(lxENOENT), true // the namespace the walk found has ended
+		}
 	default:
 		return sErr(lxELOOP), true
 	}

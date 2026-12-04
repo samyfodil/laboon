@@ -696,6 +696,16 @@ func endWinProcess(child *dguest, code int, err error) {
 	}
 }
 
+// readProgram reads all of the program at gp, an absolute path in the
+// Namespace.
+func (g *dguest) readProgram(gp string) (imageSrc, lxErrno) {
+	po, e := g.openProgPath(gp)
+	if e != 0 {
+		return imageSrc{}, e
+	}
+	return g.readImage(&execSrc{po: po})
+}
+
 // readImage reads all of the program, with its file identity.
 func (g *dguest) readImage(s *execSrc) (imageSrc, lxErrno) {
 	po, e := g.open(s)
