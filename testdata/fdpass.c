@@ -140,6 +140,16 @@ static void shared(void) {
 	close(sv[1]);
 }
 
+// ready waits until fd is readable, or until the child holding ex's write
+// end ends: 1 for fd, 0 for a child that ended without getting to it.
+static int ready(int fd, int ex[2]) {
+	close(ex[1]);
+	struct pollfd p[2] = {{.fd = fd, .events = POLLIN}, {.fd = ex[0], .events = POLLIN}};
+	int n = poll(p, 2, -1);
+	close(ex[0]);
+	return n > 0 && (p[0].revents & POLLIN);
+}
+
 // forked passes a file from a child to its parent over a socketpair and a
 // named stream socket, the two sharing its offset afterwards.
 static void forked(void) {
@@ -167,6 +177,8 @@ static void forked(void) {
 	unlink(a.sun_path);
 	int l = socket(AF_UNIX, SOCK_STREAM, 0);
 	CHECK(l >= 0 && bind(l, (struct sockaddr *)&a, sizeof a) == 0 && listen(l, 4) == 0, "listen");
+	int ex[2];
+	CHECK(pipe(ex) == 0, "exit pipe");
 	pid = fork();
 	if (pid == 0) {
 		int p[2], c = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -178,8 +190,12 @@ static void forked(void) {
 			_exit(2);
 		_exit(0);
 	}
-	int c = accept(l, NULL, NULL);
-	r = recvfd(c);
+	int c = -1;
+	r = -1;
+	if (ready(l, ex)) {
+		c = accept(l, NULL, NULL);
+		r = recvfd(c);
+	}
 	CHECK(r >= 0 && write(r, "hi", 2) == 2, "write passed pipe");
 	close(r);
 	CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0, "named child status %#x", st);
@@ -191,6 +207,7 @@ static void forked(void) {
 	unlink(a.sun_path);
 	int d = socket(AF_UNIX, SOCK_DGRAM, 0);
 	CHECK(d >= 0 && bind(d, (struct sockaddr *)&a, sizeof a) == 0, "bind dgram");
+	CHECK(pipe(ex) == 0, "exit pipe");
 	pid = fork();
 	if (pid == 0) {
 		int s = socket(AF_UNIX, SOCK_DGRAM, 0), fd = scratch("/tmp/fdpass.dchild");
@@ -198,7 +215,7 @@ static void forked(void) {
 			_exit(1);
 		_exit(0);
 	}
-	r = recvfd(d);
+	r = ready(d, ex) ? recvfd(d) : -1;
 	CHECK(r >= 0 && read(r, b, 1) == 1 && b[0] == '4', "dgram passed file %c", b[0]);
 	CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0, "dgram child status %#x", st);
 	close(r);
