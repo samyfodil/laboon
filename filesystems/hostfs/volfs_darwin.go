@@ -34,9 +34,17 @@ func idAct(id core.NodeID, act func(path string) error, named func() bool) error
 	if err != unix.ENOENT || !named() {
 		return err
 	}
+	if VolfsUnservedHook != nil {
+		VolfsUnservedHook(dev, id.Ino)
+	}
 	noVolfs.Store(dev, true)
 	return errNoVolfs
 }
+
+// VolfsUnservedHook, when set, sees a device being taken as one volfs does
+// not serve, with the inode whose act found it so. A temporary diagnostic
+// for the CI host.
+var VolfsUnservedHook func(dev, ino uint64)
 
 // openByID runs act, an open that checks it reached h's object, by h's
 // identity, or by its checked name on a volume volfs does not serve.
