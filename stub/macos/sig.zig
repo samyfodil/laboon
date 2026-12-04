@@ -523,12 +523,16 @@ fn traced() bool {
     return myChan().stdio & STDIO_TRACED != 0;
 }
 
-// publishCtx publishes an x86-64 guest's registers at a signal stop: rip the
-// interrupted pc, rcx and r11 the guest's own, and no syscall.
+// publishCtx publishes the guest's registers at a signal stop: the
+// interrupted pc, and no syscall (x86-64: rcx and r11 the guest's own).
 fn publishCtx(c: *const Ctx) void {
     const s = traceState();
     s.kind = 2;
     s.dirty = 0;
+    if (tstate.arm64) {
+        s.regs = .{ .x = c.x, .sp = c.sp, .pc = c.pc, .pstate = c.pstate & 0xf0000000 };
+        return;
+    }
     s.regs = .{
         .r15 = c.r15, .r14 = c.r14, .r13 = c.r13, .r12 = c.r12, .rbp = c.rbp, .rbx = c.rbx,
         .r11 = c.r11, .r10 = c.r10, .r9 = c.r9, .r8 = c.r8, .rax = c.rax, .rcx = c.rcx,
@@ -543,6 +547,13 @@ fn restoreCtx(c: *Ctx) void {
     const s = traceState();
     s.dirty = 0;
     const g = &s.regs;
+    if (tstate.arm64) {
+        c.x = g.x;
+        c.sp = g.sp;
+        c.pc = g.pc;
+        c.pstate = (c.pstate & ~@as(u64, 0xf0000000)) | (g.pstate & 0xf0000000);
+        return;
+    }
     c.r15 = g.r15;
     c.r14 = g.r14;
     c.r13 = g.r13;
@@ -1325,7 +1336,7 @@ fn dispatchAll(c: *Ctx) bool {
     while (true) {
         var info: Info = undefined;
         var act: Act = undefined;
-        const tr = !tstate.arm64 and traced();
+        const tr = traced();
         if (tr) publishCtx(c);
         const s = take(~ld(&thr().mask), &info, &act);
         if (tr and traceState().dirty != 0) {
@@ -1493,12 +1504,12 @@ noinline fn pendingAfter(frame: [*]u64, r_in: u64) ?u64 {
     while (true) {
         var info: Info = undefined;
         var act: Act = undefined;
-        // An x86-64 tracer at the signal's stop sees the call returned, and
-        // its edits go to the context the guest resumes in.
-        const tr = !tstate.arm64 and traced();
+        // A tracer at the signal's stop sees the call returned, and its
+        // edits go to the context the guest resumes in.
+        const tr = traced();
         if (tr) {
             publishFrame(frame, frame[33]);
-            traceState().regs.rax = r0;
+            if (tstate.arm64) traceState().regs.x[0] = r0 else traceState().regs.rax = r0;
         }
         const s = take(~ld(&thr().mask), &info, &act);
         if (tr and traceState().dirty != 0) r0 = traceRestore(frame);
@@ -2045,7 +2056,7 @@ fn onFault(dsig_in: c_int, si: *std.c.siginfo_t, ctx: ?*anyopaque) callconv(.C) 
     // A synchronous signal cannot be blocked or ignored: the supervisor
     // resets it to the default action, which kills.
     const t = thr();
-    const tr = !tstate.arm64 and traced();
+    const tr = traced();
     if (tr) publishCtx(&c);
     const got: u32 = @truncate(goCallArgs(LC_SIGFAULT, .{ sig, @intFromBool(ld(&t.mask) & bit(sig) != 0), info.a, @as(u32, @bitCast(info.code)), if (tstate.arm64) c.pc else c.rip, 0 }));
     var fsig = sig;

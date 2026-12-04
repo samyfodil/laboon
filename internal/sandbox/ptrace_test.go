@@ -11,12 +11,18 @@ import (
 
 func TestPtrace(t *testing.T) {
 	needHvf(t)
+	testPtrace(t, func(*Config) {})
+}
+
+func testPtrace(t *testing.T, set func(*Config)) {
 	root, exe := guestRoot(t, "ptrace")
 	t.Run("cancel", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
 		out := &ptraceCancelWriter{cancel: cancel}
-		Run(ctx, exe, Config{Args: []string{exe, "cancel"}, RootFS: HostRoot(root), Stdout: out, Stderr: out})
+		cfg := Config{Args: []string{exe, "cancel"}, RootFS: HostRoot(root), Stdout: out, Stderr: out}
+		set(&cfg)
+		Run(ctx, exe, cfg)
 		if !strings.Contains(out.String(), "ready\n") {
 			t.Fatalf("tracee never stopped: %s", out.String())
 		}
@@ -32,7 +38,9 @@ func TestPtrace(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 				defer cancel()
 				var out bytes.Buffer
-				code, err := Run(ctx, exe, Config{Args: []string{exe, mode}, RootFS: HostRoot(root), Stdout: &out, Stderr: &out})
+				cfg := Config{Args: []string{exe, mode}, RootFS: HostRoot(root), Stdout: &out, Stderr: &out}
+				set(&cfg)
+				code, err := Run(ctx, exe, cfg)
 				if err != nil || code != 0 || !strings.HasSuffix(out.String(), "OK\n") {
 					t.Fatalf("code=%d err=%v out=%q", code, err, out.String())
 				}
