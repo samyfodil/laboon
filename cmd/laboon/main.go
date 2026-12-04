@@ -129,6 +129,7 @@ func main() {
 	platform := flag.String("platform", "", "with -image: the image's platform, linux/amd64 or linux/arm64 (default: the host's architecture)")
 	trace := flag.Bool("trace", false, "log guest syscalls to stderr")
 	rejectRWX := flag.Bool("reject-rwx", false, "refuse writable+executable memory (W^X); JIT engines like V8 need it allowed")
+	rosettaHost := flag.Bool("rosetta-host", false, "experimental, macOS arm64: run a non-PIE or 4 KiB-page arm64 guest under Rosetta instead of the Hypervisor.framework VM")
 	maxMem := flag.String("mem", "", "cap guest address space, e.g. 256M, 1G (0 = unlimited)")
 	maxDisk := flag.String("disk", "", "cap the guest's writable root layer, as docker --storage-opt size, and with it its tmpfs mounts, e.g. 256M, 1G (0 = unlimited)")
 	pids := flag.Int("pids", 0, "pids.max of the run's root cgroup, as docker --pids-limit (0 = unlimited)")
@@ -246,6 +247,7 @@ func main() {
 		{*platform != "", laboon.WithPlatform(*platform)},
 		{*trace, laboon.WithTrace(os.Stderr)},
 		{*rejectRWX, laboon.WithRejectRWX()},
+		{*rosettaHost, laboon.WithRosettaHost()},
 		{*net, laboon.WithNet()},
 		{*noNet, laboon.WithNoNet()},
 		{*user != "", laboon.WithUser(*user)},

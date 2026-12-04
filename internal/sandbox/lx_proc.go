@@ -60,6 +60,7 @@ type pstate struct {
 	forked     bool // its stub came from a fork, not an exec of the stub binary
 	shared     bool // a clone(CLONE_VM) child: a thread of its parent's stub, until it execs
 	hvf        bool // darwin: this process runs in the HVF (VM) stub, not the native one
+	rosetta    bool // darwin: this process runs in the Rosetta-hosted arm64 stub (Config.RosettaHost)
 
 	threads int            // live threads, the leader included
 	cloning int            // threads registered whose stub host thread is not yet spawned
@@ -133,7 +134,7 @@ func (p *pstate) forkState(tgid, ppid, exitSignal int) *pstate {
 	ps := &pstate{
 		tgid: tgid, ppid: ppid, pgid: p.pgid, sid: p.sid, forked: true, start: time.Now(),
 		exitSignal: exitSignal, threads: 1, comm: map[int]string{},
-		cred: p.cred.clone(), rlim: p.rlim, sched: p.sched.forked(), hvf: p.hvf,
+		cred: p.cred.clone(), rlim: p.rlim, sched: p.sched.forked(), hvf: p.hvf, rosetta: p.rosetta,
 		personality: p.personality, dumpable: p.dumpable, noNewPrivs: p.noNewPrivs,
 		seccompProg: p.seccompProg, ns: p.ns, uts: p.uts, mntns: p.mntns,
 		cg: p.cg, cgns: p.cgns,

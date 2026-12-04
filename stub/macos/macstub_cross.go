@@ -16,3 +16,10 @@ var BinaryArm64 []byte
 
 //go:embed stub-amd64.bin
 var BinaryAmd64 []byte
+
+// BinaryRosetta is the Rosetta host's x86-64 launcher, which carries the arm64
+// stub built to run inside it (rlaunch.zig, rosetta_root.zig): the stub for an
+// arm64 guest linked below 4 GiB when the hypervisor is not used.
+//
+//go:embed stub-rosetta.bin
+var BinaryRosetta []byte
