@@ -290,11 +290,12 @@ func (fs *DarwinFS) bindSockH(d *hostHandle, name string, bind func(addr string)
 	return inDirFd(d.fd, func() error { return bindExcl(d.fd, name, bind) })
 }
 
+// reachSockH reaches h's socket by its name in its directory's handle,
+// checked to reach it, as bindSockH binds one. A socket cannot be opened, so
+// the connect itself goes by that name: another socket renamed over it
+// between the check and the connect is the one reached.
 func (fs *DarwinFS) reachSockH(h *hostHandle, op func(addr string) error) error {
-	return byID(h, func(dir int, name string) error {
-		if dir == unix.AT_FDCWD {
-			return op(name)
-		}
+	return withName(h, func(dir int, name string, _ *HostInfo) error {
 		return inDirFd(dir, func() error { return op(name) })
 	})
 }

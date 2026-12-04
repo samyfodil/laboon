@@ -13,9 +13,10 @@ import (
 )
 
 // darwin has no O_PATH: a directory's handle is an O_SEARCH descriptor of it,
-// and any other object is reached by its identity through volfs (byID), or,
-// on a volume volfs does not serve, by its name in its directory's handle,
-// checked to still reach it on every use.
+// and any other object is reached through a descriptor of it pinned while it
+// is held, else by its name in its directory's handle, checked to reach it
+// (withName), or through a descriptor opened by that name and checked to be
+// it (objectOpens).
 
 const darwinDirOpen = unix.O_SEARCH | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
 
@@ -79,20 +80,27 @@ func withName(h *hostHandle, op func(dir int, name string, fi *HostInfo) error) 
 	if fileID(fi) != h.id {
 		return unix.ENOENT
 	}
+	if nameCheckedHook != nil {
+		nameCheckedHook(name)
+	}
 	return op(dir.fd, name, fi)
 }
 
-// pinH opens a held regular file by its identity, read-write where the host
-// allows it, so the file is still reached once the name is removed.
+// nameCheckedHook, set only by tests, runs between withName's check and its
+// operation.
+var nameCheckedHook func(name string)
+
+// pinH opens a held regular file by its checked name, read-write where the
+// host allows it, so the file is still reached once the name is removed.
 func (fs *DarwinFS) pinH(h *hostHandle) {
-	pinWith(h, func() (int, error) { return pinByID(h) })
+	pinWith(h, func() (int, error) { return pinByName(h) })
 }
 
-// pinByID opens the regular file h by its identity, read-write where the
-// host allows it.
-func pinByID(h *hostHandle) (int, error) {
+// pinByName opens the regular file h by its checked name, read-write where
+// the host allows it.
+func pinByName(h *hostHandle) (int, error) {
 	var fd int
-	err := byID(h, func(dir int, name string) error {
+	err := withName(h, func(dir int, name string, _ *HostInfo) error {
 		var err error
 		for _, acc := range []int{unix.O_RDWR, unix.O_RDONLY} {
 			if fd, err = openAtRetry(dir, name, acc|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC); err == nil {
@@ -114,7 +122,7 @@ func pinByID(h *hostHandle) (int, error) {
 // it any more, through a duplicate of f, open on it.
 func (fs *DarwinFS) pinFileH(h *hostHandle, f *os.File) {
 	pinWith(h, func() (int, error) {
-		if fd, err := pinByID(h); err == nil {
+		if fd, err := pinByName(h); err == nil {
 			return fd, nil
 		}
 		fd, err := dupHandleFd(f)
@@ -201,10 +209,9 @@ func (fs *DarwinFS) statH(h *hostHandle) (os.FileInfo, error) {
 		return darwinStatFd(int(pin.Fd()))
 	}
 	var out *HostInfo
-	err := byID(h, func(dir int, name string) error {
-		var err error
-		out, err = darwinStatAt(dir, name)
-		return err
+	err := withName(h, func(_ int, _ string, fi *HostInfo) error {
+		out = fi
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -245,13 +252,33 @@ func (fs *DarwinFS) readlinkH(h *hostHandle) (string, error) {
 }
 
 // withObject runs op on a descriptor of h's object itself, a non-directory
-// darwin keeps no descriptor of, where it is pinned; else act runs on the
-// object by its identity (byID).
+// darwin keeps no descriptor of: its pin where it is pinned, else one opened
+// by its checked name and checked to be it. A fifo, a socket or a device
+// cannot be opened so (objectOpens), nor a file the host user has no access
+// to at all: act runs on its checked name in its directory's handle instead,
+// so another object renamed over it between the
+// check and the act is the one acted on.
 func withObject(h *hostHandle, op func(fd int) error, act func(dir int, name string) error) error {
 	if p := h.pinned(); p != nil {
 		return op(int(p.Fd()))
 	}
-	return byID(h, act)
+	if _, err := objectOpens(h.kind); err != nil {
+		return withName(h, func(dir int, name string, _ *HostInfo) error { return act(dir, name) })
+	}
+	return withName(h, func(dir int, name string, _ *HostInfo) error {
+		fd, err := openObject(dir, name, h.kind)
+		if err == unix.EACCES {
+			return act(dir, name)
+		}
+		if err != nil {
+			return err
+		}
+		defer unix.Close(fd)
+		if err := sameObject(fd, h.id); err != nil {
+			return err
+		}
+		return op(fd)
+	})
 }
 
 func openAtRetry(d int, name string, flags int) (int, error) {
@@ -273,7 +300,7 @@ func (fs *DarwinFS) openH(h *hostHandle, flags int) (*os.File, error) {
 	} else {
 		// Nonblocking, so a fifo's open does not wait for its peer; a
 		// truncation waits until the descriptor is known to be h's.
-		err = byID(h, func(dir int, name string) error {
+		err = withName(h, func(dir int, name string, _ *HostInfo) error {
 			if fd, err = openAtRetry(dir, name, of&^unix.O_TRUNC|unix.O_NONBLOCK); err != nil {
 				return err
 			}
