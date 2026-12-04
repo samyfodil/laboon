@@ -470,7 +470,7 @@ func (n *dnet) createVeth(m *netModel, self int32, body, peerBody []byte, target
 // pinned namespace.
 func (g *dguest) resolveNetnsFd(fd int, fallback int32) int32 {
 	if d, ok := g.ft.get(fd); ok {
-		if ns, ok := g.dfs.nsBindNetns(d.name()); ok {
+		if ns, ok := d.pinnedNetns(); ok {
 			return ns
 		}
 	}

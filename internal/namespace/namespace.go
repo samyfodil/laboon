@@ -528,7 +528,7 @@ func (ns *Namespace) Locate(l Loc) (Loc, bool) {
 	if l.Node == nil {
 		return l, true
 	}
-	if r, err := ns.Resolve(l.Path, false); err == nil && sameLoc(r, l) {
+	if r, err := ns.Resolve(l.Path, false); err == nil && SameObject(r, l) {
 		r.Path = absPath(r.Path)
 		return r, true
 	}
@@ -551,7 +551,7 @@ func (ns *Namespace) Locate(l Loc) (Loc, bool) {
 	}
 	for _, mp := range at {
 		p := mp + "/" + rel
-		if r, err := ns.Resolve(p, false); err == nil && sameLoc(r, l) {
+		if r, err := ns.Resolve(p, false); err == nil && SameObject(r, l) {
 			r.Path = absPath(strings.TrimSuffix(r.Path, "/"))
 			return r, true
 		}
@@ -559,9 +559,47 @@ func (ns *Namespace) Locate(l Loc) (Loc, bool) {
 	return Loc{}, false
 }
 
+// up is where ".." goes from the held directory cur that no path reaches (it
+// was removed, or moved where its filesystem cannot find it): the directory
+// its filesystem says it was last in (a Parenter), wherever that directory is
+// now, as Linux's follow_dotdot takes a dentry's d_parent, which a rename
+// moves and a removal leaves. A parent itself removed is gone to as it is.
+// false where the filesystem does not know the parent, for the walk to climb
+// from the path cur had.
+func (ns *Namespace) up(cur Loc) (Loc, bool) {
+	pr, ok := cur.FS.(Parenter)
+	if !ok {
+		return Loc{}, false
+	}
+	pn, ok := pr.Parent(cur.Node)
+	if !ok {
+		return Loc{}, false
+	}
+	pl := Loc{FS: cur.FS, Node: pn, Path: "/" + clean(parent(cur.Path))}
+	if at, ok := ns.Locate(pl); ok {
+		at.Path = strings.TrimSuffix(at.Path, "/")
+		return at, true
+	}
+	if removedDir(pn) {
+		pl.Path = strings.TrimSuffix(pl.Path, "/")
+		return pl, true
+	}
+	return Loc{}, false
+}
+
 // sameLoc is whether a reaches the object held at b.
 func sameLoc(a, b Loc) bool {
 	return a.Node != nil && (b.FS == nil || a.FS == b.FS) && a.Node.ID() == b.Node.ID()
+}
+
+// SameObject is whether a reaches the object held at b, by its ID or as a's
+// filesystem knows (a Samer).
+func SameObject(a, b Loc) bool {
+	if sameLoc(a, b) {
+		return true
+	}
+	s, ok := a.FS.(Samer)
+	return ok && a.Node != nil && (b.FS == nil || a.FS == b.FS) && s.Same(a.Node, b.Node)
 }
 
 // A Jumper is a magic link to a held object (a process's root or working
@@ -817,12 +855,16 @@ func (ns *Namespace) walkFrom(o *walkOpts, from Loc, p string, followLast bool) 
 				}
 				continue
 			case first == "..":
-				par := "/" + clean(parent(from.Path))
-				best, bestFS := ns.MountOf(par)
+				to, ok := ns.up(from)
+				if !ok {
+					par := "/" + clean(parent(from.Path))
+					best, bestFS := ns.MountOf(par)
+					to = ns.atFrom(par, best, bestFS)
+				}
 				if rest == "" {
 					rest = "."
 				}
-				return ns.walkFrom(o, ns.atFrom(par, best, bestFS), rest, followLast)
+				return ns.walkFrom(o, to, rest, followLast)
 			}
 			return Loc{}, &fs.PathError{Op: "resolve", Path: p, Err: fs.ErrNotExist}
 		}
@@ -949,6 +991,19 @@ func (ns *Namespace) walkIn(cur Loc, p string, followLast bool, hops int, st *wa
 				st.anchor = Loc{}
 				if l, ok := ns.Locate(cur); ok {
 					cur.Path = strings.TrimSuffix(l.Path, "/")
+				} else if to, ok := ns.up(cur); ok {
+					cur = to
+					mp := ns.mountPointOf(cur.Path)
+					if mp == "" {
+						mp = "/"
+					}
+					ns.enter(st, mp, ns.srcOf(mp))
+					if removedDir(cur.Node) {
+						st.anchor = cur
+					}
+					trail = append(trail[:0], cur)
+					tried = false
+					continue
 				}
 				trail = append(trail[:0], cur)
 			}

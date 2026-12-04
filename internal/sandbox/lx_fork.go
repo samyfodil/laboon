@@ -301,6 +301,16 @@ var (
 	killAllHook      func()
 )
 
+// On darwin, where a forked process's exec starts it in a fresh stub:
+// forkReportHook sees the parent's report of fork child gpid before (done
+// false) and after (done true) the supervisor takes from it the child's stub,
+// and execStubGoneHook sees process g's exec once its old stub is gone, before
+// the new one starts.
+var (
+	forkReportHook   func(gpid int, done bool)
+	execStubGoneHook func(g *dguest)
+)
+
 // superseded reports whether g, a process leader, was replaced by a thread
 // that exec'd: the registry's entry for its pid now serves another channel.
 func (fs *dfs) superseded(g *dguest) bool {
@@ -339,6 +349,7 @@ func (g *dguest) cloneNamespaces(ps *pstate, gpid int, r cloneReq) {
 		ps.uts = g.utsNS().clone()
 	}
 	if flags&lxCloneNewNs != 0 {
+		fs.inheritMounts(g.ps.mntns, fs.nextNsID)
 		ps.mntns = fs.nextNsID // its mounts are dropped when it empties
 		fs.nextNsID++
 	}

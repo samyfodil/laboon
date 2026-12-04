@@ -74,13 +74,20 @@ func pipeWaitError(e lxErrno) error {
 	return lxErr(e)
 }
 
+// readParkHook, when set, sees thread g's blocking read of a pipe, a FIFO or
+// a host stream find nothing to read, before it waits.
+var readParkHook func(g *dguest)
+
 // pipeIOFile is the host file behind a new description of a supervisor pipe,
-// opened acc through d (a reopen of /proc/<pid>/fd/<n>).
+// opened acc through d (a reopen of /proc/<pid>/fd/<n>): the pipe's own, else
+// a duplicate of d's.
 func pipeIOFile(io pipeIO, d *dfile, acc int64) (*os.File, lxErrno) {
 	if f, ok := io.(interface {
 		file(int64) (*os.File, lxErrno)
 	}); ok {
-		return f.file(acc)
+		if hf, e := f.file(acc); hf != nil || e != 0 {
+			return hf, e
+		}
 	}
 	if d.f == nil {
 		return nil, 0

@@ -70,3 +70,64 @@ func TestWalkFromHeld(t *testing.T) {
 		t.Fatalf("../a from removed = %+v %v", loc, err)
 	}
 }
+
+// TestWalkUpFromRemoved walks ".." from a held directory that was removed:
+// it goes to the directory the removed one was last in, wherever that moved
+// since, as Linux follows a removed dentry's d_parent, and from one whose
+// parent was removed too, ".." is that parent and "../.." its own parent.
+func TestWalkUpFromRemoved(t *testing.T) {
+	m := memfs.NewMemFS()
+	ns := NewNamespace(m)
+	mk := func(d string) Node {
+		loc, err := ns.Resolve(parent(d), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := m.Create(loc.Node, d[len(parent(d))+1:], CreateSpec{Kind: Dir, Mode: 0o755})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	rm := func(d string) {
+		loc, err := ns.Resolve(parent(d), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Remove(loc.Node, d[len(parent(d))+1:], true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := mk("/p")
+	c := mk("/p/c")
+	rm("/p/c")
+	root := m.Root()
+	if err := m.Rename(root, "p", root, "q"); err != nil {
+		t.Fatal(err)
+	}
+	mk("/p")
+	w := Walk{Start: Loc{FS: m, Node: c, Path: "/p/c"}}
+	if loc, err := w.Loc(ns, ".."); err != nil || loc.Node.ID() != p.ID() || loc.Path != "/q" {
+		t.Fatalf(".. of a removed dir whose parent moved = %+v %v", loc, err)
+	}
+	if loc, err := w.Loc(ns, "../c"); err != nil || loc.Node != nil || loc.Path != "/q/c" {
+		t.Fatalf("../c of a removed dir whose parent moved = %+v %v", loc, err)
+	}
+
+	mk("/q/m")
+	n := mk("/q/m/n")
+	mn := mk("/q/m/n/x")
+	rm("/q/m/n/x")
+	rm("/q/m/n")
+	mm := mk("/q/m/n")
+	w = Walk{Start: Loc{FS: m, Node: mn, Path: "/q/m/n/x"}}
+	if loc, err := w.Loc(ns, ".."); err != nil || loc.Node.ID() != n.ID() || loc.Node.ID() == mm.ID() {
+		t.Fatalf(".. into a removed parent = %+v %v", loc, err)
+	}
+	if _, err := w.Loc(ns, "../y"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a name below a removed parent: %v", err)
+	}
+	if loc, err := w.Loc(ns, "../.."); err != nil || loc.Path != "/q/m" {
+		t.Fatalf("../.. past a removed parent = %+v %v", loc, err)
+	}
+}

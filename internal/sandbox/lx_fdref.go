@@ -25,6 +25,7 @@ func (d *dfile) releaseAll() {
 	stubFiles.closed(d)
 	d.releaseFx()
 	d.unwatchHost()
+	d.unuseVn()
 	if h := d.fsFile(); h != nil {
 		h.Close() // the File the Namespace opened it through
 	}
@@ -55,6 +56,7 @@ func (d *dfile) releaseAll() {
 	if d.dh != nil {
 		d.dh.Close()
 	}
+	d.netPin.drop()
 }
 
 func (g *dguest) ioctl(fd int64, req, arg uint64) int64 {

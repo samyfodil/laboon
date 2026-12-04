@@ -39,6 +39,7 @@ const (
 	cgroupMagic = 0x63677270
 	tmpfsMagic  = 0x01021994
 	devptsMagic = 0x1cd1
+	nsfsMagic   = 0x6e736673
 )
 
 func (f *pnodeFS) fsType() uint64 { return f.magic }
@@ -199,6 +200,9 @@ func (n *pnodeNode) Open(int) (core.File, error) { return nil, errPseudoOpen }
 func (n *pnodeNode) Jump() (namespace.Loc, bool) {
 	if n.n.jump == nil {
 		return namespace.Loc{}, false
+	}
+	if n.n.pin {
+		n.n.fd.pinVn()
 	}
 	return *n.n.jump, true
 }

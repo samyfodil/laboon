@@ -151,3 +151,78 @@ func TestOverlayHeldDirCopyUpRace(t *testing.T) {
 		rel()
 	}
 }
+
+// xmem is an in-memory filesystem that exchanges two names by three renames.
+type xmem struct{ FileSystem }
+
+func (x xmem) RenameExchange(fromDir Node, from string, toDir Node, to string) error {
+	if err := x.Rename(fromDir, from, fromDir, ".x"); err != nil {
+		return err
+	}
+	if err := x.Rename(toDir, to, fromDir, from); err != nil {
+		return err
+	}
+	return x.Rename(fromDir, ".x", toDir, to)
+}
+
+// TestOverlayHeldIndexedByPath renames and exchanges directories with held
+// nodes below them and elsewhere: each held node follows its object, a
+// rename finds only the held nodes at or below the names it moves, and the
+// index is empty once every hold is released.
+func TestOverlayHeldIndexedByPath(t *testing.T) {
+	f := OverlayFS(memfs.NewMemFS(), xmem{memfs.NewMemFS()}).(*overlay)
+	root := f.Root()
+	mk := func(dir Node, name string, k Kind) Node {
+		t.Helper()
+		n, err := f.Create(dir, name, CreateSpec{Kind: k, Mode: 0o755})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	var rels []func()
+	held := map[string]Node{}
+	for _, d := range []string{"a", "b", "other"} {
+		dn := mk(root, d, Dir)
+		sub := mk(dn, "s", Dir)
+		file := mk(sub, "f", Reg)
+		held[d], held[d+"/s/f"] = dn, file
+		rels = append(rels, Hold(dn), Follow(file), Follow(file))
+	}
+	if got := len(f.heldAt.under("a", nil)); got != 3 {
+		t.Errorf("held at or below a: %d, want 3", got)
+	}
+	if err := f.Rename(root, "a", held["other"], "a2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.RenameExchange(root, "b", held["other"], "a2"); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"a": "b", "a/s/f": "b/s/f",
+		"b": "other/a2", "b/s/f": "other/a2/s/f",
+		"other": "other", "other/s/f": "other/s/f",
+	}
+	for k, n := range held {
+		if p := n.(*overlayNode).path(); p != want[k] {
+			t.Errorf("%s: held path %q, want %q", k, p, want[k])
+		}
+	}
+	for p, n := range map[string]int{"b": 3, "other": 6, "other/a2": 3, "other/s/f": 2} {
+		hs := f.heldAt.under(p, nil)
+		if len(hs) != n {
+			t.Errorf("held at or below %s: %d, want %d", p, len(hs), n)
+		}
+		for _, h := range hs {
+			if _, ok := under(h.n.path(), p, p); !ok {
+				t.Errorf("held at or below %s: %s", p, h.n.path())
+			}
+		}
+	}
+	for _, r := range rels {
+		r()
+	}
+	if len(f.heldAt.kids) != 0 || len(f.heldAt.hs) != 0 || len(f.held) != 0 {
+		t.Errorf("held left after every release: %d %d %d", len(f.heldAt.kids), len(f.heldAt.hs), len(f.held))
+	}
+}

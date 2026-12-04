@@ -40,6 +40,37 @@ func (g *dguest) openProg(gp string) (progOpen, lxErrno) {
 	if err != nil {
 		return progOpen{}, osErrno(err)
 	}
+	return g.openProgLoc(loc)
+}
+
+// openProgPath opens the program at gp, an absolute path in the Namespace,
+// following symlinks.
+func (g *dguest) openProgPath(gp string) (progOpen, lxErrno) {
+	rp, e := g.resolve(gp, true)
+	if e != 0 {
+		return progOpen{}, e
+	}
+	return g.openProg(rp)
+}
+
+// openProgAt opens the program the guest path p names, relative to dirfd, from
+// the node its walk finds, held until it is open: a rename or a swapped
+// symlink after the walk does not change what runs.
+func (g *dguest) openProgAt(dirfd int64, p string) (progOpen, lxErrno) {
+	loc, e := g.walkLocAt(dirfd, p, true)
+	if e != 0 {
+		return progOpen{}, e
+	}
+	defer core.Hold(loc.Node)()
+	walked(g, "interp", loc)
+	return g.openProgLoc(loc)
+}
+
+// openProgLoc is openProg of the object a walk found at loc.
+func (g *dguest) openProgLoc(loc namespace.Loc) (progOpen, lxErrno) {
+	if loc.Node == nil {
+		return progOpen{}, lxENOENT
+	}
 	switch loc.Node.Kind() {
 	case core.Reg:
 	case core.Dir:

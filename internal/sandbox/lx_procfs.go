@@ -60,12 +60,15 @@ type pnode struct {
 	target string                                        // pLink, and the readlink text of a pFdObj
 	jump   *namespace.Loc                                // pLink: the held object a walk through it continues at
 	rdev   uint64                                        // pDev Linux device number
-	fd     *dfile                                        // pFdObj
+	fd     *dfile                                        // pFdObj; a pLink to an open regular file
+	pin    bool                                          // pLink: a walk through it pins fd's node, which no name reaches, first
 	write  bool                                          // pFile: writes accepted (and dropped unless put)
 	put    func(w *dguest, by *opener, b []byte) lxErrno // pFile: applies a write, checked against the file's opener
 	owned  bool                                          // its owner and mode checked against the opener (cgroupfs)
 	attr   func() (uid, gid, mode uint32)                // an owned node's owner and permission bits, if not root's and perm
 	chown  func(uid, gid uint32) error                   // gives an owned node another owner and group
+	netns  int32                                         // a "net:[...]" pLink: the network namespace it names
+	pins   bool                                          // a bound network namespace file: any open of it may hold netns
 }
 
 // owner is n's owner, group and permission bits.
@@ -547,6 +550,7 @@ type pipeIO interface {
 // (open of /proc/<pid>/fd/<n> with the other access mode).
 type pipeObj struct {
 	io    pipeIO
+	named bool // a FIFO's, whose node is on a filesystem the guest names
 	mu    sync.Mutex
 	ends  [2]*dfile    // a live description of the read and the write end
 	sz    atomic.Int32 // F_SETPIPE_SZ capacity, 0 for the default
@@ -731,6 +735,9 @@ func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
 				return sErr(osErrno(err)), true
 			}
 		}
+		if d != n.fd {
+			return g.installD(d, flags), true
+		}
 	case pLink:
 		// A magic namespace link (net:[inode], user:[inode], ...) opens like the
 		// kernel's nsfs: a handle to the namespace, not a path to follow. A plain
@@ -743,6 +750,9 @@ func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
 			return sErr(lxELOOP), true
 		}
 		d = &dfile{gp: gp, stub: -1, mem: &memFile{n: n, id: loc.Node.ID(), name: path.Base(gp), rd: true}}
+		if isNsLink(n) && isNetLink(n) && (n.pins || g.mayEnterNetns(n.netns)) && !d.netPin.hold(g.dfs, n.netns) {
+			return sErr(lxENOENT), true // the namespace the walk found has ended
+		}
 	default:
 		return sErr(lxELOOP), true
 	}
@@ -1025,6 +1035,23 @@ func (t *dguest) fdNode(d *dfile) *pnode {
 		}
 		if !d.held() {
 			return plink(name) // a memfd named by a path: no host object to reopen
+		}
+		if l, ok := d.fileLoc(name); ok {
+			// The kernel's magic link to the file's inode: a walk through it
+			// continues at the node the file was opened through, which its
+			// filesystem follows wherever its names go and, once none is
+			// left, the walk pins through the description's File.
+			var n *pnode
+			if at, ok := t.vns().Locate(l); ok {
+				// A name still reaches it: the node found there, the object's
+				// own, which a node bound to the path it was found at needs.
+				n = jlink(at.Path, at)
+			} else {
+				n = jlink(name+" (deleted)", l)
+				n.pin = true
+			}
+			n.fd = d
+			return n
 		}
 		if t.sameObject(d, namespace.Loc{Path: name}) {
 			return plink(name)
