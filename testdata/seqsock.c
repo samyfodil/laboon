@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -9,6 +10,16 @@
 #include <unistd.h>
 
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s errno=%d\n", __FILE__, __LINE__, #c, errno); return 1; } } while (0)
+
+// ready waits until fd is readable, or until the child holding ex's write
+// end ends: 1 for fd, 0 for a child that ended without getting to it.
+static int ready(int fd, int ex[2]) {
+	close(ex[1]);
+	struct pollfd p[2] = {{.fd = fd, .events = POLLIN}, {.fd = ex[0], .events = POLLIN}};
+	int n = poll(p, 2, -1);
+	close(ex[0]);
+	return n > 0 && (p[0].revents & POLLIN);
+}
 
 // AF_UNIX SOCK_SEQPACKET sockets from socket(): bind, listen, connect and
 // accept across fork, messages sent before the accept, boundaries kept both
@@ -24,6 +35,8 @@ int main(void) {
 	socklen_t tl = sizeof ty;
 	CHECK(getsockopt(ls, SOL_SOCKET, SO_TYPE, &ty, &tl) == 0 && ty == SOCK_SEQPACKET);
 
+	int ex[2];
+	CHECK(pipe(ex) == 0);
 	pid_t p = fork();
 	CHECK(p >= 0);
 	if (p == 0) {
@@ -34,6 +47,7 @@ int main(void) {
 		CHECK(recv(c, buf, sizeof buf, 0) == 4 && memcmp(buf, "pong", 4) == 0);
 		_exit(0);
 	}
+	CHECK(ready(ls, ex));
 	int s = accept(ls, 0, 0);
 	CHECK(s >= 0);
 	CHECK(getsockopt(s, SOL_SOCKET, SO_TYPE, &ty, &tl) == 0 && ty == SOCK_SEQPACKET);

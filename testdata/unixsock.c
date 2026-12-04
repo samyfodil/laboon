@@ -42,8 +42,11 @@ int main(int argc, char **argv) {
 	CHECK(getsockname(s, (struct sockaddr *)&got, &glen) == 0 && strcmp(got.sun_path, path) == 0);
 	CHECK(bind(socket(AF_UNIX, SOCK_STREAM, 0), (struct sockaddr *)&a, len) < 0 && errno == EADDRINUSE);
 	int c = socket(AF_UNIX, SOCK_STREAM, 0);
-	CHECK(connect(c, (struct sockaddr *)&a, len) == 0);
-	int acc = accept(s, 0, 0);
+	// Accept and receive only what the guest's own call queued: a failed
+	// connect or send is a failed check, not a wait that never ends.
+	int ok = connect(c, (struct sockaddr *)&a, len) == 0;
+	CHECK(ok);
+	int acc = ok ? accept(s, 0, 0) : -1;
 	char b[4] = {0};
 	CHECK(acc >= 0 && write(c, "hi", 2) == 2 && read(acc, b, 2) == 2 && strcmp(b, "hi") == 0);
 	glen = sizeof got;
@@ -57,9 +60,10 @@ int main(int argc, char **argv) {
 	struct sockaddr_un a1, a2;
 	socklen_t l1 = addr(&a1, p1, 0), l2 = addr(&a2, p2, 0);
 	CHECK(bind(d1, (struct sockaddr *)&a1, l1) == 0 && bind(d2, (struct sockaddr *)&a2, l2) == 0);
-	CHECK(sendto(d2, "yo", 2, 0, (struct sockaddr *)&a1, l1) == 2);
+	ok = sendto(d2, "yo", 2, 0, (struct sockaddr *)&a1, l1) == 2;
+	CHECK(ok);
 	glen = sizeof got;
-	CHECK(recvfrom(d1, b, sizeof b, 0, (struct sockaddr *)&got, &glen) == 2 && strcmp(got.sun_path, p2) == 0);
+	CHECK(ok && recvfrom(d1, b, sizeof b, 0, (struct sockaddr *)&got, &glen) == 2 && strcmp(got.sun_path, p2) == 0);
 
 	// The guest's abstract names work among its sockets.
 	int ab = socket(AF_UNIX, SOCK_STREAM, 0);
