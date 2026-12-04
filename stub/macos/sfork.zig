@@ -364,6 +364,7 @@ fn place(task: u32, r: mem.ForkRegion, entry: u32) bool {
     const in_window = mem.inWindow(r.addr, r.addr + r.size);
     const fl: c_int = VM_FLAGS_FIXED | (if (in_window) VM_FLAGS_OVERWRITE else 0);
     var at = r.addr;
+    if (tstate.rosetta and r.cur & 4 != 0) return placeTranslated(task, r, entry, in_window);
     switch (r.kind) {
         .empty => return mach_vm_map(task, &at, r.size, 0, fl, 0, 0, 0, r.cur, r.max, r.inherit) == 0,
         .copy, .share => {
@@ -397,4 +398,26 @@ fn place(task: u32, r: mem.ForkRegion, entry: u32) bool {
             return true;
         },
     }
+}
+
+// placeTranslated places executable region r in the Rosetta host's child,
+// whose arm64 code runs only from a mapping made with
+// MAP_TRANSLATED_ALLOW_EXECUTE (rt.zig's mmap), as a mapping of an entry is
+// not: a fresh mapping at its address holding a copy of its bytes. Shared
+// executable memory is copied too, the child's no longer shared.
+fn placeTranslated(task: u32, r: mem.ForkRegion, entry: u32, in_window: bool) bool {
+    const MAP_PRIVATE_ANON: c_int = 0x0002 | 0x1000;
+    const MAP_FIXED: c_int = 0x0010;
+    const p = mmap(@ptrFromInt(r.addr), r.size, 3, MAP_PRIVATE_ANON | (if (in_window) MAP_FIXED else 0), -1, 0) orelse return false;
+    if (@intFromPtr(p) != r.addr) {
+        if (@intFromPtr(p) != std.math.maxInt(usize)) _ = munmap(p, r.size);
+        return false;
+    }
+    if (r.kind != .empty) {
+        var src: u64 = 0;
+        if (mach_vm_map(task, &src, r.size, 0, VM_FLAGS_ANYWHERE, entry, 0, 0, 1, 1, 1) != 0) return false;
+        defer _ = mach_vm_deallocate(task, src, r.size);
+        @memcpy(@as([*]u8, @ptrFromInt(r.addr))[0..r.size], @as([*]const u8, @ptrFromInt(src))[0..r.size]);
+    }
+    return mach_vm_protect(task, r.addr, r.size, 0, r.cur) == 0;
 }

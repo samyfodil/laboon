@@ -646,9 +646,9 @@ func init() {
 }
 
 // guestPageSize is the guest's page size, AT_PAGESZ: the host's 16 KiB, or
-// the 4 KiB pages of a guest under the hypervisor.
+// the 4 KiB pages of a guest under the hypervisor or in the Rosetta host.
 func (g *dguest) guestPageSize() int {
-	if g.ps.hvf {
+	if g.ps.hvf || g.ps.rosetta {
 		return 0x1000
 	}
 	return os.Getpagesize()

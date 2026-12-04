@@ -248,7 +248,8 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 		return 0, err
 	}
 	defer os.Remove(chanFile.Name())
-	defer os.Remove(chanFile.Name() + ".sb") // the stubs' compiled Seatbelt profile
+	defer os.Remove(chanFile.Name() + ".sb")  // the stubs' compiled Seatbelt profile
+	defer os.Remove(chanFile.Name() + ".rsb") // the Rosetta host's
 	defer chanFile.Close()
 	if err := writeSeatbeltPaths(chanFile.Name()); err != nil {
 		return 0, err
@@ -400,13 +401,23 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	entryHvf := needsHvf(&prog) // false for an x86-64 guest: it maps+rewrites, no HVF VM
+	entry := backendFor(&prog, cfg) // native for an x86-64 guest: it maps+rewrites, no HVF VM
+	entryHvf := entry == backendHvf
 	if entryHvf && !hvfAvailable() {
 		return 0, errNoHvf
 	}
 	stubPath := guestStub
-	if entryHvf {
+	var rosettaStub string
+	if rosettaHost(cfg) {
+		if rosettaStub, err = signedRosettaStub(); err != nil {
+			return 0, err
+		}
+	}
+	switch entry {
+	case backendHvf:
 		stubPath = hvfStub
+	case backendRosetta:
+		stubPath = rosettaStub
 	}
 
 	// The guest-visible argv (Config.Args, else just the path). It is passed
@@ -436,7 +447,7 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 		return 0, err
 	}
 	defer brk.close()
-	cmd := &stubCmd{Path: stubPath, Args: stubArgv, Env: cfg.Env, Bootstrap: brk.port}
+	cmd := &stubCmd{Path: stubPath, Args: stubArgv, Env: cfg.Env, Bootstrap: brk.port, Rosetta: entry == backendRosetta}
 	// The stub inherits these as its fds 0-2, and the guest's fds 0-2 are
 	// descriptions the supervisor holds too (stdioFile), so each is a real
 	// file: the caller's own, a pipe to its reader or writer, or /dev/null.
@@ -483,10 +494,11 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 		exe = filepath.Clean("/" + gp)
 	}
 	fs.initProcfs(cmd.Process.Pid, exe, guestArgv, cfg.Env, std.files)
-	fs.newInitProc(cmd.Process.Pid, path, cfg.User).hvf = entryHvf
+	ips := fs.newInitProc(cmd.Process.Pid, path, cfg.User)
+	ips.hvf, ips.rosetta = entryHvf, entry == backendRosetta
 	fs.noteStub(cmd.Process.Pid)
 	fs.run = &runInfo{
-		stub: guestStub, hvfStub: hvfStub, x64: guestX64, chanPath: chanFile.Name(), pgid: cmd.Process.Pid,
+		stub: guestStub, hvfStub: hvfStub, rosettaStub: rosettaStub, x64: guestX64, chanPath: chanFile.Name(), pgid: cmd.Process.Pid,
 		stdin: stdin, stdout: stdout, stderr: stderr,
 		life: lifeR, broker: brk,
 	}

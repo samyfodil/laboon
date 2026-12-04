@@ -12,4 +12,11 @@ ZIG=${ZIG:-/tmp/zig-linux-x86_64-0.13.0/zig}
 	-femit-bin=stub-arm64.bin --dep argtab -Mroot=stub.zig -Margtab=../zig/argtab.zig
 "$ZIG" build-exe -target x86_64-macos -lc -O ReleaseSmall -headerpad 0x200 \
 	-femit-bin=stub-amd64.bin --dep argtab -Mroot=stub.zig -Margtab=../zig/argtab.zig
-rm -f stub-arm64.bin.o stub-amd64.bin.o
+# The Rosetta host (rlaunch.zig): the arm64 stub on rt.zig's libSystem,
+# relocated into a flat image (reloc.zig) that the x86-64 launcher embeds.
+"$ZIG" build-exe -target aarch64-macos -lc -O ReleaseSmall -fentry=_rt_entry \
+	-femit-bin=rt-arm64.macho --dep argtab -Mroot=rosetta_root.zig -Margtab=../zig/argtab.zig
+"$ZIG" run reloc.zig -- rt-arm64.macho rt-arm64.img
+"$ZIG" build-exe -target x86_64-macos -lc -O ReleaseSmall -headerpad 0x200 \
+	-femit-bin=stub-rosetta.bin -Mroot=rlaunch.zig
+rm -f stub-arm64.bin.o stub-amd64.bin.o rt-arm64.macho rt-arm64.macho.o rt-arm64.img stub-rosetta.bin.o
