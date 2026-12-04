@@ -37,10 +37,14 @@ func (n *HostNode) xattrOp(byFd func(int) error, byPath func(string) error) erro
 		return err
 	}
 	id, k := fileID(fi), HostKind(fi)
+	byName := func(d int, name string) error { return inDirFd(d, func() error { return byPath(name) }) }
 	if _, err := objectOpens(k); err != nil {
-		return f.byName(hp, id, func(d int, name string) error { return inDirFd(d, func() error { return byPath(name) }) })
+		return f.byName(hp, id, byName)
 	}
 	o, err := f.openObject(hp, k)
+	if err == unix.EACCES {
+		return f.byName(hp, id, byName)
+	}
 	if err != nil {
 		return err
 	}

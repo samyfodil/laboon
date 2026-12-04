@@ -54,13 +54,13 @@ func TestActsOnObject(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	for name, m := range map[string]os.FileMode{"w": 0o200, "x": 0o100} {
+	for name, m := range map[string]os.FileMode{"w": 0o200, "x": 0o100, "n": 0} {
 		mustWrite(t, at(name), "x")
 		if err := os.Chmod(at(name), m); err != nil {
 			t.Fatal(err)
 		}
 	}
-	nodes := lookupAll(t, f, "r", "l", "d", "p", "s", "w", "x")
+	nodes := lookupAll(t, f, "r", "l", "d", "p", "s", "w", "x", "n")
 
 	for name, n := range nodes {
 		a, err := n.Stat()
@@ -103,12 +103,12 @@ func TestActsOnObject(t *testing.T) {
 	}
 
 	// A file its owner may not read is reached with the access the host
-	// grants: write, else execute.
+	// grants: write, else execute, else, with none, by its checked name.
 	if err := nodes["w"].(*HostNode).Setxattr("user.k", []byte("w"), 0); err != nil {
 		t.Errorf("w: setxattr: %v", err)
 	}
 	readable := uint32(0o644)
-	for _, name := range []string{"w", "x"} {
+	for _, name := range []string{"w", "x", "n"} {
 		n := nodes[name]
 		if err := n.SetAttr(core.AttrUpdate{Mtime: &mtime}); err != nil {
 			t.Errorf("%s: utimes: %v", name, err)

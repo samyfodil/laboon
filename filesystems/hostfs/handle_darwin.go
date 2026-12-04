@@ -254,8 +254,9 @@ func (fs *DarwinFS) readlinkH(h *hostHandle) (string, error) {
 // withObject runs op on a descriptor of h's object itself, a non-directory
 // darwin keeps no descriptor of: its pin where it is pinned, else one opened
 // by its checked name and checked to be it. A fifo, a socket or a device
-// cannot be opened so (objectOpens): act runs on its checked name in its
-// directory's handle instead, so another object renamed over it between the
+// cannot be opened so (objectOpens), nor a file the host user has no access
+// to at all: act runs on its checked name in its directory's handle instead,
+// so another object renamed over it between the
 // check and the act is the one acted on.
 func withObject(h *hostHandle, op func(fd int) error, act func(dir int, name string) error) error {
 	if p := h.pinned(); p != nil {
@@ -266,6 +267,9 @@ func withObject(h *hostHandle, op func(fd int) error, act func(dir int, name str
 	}
 	return withName(h, func(dir int, name string, _ *HostInfo) error {
 		fd, err := openObject(dir, name, h.kind)
+		if err == unix.EACCES {
+			return act(dir, name)
+		}
 		if err != nil {
 			return err
 		}
