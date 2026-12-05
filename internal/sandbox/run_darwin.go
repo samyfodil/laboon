@@ -4,7 +4,6 @@ package sandbox
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"debug/elf"
 	"encoding/binary"
@@ -210,8 +209,7 @@ func (g *dguest) sendRewrite(hint uint64, addrs []uint64) {
 	}
 }
 
-// Run executes the static linux/arm64 ELF at path and returns its exit status.
-func Run(ctx context.Context, path string, cfg Config) (int, error) {
+func runSandbox(path string, cfg Config, ck *ctxKill) (int, error) {
 	if err := initSync(); err != nil {
 		return 0, fmt.Errorf("laboon: os_sync unavailable (needs macOS 14.4+): %w", err)
 	}
@@ -485,7 +483,8 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 	}
 	link.commit()
 	link.done()
-	defer context.AfterFunc(ctx, func() { cmd.Process.Kill() })()
+	ck.arm(func() { unix.Kill(-cmd.Process.Pid, unix.SIGKILL) })
+	defer ck.settle()
 
 	defer fs.term.close()
 	// /proc/self/exe is the binary the kernel actually loaded, which for a #!
@@ -539,7 +538,13 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 		})
 	}
 
-	code, runErr := serve(ch, fs, mp, cfg)
+	code, own, runErr := serve(ch, fs, mp, cfg)
+	if outcomeHook != nil {
+		outcomeHook()
+	}
+	if ck.settle() && !own {
+		runErr = errExited
+	}
 
 	unix.Kill(-fs.run.pgid, unix.SIGKILL) // kill the whole stub process group
 	closeStop(stop)
@@ -564,12 +569,13 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 			return code, nil // exit_group from a thread other than the main one
 		}
 		if ee, ok := waitErr.(*exec.ExitError); ok {
-			if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() && (ws.Signal() == syscall.SIGKILL || ws.Signal() == syscall.SIGSYS) && ctx.Err() == nil {
+			if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() && (ws.Signal() == syscall.SIGKILL || ws.Signal() == syscall.SIGSYS) {
 				// A syscall that reached Darwin unrewritten: the Seatbelt
 				// profile kills a call it does not list, and Darwin raises
 				// SIGSYS for a number it has no call for. A cancelled run's
-				// SIGKILL is the supervisor's own; one sent from outside the
-				// supervisor cannot be told from the profile's.
+				// SIGKILL is the supervisor's own, which Run reports as the
+				// cancellation; one sent from outside the supervisor cannot be
+				// told from the profile's.
 				return 0, ErrKilled
 			}
 		}
@@ -593,7 +599,7 @@ var sigDieHook func(g *dguest)
 // serve loop in miniature: wait for a request, translate Linux->Darwin,
 // perform memory/IO ops in the guest via REP_HOST, answer the rest directly.
 // serve runs the main (pid 1) guest process.
-func serve(ch *channel, fs *dfs, mp *memProc, cfg Config) (int, error) {
+func serve(ch *channel, fs *dfs, mp *memProc, cfg Config) (code int, own bool, err error) {
 	g := newDguest(fs, ch, fs.mem, 0, cfg)
 	g.mp = mp
 	g.pid = 1
@@ -608,16 +614,17 @@ func serve(ch *channel, fs *dfs, mp *memProc, cfg Config) (int, error) {
 	defer g.release()
 	fs.attachConsole(g, fs.con)
 	if err := g.applyInitDir(cfg); err != nil {
-		return 0, err
+		return 0, true, err
 	}
 	publishControl(cfg, fs.initOspid, fs)
 	defer revokeControl(cfg)
-	code, err := serveLoop(g, cfg)
+	code, err = serveLoop(g, cfg)
 	if err == errLeaderGone {
 		// The main thread exited first; the run lasts until its last thread.
-		return fs.leaderExited(g, code), nil
+		code, own = fs.leaderExited(g, code)
+		return code, own, nil
 	}
-	return code, err
+	return code, true, err
 }
 
 // serveLoop drives one guest process's syscalls until it exits, returning its

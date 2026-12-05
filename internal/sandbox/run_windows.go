@@ -4,7 +4,6 @@ package sandbox
 
 import (
 	"bytes"
-	"context"
 	"crypto/rand"
 	"debug/elf"
 	"encoding/binary"
@@ -58,9 +57,7 @@ var testNoFSIslands bool
 // testUpper, when set by a test, is a writable layer kept across runs.
 var testUpper string
 
-// Run executes the Linux program at path (inside the root filesystem) and returns its
-// exit status.
-func Run(ctx context.Context, prog string, cfg Config) (int, error) {
+func runSandbox(prog string, cfg Config, ck *ctxKill) (int, error) {
 	if len(cfg.Args) == 0 {
 		return 0, errors.New("no argv")
 	}
@@ -68,7 +65,7 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 		cfg.Env = []string{} // a nil env is empty, never the supervisor's own
 	}
 	cfg.Trace = syncTrace(cfg.Trace)
-	r := &procRun{cfg: cfg, cache: cfg.Cache}
+	r := &procRun{cfg: cfg, cache: cfg.Cache, ck: ck}
 	if r.cache == nil {
 		r.cache = defaultCache()
 	}
@@ -162,15 +159,7 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 	fs.attachConsole(dg)
 	defer fs.term.close()
 
-	ended := make(chan struct{})
-	defer close(ended)
-	go func() {
-		select {
-		case <-ctx.Done():
-			windows.TerminateJobObject(job, 130)
-		case <-ended:
-		}
-	}()
+	defer ck.settle()
 
 	src, argv, e := initProgram(dg, exe, cfg.Args)
 	if e != 0 {
@@ -192,9 +181,17 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 	publishControl(cfg, fs.initOspid, fs)
 	defer revokeControl(cfg)
 	code, err := serveGuest(dg)
+	own := true
 	if err == errLeaderGone {
 		dg.release()
-		code, err = fs.leaderExited(dg, code), nil
+		code, own = fs.leaderExited(dg, code)
+		err = nil
+	}
+	if outcomeHook != nil {
+		outcomeHook()
+	}
+	if ck.settle() && !own {
+		err = errExited
 	}
 	// The rest of the run goes with pid 1, as a pid namespace's does.
 	windows.TerminateJobObject(job, 128+9)
@@ -231,6 +228,7 @@ type procRun struct {
 	cache *rewrite.Cache
 	chans *chanMap
 	job   windows.Handle
+	ck    *ctxKill // ends the run when its context ends
 	pool  stubPool
 	code  codeReg // code in shared memory, across the run's stubs (codereg.go)
 }
@@ -262,6 +260,12 @@ func (r *procRun) boot(dg *dguest, src imageSrc, argv, env []string, ready func(
 		return nil, err
 	}
 	dg.mp.w = w
+	if dg.ps.tgid == 1 {
+		// A job takes a stub started after it was terminated as a live
+		// member, so each of pid 1's stubs arms the kill anew.
+		job := r.job
+		r.ck.arm(func() { windows.TerminateJobObject(job, cancelCode) })
+	}
 	fs := dg.dfs
 	if pid, err := windows.GetProcessId(sp.proc); err == nil {
 		fs.mu.Lock()

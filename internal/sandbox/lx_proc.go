@@ -70,6 +70,7 @@ type pstate struct {
 
 	leaderGone bool          // the leader exited first; the last thread ends the process
 	leaderCode int           // its exit code, the process's status on Linux
+	groupDied  bool          // its last thread ended with its stub, not on an exit
 	heldSlot   int           // the gone leader's slot, which holds the process's signal record: finishGroup frees it
 	ended      chan struct{} // closed when a leader-gone process's last thread ends
 
@@ -555,8 +556,9 @@ var errLeaderGone = errors.New("leader thread exited")
 // other threads run, as Linux keeps the process (and its pid) until the last
 // thread is gone; the process then reports the leader's code. It waits for
 // that end and returns the code to report (pid 1's serve returns it as the
-// run's status).
-func (fs *dfs) leaderExited(g *dguest, code int) int {
+// run's status), and for pid 1 whether the process ended on its own rather
+// than with its stub.
+func (fs *dfs) leaderExited(g *dguest, code int) (int, bool) {
 	fs.mu.Lock()
 	ps := g.ps
 	ps.leaderGone, ps.leaderCode = true, code
@@ -587,9 +589,9 @@ func (fs *dfs) leaderExited(g *dguest, code int) int {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if ps.exiting {
-		return ps.exitCode & 0xff
+		return ps.exitCode & 0xff, true
 	}
-	return ps.leaderCode & 0xff
+	return ps.leaderCode & 0xff, ps.ended == nil && !ps.groupDied
 }
 
 // finishGroup ends a process whose leader exited first, once its last thread
@@ -606,6 +608,7 @@ func (fs *dfs) finishGroup(ps *pstate, err error) {
 		fs.endStub(ps)
 	}
 	fs.mu.Lock()
+	ps.groupDied = err != nil
 	if ps.ended != nil {
 		close(ps.ended)
 		ps.ended = nil
