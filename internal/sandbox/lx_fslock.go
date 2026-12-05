@@ -124,14 +124,13 @@ func (il *inodeLocks) gc(k lkey) {
 // waitLocks parks until the lock table changes (every release says so, a
 // holder's close and exit included), the guest goes away or a signal arrives.
 // It drops and retakes locks.mu. It returns 0 to retry, else what the call
-// returns.
+// returns: a signal pending when the caller found the lock taken, as a wake
+// lets the caller look at the lock again first.
 func (g *dguest) waitLocks() int64 {
 	if locks.gen == nil {
 		locks.gen = make(chan struct{})
 	}
 	gen := locks.gen
-	locks.mu.Unlock()
-	defer locks.mu.Lock()
 	var kick chan struct{}
 	if t := g.sigs().thread(g.pid); t != nil {
 		kick = t.kick()
@@ -139,12 +138,11 @@ func (g *dguest) waitLocks() int64 {
 	if g.sigIntr() {
 		return restartSys
 	}
+	locks.mu.Unlock()
+	defer locks.mu.Lock()
 	select {
 	case <-gen:
 	case <-kick:
-		if g.sigIntr() {
-			return restartSys
-		}
 	case <-g.ch.done:
 		return sErr(lxEINTR)
 	case <-g.ch.stop:

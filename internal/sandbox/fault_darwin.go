@@ -15,9 +15,6 @@ import (
 func (g *dguest) readStreamFaulting(f *os.File, buf []byte, nonblock bool) (int, error) {
 	fd := hostFd(f)
 	for {
-		if !nonblock && g.sigIntr() {
-			return 0, errSigIntr
-		}
 		held, err := unix.IoctlGetInt(fd, hostFIONREAD)
 		switch {
 		case err != nil && len(buf) == 0, err == nil && held > len(buf):

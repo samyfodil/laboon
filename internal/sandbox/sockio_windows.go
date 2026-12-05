@@ -750,6 +750,9 @@ func (g *dguest) recv(d *dfile, want, oobCap int, flags uint32) (recvResult, lxE
 			}
 			return r, lxEAGAIN
 		}
+		if readParkHook != nil {
+			readParkHook(g)
+		}
 		if e := g.wait(n, end); e != 0 {
 			if len(r.data) > 0 {
 				break

@@ -1055,7 +1055,10 @@ func (g *dguest) shutdown(fd int64, how int) int64 {
 // for a blocking guest socket the call then parks on Go's poller (the write
 // side when write is set) and retries, until timeo (0 = none) runs out (EAGAIN,
 // as Linux reports an expired SO_RCVTIMEO/SO_SNDTIMEO) or the guest is torn
-// down. The first attempt never parks, so ready I/O costs no timer.
+// down. The first attempt never parks, so ready I/O costs no timer. A signal
+// ends only a wait: op runs again after every wake, and the call is
+// interrupted only when that finds nothing either, as Linux's socket waits
+// look at their condition first.
 func (g *dguest) sockIO(d *dfile, write, nonblock bool, timeo time.Duration, op func(fd int) error) error {
 	rc, err := d.f.SyscallConn()
 	if err != nil {
@@ -1066,7 +1069,10 @@ func (g *dguest) sockIO(d *dfile, write, nonblock bool, timeo time.Duration, op 
 		opErr = op(int(fd))
 		return opErr != unix.EAGAIN
 	}
-	if err := rc.Control(func(fd uintptr) { call(fd) }); err != nil {
+	try := func() bool {
+		return rc.Control(func(fd uintptr) { call(fd) }) == nil
+	}
+	if !try() {
 		return unix.EBADF
 	}
 	if opErr != unix.EAGAIN || nonblock || timeo < 0 {
@@ -1095,6 +1101,9 @@ func (g *dguest) sockIO(d *dfile, write, nonblock bool, timeo time.Duration, op 
 			unpark()
 			return unix.EINTR
 		}
+		if !write && readParkHook != nil {
+			readParkHook(g)
+		}
 		if write {
 			err = rc.Write(call)
 		} else {
@@ -1107,14 +1116,14 @@ func (g *dguest) sockIO(d *dfile, write, nonblock bool, timeo time.Duration, op 
 		if !errors.Is(err, os.ErrDeadlineExceeded) {
 			return unix.EBADF
 		}
+		if !try() {
+			return unix.EBADF
+		}
+		if opErr != unix.EAGAIN {
+			return opErr
+		}
 		if !end.IsZero() && !time.Now().Before(end) {
 			return unix.EAGAIN
-		}
-		if g.sigIntr() {
-			return unix.Errno(errRestart)
-		}
-		if g.ch.dead() {
-			return unix.EINTR
 		}
 	}
 }

@@ -49,6 +49,9 @@ func (g *dguest) fifoDesc(loc namespace.Loc, gp string, flags int64) (*dfile, lx
 		nf.Close()
 		return nil, lxENXIO
 	}
+	if fifoOpenHook != nil {
+		fifoOpenHook(g, acc)
+	}
 	if acc != lxOWronly {
 		p.readers++
 		p.touch(1, ^uint16(0))

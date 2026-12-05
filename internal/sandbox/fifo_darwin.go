@@ -58,6 +58,9 @@ func (g *dguest) fifoDesc(loc namespace.Loc, gp string, flags int64) (*dfile, lx
 	if acc == lxORdonly && nonblock && p.writers == 0 {
 		d.fx.pipeSeen.Store(p.wgen + 1)
 	}
+	if fifoOpenHook != nil {
+		fifoOpenHook(g, acc)
+	}
 	p.openLocked(acc)
 	if acc == lxORdonly && !nonblock {
 		for gen := p.wgen; p.writers == 0 && p.wgen == gen; {

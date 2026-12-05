@@ -273,8 +273,9 @@ func (p *pipeEnd) watcher() {
 	}
 }
 
-// acquire takes the end's lock: at once or not at all when nonblocking, else
-// waiting until a signal or the writer's death.
+// acquire takes the end's lock: at once or not at all when nonblocking (as
+// with a signal already pending), else waiting until a signal or the writer's
+// death.
 func (p *pipeEnd) acquire(g *dguest, wake windows.Handle, nb bool) bool {
 	if nb {
 		e, _ := windows.WaitForSingleObject(p.lock, 0)
@@ -303,19 +304,19 @@ func (p *pipeEnd) read(g *dguest, d *dfile, b []byte, nb, whole bool) (int, erro
 	if len(b) == 0 && !whole {
 		return 0, nil
 	}
+	// A signal pending (or teardown) ends only a wait: the read takes what
+	// is there first, as Linux's pipe_read.
 	var wake windows.Handle
+	intr := false
 	if !nb {
 		w, err := g.hostWake()
 		if err != nil {
 			return 0, err
 		}
 		defer windows.CloseHandle(w)
-		if g.sigIntr() || g.ch.dead() {
-			return 0, errSigIntr
-		}
-		wake = w
+		wake, intr = w, g.sigIntr() || g.ch.dead()
 	}
-	if !p.acquire(g, wake, nb) {
+	if !p.acquire(g, wake, nb || intr) {
 		if nb {
 			return 0, lxErr(lxEAGAIN) // another reader waits: the pipe is empty
 		}
@@ -330,13 +331,14 @@ func (p *pipeEnd) read(g *dguest, d *dfile, b []byte, nb, whole bool) (int, erro
 			if nb {
 				return 0, lxErr(lxEAGAIN)
 			}
+			if intr {
+				return 0, errSigIntr
+			}
 			ev, err := windows.WaitForMultipleObjects([]windows.Handle{p.data, wake, g.ch.ioDeath, g.ch.proc}, false, windows.INFINITE)
 			if err != nil {
 				return 0, err
 			}
-			if ev != windows.WAIT_OBJECT_0 {
-				return 0, errSigIntr
-			}
+			intr = ev != windows.WAIT_OBJECT_0
 			continue
 		}
 		eof := p.eof
@@ -424,10 +426,10 @@ func (p *pipeEnd) write(g *dguest, d *dfile, b []byte, nb bool) (int, error) {
 		return 0, err
 	}
 	defer windows.CloseHandle(wake)
-	if g.sigIntr() || g.ch.dead() {
-		return 0, errSigIntr
-	}
-	if !p.acquire(g, wake, false) {
+	// A signal pending (or teardown) ends only a wait for room, as in
+	// Linux's pipe_write.
+	intr := g.sigIntr() || g.ch.dead()
+	if !p.acquire(g, wake, intr) {
 		return 0, errSigIntr
 	}
 	p.setBusy(true)
@@ -443,6 +445,11 @@ func (p *pipeEnd) write(g *dguest, d *dfile, b []byte, nb bool) (int, error) {
 			m, err = pipeWrite(p.h, c) // a reader gone fails at once
 		case room > 0 && len(b) > pipeBuf:
 			m, err = pipeWrite(p.h, c[:room])
+		case intr:
+			if n > 0 {
+				return n, nil
+			}
+			return 0, errSigIntr
 		default:
 			m, err = g.pipeWriteWait(p, c, wake)
 		}

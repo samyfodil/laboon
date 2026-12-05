@@ -101,9 +101,10 @@ func (t *sigThread) closePipe() {
 }
 
 // sigWaitFd blocks until fd is ready for events, or returns errSigIntr when a
-// signal for this thread arrives first or the guest is torn down: both write
-// the thread's wake pipe (sr.wake), which stays readable until drained, so
-// one that comes after the check below still ends the poll.
+// signal for this thread or the guest's teardown comes while it is not: both
+// write the thread's wake pipe (sr.wake), which stays readable until drained,
+// so one that comes after the check below still ends the poll. A ready fd
+// wins over a pending signal, as a Linux wait looks at its condition first.
 func (g *dguest) sigWaitFd(fd int, events int16) error {
 	t := g.sigs().thread(g.pid)
 	if t == nil {
@@ -118,11 +119,13 @@ func (g *dguest) sigWaitFd(fd int, events int16) error {
 	defer t.putWake()
 	var drain [64]byte
 	for {
-		if g.sigIntr() || g.ch.dead() {
-			return errSigIntr
+		intr := g.sigIntr() || g.ch.dead()
+		wait := -1
+		if intr {
+			wait = 0
 		}
 		fds := []unix.PollFd{{Fd: int32(fd), Events: events}, {Fd: int32(wr), Events: unix.POLLIN}}
-		if _, err := unix.Poll(fds, -1); err != nil && err != unix.EINTR {
+		if _, err := unix.Poll(fds, wait); err != nil && err != unix.EINTR {
 			return err
 		}
 		if fds[1].Revents != 0 {
@@ -130,6 +133,9 @@ func (g *dguest) sigWaitFd(fd int, events int16) error {
 		}
 		if fds[0].Revents != 0 {
 			return nil
+		}
+		if intr {
+			return errSigIntr
 		}
 	}
 }
