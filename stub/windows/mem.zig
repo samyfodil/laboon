@@ -182,8 +182,12 @@ const Region = struct {
 
 var regs: [MAXREG]Region = undefined;
 var nreg: usize = 0;
-var area_starts: [64]u64 = undefined;
+// The areas, sorted: each one host reservation, tiled by its regions. Every
+// area but the first goes once nothing is mapped in it (sweepAreas).
+const Area = struct { lo: u64, hi: u64 };
+var area_tab: [MAXREG]Area = undefined;
 var nareas: usize = 0;
+var first_area: u64 = 0;
 var brk_base: u64 = 0;
 var brk_limit: u64 = 0;
 var brk_cur: u64 = 0;
@@ -301,8 +305,9 @@ pub fn init(base: u64, limit: u64, edge: u64) void {
         s = AREA_SIZE;
         if (NtAllocateVirtualMemoryEx(SELF, &b, &s, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, 0x01, null, 0) < 0) root.die(0xE0000010);
     }
-    area_starts[0] = b;
+    area_tab[0] = .{ .lo = b, .hi = b + s };
     nareas = 1;
+    first_area = b;
     regs[0] = .{ .lo = b, .hi = b + s, .kind = .free, .prot = 0, .sec = 0, .off = 0 };
     nreg = 1;
     brk_base = base;
@@ -930,11 +935,63 @@ fn inArea(lo: u64, hi: u64) bool {
     return true;
 }
 
-fn areaStart(a: u64) bool {
-    for (area_starts[0..nareas]) |s| {
-        if (s == a) return true;
+// areaAt is the index of the first area starting at or above a.
+fn areaAt(a: u64) usize {
+    var lo: usize = 0;
+    var hi: usize = nareas;
+    while (lo < hi) {
+        const m = (lo + hi) / 2;
+        if (area_tab[m].lo < a) lo = m + 1 else hi = m;
     }
-    return false;
+    return lo;
+}
+
+fn areaStart(a: u64) bool {
+    const k = areaAt(a);
+    return k < nareas and area_tab[k].lo == a;
+}
+
+// addArea records a new area; its callers make room first.
+fn addArea(lo: u64, hi: u64) void {
+    const k = areaAt(lo);
+    var j = nareas;
+    while (j > k) : (j -= 1) area_tab[j] = area_tab[j - 1];
+    area_tab[k] = .{ .lo = lo, .hi = hi };
+    nareas += 1;
+}
+
+// sweepAreas releases each area but the first that nothing is mapped in, as
+// a new one is made: a program that maps at hint after hint (V8 places each
+// heap page at a random one) leaves as many areas as it holds mappings there,
+// not one for every mapping it ever made.
+fn sweepAreas() void {
+    var k: usize = 0;
+    var i: usize = 0;
+    while (k < nareas) {
+        const a = area_tab[k];
+        while (i < nreg and regs[i].hi <= a.lo) : (i += 1) {}
+        var j = i;
+        while (j < nreg and regs[j].lo < a.hi and regs[j].kind == .free) : (j += 1) {}
+        if (a.lo == first_area or (j < nreg and regs[j].lo < a.hi) or !releaseArea(a, j - i)) {
+            k += 1;
+            continue;
+        }
+        var n = j - i;
+        while (n > 0) : (n -= 1) removeAt(i);
+        var m = k;
+        while (m + 1 < nareas) : (m += 1) area_tab[m] = area_tab[m + 1];
+        nareas -= 1;
+    }
+}
+
+// releaseArea gives area a, its n free placeholders coalesced, back to the host.
+fn releaseArea(a: Area, n: usize) bool {
+    var b: usize = a.lo;
+    var s: usize = a.hi - a.lo;
+    if (n > 1 and NtFreeVirtualMemory(SELF, &b, &s, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) < 0) return false;
+    b = a.lo;
+    s = 0;
+    return NtFreeVirtualMemory(SELF, &b, &s, MEM_RELEASE) >= 0;
 }
 
 // A reservation's granularity.
@@ -945,7 +1002,9 @@ const GRAN: u64 = 0x10000;
 fn reserveAt(lo: u64, hi: u64) bool {
     const b0 = lo & ~(GRAN - 1);
     const e0 = (hi +% (GRAN - 1)) & ~(GRAN - 1);
-    if (lo >= hi or e0 < hi or nareas == area_starts.len) return false;
+    if (lo >= hi or e0 < hi) return false;
+    sweepAreas();
+    if (nareas == area_tab.len) return false;
     for (regs[0..nreg]) |r| {
         if (r.lo < e0 and b0 < r.hi) return false;
     }
@@ -960,8 +1019,7 @@ fn reserveAt(lo: u64, hi: u64) bool {
         _ = NtFreeVirtualMemory(SELF, &b, &s, MEM_RELEASE);
         return false;
     }
-    area_starts[nareas] = b0;
-    nareas += 1;
+    addArea(b0, e0);
     return true;
 }
 
@@ -992,7 +1050,8 @@ fn rwxAllowed() bool {
 // mapping no area has room for (MariaDB reserves 8 TiB for its buffer pool's
 // largest size), and returns its start.
 fn newArea(len: u64) ?u64 {
-    if (nareas == area_starts.len) return null;
+    sweepAreas();
+    if (nareas == area_tab.len) return null;
     var b: usize = 0;
     var s: usize = (len + GRAN - 1) & ~(GRAN - 1);
     if (s < len or NtAllocateVirtualMemoryEx(SELF, &b, &s, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, 0x01, null, 0) < 0) return null;
@@ -1003,8 +1062,7 @@ fn newArea(len: u64) ?u64 {
         _ = NtFreeVirtualMemory(SELF, &b, &s, MEM_RELEASE);
         return null;
     }
-    area_starts[nareas] = b;
-    nareas += 1;
+    addArea(b, b + s);
     return b;
 }
 
@@ -3721,7 +3779,7 @@ fn shmat(shmid: u64, addr_in: u64, flg: u64) u64 {
             }
         }
     } else {
-        lo = freeSpan(n, PAGE) orelse {
+        lo = freeSpan(n, PAGE) orelse newArea(n) orelse {
             _ = NtClose(sec);
             return neg(ENOMEM);
         };
