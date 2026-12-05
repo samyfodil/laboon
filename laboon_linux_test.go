@@ -3,6 +3,7 @@ package laboon
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -65,7 +66,43 @@ func TestStartKill(t *testing.T) {
 	if time.Since(start) > 10*time.Second {
 		t.Fatalf("Wait took %v after Kill", time.Since(start))
 	}
-	if err == nil && code == 0 {
-		t.Fatal("a killed guest reported success")
+	if code != 137 || !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "stub") {
+		t.Fatalf("a killed guest reported %d, %v; want 137 and context.Canceled", code, err)
+	}
+}
+
+// TestStartKillEarly kills runs as they start: each reports the kill, not
+// the setup step it interrupted.
+func TestStartKillEarly(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "sleeper.c")
+	if err := os.WriteFile(src, []byte("#include <unistd.h>\nint main(void) { sleep(60); return 0; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prog := buildGuest(t, "sleeper", src)
+	for range 20 {
+		p, err := Start(context.Background(), prog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Kill()
+		if code, err := p.Wait(); code != 137 || !errors.Is(err, context.Canceled) {
+			t.Fatalf("killed while starting: %d, %v; want 137 and context.Canceled", code, err)
+		}
+	}
+}
+
+// TestRunDeadlineCause runs a guest past its context's deadline.
+func TestRunDeadlineCause(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "sleeper.c")
+	if err := os.WriteFile(src, []byte("#include <unistd.h>\nint main(void) { sleep(60); return 0; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prog := buildGuest(t, "sleeper", src)
+	cause := errors.New("too slow")
+	ctx, cancel := context.WithTimeoutCause(context.Background(), time.Second, cause)
+	defer cancel()
+	code, err := Run(ctx, prog)
+	if code != 137 || !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, cause) {
+		t.Fatalf("Run = %d, %v; want 137 and a deadline error with its cause", code, err)
 	}
 }

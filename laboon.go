@@ -37,8 +37,15 @@ var ErrKilled = sandbox.ErrKilled
 var defaultEnv = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/"}
 
 // Run runs program and returns its exit status. The program is a host path,
-// or a path inside the root filesystem WithMount("/") gives. A guest killed by a signal exits
-// with 128 plus the signal number; cancelling ctx kills it.
+// or a path inside the root filesystem WithMount("/") gives. A guest killed
+// by a signal exits with 128 plus the signal number.
+//
+// When ctx is cancelled or its deadline passes, Run kills the guest and
+// everything it started. A run that kill ends, while starting or running,
+// returns 137 (128 plus SIGKILL) and an error that wraps ctx.Err(), and
+// context.Cause(ctx) when a cause was set: errors.Is(err, context.Canceled)
+// or errors.Is(err, context.DeadlineExceeded) holds. A guest that exits on
+// its own before the kill lands reports its own exit status.
 func Run(ctx context.Context, program string, opts ...Option) (int, error) {
 	prog, cfg, err := programConfig(program, newOptions(opts))
 	if err != nil {
@@ -51,7 +58,8 @@ func Run(ctx context.Context, program string, opts ...Option) (int, error) {
 // returns its exit status. The image is pulled unless an earlier pull is
 // cached (see WithPull). As with docker run, WithArgs replaces the image's
 // CMD, its ENTRYPOINT stays unless WithEntrypoint replaces it, and its
-// environment and working directory apply.
+// environment and working directory apply. Cancelling ctx ends the run as it
+// does for Run.
 func RunImage(ctx context.Context, ref string, opts ...Option) (int, error) {
 	prog, cfg, err := imageRun(ctx, ref, newOptions(opts))
 	if err != nil {
@@ -70,6 +78,7 @@ type Process struct {
 }
 
 // Start starts program as Run does and returns without waiting for it.
+// Cancelling ctx, or Kill, ends the run as cancelling Run's context does.
 func Start(ctx context.Context, program string, opts ...Option) (*Process, error) {
 	prog, cfg, err := programConfig(program, newOptions(opts))
 	if err != nil {
@@ -102,14 +111,17 @@ func start(ctx context.Context, prog string, cfg sandbox.Config) *Process {
 	return p
 }
 
-// Wait waits for the process to exit and returns what Run would.
+// Wait waits for the process to exit and returns what Run would: a run that
+// Kill or its context ended reports 137 and an error wrapping the context's
+// error (context.Canceled after Kill).
 func (p *Process) Wait() (int, error) {
 	<-p.done
 	return p.code, p.err
 }
 
-// Kill kills the process and everything it started. Wait still reports how
-// it ended.
+// Kill kills the process and everything it started. Unless the guest
+// already exited on its own, Wait then reports 137 and an error wrapping
+// context.Canceled.
 func (p *Process) Kill() {
 	p.cancel()
 }
