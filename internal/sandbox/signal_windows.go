@@ -28,17 +28,41 @@ func suspendThread(h windows.Handle) bool {
 	return uint32(n) != 0xffffffff
 }
 
-// stopThread suspends thread h and returns once it has stopped:
-// SuspendThread returns before that, GetThreadContext waits for it.
+// stopThread suspends thread h and returns once it has stopped.
 func stopThread(h windows.Handle) bool {
-	if !suspendThread(h) {
-		return false
+	return stopThreads([]windows.Handle{h})[0]
+}
+
+// stopThreads suspends threads hs and returns once each one it suspended has
+// stopped, reporting which it suspended.
+func stopThreads(hs []windows.Handle) []bool {
+	return stopAll(hs, suspendThread, awaitSuspended)
+}
+
+// stopAll suspends every thread before it waits for any: a suspended thread
+// stops only once it is next scheduled, so waiting for each in turn would make
+// a stop cost the sum of their waits, which grows with the host's load.
+func stopAll(hs []windows.Handle, suspend func(windows.Handle) bool, await func(windows.Handle)) []bool {
+	ok := make([]bool, len(hs))
+	for i, h := range hs {
+		ok[i] = suspend(h)
 	}
+	for i, h := range hs {
+		if ok[i] {
+			await(h)
+		}
+	}
+	return ok
+}
+
+// awaitSuspended returns once thread h, which SuspendThread was called on,
+// has stopped: SuspendThread returns before that, GetThreadContext waits for
+// it.
+func awaitSuspended(h windows.Handle) {
 	buf := make([]byte, unsafe.Sizeof(winContext{})+16)
 	ctx := (*winContext)(unsafe.Pointer((uintptr(unsafe.Pointer(&buf[0])) + 15) &^ 15))
 	ctx.ContextFlags = contextFull
 	procGetThreadContext.Call(uintptr(h), uintptr(unsafe.Pointer(ctx)))
-	return true
 }
 
 // dupThread returns a handle of the caller's own to thread h, 0 if it cannot.
