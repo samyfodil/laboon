@@ -19,6 +19,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -145,7 +146,7 @@ func (c *toolConfig) run(ctx context.Context, _ *mcp.CallToolRequest, in runInpu
 	}
 
 	code, err := laboon.RunImage(runCtx, in.Image, opts...)
-	timedOut := runCtx.Err() == context.DeadlineExceeded
+	timedOut := errors.Is(err, context.DeadlineExceeded)
 	if err != nil && !timedOut {
 		// A pull or setup failure, not a non-zero exit from the program.
 		return nil, runOutput{}, fmt.Errorf("run %s: %w", in.Image, err)

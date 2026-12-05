@@ -8,6 +8,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"math"
@@ -285,7 +286,8 @@ func main() {
 		pprof.StopCPUProfile() // flush before any error exit, so a signal-stopped run still profiles
 	}
 	plans.Sync()
-	if err != nil {
+	// A run the stop requests cancelled exits as a killed guest does.
+	if err != nil && !errors.Is(err, context.Canceled) {
 		fail(err)
 	}
 	restoreTerminal()
