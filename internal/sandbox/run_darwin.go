@@ -578,6 +578,10 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 	return code, runErr
 }
 
+// sigDieHook, when set, sees a process whose stub reported a fatal signal's
+// default action, before the supervisor acts on it.
+var sigDieHook func(g *dguest)
+
 // serve handles one guest's syscalls until it exits. It mirrors the Linux
 // serve loop in miniature: wait for a request, translate Linux->Darwin,
 // perform memory/IO ops in the guest via REP_HOST, answer the rest directly.
@@ -865,9 +869,15 @@ func serveLoop(g *dguest, cfg Config) (code int, err error) {
 			if !g.isThread && g.sharedStub() {
 				return g.sigDie(int(a[0])), g.endSharedThread()
 			}
+			if sigDieHook != nil {
+				sigDieHook(g)
+			}
+			// The stub waits for the answer, so it lives through a
+			// tracer's PTRACE_EVENT_EXIT stop.
+			code := g.sigDie(int(a[0]))
 			ch.page.ret = 0
 			ch.reply(repResult)
-			return g.sigDie(int(a[0])), nil
+			return code, nil
 
 		case lxSigStop: // stopped before the reply, so the stub halts on it
 			g.sigStopSelf(int(a[0]))

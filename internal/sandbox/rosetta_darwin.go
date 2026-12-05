@@ -123,6 +123,10 @@ func initRosetta() error {
 	return rosettaErr
 }
 
+// rosettaThreadEndsHook, when set, has a Rosetta host stub's creation of a
+// guest thread return only once that thread has ended.
+var rosettaThreadEndsHook bool
+
 // rosettaPort is the receive right the launcher's ud2 arrives on.
 type rosettaPort struct {
 	name uint32
@@ -194,6 +198,9 @@ func (p *rosettaPort) handoff() {
 	if exc == excBadInstruction && vmRead(task, rosettaBox, unsafe.Pointer(&box), uint64(unsafe.Sizeof(box))) && box[0] == rosettaBoxMagic {
 		var st [armThreadState64Len / 2]uint64
 		st[0] = rosettaBox
+		if rosettaThreadEndsHook {
+			st[1] = 1
+		}
 		st[31] = box[2]
 		st[32] = box[1]
 		if setArmState(thread, &st) {
