@@ -231,6 +231,7 @@ const PROT_R = 1;
 const PROT_RW = 3;
 const MAP_SHARED = 0x01;
 const MAP_FIXED = 0x10;
+const MADV_DONTDUMP = 16;
 const SIG_UNBLOCK = 1;
 const SIG_SETMASK = 2;
 const FUTEX_WAIT = 0;
@@ -876,6 +877,13 @@ export fn stub_main(sp: u64) callconv(.C) noreturn {
         die(132);
     if (sys(nr(.mmap), args.areasAddr(), MAX_SLOTS * args.AREA_SIZE, PROT_RW, MAP_SHARED | MAP_FIXED, 3, ARGS_OFF) != args.areasAddr())
         die(136);
+    // The memfd ranges are sparse terabytes, and a core dump faults in every
+    // page of a shared mapping it writes: left in, one killed guest's dump
+    // fills the host's memory.
+    if (sys(nr(.madvise), slotsAddr(), HOP_OFF, MADV_DONTDUMP, 0, 0, 0) != 0 or
+        sys(nr(.madvise), hopReqAddr(), 2 * MAX_SLOTS * SLOT_SIZE, MADV_DONTDUMP, 0, 0, 0) != 0 or
+        sys(nr(.madvise), args.areasAddr(), MAX_SLOTS * args.AREA_SIZE, MADV_DONTDUMP, 0, 0, 0) != 0)
+        die(138);
     const flags = 0x02 | 0x10 | 0x20 | 0x4000; // PRIVATE|FIXED|ANONYMOUS|NORESERVE
     if (!mapStackChunk(0)) die(124); // slot 0, the first process's
     if (sys(nr(.mmap), hopStackAddr(), HOP_STACK_SIZE, PROT_RW, flags, ~@as(u64, 0), 0) != hopStackAddr()) die(133);
