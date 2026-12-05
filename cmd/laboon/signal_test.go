@@ -21,7 +21,8 @@ func TestMain(m *testing.M) {
 
 // TestSignalReachesGuest: a stop request to laboon (SIGTERM, or Ctrl+Break on
 // Windows) reaches the guest's handler, which exits 3; a guest that keeps
-// running after it is ended by a second one.
+// running after it is ended by a second one, and laboon exits 137 as for a
+// killed guest.
 func TestSignalReachesGuest(t *testing.T) {
 	needHvf(t)
 	dir := t.TempDir()
@@ -45,7 +46,7 @@ func TestSignalReachesGuest(t *testing.T) {
 		arg  string
 		says []string
 		want int
-	}{{"exit", []string{"ready"}, 3}, {"hold", []string{"ready", "held"}, 125}} {
+	}{{"exit", []string{"ready"}, 3}, {"hold", []string{"ready", "held"}, 137}} {
 		cmd := exec.Command(os.Args[0], "-root", dir, "/trapterm", c.arg)
 		cmd.Env = append(os.Environ(), "LABOON_TEST_CLI=1")
 		stopGroup(cmd)

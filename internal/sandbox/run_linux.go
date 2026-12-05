@@ -1,7 +1,6 @@
 package sandbox
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -41,9 +40,7 @@ type runInfo struct {
 	images map[preparedKey]*image // prepared images by file, see loadELF
 }
 
-// Run executes the ELF program at path and returns its exit status. With
-// Config.Root set, path and the program's interpreter are looked up there.
-func Run(ctx context.Context, prog string, cfg Config) (int, error) {
+func runSandbox(prog string, cfg Config, ck *ctxKill) (int, error) {
 	if len(cfg.Args) == 0 {
 		cfg.Args = []string{prog}
 	}
@@ -133,7 +130,7 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 	// The stub execs from its fd 6, which it closes at start with every fd
 	// above 5: os/exec places the ExtraFiles at their slots, where a number
 	// picked here may be taken over in the child as it moves the others.
-	cmd := exec.CommandContext(ctx, "/proc/self/fd/6")
+	cmd := exec.Command("/proc/self/fd/6")
 	cmd.Args = []string{"lc-stub"}
 	cmd.Env = []string{}
 	cmd.ExtraFiles = []*os.File{chanFile, lifeline, xferStub, stubFile}
@@ -170,6 +167,7 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 	}()
 	defer func() { <-reaped }()
 	defer unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
+	ck.arm(func() { unix.Kill(-cmd.Process.Pid, unix.SIGKILL) })
 	if stubStartHook != nil {
 		stubStartHook(func() {
 			unix.Kill(cmd.Process.Pid, unix.SIGKILL)
@@ -217,6 +215,7 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 		})
 	}
 	defer join()
+	defer ck.settle() // before join reaps the group, so its kill reaches no other
 	fs.abort = func() { unix.Kill(-cmd.Process.Pid, unix.SIGKILL) }
 
 	ch := newChannel(mem, 0, slotsAddr, done, nil)
@@ -255,9 +254,17 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 	publishControl(cfg, func() int { return leader }, fs)
 	defer revokeControl(cfg) // backstop for an early return before join()
 	code, err := serveGuest(dg)
+	own := true
 	if err == errLeaderGone {
 		dg.release()
-		code, err = fs.leaderExited(dg, code), nil
+		code, own = fs.leaderExited(dg, code)
+		err = nil
+	}
+	if outcomeHook != nil {
+		outcomeHook()
+	}
+	if ck.settle() && !own {
+		err = errExited
 	}
 	// The rest of the run goes with pid 1, as a pid namespace's does: every
 	// process takes SIGKILL, which also ends a wait in the supervisor. join
