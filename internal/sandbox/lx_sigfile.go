@@ -138,11 +138,11 @@ func (g *dguest) sigFileRead(d *dfile, v [][2]uint64) int64 {
 			return sErr(lxEAGAIN)
 		}
 		// Nothing of its own to read: wait for a signal to be sent.
-		if !g.awaitChange(t, changed) {
-			return sErr(lxEINTR)
-		}
 		if g.sigIntr() {
 			return restartSys
+		}
+		if !g.awaitChange(t, changed) {
+			return sErr(lxEINTR)
 		}
 	}
 }

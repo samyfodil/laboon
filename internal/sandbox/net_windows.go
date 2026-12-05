@@ -247,18 +247,19 @@ func (n *dnet) watch() <-chan struct{} {
 // wait parks until the next change, a signal, the deadline or teardown. It is
 // called and returns with n.mu held. 0 means look again.
 func (g *dguest) wait(n *dnet, deadline time.Time) lxErrno {
-	ch := n.bus
-	n.mu.Unlock()
-	e := g.waitOn(ch, deadline)
-	n.mu.Lock()
-	return e
+	return g.waitOn(&n.mu, n.bus, deadline)
 }
 
-// waitOn parks until ch closes, a signal is pending (errRestart), deadline
-// passes (lxEAGAIN; zero is none) or the guest is torn down (lxEINTR). A
-// signal or teardown after the checks below kicks the thread, and the kick
-// channel holds it.
-func (g *dguest) waitOn(ch <-chan struct{}, deadline time.Time) lxErrno {
+// waitOn parks, mu (nil: none) held at the call and on return, until ch
+// closes or a signal or teardown kicks the thread, and returns 0 so the caller
+// looks at its condition again. Called once the caller found its condition
+// unmet, it fails without parking while a signal is pending (errRestart), the
+// guest is torn down (lxEINTR) or deadline (zero: none) has passed (lxEAGAIN):
+// the condition is looked at before a signal, as Linux's
+// wait_event_interruptible does, and mu keeps it from changing in between. A
+// signal or teardown after the checks kicks the thread, and the kick channel
+// holds it.
+func (g *dguest) waitOn(mu sync.Locker, ch <-chan struct{}, deadline time.Time) lxErrno {
 	var kick chan struct{}
 	if t := g.sigs().thread(g.pid); t != nil {
 		kick = t.kick()
@@ -279,6 +280,10 @@ func (g *dguest) waitOn(ch <-chan struct{}, deadline time.Time) lxErrno {
 		defer tm.Stop()
 		expired = tm.C
 	}
+	if mu != nil {
+		mu.Unlock()
+		defer mu.Lock()
+	}
 	select {
 	case <-ch:
 	case <-kick:
@@ -289,15 +294,6 @@ func (g *dguest) waitOn(ch <-chan struct{}, deadline time.Time) lxErrno {
 		return lxEINTR
 	case <-g.ch.stop:
 		return lxEINTR
-	}
-	if g.ch.dead() {
-		return lxEINTR
-	}
-	if g.sigIntr() {
-		return errRestart
-	}
-	if !deadline.IsZero() && !time.Now().Before(deadline) {
-		return lxEAGAIN
 	}
 	return 0
 }

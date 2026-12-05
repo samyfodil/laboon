@@ -74,8 +74,8 @@ func pipeWaitError(e lxErrno) error {
 	return lxErr(e)
 }
 
-// readParkHook, when set, sees thread g's blocking read of a pipe, a FIFO or
-// a host stream find nothing to read, before it waits.
+// readParkHook, when set, sees thread g's blocking read of a pipe, a FIFO, a
+// socket or a host stream find nothing to read, before it waits.
 var readParkHook func(g *dguest)
 
 // pipeIOFile is the host file behind a new description of a supervisor pipe,

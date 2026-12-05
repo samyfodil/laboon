@@ -39,12 +39,6 @@ func (g *dguest) readPrefix(addr uint64, b []byte) int {
 func (g *dguest) writeFaulting(f *os.File, buf []byte, tail int, nonblock bool) (int, error) {
 	done := 0
 	for {
-		if !nonblock && g.sigIntr() {
-			if done > 0 {
-				return done, nil
-			}
-			return 0, errSigIntr
-		}
 		iov := []unix.Iovec{{Base: &faultPage()[0], Len: uint64(tail)}}
 		if rest := buf[done:]; len(rest) > 0 {
 			iov = append([]unix.Iovec{{Base: &rest[0], Len: uint64(len(rest))}}, iov...)
@@ -52,7 +46,9 @@ func (g *dguest) writeFaulting(f *os.File, buf []byte, tail int, nonblock bool) 
 		n, _, en := unix.Syscall(unix.SYS_WRITEV, uintptr(hostFd(f)), uintptr(unsafe.Pointer(&iov[0])), uintptr(len(iov)))
 		switch {
 		case en == unix.EAGAIN && !nonblock:
-			if err := g.sigWaitFd(hostFd(f), unix.POLLOUT); err != nil && err != errSigIntr {
+			if err := g.sigWaitFd(hostFd(f), unix.POLLOUT); err == errSigIntr && done > 0 {
+				return done, nil
+			} else if err != nil {
 				return done, err
 			}
 			continue
@@ -88,14 +84,11 @@ func (g *dguest) readFaulting(f *os.File, buf []byte, tail int, nonblock bool) (
 		return int(n), nil
 	}
 	for {
-		if !nonblock && g.sigIntr() {
-			return 0, errSigIntr
-		}
 		n, err := readNonblockVia(f, readv, kindUnknown)
 		if err != unix.EAGAIN || nonblock {
 			return n, err
 		}
-		if err := g.sigWaitFd(hostFd(f), unix.POLLIN); err != nil && err != errSigIntr {
+		if err := g.sigWaitFd(hostFd(f), unix.POLLIN); err != nil {
 			return 0, err
 		}
 	}

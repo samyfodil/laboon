@@ -1121,8 +1121,10 @@ func (g *dguest) sleepIntr(d time.Duration) {
 	}
 }
 
-// condWaitIntr is c.Wait (c.L held) that a signal for this thread also ends;
-// false if one is pending.
+// condWaitIntr is c.Wait (c.L held) that a signal for this thread also ends.
+// It is false, without waiting, while one is pending or the thread is torn
+// down; a wait one ends returns true, so the caller's loop looks at its
+// condition before the signal, as Linux's wait_event_interruptible does.
 func (g *dguest) condWaitIntr(c *sync.Cond) bool {
 	return g.condWaitIntrMask(c, ^uint64(0))
 }
@@ -1135,6 +1137,11 @@ func (g *dguest) condWaitIntrMask(c *sync.Cond, allow uint64) bool {
 	}
 	t := g.sigs().thread(g.pid)
 	if t == nil {
+		// No signal record: nothing can wake the wait but c, so a thread
+		// whose record went with its teardown must not wait at all.
+		if g.ch.dead() {
+			return false
+		}
 		c.Wait()
 		return true
 	}
@@ -1144,7 +1151,7 @@ func (g *dguest) condWaitIntrMask(c *sync.Cond, allow uint64) bool {
 		return false
 	}
 	c.Wait()
-	return !intr() && !g.ch.dead()
+	return true
 }
 
 // writeIntr is a blocking write that a signal can interrupt, as readIntr is
@@ -1158,23 +1165,22 @@ func (g *dguest) writeIntr(f *os.File, buf []byte) (int, error) {
 	done := 0
 	for {
 		t.writeOn.Store(f)
-		if g.sigIntr() {
-			t.writeOn.Store(nil)
-			if done > 0 {
-				return done, nil
-			}
-			return 0, errSigIntr
-		}
 		n, err := g.hostInterruptibleWrite(f, buf[done:])
 		t.writeOn.Store(nil)
 		done += n
 		if !errors.Is(err, os.ErrDeadlineExceeded) {
 			return done, err
 		}
-		if g.ch.dead() {
-			return done, errSigIntr
-		}
 		f.SetWriteDeadline(time.Time{})
+		if g.sigIntr() || g.ch.dead() {
+			if m, err := writeNonblock(f, buf[done:]); err == nil {
+				done += m
+			}
+			if done > 0 {
+				return done, nil
+			}
+			return 0, errSigIntr
+		}
 	}
 }
 
@@ -1226,7 +1232,9 @@ func (g *dguest) epollPwait(a [6]uint64) int64 {
 // readIntr is a blocking read that a signal can interrupt. It parks in the
 // netpoller like any read; wake cuts it short by putting the file's read
 // deadline in the past. Other readers of the same file see that deadline too
-// and simply read again.
+// and simply read again. As a Linux pipe read, it takes what there is to read
+// (or the end of file) whatever signal is pending: only a read that would
+// wait is interrupted.
 func (g *dguest) readIntr(f *os.File, buf []byte, k readKind) (int, error) {
 	t := g.sigs().thread(g.pid)
 	if t == nil {
@@ -1234,19 +1242,19 @@ func (g *dguest) readIntr(f *os.File, buf []byte, k readKind) (int, error) {
 	}
 	for {
 		t.readOn.Store(f)
-		if g.sigIntr() {
-			t.readOn.Store(nil)
-			return 0, errSigIntr
-		}
 		n, err := g.hostInterruptibleRead(f, buf, k)
 		t.readOn.Store(nil)
 		if !errors.Is(err, os.ErrDeadlineExceeded) {
 			return n, err
 		}
-		if g.ch.dead() {
-			return 0, errSigIntr // the process is gone (a SIGKILL queues no signal)
-		}
 		f.SetReadDeadline(time.Time{})
+		// A SIGKILL queues no signal; the process is gone (dead).
+		if g.sigIntr() || g.ch.dead() {
+			if n, err := readNonblockKind(f, buf, k); err == nil {
+				return n, nil
+			}
+			return 0, errSigIntr
+		}
 	}
 }
 
