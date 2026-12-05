@@ -198,7 +198,6 @@ const DW_SIGUSR1: c_int = 30; // supervisor -> process: route pending signals
 const DW_SIGUSR2: c_int = 31; // stub thread -> thread: take your signals
 const DW_SA_ONSTACK: c_int = 0x1;
 const DW_SA_SIGINFO: c_int = 0x40;
-const DW_SIG_DFL: usize = 0;
 const DW_SIG_IGN: usize = 1;
 extern "c" fn getpid() c_int;
 const ALT_SIZE: usize = 0x10000;
@@ -2034,10 +2033,10 @@ fn onFault(dsig_in: c_int, si: *std.c.siginfo_t, ctx: ?*anyopaque) callconv(.C) 
         tstate.setPc(mc, @intFromPtr(&lc_load32_fault));
         return;
     }
-    if (!tl.ready or tl.busy) {
-        _ = signal(dsig_in, DW_SIG_DFL); // a fault in the stub itself: crash for real
-        return;
-    }
+    // A fault in the stub itself crashes for real. A reset to the default
+    // action would take sigaction, which Seatbelt kills for, and the stub's
+    // crash would read as a rejected syscall.
+    if (!tl.ready or tl.busy) std.c.abort();
     // A fault while building a frame (an unusable guest stack) is fatal, as
     // Linux's force_sigsegv on a failed setup_rt_frame.
     if (tl.in_handler) die(SIGSEGV);
