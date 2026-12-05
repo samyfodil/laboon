@@ -79,6 +79,7 @@ const (
 	armThreadState64    = 6
 	armThreadState64Len = 68
 	threadStateNone     = 5 // arm64
+	sigSetmask          = 3
 	rosettaStackTop     = rosettaBox + 0x4000 + 8<<20 - 64
 )
 
@@ -86,6 +87,7 @@ var (
 	rosettaOnce                                                  sync.Once
 	rosettaErr                                                   error
 	saExcPorts, thSetState, tkSetExcPorts, vmReadOver, mpDealloc *ffiCall
+	pthSigmask                                                   *ffiCall
 )
 
 func initRosetta() error {
@@ -111,6 +113,7 @@ func initRosetta() error {
 			{&tkSetExcPorts, "task_set_exception_ports", []*types.TypeDescriptor{ffiU32, ffiU32, ffiU32, ffiS32, ffiS32}},
 			{&vmReadOver, "mach_vm_read_overwrite", []*types.TypeDescriptor{ffiU32, ffiU64, ffiU64, ffiU64, ffiPtr}},
 			{&mpDealloc, "mach_port_deallocate", []*types.TypeDescriptor{ffiU32, ffiU32}},
+			{&pthSigmask, "pthread_sigmask", []*types.TypeDescriptor{ffiS32, ffiPtr, ffiPtr}},
 		} {
 			if *p.c, rosettaErr = ffiPrep(lib, p.name, ffiS32, p.args...); rosettaErr != nil {
 				return
@@ -193,10 +196,8 @@ func (p *rosettaPort) handoff() {
 		st[0] = rosettaBox
 		st[31] = box[2]
 		st[32] = box[1]
-		var rc int32
-		flavor, cnt, stp := int32(armThreadState64), uint32(armThreadState64Len), unsafe.Pointer(&st)
-		thSetState.call(unsafe.Pointer(&rc), unsafe.Pointer(&thread), unsafe.Pointer(&flavor), unsafe.Pointer(&stp), unsafe.Pointer(&cnt))
-		if rc == 0 {
+		if setArmState(thread, &st) {
+			var rc int32
 			mask, null := uint32(excMaskRosetta), uint32(0)
 			behavior, none := int32(exceptionDefault), int32(threadStateNone)
 			tkSetExcPorts.call(unsafe.Pointer(&rc), unsafe.Pointer(&task), unsafe.Pointer(&mask), unsafe.Pointer(&null), unsafe.Pointer(&behavior), unsafe.Pointer(&none))
@@ -213,6 +214,23 @@ func (p *rosettaPort) handoff() {
 	rp := unsafe.Pointer(&r)
 	opt, size := int32(machSendMsg), uint32(unsafe.Sizeof(r))
 	mMsg.call(unsafe.Pointer(&kr), unsafe.Pointer(&rp), unsafe.Pointer(&opt), unsafe.Pointer(&size), unsafe.Pointer(&zero), unsafe.Pointer(&zero), unsafe.Pointer(&zero), unsafe.Pointer(&zero))
+}
+
+// setArmState sets thread's arm64 state. thread_set_state first waits for
+// the thread to stop running, a wait that a signal to the calling thread
+// aborts (KERN_ABORTED), and Go's threads take signals at any time
+// (preemption, SIGCHLD): the call runs with this thread's signals blocked.
+func setArmState(thread uint32, st *[armThreadState64Len / 2]uint64) bool {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var rc, mrc int32
+	how, all, old := int32(sigSetmask), ^uint32(0), uint32(0)
+	allp, oldp, nilp := unsafe.Pointer(&all), unsafe.Pointer(&old), unsafe.Pointer(nil)
+	pthSigmask.call(unsafe.Pointer(&mrc), unsafe.Pointer(&how), unsafe.Pointer(&allp), unsafe.Pointer(&oldp))
+	flavor, cnt, stp := int32(armThreadState64), uint32(armThreadState64Len), unsafe.Pointer(st)
+	thSetState.call(unsafe.Pointer(&rc), unsafe.Pointer(&thread), unsafe.Pointer(&flavor), unsafe.Pointer(&stp), unsafe.Pointer(&cnt))
+	pthSigmask.call(unsafe.Pointer(&mrc), unsafe.Pointer(&how), unsafe.Pointer(&oldp), unsafe.Pointer(&nilp))
+	return rc == 0
 }
 
 func vmRead(task uint32, addr uint64, dst unsafe.Pointer, n uint64) bool {

@@ -4,9 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 // The Rosetta host (Config.RosettaHost) exists only for an arm64 supervisor on
@@ -98,4 +104,50 @@ func TestRosettaHostForkExec(t *testing.T) {
 // reads and sets the registers at a breakpoint's stop, and steps from it.
 func TestRosettaHostPtrace(t *testing.T) {
 	testPtrace(t, func(c *Config) { c.RosettaHost = true })
+}
+
+// TestRosettaHostStartSignals starts Rosetta host programs side by side while
+// the supervisor's threads keep taking signals, as Go's preemption and
+// SIGCHLD send them: the start of each launcher's runtime holds.
+func TestRosettaHostStartSignals(t *testing.T) {
+	root, exe := guestRoot(t, "hello_nopie")
+	stop := make(chan struct{})
+	var storm sync.WaitGroup
+	storm.Add(1)
+	go func() {
+		defer storm.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				unix.Kill(os.Getpid(), unix.SIGURG)
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		storm.Wait()
+	}()
+	var wg sync.WaitGroup
+	errs := make(chan string, 64)
+	for range 4 * runtime.GOMAXPROCS(0) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 4 {
+				var out bytes.Buffer
+				code, err := Run(context.Background(), exe, Config{Args: []string{"hello", "world"}, Stdout: &out, Stderr: &out, RootFS: HostRoot(root), RosettaHost: true})
+				if err != nil || code != 7 {
+					errs <- fmt.Sprintf("code=%d err=%v out=%q", code, err, out.String())
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Error(e)
+	}
 }
