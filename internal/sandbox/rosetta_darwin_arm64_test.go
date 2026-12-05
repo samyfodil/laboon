@@ -71,6 +71,28 @@ func TestRosettaHostExecStack(t *testing.T) {
 	}
 }
 
+// TestRosettaHostThreadEndsFirst runs programs whose threads end before the
+// thread that made them goes on, as a loaded machine can have it: a thread's
+// end unmaps its control block, which its maker must no longer touch. The
+// threads are execstack's and, traced, the ptrace guest's thread and vfork
+// child.
+func TestRosettaHostThreadEndsFirst(t *testing.T) {
+	rosettaThreadEndsHook = true
+	defer func() { rosettaThreadEndsHook = false }()
+	root, prog := guestRoot(t, "execstack4k")
+	var out bytes.Buffer
+	code, err := Run(context.Background(), prog, Config{Args: []string{"execstack"}, Stdout: &out, Stderr: &out, RootFS: HostRoot(root), RosettaHost: true})
+	if err != nil || code != 0 || out.String() != "execstack ok\n" {
+		t.Fatalf("execstack: code=%d err=%v\n%s", code, err, out.String())
+	}
+	root, exe := guestRoot(t, "ptrace")
+	out.Reset()
+	code, err = Run(context.Background(), exe, Config{Args: []string{exe, "events"}, Stdout: &out, Stderr: &out, RootFS: HostRoot(root), RosettaHost: true})
+	if err != nil || code != 0 || !strings.HasSuffix(out.String(), "OK\n") {
+		t.Fatalf("ptrace events: code=%d err=%v out=%q", code, err, out.String())
+	}
+}
+
 // TestRosettaHostForkExec runs page4k in the Rosetta host, whose fork child
 // is a Rosetta host stub too, and has it exec a native program; and has a
 // native program exec a non-PIE one, its fresh stub the Rosetta host's.
