@@ -42,12 +42,18 @@ func (sr *sigRun) hostStop(p *sigProc) {
 	if _, ok := inj.parked[p.tgid]; ok {
 		return
 	}
-	var tids []int
+	var have []int
+	var hs []windows.Handle
 	for _, t := range threads {
 		if r, ok := inj.threads[t.tid]; ok {
-			if stopThread(r.handle) {
-				tids = append(tids, t.tid)
-			}
+			have = append(have, t.tid)
+			hs = append(hs, r.handle)
+		}
+	}
+	var tids []int
+	for i, ok := range stopThreads(hs) {
+		if ok {
+			tids = append(tids, have[i])
 		}
 	}
 	inj.parked[p.tgid] = tids
