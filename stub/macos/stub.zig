@@ -2539,7 +2539,7 @@ pub fn main() void {
     // before Seatbelt (sigaction is not in the allowlist) — the kernel reaps on
     // its own afterward, with no further syscall from the stub.
     _ = signal(SIGCHLD, SIG_IGN);
-    life.start();
+    if (!tstate.rosetta) life.start(); // a Rosetta host's launcher watches from its own start
 
     if (!chan.init()) _exit(125); // resolve os_sync (dlsym) before Seatbelt locks down
     if (!futex.init()) _exit(124);

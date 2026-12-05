@@ -10,7 +10,9 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -177,6 +179,37 @@ func TestRosettaHostStartSignals(t *testing.T) {
 
 func TestRosettaHostEarlyKick(t *testing.T) {
 	earlyKickCheck(t, "hello_nopie", true)
+}
+
+// TestRosettaHostStubsDieWithSupervisor is TestStubsDieWithSupervisor for the
+// Rosetta host, whose stubs watch the lifeline from the launcher.
+func TestRosettaHostStubsDieWithSupervisor(t *testing.T) {
+	orphanCheck(t, 3, true, "orphans_nopie")
+}
+
+// TestRosettaHostLifelineAtStart cuts the lifeline, as the supervisor's death
+// does, while a Rosetta host launcher's start waits on the supervisor: its
+// exception is taken and not answered. The launcher must exit.
+func TestRosettaHostLifelineAtStart(t *testing.T) {
+	var stub atomic.Int64
+	var cut func()
+	stubSpawnHook = func(pid int) { stub.CompareAndSwap(0, int64(pid)) }
+	lifelineHook = func(c func()) { cut = c }
+	var exited bool
+	rosettaHandoffHook = func() {
+		cut()
+		pid := int(stub.Load())
+		if exited = exitsWithin(t, pid, 30*time.Second); !exited {
+			unix.Kill(-pid, unix.SIGKILL)
+			unix.Kill(pid, unix.SIGKILL)
+		}
+	}
+	defer func() { stubSpawnHook, lifelineHook, rosettaHandoffHook = nil, nil, nil }()
+	root, exe := guestRoot(t, "hello_nopie")
+	code, err := Run(context.Background(), exe, Config{Args: []string{"hello"}, RootFS: HostRoot(root), RosettaHost: true})
+	if !exited {
+		t.Fatalf("the launcher outlived its lifeline (code=%d err=%v)", code, err)
+	}
 }
 
 // TestVmReadMovedStack reads into a stack buffer from goroutines whose stack

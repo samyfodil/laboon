@@ -7,6 +7,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -32,4 +33,31 @@ func TestStubEarlyKick(t *testing.T) {
 func TestHvfStubEarlyKick(t *testing.T) {
 	needHvf(t)
 	earlyKickCheck(t, "hello_nopie", false)
+}
+
+// exitsWithin reports whether process pid exits within d. It may run off the
+// test's goroutine.
+func exitsWithin(t *testing.T, pid int, d time.Duration) bool {
+	kq, err := unix.Kqueue()
+	if err != nil {
+		t.Error(err)
+		return false
+	}
+	defer unix.Close(kq)
+	ev := []unix.Kevent_t{{Ident: uint64(pid), Filter: unix.EVFILT_PROC, Flags: unix.EV_ADD | unix.EV_ONESHOT, Fflags: unix.NOTE_EXIT}}
+	if _, err := unix.Kevent(kq, ev, nil, nil); err == unix.ESRCH {
+		return true
+	} else if err != nil {
+		t.Error(err)
+		return false
+	}
+	ts := unix.NsecToTimespec(d.Nanoseconds())
+	out := make([]unix.Kevent_t, 1)
+	for {
+		n, err := unix.Kevent(kq, nil, out, &ts)
+		if err == unix.EINTR {
+			continue
+		}
+		return err == nil && n == 1
+	}
 }

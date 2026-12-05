@@ -473,6 +473,9 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 	}
 	defer lifeR.Close()
 	defer lifeW.Close()
+	if lifelineHook != nil {
+		lifelineHook(func() { lifeW.Close() })
+	}
 	cmd.Files = append([]*os.File{stdin, stdout, stderr, linkEnd, lifeR}, link.files...) // fd 3: the stub's fdlink end
 	err = cmd.Start()
 	linkEnd.Close()
@@ -577,6 +580,10 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 	}
 	return code, runErr
 }
+
+// lifelineHook, when set, gets a function that cuts the run's lifeline, as
+// the supervisor's death does.
+var lifelineHook func(cut func())
 
 // sigDieHook, when set, sees a process whose stub reported a fatal signal's
 // default action, before the supervisor acts on it.

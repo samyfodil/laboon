@@ -9,7 +9,9 @@
 // address, fills the handoff box, starts the thread that makes the runtime's
 // x86-64 libSystem calls, and executes ud2. The supervisor, holding the
 // task's EXC_BAD_INSTRUCTION port, then sets the thread's arm64 state to
-// rt_entry; from there this process runs only arm64 code.
+// rt_entry; from there this process runs only arm64 code. It watches the
+// lifeline first (life.zig), as a native stub does, since its start waits on
+// the supervisor.
 
 const std = @import("std");
 const sbcache = @import("sbcache.zig");
@@ -27,6 +29,8 @@ extern "c" fn pthread_sigmask(how: c_int, set: ?*const u32, old: ?*u32) c_int;
 extern "c" fn __ulock_wait(op: u32, addr: *anyopaque, value: u64, timeout_us: u32) c_int;
 extern "c" fn __ulock_wake(op: u32, addr: *anyopaque, wake_value: u64) c_int;
 extern "c" fn clock_gettime_nsec_np(clock: c_int) u64;
+extern "c" fn read(fd: c_int, buf: [*]u8, n: usize) isize;
+extern "c" fn kill(pid: c_int, sig: c_int) c_int;
 extern "c" var environ: [*:null]?[*:0]u8;
 
 fn mapAt(addr: u64, len: u64, prot: c_int) void {
@@ -39,6 +43,8 @@ fn pageUp(v: u64) u64 {
 }
 
 pub fn main() void {
+    const w = std.Thread.spawn(.{ .stack_size = 64 << 10 }, lifeline, .{}) catch _exit(125);
+    w.detach();
     const h = std.mem.bytesToValue(rt.Header, image[0..@sizeOf(rt.Header)]);
     if (h.magic != rt.MAGIC) _exit(125);
     var k: usize = 0;
@@ -68,6 +74,23 @@ pub fn main() void {
     t.detach();
     asm volatile ("ud2");
     unreachable;
+}
+
+// lifeline exits the process and its group once the supervisor is gone,
+// as life.zig does for a native stub. Signals stay off this thread, as off the
+// proxy's: the runtime's handlers expect arm64 code.
+fn lifeline() void {
+    const all: u32 = ~@as(u32, 0);
+    _ = pthread_sigmask(1, &all, null);
+    var b: [1]u8 = undefined;
+    while (true) {
+        const r = read(4, &b, 1);
+        if (r == 0) {
+            _ = kill(0, 9);
+            _exit(137);
+        }
+        if (r > 0 or std.c._errno().* != @intFromEnum(std.posix.E.INTR)) return;
+    }
 }
 
 // proxy makes the runtime's calls that need the x86-64 libSystem.
