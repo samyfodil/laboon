@@ -175,6 +175,10 @@ func TestRosettaHostStartSignals(t *testing.T) {
 	}
 }
 
+func TestRosettaHostEarlyKick(t *testing.T) {
+	earlyKickCheck(t, "hello_nopie", true)
+}
+
 // TestVmReadMovedStack reads into a stack buffer from goroutines whose stack
 // runs out at every depth across the call, so that it grows somewhere inside
 // it: the read lands in the buffer wherever the stack has moved to.

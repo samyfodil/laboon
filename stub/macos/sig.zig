@@ -606,6 +606,9 @@ pub fn install(chan_base: [*]u8) void {
     }
     // EPIPE comes back to the guest, which then gets its own (Linux) SIGPIPE.
     _ = signal(DW_SIGPIPE, DW_SIG_IGN);
+    // A stub starts with the kick blocked (the supervisor's stubCmd): one sent
+    // before these handlers were in place has waited for them.
+    openKicks();
 }
 
 // startThread binds the calling OS thread to its slot and gives it the Darwin

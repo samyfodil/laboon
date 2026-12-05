@@ -91,6 +91,9 @@ func cstrings(ss []string) (arr []*byte, keep [][]byte) {
 	return append(arr, nil), keep
 }
 
+// stubSpawnHook, when set, sees each stub's pid as soon as it is spawned.
+var stubSpawnHook func(pid int)
+
 // Start starts the stub. Each of Files lands on its own index in the child
 // through a high number first, so one source that is another's target
 // number is not overwritten before it is moved; nothing else is inherited.
@@ -118,8 +121,10 @@ func (c *stubCmd) Start() error {
 	saFlags.call(unsafe.Pointer(&rc), unsafe.Pointer(&ap), unsafe.Pointer(&flags))
 	pgid := int32(c.Pgid)
 	saPgroup.call(unsafe.Pointer(&rc), unsafe.Pointer(&ap), unsafe.Pointer(&pgid))
-	var none, all uint32 = 0, ^uint32(0)
-	sigmask, sigdef := unsafe.Pointer(&none), unsafe.Pointer(&all)
+	// The stub starts with the kick blocked: one sent before its handler is
+	// installed waits for it (the stub unblocks it then) rather than ending it.
+	var kick, all uint32 = 1 << (kickSignal - 1), ^uint32(0)
+	sigmask, sigdef := unsafe.Pointer(&kick), unsafe.Pointer(&all)
 	saSigmask.call(unsafe.Pointer(&rc), unsafe.Pointer(&ap), unsafe.Pointer(&sigmask))
 	saSigdef.call(unsafe.Pointer(&rc), unsafe.Pointer(&ap), unsafe.Pointer(&sigdef))
 	if c.Bootstrap != 0 {
@@ -171,6 +176,9 @@ func (c *stubCmd) Start() error {
 			c.rport.close()
 		}
 		return &os.PathError{Op: "posix_spawn", Path: c.Path, Err: syscall.Errno(rc)}
+	}
+	if stubSpawnHook != nil {
+		stubSpawnHook(int(pid))
 	}
 	if c.rport != nil {
 		go c.rport.handoff()

@@ -339,6 +339,7 @@ fn installSigKick() void {
     var t: usize = 0;
     if (pthread_create(&t, null, kicker, null) != 0) _exit(124);
     _ = signal(30, sigKick);
+    unblockKick();
 }
 extern "c" fn pipe(fds: *[2]c_int) c_int;
 extern "c" fn __error() *c_int;
@@ -350,8 +351,9 @@ const F_SETFL: c_int = 4;
 const O_NONBLOCK: c_int = 4;
 const SIG_BLOCK: c_int = 1;
 
-// unblockKick lets kicks (SIGUSR1) in: a fork child starts with them blocked
-// (forkSpawn), since one arriving before installSigKick would end it.
+// unblockKick lets kicks (SIGUSR1) in: a stub starts with them blocked (the
+// supervisor's stubCmd, or forkSpawn for a fork child), since one arriving
+// before installSigKick would end it.
 fn unblockKick() void {
     var set: u32 = 1 << (30 - 1);
     _ = pthread_sigmask(SIG_UNBLOCK, &set, null);
@@ -606,7 +608,6 @@ fn forkChildMain(argv: [][*:0]u8) noreturn {
     if (!vmm.initThreads(base)) _exit(124);
     vmm.account(ch);
     installSigKick();
-    unblockKick(); // a kick that came before the handler was held, not fatal
     // A traced child takes its first stop before this is answered, and its
     // tracer reads and writes the VM's memory through it meanwhile.
     ch.kind = chan.MSG_FORKED;
