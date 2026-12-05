@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -150,4 +151,37 @@ func TestRosettaHostStartSignals(t *testing.T) {
 	for e := range errs {
 		t.Error(e)
 	}
+}
+
+// TestVmReadMovedStack reads into a stack buffer from goroutines whose stack
+// runs out at every depth across the call, so that it grows somewhere inside
+// it: the read lands in the buffer wherever the stack has moved to.
+func TestVmReadMovedStack(t *testing.T) {
+	if err := initRosetta(); err != nil {
+		t.Fatal(err)
+	}
+	want := new(uint64)
+	*want = 0x1122334455667788
+	src := uint64(uintptr(unsafe.Pointer(want)))
+	for depth := range 1024 {
+		got := make(chan uint64)
+		go func() { got <- vmReadAt(depth, src) }()
+		if v := <-got; v != *want {
+			t.Fatalf("depth %d: read %#x, want %#x", depth, v, *want)
+		}
+	}
+	runtime.KeepAlive(want)
+}
+
+//go:noinline
+func vmReadAt(depth int, src uint64) uint64 {
+	var pad [8]uint64
+	if depth > 0 {
+		return vmReadAt(depth-1, src) + pad[depth%8]
+	}
+	var v uint64
+	if !vmRead(machTask, src, unsafe.Pointer(&v), 8) {
+		return 0
+	}
+	return v
 }

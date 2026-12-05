@@ -111,7 +111,7 @@ func initRosetta() error {
 			{&saExcPorts, "posix_spawnattr_setexceptionports_np", []*types.TypeDescriptor{ffiPtr, ffiU32, ffiU32, ffiS32, ffiS32}},
 			{&thSetState, "thread_set_state", []*types.TypeDescriptor{ffiU32, ffiS32, ffiPtr, ffiU32}},
 			{&tkSetExcPorts, "task_set_exception_ports", []*types.TypeDescriptor{ffiU32, ffiU32, ffiU32, ffiS32, ffiS32}},
-			{&vmReadOver, "mach_vm_read_overwrite", []*types.TypeDescriptor{ffiU32, ffiU64, ffiU64, ffiU64, ffiPtr}},
+			{&vmReadOver, "mach_vm_read_overwrite", []*types.TypeDescriptor{ffiU32, ffiU64, ffiU64, ffiPtr, ffiPtr}},
 			{&mpDealloc, "mach_port_deallocate", []*types.TypeDescriptor{ffiU32, ffiU32}},
 			{&pthSigmask, "pthread_sigmask", []*types.TypeDescriptor{ffiS32, ffiPtr, ffiPtr}},
 		} {
@@ -233,11 +233,14 @@ func setArmState(thread uint32, st *[armThreadState64Len / 2]uint64) bool {
 	return rc == 0
 }
 
+// vmRead reads n bytes at addr in task into dst. dst goes to the call as a
+// pointer, never a number: a stack buffer whose address the call held as a
+// number would be read into where the stack was before it moved.
 func vmRead(task uint32, addr uint64, dst unsafe.Pointer, n uint64) bool {
 	var kr int32
 	var got uint64
-	data, gotp := uint64(uintptr(dst)), unsafe.Pointer(&got)
-	vmReadOver.call(unsafe.Pointer(&kr), unsafe.Pointer(&task), unsafe.Pointer(&addr), unsafe.Pointer(&n), unsafe.Pointer(&data), unsafe.Pointer(&gotp))
+	gotp := unsafe.Pointer(&got)
+	vmReadOver.call(unsafe.Pointer(&kr), unsafe.Pointer(&task), unsafe.Pointer(&addr), unsafe.Pointer(&n), unsafe.Pointer(&dst), unsafe.Pointer(&gotp))
 	return kr == 0 && got == n
 }
 
