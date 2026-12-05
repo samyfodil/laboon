@@ -93,3 +93,9 @@ func TestRosettaHostForkExec(t *testing.T) {
 		}
 	}
 }
+
+// TestRosettaHostPtrace runs the ptrace guest in the Rosetta host: a tracer
+// reads and sets the registers at a breakpoint's stop, and steps from it.
+func TestRosettaHostPtrace(t *testing.T) {
+	testPtrace(t, func(c *Config) { c.RosettaHost = true })
+}
