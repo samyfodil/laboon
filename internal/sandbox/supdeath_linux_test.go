@@ -44,7 +44,7 @@ func TestStubsDieWithSupervisor(t *testing.T) {
 	for _, pid := range stubs {
 		for unix.Kill(pid, 0) == nil {
 			if time.Now().After(deadline) {
-				unix.Kill(pid, unix.SIGKILL)
+				killStubs(stubs)
 				t.Fatalf("stub %d outlived its supervisor", pid)
 			}
 			time.Sleep(50 * time.Millisecond)
@@ -83,11 +83,20 @@ func TestComputingStubsDieWithSupervisor(t *testing.T) {
 	for _, pid := range stubs {
 		for unix.Kill(pid, 0) == nil {
 			if time.Now().After(deadline) {
-				unix.Kill(-stubs[0], unix.SIGKILL)
+				killStubs(stubs)
 				t.Fatalf("stub %d outlived its supervisor by a second", pid)
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
+	}
+}
+
+// killStubs kills a dead supervisor's stubs, each by its pid: descendants
+// lists them in no order, so its first need not be the stub that leads their
+// process group.
+func killStubs(stubs []int) {
+	for _, pid := range stubs {
+		unix.Kill(pid, unix.SIGKILL)
 	}
 }
 
