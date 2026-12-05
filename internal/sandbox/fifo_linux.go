@@ -71,6 +71,9 @@ func (g *dguest) fifoDesc(loc namespace.Loc, gp string, flags int64) (*dfile, lx
 		rv.writeGen++
 	}
 	rv.cond.Broadcast()
+	if fifoOpenHook != nil {
+		fifoOpenHook(g, acc)
+	}
 
 	// A blocking read-only open completes only once a writer has opened too, so
 	// the first read waits for data instead of seeing the writerless FIFO as

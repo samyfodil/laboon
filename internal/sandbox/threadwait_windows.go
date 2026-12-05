@@ -22,5 +22,5 @@ func (tw *threadWait) release() {}
 // block waits for a wake-up (0), a signal (errRestart), teardown (lxEINTR) or
 // the deadline (lxEAGAIN; zero is none).
 func (g *dguest) block(tw *threadWait, deadline time.Time) lxErrno {
-	return g.waitOn(tw.ch, deadline)
+	return g.waitOn(nil, tw.ch, deadline)
 }
