@@ -127,6 +127,10 @@ func initRosetta() error {
 // guest thread return only once that thread has ended.
 var rosettaThreadEndsHook bool
 
+// rosettaHandoffHook, when set, runs once a launcher's exception is taken,
+// before it is answered.
+var rosettaHandoffHook func()
+
 // rosettaPort is the receive right the launcher's ud2 arrives on.
 type rosettaPort struct {
 	name uint32
@@ -194,6 +198,9 @@ func (p *rosettaPort) handoff() {
 	defer machDealloc(thread)
 	defer machDealloc(task)
 	ret := int32(5) // KERN_FAILURE: the thread dies of the exception
+	if rosettaHandoffHook != nil {
+		rosettaHandoffHook()
+	}
 	var box [6]uint64
 	if exc == excBadInstruction && vmRead(task, rosettaBox, unsafe.Pointer(&box), uint64(unsafe.Sizeof(box))) && box[0] == rosettaBoxMagic {
 		var st [armThreadState64Len / 2]uint64
