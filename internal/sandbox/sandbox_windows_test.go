@@ -277,6 +277,19 @@ func TestWindowsMemoryCap(t *testing.T) {
 	}
 }
 
+// TestWindowsMmapAreas: mappings at hints of their own, each a host
+// reservation of its own, neither cap the hints honoured nor keep a later
+// mapping that no reservation has room for from going wherever the host has
+// room (testdata/mmapareas.c), and those let go are given back.
+func TestWindowsMmapAreas(t *testing.T) {
+	root, prog := guestRoot(t, "mmapareas")
+	var out bytes.Buffer
+	code, err := Run(context.Background(), prog, Config{RootFS: HostRoot(root), Args: []string{"mmapareas"}, Stdout: &out, Stderr: &out})
+	if err != nil || code != 0 || !strings.Contains(out.String(), "mmapareas fails=0") {
+		t.Fatalf("exit %d err %v:\n%s", code, err, out.String())
+	}
+}
+
 // TestWindowsLowerMeta reads the lower layer's POSIX metadata from
 // <root>.lcmeta, which the image extractor writes: modes and a symlink stored
 // as a file holding its target.
