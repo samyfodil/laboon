@@ -1137,6 +1137,11 @@ func (g *dguest) condWaitIntrMask(c *sync.Cond, allow uint64) bool {
 	}
 	t := g.sigs().thread(g.pid)
 	if t == nil {
+		// No signal record: nothing can wake the wait but c, so a thread
+		// whose record went with its teardown must not wait at all.
+		if g.ch.dead() {
+			return false
+		}
 		c.Wait()
 		return true
 	}
