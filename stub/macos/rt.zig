@@ -148,6 +148,7 @@ const T_mach_reply_port = -26;
 const T_thread_self = -27;
 const T_task_self = -28;
 const T_mach_msg = -31;
+const T_semaphore_wait = -36;
 const T_swtch_pri = -59;
 
 // ---- threads ---------------------------------------------------------------
@@ -160,6 +161,7 @@ const Tcb = extern struct {
     tsd: [NSLOT]usize,
     errno: c_int,
     port: u32,
+    join: u32,
     tid: u64,
     map_lo: u64,
     map_len: u64,
@@ -300,10 +302,17 @@ export var environ: [*:null]?[*:0]u8 = undefined;
 export var bootstrap_port: u32 = 0;
 var g_box: *Box = undefined;
 
+// The supervisor's test hooks, from rt_entry. HOOK_THREAD_ENDS has
+// pthread_create return only once the guest thread it started has ended.
+const HOOK_THREAD_ENDS: u64 = 1;
+var g_hooks: u64 = 0;
+var g_thread_ends = false;
+
 // rt_entry is where the supervisor starts the launcher's thread, in arm64
-// state: x0 = the box, sp = the box's stack.
-export fn rt_entry(box: *Box) callconv(.C) noreturn {
+// state: x0 = the box, x1 = the test hooks, sp = the box's stack.
+export fn rt_entry(box: *Box, hooks: u64) callconv(.C) noreturn {
     g_box = box;
+    g_hooks = hooks;
     setupTlv();
     g_task = @intCast(trap(T_task_self, 0, 0, 0, 0, 0, 0, 0));
     const t = newTcb(0) orelse sysExit(120);
@@ -334,15 +343,24 @@ export fn pthread_create(out: *usize, attr: ?*const PthreadAttr, start: *const f
     const t = newTcb(stack) orelse return 11; // EAGAIN
     t.start = start;
     t.arg = arg;
+    const join = if (g_thread_ends) semaphoreCreate() else 0;
+    t.join = join;
     var st = std.mem.zeroes([34]u64);
     st[0] = @intFromPtr(t);
     st[31] = (@intFromPtr(t) - 64) & ~@as(u64, 15);
     st[32] = @intFromPtr(&threadMain);
     const port = threadCreateRunning(&st) orelse {
         _ = sys(SYS_munmap, t.map_lo, t.map_len, 0, 0, 0, 0);
+        if (join != 0) semaphoreDestroy(join);
         return 11;
     };
-    @atomicStore(u32, &t.port, port, .release);
+    if (join != 0) {
+        while (trap(T_semaphore_wait, join, 0, 0, 0, 0, 0, 0) == KERN_ABORTED) {}
+        semaphoreDestroy(join);
+    }
+    // The thread names its own port (bindThread), and it may have ended and
+    // unmapped t already.
+    _ = mach_port_deallocate(g_task, port);
     out.* = @intFromPtr(t);
     return 0;
 }
@@ -350,7 +368,7 @@ export fn pthread_create(out: *usize, attr: ?*const PthreadAttr, start: *const f
 export fn pthread_exit(v: ?*anyopaque) noreturn {
     _ = v;
     const t = self();
-    _ = sys(SYS_bsdthread_terminate, t.map_lo, t.map_len, t.port, 0, 0, 0);
+    _ = sys(SYS_bsdthread_terminate, t.map_lo, t.map_len, t.port, t.join, 0, 0);
     unreachable;
 }
 
@@ -1087,6 +1105,25 @@ export fn task_set_special_port(task: u32, which: c_int, p: u32) c_int {
     return m.call();
 }
 
+const KERN_ABORTED = 14;
+
+fn semaphoreCreate() u32 {
+    var m = Mig{};
+    m.begin(g_task, 3418, 0);
+    m.ndr();
+    m.arg32(0); // SYNC_POLICY_FIFO
+    m.arg32(0);
+    if (m.call() != 0 or !m.complex()) return 0;
+    return m.get32(28);
+}
+
+fn semaphoreDestroy(sem: u32) void {
+    var m = Mig{};
+    m.begin(g_task, 3419, 1);
+    m.port(sem, 17); // MACH_MSG_TYPE_MOVE_SEND
+    _ = m.call();
+}
+
 // threadCreateRunning starts a thread of this task in the given arm64 state
 // (x0..x28, fp, lr, sp, pc, cpsr) and returns its port.
 fn threadCreateRunning(st: *const [34]u64) ?u32 {
@@ -1256,7 +1293,10 @@ fn proxyCall(op: u32, a: [6]u64) i64 {
 }
 
 // sandbox has the launcher's thread apply the Seatbelt profile (sbcache.zig),
-// which needs libsandbox.
+// which needs libsandbox. The stub's own threads all run by then, so the
+// threads made after it are the guest's, which the test hooks apply to.
 pub fn sandbox(profile: [*:0]const u8, chan_path: [*:0]const u8) bool {
-    return proxyCall(PX_SANDBOX, .{ @intFromPtr(profile), @intFromPtr(chan_path), 0, 0, 0, 0 }) == 1;
+    const ok = proxyCall(PX_SANDBOX, .{ @intFromPtr(profile), @intFromPtr(chan_path), 0, 0, 0, 0 }) == 1;
+    g_thread_ends = g_hooks & HOOK_THREAD_ENDS != 0;
+    return ok;
 }
