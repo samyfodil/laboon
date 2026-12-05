@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -31,6 +32,7 @@ var (
 
 	procCreateAppContainerProfile = modUserenv.NewProc("CreateAppContainerProfile")
 	procDeriveAppContainerSid     = modUserenv.NewProc("DeriveAppContainerSidFromAppContainerName")
+	procGetAppContainerFolderPath = modUserenv.NewProc("GetAppContainerFolderPath")
 	procVirtualAllocEx            = modKernel32.NewProc("VirtualAllocEx")
 	procVirtualFreeEx             = modKernel32.NewProc("VirtualFreeEx")
 	procFlushInstructionCache     = modKernel32.NewProc("FlushInstructionCache")
@@ -50,24 +52,78 @@ type securityCapabilities struct {
 	reserved uint32
 }
 
-// appContainerSID creates the stub's AppContainer profile on first use.
-// appContainerSID is the profile's SID, created once per supervisor.
+// appContainerSID is the stub's AppContainer SID, its profile made on first
+// use.
 var appContainerSID = sync.OnceValues(func() (*windows.SID, error) {
-	name, err := windows.UTF16PtrFromString(appContainerName)
+	return ensureAppContainer(appContainerName)
+})
+
+// ensureAppContainer returns the SID of the AppContainer name, making its
+// profile if there is none. A process starts in an AppContainer only while
+// its profile is there, and CreateAppContainerProfile on a profile that
+// exists takes it down and puts it back, failing every stub started under it
+// meanwhile (ERROR_FILE_NOT_FOUND). So the profile is made only when missing,
+// under a lock every supervisor in the session takes for it.
+func ensureAppContainer(name string) (*windows.SID, error) {
+	name16, err := windows.UTF16PtrFromString(name)
 	if err != nil {
 		return nil, err
 	}
 	var sid *windows.SID
-	hr, _, _ := procCreateAppContainerProfile.Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(name)),
-		uintptr(unsafe.Pointer(name)), 0, 0, uintptr(unsafe.Pointer(&sid)))
-	if hr == 0 {
-		return sid, nil
-	}
-	if hr, _, _ = procDeriveAppContainerSid.Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&sid))); hr != 0 {
+	if hr, _, _ := procDeriveAppContainerSid.Call(uintptr(unsafe.Pointer(name16)), uintptr(unsafe.Pointer(&sid))); hr != 0 {
 		return nil, fmt.Errorf("AppContainer SID: hresult %#x", hr)
 	}
+	if appContainerExists(sid) {
+		return sid, nil
+	}
+	lock, err := windows.UTF16PtrFromString(`Local\` + name + ".profile")
+	if err != nil {
+		return nil, err
+	}
+	// A mutex is owned by a thread.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	mu, err := windows.CreateMutex(nil, false, lock)
+	if mu == 0 {
+		return nil, fmt.Errorf("AppContainer profile lock: %w", err)
+	}
+	defer windows.CloseHandle(mu)
+	if ev, err := windows.WaitForSingleObject(mu, windows.INFINITE); err != nil || ev != windows.WAIT_OBJECT_0 && ev != windows.WAIT_ABANDONED {
+		return nil, fmt.Errorf("AppContainer profile lock: wait %#x: %v", ev, err)
+	}
+	defer windows.ReleaseMutex(mu)
+	if appContainerExists(sid) {
+		return sid, nil
+	}
+	var made *windows.SID
+	hr, _, _ := procCreateAppContainerProfile.Call(uintptr(unsafe.Pointer(name16)), uintptr(unsafe.Pointer(name16)),
+		uintptr(unsafe.Pointer(name16)), 0, 0, uintptr(unsafe.Pointer(&made)))
+	switch hr {
+	case 0:
+		windows.FreeSid(made)
+	case hresultAlreadyExists: // made by a supervisor that does not take the lock
+	default:
+		return nil, fmt.Errorf("AppContainer profile: hresult %#x", hr)
+	}
 	return sid, nil
-})
+}
+
+// hresultAlreadyExists is HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS).
+const hresultAlreadyExists = 0x800700b7
+
+// appContainerExists reports whether sid's AppContainer has a profile.
+func appContainerExists(sid *windows.SID) bool {
+	s, err := windows.UTF16PtrFromString(sid.String())
+	if err != nil {
+		return false
+	}
+	var path *uint16
+	if hr, _, _ := procGetAppContainerFolderPath.Call(uintptr(unsafe.Pointer(s)), uintptr(unsafe.Pointer(&path))); hr != 0 {
+		return false
+	}
+	windows.CoTaskMemFree(unsafe.Pointer(path))
+	return true
+}
 
 // stubPath writes the embedded stub to the user cache, named by content, so
 // concurrent runs share one file. It is done once per supervisor.
