@@ -7,10 +7,6 @@ import (
 	"github.com/samyfodil/laboon/internal/namespace"
 )
 
-// fifoOpenHook, when set, sees thread g open an end (acc) of a FIFO, before a
-// peer waiting on the rendezvous can look at it.
-var fifoOpenHook func(g *dguest, acc int64)
-
 // fifo returns the rendezvous of the FIFO object id, creating it once. It
 // persists for the run and is reused (counts fall back to zero as ends
 // close), so there is no entry teardown to race against. It is the object's,

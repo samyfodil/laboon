@@ -41,3 +41,7 @@ func (rv *fifoRv) drop(acc int64) {
 	rv.cond.Broadcast()
 	rv.mu.Unlock()
 }
+
+// fifoOpenHook, when set, sees thread g open an end (acc) of a FIFO, before a
+// peer waiting on the rendezvous can look at it.
+var fifoOpenHook func(g *dguest, acc int64)

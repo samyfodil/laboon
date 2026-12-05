@@ -102,11 +102,7 @@ func (p *ringPipe) touch(rd, wr bool) {
 }
 
 func (p *ringPipe) wait(g *dguest) lxErrno {
-	ch := p.bus
-	p.mu.Unlock()
-	e := g.waitOn(ch, time.Time{})
-	p.mu.Lock()
-	return e
+	return g.waitOn(&p.mu, p.bus, time.Time{})
 }
 
 func (p *ringPipe) open(mode int64) {
