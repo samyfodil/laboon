@@ -80,6 +80,13 @@ func TestSetnsTimeThreads(t *testing.T) { runC(t, "timens.c", "ALL OK") }
 // and apply to every process in it.
 func TestUserNamespace(t *testing.T) { runC(t, "userns.c", "ALL OK") }
 
+// A user namespace shows an id it does not map as the overflow id and
+// refuses one a process names there, and its maps are written as Linux's
+// map_write allows: the owner's own id alone, else with CAP_SETUID or
+// CAP_SETGID over the parent, a gid map unprivileged only after setgroups
+// "deny".
+func TestUserNamespaceMaps(t *testing.T) { runC(t, "usermap.c", "ALL OK") }
+
 // A mount covers the mounts below its mount point until it goes, and a root
 // moved onto / hides the old root's mounts from a chroot into it, its
 // mountinfo and a setns into its namespace.

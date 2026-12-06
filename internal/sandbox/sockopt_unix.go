@@ -349,6 +349,8 @@ func (g *dguest) sockoptValue(d *dfile, level, name int) ([]byte, lxErrno) {
 			if c.pid != 0 {
 				c.pid = uint32(g.nsPid(int(c.pid)))
 			}
+			g.shownIDs(false, &c.uid)
+			g.shownIDs(true, &c.gid)
 			return c.bytes(), 0
 		}
 	}

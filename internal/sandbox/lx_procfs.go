@@ -96,11 +96,6 @@ func pwfile(s string) *pnode {
 	return &pnode{kind: pFile, perm: 0o644, gen: func(*dguest) []byte { return []byte(s) }, write: true}
 }
 
-// pmap is a writable /proc file (uid_map, gid_map, setgroups) whose write put
-// applies.
-func pmap(s string, put func(w *dguest, by *opener, b []byte) lxErrno) *pnode {
-	return &pnode{kind: pFile, perm: 0o644, gen: func(*dguest) []byte { return []byte(s) }, write: true, put: put}
-}
 func plink(t string) *pnode { return &pnode{kind: pLink, perm: 0o777, target: t} }
 
 // jlink is a magic link reading as t that a walk follows to the held object at

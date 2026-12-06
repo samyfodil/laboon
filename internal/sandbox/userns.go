@@ -11,15 +11,22 @@ import (
 // userNs is a user namespace, as Linux's struct user_namespace: made by
 // clone or unshare with CLONE_NEWUSER, referenced from the credentials of
 // the processes in it (a fork or exec keeps it), and named by
-// /proc/<pid>/ns/user. nil is the initial user namespace. Its uid and gid
-// maps are written once, through /proc/<pid>/uid_map and gid_map of a
-// process in it, under dfs.mu.
+// /proc/<pid>/ns/user. nil is the initial user namespace. A credential holds
+// kernel ids, those of the initial namespace; a process sees them through
+// its namespace's maps (view), an id it names is the one they map it to
+// (kid). The maps are written once, through /proc/<pid>/uid_map and gid_map
+// of a process in it, their lower ids kept as kernel ids, under dfs.mu.
 type userNs struct {
 	id     int
 	parent *userNs
 	level  int
 	uidMap []idExtent
 	gidMap []idExtent
+	// owner and group are the kernel euid and egid of its creator.
+	owner, group uint32
+	// noSetgroups is setgroups "deny": setgroups(2) is refused in it, as it
+	// is in the namespaces made below it.
+	noSetgroups bool
 }
 
 // idExtent is one line of a uid or gid map: count ids from first inside
@@ -30,17 +37,24 @@ const (
 	initUserIno    = 4026531837 // the initial user namespace's inode
 	maxUserNsLevel = 32         // Linux's nesting limit
 	maxIDExtents   = 340
+	overflowID     = 65534 // what an id a namespace does not map shows as there
+	noID           = ^uint32(0)
 )
 
-// newUserNs makes a user namespace below parent, as CLONE_NEWUSER does.
-// The caller holds dfs.mu.
-func (fs *dfs) newUserNs(parent *userNs) (*userNs, lxErrno) {
-	u := &userNs{id: fs.nextNsID, parent: parent, level: 1}
+// newUserNs makes a user namespace below parent for a process with
+// credentials c, as CLONE_NEWUSER does: its creator's ids must be mapped in
+// parent. The caller holds dfs.mu.
+func (fs *dfs) newUserNs(parent *userNs, c *creds) (*userNs, lxErrno) {
+	u := &userNs{id: fs.nextNsID, parent: parent, level: 1, owner: c.euid, group: c.egid}
 	if parent != nil {
 		u.level = parent.level + 1
+		u.noSetgroups = parent.noSetgroups
 	}
 	if u.level > maxUserNsLevel {
 		return nil, lxEUSERS
+	}
+	if parent.view(c.euid, false) == noID || parent.view(c.egid, true) == noID {
+		return nil, lxEPERM
 	}
 	fs.nextNsID++
 	return u, 0
@@ -64,34 +78,98 @@ func (u *userNs) above(a *userNs) bool {
 	return u == nil
 }
 
+func (u *userNs) depth() int {
+	if u == nil {
+		return 0
+	}
+	return u.level
+}
+
+func (u *userNs) idMap(gid bool) []idExtent {
+	if gid {
+		return u.gidMap
+	}
+	return u.uidMap
+}
+
+// view is the id the kernel id k is in u, noID when u maps none of it
+// (Linux's from_kuid).
+func (u *userNs) view(k uint32, gid bool) uint32 {
+	if u == nil {
+		return k
+	}
+	if id, ok := inside(u.idMap(gid), k); ok {
+		return id
+	}
+	return noID
+}
+
+// shown is view with an id u does not map shown as the overflow id
+// (from_kuid_munged).
+func (u *userNs) shown(k uint32, gid bool) uint32 {
+	if v := u.view(k, gid); v != noID {
+		return v
+	}
+	return overflowID
+}
+
+// kid is the kernel id the id u names is, false when u maps none (Linux's
+// make_kuid).
+func (u *userNs) kid(id uint32, gid bool) (uint32, bool) {
+	if u == nil {
+		return id, true
+	}
+	for _, e := range u.idMap(gid) {
+		if id >= e.first && id-e.first < e.count {
+			return e.lower + (id - e.first), true
+		}
+	}
+	return 0, false
+}
+
+// nsCapable is whether c holds capability cap in user namespace u, as
+// Linux's cap_capable: in its own namespace by its effective set, and in
+// one below it every capability when it owns that one or one above it.
+func (c *creds) nsCapable(u *userNs, cap uint) bool {
+	for ns := u; ; ns = ns.parent {
+		if ns == c.userns {
+			return c.capable(cap)
+		}
+		if ns.depth() <= c.userns.depth() {
+			return false
+		}
+		if ns.parent == c.userns && ns.owner == c.euid {
+			return true
+		}
+	}
+}
+
 // idMapNode is /proc/<pid>/uid_map (gid_map) of p.
 func (g *dguest) idMapNode(p *dguest, gid bool) *pnode {
 	return &pnode{kind: pFile, perm: 0o644, write: true, put: idMapPut(p, gid),
-		gen: func(*dguest) []byte { return g.dfs.idMapText(p, gid) }}
+		gen: func(r *dguest) []byte { return g.dfs.idMapText(p, r, gid) }}
 }
 
 // idMapText is the uid (or gid) map of p's user namespace as
-// /proc/<pid>/uid_map shows it, the lower ids those of its parent: the
-// identity map of every id for the initial namespace, nothing until it is
-// written for another.
-func (fs *dfs) idMapText(p *dguest, gid bool) []byte {
+// /proc/<pid>/uid_map shows it to the reader r: its lower ids as r's
+// namespace has them, or as its parent does for a reader in it, as Linux's
+// uid_m_show; the identity map of every id for the initial namespace,
+// nothing until it is written for another.
+func (fs *dfs) idMapText(p, r *dguest, gid bool) []byte {
 	fs.mu.Lock()
-	u := p.ps.cred.userns
-	var m []idExtent
-	if u != nil {
-		m = u.uidMap
-		if gid {
-			m = u.gidMap
+	u, lns := p.ps.cred.userns, r.ps.cred.userns
+	if lns == u && u != nil {
+		lns = u.parent
+	}
+	var b strings.Builder
+	if u == nil {
+		b.WriteString(fmt.Sprintf("%10d %10d %10d\n", 0, 0, uint32(1<<32-1)))
+	} else {
+		for _, e := range u.idMap(gid) {
+			fmt.Fprintf(&b, "%10d %10d %10d\n", e.first, lns.view(e.lower, gid), e.count)
 		}
 	}
 	fs.mu.Unlock()
-	if u == nil {
-		return []byte(fmt.Sprintf("%10d %10d %10d\n", 0, 0, uint32(1<<32-1)))
-	}
-	var b strings.Builder
-	for _, e := range m {
-		fmt.Fprintf(&b, "%10d %10d %10d\n", e.first, e.lower, e.count)
-	}
 	return []byte(b.String())
 }
 
@@ -140,11 +218,39 @@ func inside(m []idExtent, lower uint32) (uint32, bool) {
 	return 0, false
 }
 
+// down is m with its lower ids, which name ids of u's parent, as kernel ids:
+// false when the parent does not map one of them whole, as Linux's
+// map_id_range_down of the parent's map.
+func (u *userNs) down(m []idExtent, gid bool) ([]idExtent, bool) {
+	out := make([]idExtent, 0, len(m))
+	for _, e := range m {
+		if u.parent == nil {
+			out = append(out, e)
+			continue
+		}
+		var k idExtent
+		found := false
+		for _, p := range u.parent.idMap(gid) {
+			if e.lower >= p.first && uint64(e.lower)+uint64(e.count) <= uint64(p.first)+uint64(p.count) {
+				k, found = idExtent{e.first, p.lower + (e.lower - p.first), e.count}, true
+				break
+			}
+		}
+		if !found {
+			return nil, false
+		}
+		out = append(out, k)
+	}
+	return out, true
+}
+
 // idMapPut serves a write to /proc/<pid>/uid_map or gid_map of p: it sets
-// the map of p's user namespace, once, from a writer in that namespace or
-// its parent, as Linux's map_write. The processes in the namespace then hold
-// the ids inside it their ids are mapped to, laboon keeping one id per
-// credential rather than a kernel id and a view of it.
+// the map of p's user namespace, once, as Linux's map_write: from a writer
+// in that namespace or its parent holding CAP_SYS_ADMIN over it, each lower
+// id mapped in the parent, and either the writer's own euid (egid, after
+// setgroups "deny") as the one id when it owns the namespace, or with
+// CAP_SETUID (CAP_SETGID) over the parent. The ids the namespace's
+// processes hold are kernel ids, which it now shows.
 func idMapPut(p *dguest, gid bool) func(w *dguest, by *opener, b []byte) lxErrno {
 	return func(w *dguest, _ *opener, b []byte) lxErrno {
 		m, e := parseIDMap(b)
@@ -154,36 +260,79 @@ func idMapPut(p *dguest, gid bool) func(w *dguest, by *opener, b []byte) lxErrno
 		fs := w.dfs
 		fs.mu.Lock()
 		defer fs.mu.Unlock()
-		u := p.ps.cred.userns
-		if u == nil || w.ps.cred.userns != u && w.ps.cred.userns != u.parent {
+		u, c := p.ps.cred.userns, &w.ps.cred
+		if u == nil || c.userns != u && c.userns != u.parent {
 			return lxEPERM
 		}
 		cur := &u.uidMap
 		if gid {
 			cur = &u.gidMap
 		}
-		if *cur != nil {
+		if *cur != nil || !c.nsCapable(u, capSysAdmin) {
 			return lxEPERM
 		}
-		*cur = m
-		seen := map[*pstate]bool{}
-		for _, t := range fs.procs {
-			ps := t.ps
-			if ps == nil || seen[ps] || ps.cred.userns != u {
-				continue
+		k, ok := u.down(m, gid)
+		if !ok || !idMapPermitted(c, u, k, gid) {
+			return lxEPERM
+		}
+		*cur = k
+		return 0
+	}
+}
+
+// idMapPermitted is Linux's new_idmap_permitted: a writer that owns u may
+// map its own euid (egid, once setgroups is denied) alone; any other map
+// needs CAP_SETUID (CAP_SETGID) over u's parent.
+func idMapPermitted(c *creds, u *userNs, k []idExtent, gid bool) bool {
+	if len(k) == 1 && k[0].count == 1 && u.owner == c.euid {
+		if !gid && k[0].lower == c.euid || gid && u.noSetgroups && k[0].lower == c.egid {
+			return true
+		}
+	}
+	cp := uint(capSetuid)
+	if gid {
+		cp = capSetgid
+	}
+	return c.nsCapable(u.parent, cp)
+}
+
+// setgroupsNode is /proc/<pid>/setgroups of p: "allow" or "deny" for its
+// user namespace. Denying is allowed until its gid map is written, and
+// never undone, as Linux's proc_setgroups_write.
+func (g *dguest) setgroupsNode(p *dguest) *pnode {
+	put := func(w *dguest, _ *opener, b []byte) lxErrno {
+		var deny bool
+		switch strings.TrimRight(string(b), " \t\n") {
+		case "allow":
+		case "deny":
+			deny = true
+		default:
+			return lxEINVAL
+		}
+		fs := w.dfs
+		fs.mu.Lock()
+		defer fs.mu.Unlock()
+		u := p.ps.cred.userns
+		switch {
+		case !w.ps.cred.nsCapable(u, capSysAdmin):
+			return lxEPERM
+		case u == nil:
+			if deny {
+				return lxEPERM
 			}
-			seen[ps] = true
-			c := &ps.cred
-			ids := []*uint32{&c.ruid, &c.euid, &c.suid, &c.fsuid}
-			if gid {
-				ids = []*uint32{&c.rgid, &c.egid, &c.sgid, &c.fsgid}
-			}
-			for _, id := range ids {
-				if in, ok := inside(m, *id); ok {
-					*id = in
-				}
-			}
+		case !deny && u.noSetgroups, deny && u.gidMap != nil:
+			return lxEPERM
+		case deny:
+			u.noSetgroups = true
 		}
 		return 0
 	}
+	return &pnode{kind: pFile, perm: 0o644, write: true, put: put, gen: func(*dguest) []byte {
+		g.dfs.mu.Lock()
+		defer g.dfs.mu.Unlock()
+		if u := p.ps.cred.userns; u != nil && u.noSetgroups {
+			return []byte("deny\n")
+		}
+		return []byte("allow\n")
+	}}
 }

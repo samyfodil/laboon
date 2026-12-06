@@ -1840,6 +1840,7 @@ func (g *dguest) fstatFd(fd int64, statAddr uint64) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
+	g.ownerShown(&s)
 	return g.putMem(statAddr, g.abi().stat(&s))
 }
 
@@ -1883,6 +1884,7 @@ func (g *dguest) newfstatat(dirfd int64, pathAddr, statAddr uint64, flags int64)
 	if e != 0 {
 		return sErr(e)
 	}
+	g.ownerShown(&s)
 	return g.putMem(statAddr, g.abi().stat(&s))
 }
 
@@ -2267,7 +2269,18 @@ func (g *dguest) statx(dirfd int64, pathAddr uint64, flags int64, bufAddr uint64
 	if e != 0 {
 		return sErr(e)
 	}
+	g.ownerShown(&s)
 	return g.putMem(bufAddr, s.statx())
+}
+
+// ownerShown has s show its owner as g's user namespace does.
+func (g *dguest) ownerShown(s *lxStat) {
+	g.dfs.mu.Lock()
+	c := &g.ps.cred
+	if c.userns != nil {
+		s.uid, s.gid = c.shown(s.uid, false), c.shown(s.gid, true)
+	}
+	g.dfs.mu.Unlock()
 }
 
 // uname fills a Linux struct utsname (6 NUL-terminated 65-byte fields).

@@ -1204,6 +1204,18 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 	if e != 0 {
 		return sErr(e)
 	}
+	g.dfs.mu.Lock()
+	named := g.ps.cred.kids(false, &uid) && g.ps.cred.kids(true, &gid)
+	g.dfs.mu.Unlock()
+	// An id the caller's user namespace does not map is EINVAL, after a
+	// read-only mount's EROFS, as Linux's mnt_want_write precedes
+	// chown_common.
+	unnamed := func(fsys core.FileSystem) int64 {
+		if fsys != nil && core.IsReadOnly(fsys) {
+			return sErr(lxEROFS)
+		}
+		return sErr(lxEINVAL)
+	}
 	gp := at.Path
 	if d != nil && !d.held() && !d.fx.opath {
 		return 0 // stub-served stdio
@@ -1222,6 +1234,9 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 		cur, e := d.ops.stat(g, d)
 		if e != 0 {
 			return sErr(e)
+		}
+		if !named {
+			return unnamed(d.mountLoc().FS)
 		}
 		if e := g.mayChown(cur, uid, gid); e != 0 {
 			return sErr(e)
@@ -1245,6 +1260,9 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 		cur, ce := g.statLoc(loc)
 		if ce != 0 {
 			return sErr(ce)
+		}
+		if !named {
+			return unnamed(loc.FS)
 		}
 		if e := g.mayChown(cur, uid, gid); e != 0 {
 			return sErr(e)
@@ -1278,6 +1296,9 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 		return sErr(e)
 	}
 	cur := g.linuxStat(t.fi)
+	if !named {
+		return unnamed(d.mountLoc().FS)
+	}
 	if e := g.mayChown(cur, uid, gid); e != 0 {
 		return sErr(e)
 	}

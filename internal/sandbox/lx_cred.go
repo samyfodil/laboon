@@ -90,19 +90,57 @@ func (c creds) clone() creds {
 
 func (c *creds) capable(cap uint) bool { return c.capEff&(1<<cap) != 0 }
 
+// root is the kernel uid of root in c's user namespace, noID when it maps
+// none.
+func (c *creds) root() uint32 {
+	if k, ok := c.userns.kid(0, false); ok {
+		return k
+	}
+	return noID
+}
+
+// kids is the kernel ids of the ids c's user namespace names, noChange
+// staying; false when it maps one of them to none.
+func (c *creds) kids(gid bool, ids ...*uint32) bool {
+	for _, id := range ids {
+		if *id == noChange {
+			continue
+		}
+		k, ok := c.userns.kid(*id, gid)
+		if !ok {
+			return false
+		}
+		*id = k
+	}
+	return true
+}
+
+// shown is the kernel id k as c's user namespace shows it.
+func (c *creds) shown(k uint32, gid bool) uint32 { return c.userns.shown(k, gid) }
+
+// shownIDs has the kernel ids ids show as g's user namespace does.
+func (g *dguest) shownIDs(gid bool, ids ...*uint32) {
+	g.dfs.mu.Lock()
+	defer g.dfs.mu.Unlock()
+	for _, id := range ids {
+		*id = g.ps.cred.shown(*id, gid)
+	}
+}
+
 // fixCaps applies Linux's capability rules for a uid change from (r, e, s)
 // (cap_emulate_setxuid): leaving root for all three ids drops the permitted
 // and effective sets unless keepcaps; leaving euid 0 drops the effective set;
 // regaining euid 0 restores effective from permitted.
 func (c *creds) fixCaps(oldR, oldE, oldS uint32) {
-	wasRoot := oldR == 0 || oldE == 0 || oldS == 0
-	if wasRoot && c.ruid != 0 && c.euid != 0 && c.suid != 0 && !c.keepcaps {
+	root := c.root()
+	wasRoot := is(root, oldR, oldE, oldS)
+	if wasRoot && c.ruid != root && c.euid != root && c.suid != root && !c.keepcaps {
 		c.capPrm, c.capEff, c.capAmb = 0, 0, 0
 	}
-	if oldE == 0 && c.euid != 0 {
+	if oldE == root && c.euid != root {
 		c.capEff = 0
 	}
-	if oldE != 0 && c.euid == 0 {
+	if oldE != root && c.euid == root {
 		c.capEff = c.capPrm
 	}
 }
@@ -114,9 +152,9 @@ func (c *creds) onExec() {
 	c.suid, c.fsuid = c.euid, c.euid
 	c.sgid, c.fsgid = c.egid, c.egid
 	c.keepcaps = false
-	if c.ruid == 0 || c.euid == 0 {
+	if root := c.root(); c.ruid == root || c.euid == root {
 		c.capPrm = c.capBnd | c.capAmb
-		if c.euid == 0 {
+		if c.euid == root {
 			c.capEff = c.capPrm
 		} else {
 			c.capEff = c.capAmb
@@ -170,7 +208,7 @@ func (g *dguest) setuid(uid uint32) int64 {
 	return g.withCreds(func(c *creds) int64 {
 		r, e, s := c.ruid, c.euid, c.suid
 		switch {
-		case uid == noChange:
+		case uid == noChange || !c.kids(false, &uid):
 			return sErr(lxEINVAL)
 		case c.capable(capSetuid):
 			c.ruid, c.euid, c.suid, c.fsuid = uid, uid, uid, uid
@@ -187,6 +225,9 @@ func (g *dguest) setuid(uid uint32) int64 {
 func (g *dguest) setreuid(ruid, euid uint32) int64 {
 	return g.withCreds(func(c *creds) int64 {
 		r, e, s := c.ruid, c.euid, c.suid
+		if !c.kids(false, &ruid, &euid) {
+			return sErr(lxEINVAL)
+		}
 		priv := c.capable(capSetuid)
 		if ruid != noChange && !priv && !is(ruid, c.ruid, c.euid) ||
 			euid != noChange && !priv && !is(euid, c.ruid, c.euid, c.suid) {
@@ -210,6 +251,9 @@ func (g *dguest) setreuid(ruid, euid uint32) int64 {
 func (g *dguest) setresuid(ruid, euid, suid uint32) int64 {
 	return g.withCreds(func(c *creds) int64 {
 		r, e, s := c.ruid, c.euid, c.suid
+		if !c.kids(false, &ruid, &euid, &suid) {
+			return sErr(lxEINVAL)
+		}
 		if !c.capable(capSetuid) {
 			for _, v := range []uint32{ruid, euid, suid} {
 				if v != noChange && !is(v, r, e, s) {
@@ -235,17 +279,17 @@ func (g *dguest) setresuid(ruid, euid, suid uint32) int64 {
 func (g *dguest) setfsuid(uid uint32) int64 {
 	return g.withCreds(func(c *creds) int64 {
 		old := c.fsuid
-		if uid != noChange && (c.capable(capSetuid) || is(uid, c.ruid, c.euid, c.suid, c.fsuid)) {
+		if uid != noChange && c.kids(false, &uid) && (c.capable(capSetuid) || is(uid, c.ruid, c.euid, c.suid, c.fsuid)) {
 			c.fsuid = uid
 		}
-		return int64(old)
+		return int64(c.shown(old, false))
 	})
 }
 
 func (g *dguest) setgid(gid uint32) int64 {
 	return g.withCreds(func(c *creds) int64 {
 		switch {
-		case gid == noChange:
+		case gid == noChange || !c.kids(true, &gid):
 			return sErr(lxEINVAL)
 		case c.capable(capSetgid):
 			c.rgid, c.egid, c.sgid, c.fsgid = gid, gid, gid, gid
@@ -261,6 +305,9 @@ func (g *dguest) setgid(gid uint32) int64 {
 func (g *dguest) setregid(rgid, egid uint32) int64 {
 	return g.withCreds(func(c *creds) int64 {
 		old := c.rgid
+		if !c.kids(true, &rgid, &egid) {
+			return sErr(lxEINVAL)
+		}
 		priv := c.capable(capSetgid)
 		if rgid != noChange && !priv && !is(rgid, c.rgid, c.egid) ||
 			egid != noChange && !priv && !is(egid, c.rgid, c.egid, c.sgid) {
@@ -282,6 +329,9 @@ func (g *dguest) setregid(rgid, egid uint32) int64 {
 
 func (g *dguest) setresgid(rgid, egid, sgid uint32) int64 {
 	return g.withCreds(func(c *creds) int64 {
+		if !c.kids(true, &rgid, &egid, &sgid) {
+			return sErr(lxEINVAL)
+		}
 		if !c.capable(capSetgid) {
 			for _, v := range []uint32{rgid, egid, sgid} {
 				if v != noChange && !is(v, c.rgid, c.egid, c.sgid) {
@@ -306,10 +356,10 @@ func (g *dguest) setresgid(rgid, egid, sgid uint32) int64 {
 func (g *dguest) setfsgid(gid uint32) int64 {
 	return g.withCreds(func(c *creds) int64 {
 		old := c.fsgid
-		if gid != noChange && (c.capable(capSetgid) || is(gid, c.rgid, c.egid, c.sgid, c.fsgid)) {
+		if gid != noChange && c.kids(true, &gid) && (c.capable(capSetgid) || is(gid, c.rgid, c.egid, c.sgid, c.fsgid)) {
 			c.fsgid = gid
 		}
-		return int64(old)
+		return int64(c.shown(old, true))
 	})
 }
 
@@ -327,7 +377,10 @@ func (g *dguest) getres(ids [3]uint32, addrs [3]uint64) int64 {
 
 func (g *dguest) getgroups(size int64, list uint64) int64 {
 	g.dfs.mu.Lock()
-	groups := append([]uint32(nil), g.ps.cred.groups...)
+	groups := make([]uint32, len(g.ps.cred.groups))
+	for i, k := range g.ps.cred.groups {
+		groups[i] = g.ps.cred.shown(k, true)
+	}
 	g.dfs.mu.Unlock()
 	if size < 0 {
 		return sErr(lxEINVAL)
@@ -355,7 +408,10 @@ func (g *dguest) setgroups(size int64, list uint64) int64 {
 		return sErr(lxEINVAL)
 	}
 	g.dfs.mu.Lock()
-	priv := g.ps.cred.capable(capSetgid)
+	// As Linux's may_setgroups: and in a user namespace only once its gid
+	// map is written and setgroups not denied.
+	c := &g.ps.cred
+	priv := c.capable(capSetgid) && (c.userns == nil || c.userns.gidMap != nil && !c.userns.noSetgroups)
 	g.dfs.mu.Unlock()
 	if !priv {
 		return sErr(lxEPERM)
@@ -372,6 +428,11 @@ func (g *dguest) setgroups(size int64, list uint64) int64 {
 		}
 	}
 	return g.withCreds(func(c *creds) int64 {
+		for i := range groups {
+			if !c.kids(true, &groups[i]) || groups[i] == noChange {
+				return sErr(lxEINVAL)
+			}
+		}
 		c.groups = groups
 		return 0
 	})
@@ -505,7 +566,7 @@ func (g *dguest) unshare(flags int64) int64 {
 	}
 	if flags&cloneNewUser != 0 {
 		if r := g.withCreds(func(c *creds) int64 {
-			u, e := g.dfs.newUserNs(c.userns)
+			u, e := g.dfs.newUserNs(c.userns, c)
 			if e != 0 {
 				return sErr(e)
 			}
@@ -834,10 +895,10 @@ func init() {
 			return g.withCreds(func(c *creds) int64 { return int64(f(c)) })
 		}
 	}
-	syscalls[lxGetuid] = cred(func(c *creds) uint32 { return c.ruid })
-	syscalls[lxGeteuid] = cred(func(c *creds) uint32 { return c.euid })
-	syscalls[lxGetgid] = cred(func(c *creds) uint32 { return c.rgid })
-	syscalls[lxGetegid] = cred(func(c *creds) uint32 { return c.egid })
+	syscalls[lxGetuid] = cred(func(c *creds) uint32 { return c.shown(c.ruid, false) })
+	syscalls[lxGeteuid] = cred(func(c *creds) uint32 { return c.shown(c.euid, false) })
+	syscalls[lxGetgid] = cred(func(c *creds) uint32 { return c.shown(c.rgid, true) })
+	syscalls[lxGetegid] = cred(func(c *creds) uint32 { return c.shown(c.egid, true) })
 	syscalls[lxSetuid] = func(g *dguest, a [6]uint64) int64 { return g.setuid(uint32(a[0])) }
 	syscalls[lxSetgid] = func(g *dguest, a [6]uint64) int64 { return g.setgid(uint32(a[0])) }
 	syscalls[lxSetreuid] = func(g *dguest, a [6]uint64) int64 { return g.setreuid(uint32(a[0]), uint32(a[1])) }
@@ -852,13 +913,13 @@ func init() {
 		g.dfs.mu.Lock()
 		c := g.ps.cred
 		g.dfs.mu.Unlock()
-		return g.getres([3]uint32{c.ruid, c.euid, c.suid}, [3]uint64{a[0], a[1], a[2]})
+		return g.getres([3]uint32{c.shown(c.ruid, false), c.shown(c.euid, false), c.shown(c.suid, false)}, [3]uint64{a[0], a[1], a[2]})
 	}
 	syscalls[lxGetresgid] = func(g *dguest, a [6]uint64) int64 {
 		g.dfs.mu.Lock()
 		c := g.ps.cred
 		g.dfs.mu.Unlock()
-		return g.getres([3]uint32{c.rgid, c.egid, c.sgid}, [3]uint64{a[0], a[1], a[2]})
+		return g.getres([3]uint32{c.shown(c.rgid, true), c.shown(c.egid, true), c.shown(c.sgid, true)}, [3]uint64{a[0], a[1], a[2]})
 	}
 	syscalls[lxSetfsuid] = func(g *dguest, a [6]uint64) int64 { return g.setfsuid(uint32(a[0])) }
 	syscalls[lxSetfsgid] = func(g *dguest, a [6]uint64) int64 { return g.setfsgid(uint32(a[0])) }

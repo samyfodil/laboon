@@ -287,7 +287,7 @@ func (g *dguest) dacAccessInfo(fi os.FileInfo, mode, flags int64) lxErrno {
 		c = dacCred{uid: cr.fsuid, gid: cr.fsgid, groups: slices.Clone(cr.groups), caps: cr.capEff}
 	} else {
 		c = dacCred{uid: cr.ruid, gid: cr.rgid, groups: slices.Clone(cr.groups)}
-		if cr.ruid == 0 {
+		if cr.ruid == cr.root() {
 			c.caps = cr.capPrm
 		}
 	}
