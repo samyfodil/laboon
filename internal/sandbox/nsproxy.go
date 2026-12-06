@@ -36,12 +36,7 @@ func (fs *dfs) nsGet(n *nsproxy) {
 		return
 	}
 	fs.netHold(n.net)
-	if n.mnt != 0 {
-		if fs.mntUsers == nil {
-			fs.mntUsers = map[int]int{}
-		}
-		fs.mntUsers[n.mnt]++
-	}
+	fs.mntHold(n.mnt)
 }
 
 // nsPut removes a task from n's users; the last lets go of what n held,
@@ -52,13 +47,38 @@ func (fs *dfs) nsPut(n *nsproxy, left *nsLeft) {
 		return
 	}
 	left.nets = append(left.nets, n.net)
-	if n.mnt != 0 {
-		fs.mntUsers[n.mnt]--
-		if fs.mntUsers[n.mnt] <= 0 {
-			delete(fs.mntUsers, n.mnt)
-			left.mnts = append(left.mnts, n.mnt)
-		}
+	if fs.mntPut(n.mnt) {
+		left.mnts = append(left.mnts, n.mnt)
 	}
+}
+
+// mntHold adds a holder to mount namespace id.
+func (fs *dfs) mntHold(id int) {
+	if id == 0 {
+		return
+	}
+	fs.mntRefMu.Lock()
+	if fs.mntUsers == nil {
+		fs.mntUsers = map[int]int{}
+	}
+	fs.mntUsers[id]++
+	fs.mntRefMu.Unlock()
+}
+
+// mntPut removes a holder from mount namespace id, reporting whether it was
+// the last, whose leaving ends the namespace's mounts.
+func (fs *dfs) mntPut(id int) bool {
+	if id == 0 {
+		return false
+	}
+	fs.mntRefMu.Lock()
+	defer fs.mntRefMu.Unlock()
+	fs.mntUsers[id]--
+	if fs.mntUsers[id] > 0 {
+		return false
+	}
+	delete(fs.mntUsers, id)
+	return true
 }
 
 // nsRelease finishes what dropping nsproxies left: a network namespace's last
@@ -126,6 +146,42 @@ func (g *dguest) dropNs() {
 	g.leaveNs(&left)
 	fs.mu.Unlock()
 	fs.nsRelease(left)
+}
+
+// mntHold is a hold on a mount namespace other than a task's, as an open or
+// bound mount namespace file has: its mounts stay while it is held.
+type mntHold struct {
+	fs *dfs
+	id int
+}
+
+// hold makes h a hold on mount namespace id, if that namespace is still live.
+func (h *mntHold) hold(fs *dfs, id int) bool {
+	if id != 0 {
+		fs.mntRefMu.Lock()
+		live := fs.mntUsers[id] > 0
+		if live {
+			fs.mntUsers[id]++
+		}
+		fs.mntRefMu.Unlock()
+		if !live {
+			return false
+		}
+	}
+	h.drop()
+	h.fs, h.id = fs, id
+	return true
+}
+
+func (h *mntHold) drop() {
+	fs := h.fs
+	if fs == nil {
+		return
+	}
+	h.fs = nil
+	if fs.mntPut(h.id) {
+		fs.dropMntnsMounts(h.id)
+	}
 }
 
 // setNetns moves g into network namespace id.

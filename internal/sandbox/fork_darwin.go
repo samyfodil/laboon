@@ -288,6 +288,7 @@ func (g *dguest) cloneThread(r cloneReq, cfg Config) int {
 	child.tgid = g.tgid // one thread group: the child's getpid == the process
 	child.ppid = g.ppid
 	child.ps = g.ps
+	g.threadContext(child, r.flags)
 	if cloneHook != nil {
 		cloneHook(g)
 	}

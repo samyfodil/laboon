@@ -3,17 +3,18 @@
 package sandbox
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/samyfodil/laboon/internal/namespace"
 )
 
-// Namespaces are modeled as ids (lx_cred.go's unshare), so joining one through
-// a descriptor only has to move the caller's id. A container runtime creates a
-// network namespace, persists it by bind-mounting /proc/<pid>/ns/net onto a
-// file (mountNs in lx_mount.go), then has the container open that file and
-// setns into it; the net effect laboon needs is an isolated (non-host) network
-// namespace for the container.
+// A namespace file (/proc/<pid>/ns/*, or a file one was bound onto) names
+// the namespaces of the task it was taken from (nsRef); setns through it
+// joins the one of its kind, and through a pidfd those of the process's that
+// nstype names, all or none, as Linux's validate_nsset and commit_nsset. A
+// container runtime persists a namespace by binding its file (mountNs in
+// lx_mount.go), then has the container open that file and setns into it.
 
 const (
 	lxSetns = 268
@@ -26,10 +27,25 @@ const (
 	setnsNewNet    = 0x40000000
 	setnsNewNs     = 0x00020000
 	setnsNewTime   = 0x00000080
+
+	capSysChroot = 18
 )
 
 func init() {
 	syscalls[lxSetns] = func(g *dguest, a [6]uint64) int64 { return g.setns(int64(a[0]), int64(a[1])) }
+}
+
+// nsRef is the namespaces of the task a namespace file was taken from, but
+// its network namespace (pnode.netns): its mount, UTS and cgroup namespaces,
+// the pid namespace the file names (the task's own, or its children's for
+// pid_for_children) and its user namespace, by the leader that made it (0 is
+// the initial one). The ipc and time namespaces are the run's only ones.
+type nsRef struct {
+	mnt  int
+	uts  *utsState
+	pid  *pidns
+	cg   *cgGroup
+	user int
 }
 
 // setns joins the namespace an open namespace file names, of the kind
@@ -44,59 +60,160 @@ func (g *dguest) setns(fd, nstype int64) int64 {
 	const all = setnsNewCgroup | setnsNewUts | setnsNewIpc | setnsNewUser | setnsNewPid | setnsNewNet | setnsNewNs | setnsNewTime
 	switch {
 	case d.isNsFile():
-		kind := nsKind(d.mem.n)
-		if nstype != 0 && nstype != kind {
+		n := d.mem.n
+		kind := nsKind(n)
+		if nstype != 0 && nstype != kind || n.ns == nil {
 			return sErr(lxEINVAL)
-		}
-		if kind != setnsNewNet {
-			// The other namespace kinds carry no state laboon changes here;
-			// accept the join so a runtime's namespace setup proceeds.
-			return 0
 		}
 		// An open network namespace file holds the namespace it named when
 		// it was opened or bound, so joining through it enters that namespace
 		// (how a runtime hands a container's netns to the process that runs
 		// in it). One whose namespace the opener could not enter holds none,
 		// and joining through it is refused.
-		ns, ok := d.pinnedNetns()
-		if !ok {
+		net, pinned := d.pinnedNetns()
+		if kind == setnsNewNet && !pinned {
 			return sErr(lxEPERM)
 		}
-		g.setNetns(ns)
-		return 0
+		return sErr(g.joinNs(kind, *n.ns, net, 0))
 	case d.pid != 0:
 		if nstype == 0 || nstype&^all != 0 {
 			return sErr(lxEINVAL)
 		}
-		if nstype&setnsNewNet != 0 {
-			return sErr(g.joinNetnsOf(d.pid))
-		}
-		return 0
+		return sErr(g.joinNs(nstype, nsRef{}, 0, d.pid))
 	}
 	return sErr(lxEINVAL)
 }
 
-// joinNetnsOf moves g into the network namespace of the process pid, its
-// leader's as Linux's pidfd setns takes it.
-func (g *dguest) joinNetnsOf(pid int) lxErrno {
+// joinNs moves g into the namespaces kinds names: those of ref and network
+// namespace net, or, for a pid, those of that process, its leader's as
+// Linux's pidfd setns takes them. Every kind is checked before any is
+// joined. Joining a mount namespace moves the root and working directory to
+// its root.
+func (g *dguest) joinNs(kinds int64, ref nsRef, net int32, pid int) lxErrno {
 	fs := g.dfs
+	var left nsLeft
 	fs.mu.Lock()
-	p := fs.procs[pid]
-	if p == nil || p.g == nil || p.thread || p.ps.zombie || p.g.nsGone {
-		fs.mu.Unlock()
-		return lxESRCH
+	if pid != 0 {
+		p := fs.procs[pid]
+		if p == nil || p.g == nil || p.thread || p.ps.zombie || p.g.nsGone {
+			fs.mu.Unlock()
+			return lxESRCH
+		}
+		pn := p.g.namespaces()
+		ref = nsRef{mnt: pn.mnt, uts: pn.uts, pid: p.ps.ns, cg: pn.cgns}
+		if p.ps.cred.userns {
+			ref.user = p.ps.tgid
+		}
+		net = pn.net
+		if kinds&setnsNewNet != 0 && !g.mayEnterNetns(net) {
+			fs.mu.Unlock()
+			return lxEPERM
+		}
 	}
-	id := p.g.netns()
+	if e := g.mayJoin(kinds, ref); e != 0 {
+		fs.mu.Unlock()
+		return e
+	}
+	if kinds&setnsNewUser != 0 {
+		c := &g.ps.cred
+		c.userns = true
+		c.capEff, c.capPrm, c.capBnd, c.capInh = capAll, capAll, capAll, capAll
+	}
+	n := g.namespaces().copied()
+	if kinds&setnsNewNs != 0 {
+		n.mnt = ref.mnt
+	}
+	if kinds&setnsNewUts != 0 {
+		n.uts = ref.uts
+	}
+	if kinds&setnsNewCgroup != 0 {
+		n.cgns = ref.cg
+	}
+	if kinds&setnsNewNet != 0 {
+		n.net = net
+	}
+	if kinds&setnsNewPid != 0 {
+		n.pidChild = ref.pid
+		if ref.pid == g.ps.ns {
+			n.pidChild = nil
+		}
+	}
+	g.setNsproxy(n, &left)
 	fs.mu.Unlock()
-	if !g.mayEnterNetns(id) {
+	fs.nsRelease(left)
+	if kinds&setnsNewNs != 0 {
+		fs.dynGen.Add(1)
+		g.toMntnsRoot()
+	}
+	return 0
+}
+
+// mayJoin checks a join of the namespaces kinds names in ref as each kind's
+// install does on Linux, in validate_nsset's order: a user namespace (one
+// g's process is not in, g alone in its process and its root and working
+// directory its own) first, whose capabilities the rest are then checked
+// with; a mount namespace needs g's root and working directory its own when
+// it is all that is joined; a pid namespace must be g's or one below it. The
+// caller holds fs.mu.
+func (g *dguest) mayJoin(kinds int64, ref nsRef) lxErrno {
+	c := g.ps.cred
+	user := 0
+	if c.userns {
+		user = g.ps.tgid
+	}
+	own := g.pfs == nil || g.pfs.users.Load() == 1
+	if kinds&setnsNewUser != 0 {
+		switch {
+		case ref.user == user, g.ps.threads > 1 || g.ps.leaderGone || !own:
+			return lxEINVAL
+		case ref.user == 0 || !c.capable(capSysAdmin):
+			return lxEPERM
+		}
+		c.capEff = capAll
+	}
+	if !c.capable(capSysAdmin) || kinds&setnsNewNs != 0 && !c.capable(capSysChroot) {
 		return lxEPERM
 	}
-	if !fs.netHoldLive(id) {
-		return lxESRCH
+	if kinds == setnsNewNs && !own {
+		return lxEINVAL
 	}
-	g.setNetns(id)
-	fs.netRelease(id)
+	if kinds&setnsNewPid != 0 {
+		in := false
+		for p := ref.pid; p != nil && !in; p = p.parent {
+			in = p == g.ps.ns
+		}
+		if !in {
+			return lxEINVAL
+		}
+	}
 	return 0
+}
+
+// toMntnsRoot sets g's root and working directory to the root of its mount
+// namespace, the topmost mount there, as Linux's mntns_install.
+func (g *dguest) toMntnsRoot() {
+	fs := g.dfs
+	ns := g.mntns()
+	at := "/"
+	fs.dynMu.Lock()
+	ms := fs.dynMounts
+	fs.dynMu.Unlock()
+	for _, m := range ms {
+		if m.ns == ns && !slices.ContainsFunc(ms, func(p dynMount) bool { return p.ns == ns && p.id == m.parent }) {
+			at = m.at
+			break
+		}
+	}
+	loc := namespace.Loc{Path: "/"}
+	if at != "/" {
+		l, err := g.vns().Resolve(at, true)
+		if err != nil {
+			return
+		}
+		loc = l
+	}
+	g.setRoot(loc)
+	g.setCwd(loc)
 }
 
 // nsKind is the CLONE_NEW* flag of the namespace the namespace file n names.

@@ -192,17 +192,29 @@ func corresponding(ms []dynMount, d, r int, p string) (string, bool) {
 	return joinRel(R.at, in), true
 }
 
-// propagate copies the new mount ms[n], mounted in ms[d], into every mount a
-// propagation from d reaches and shows its mount point. A copy in a peer of d
-// is a peer of n; one in a slave receives from n's group, and is a peer of
-// the other copies in that slave's own peer group if it has one. A slave
-// receives from the nearest group up its chain that got a copy.
-func (fs *dfs) propagate(ms []dynMount, d, n int) []dynMount {
+// propagate copies the new mount tree tree (ms[tree[0]], mounted in ms[d],
+// then the mounts below it, each after its parent) into every mount a
+// propagation from d reaches and shows its mount point. A copy in a peer of
+// d is a peer of its original; one in a slave receives from its original's
+// group, and is a peer of the other copies of that original in that slave's
+// own peer group if it has one. A slave receives from the nearest group up
+// its chain that got a copy.
+func (fs *dfs) propagate(ms []dynMount, d int, tree []int) []dynMount {
 	if ms[d].group == 0 {
 		return ms
 	}
-	type wave struct{ group, copyGroup, copyMaster int }
-	waves := []wave{{ms[d].group, ms[n].group, ms[n].master}}
+	type wave struct {
+		group                 int
+		copyGroup, copyMaster []int
+	}
+	first := wave{group: ms[d].group}
+	inTree := map[int]bool{}
+	for _, t := range tree {
+		first.copyGroup = append(first.copyGroup, ms[t].group)
+		first.copyMaster = append(first.copyMaster, ms[t].master)
+		inTree[t] = true
+	}
+	waves := []wave{first}
 	seen := map[int]bool{ms[d].group: true}
 	end := len(ms)
 	for len(waves) > 0 {
@@ -210,9 +222,9 @@ func (fs *dfs) propagate(ms []dynMount, d, n int) []dynMount {
 		waves = waves[1:]
 		made := false
 		for i := 0; i < end; i++ {
-			if i != d && i != n && ms[i].group == w.group {
+			if i != d && !inTree[i] && ms[i].group == w.group {
 				var ok bool
-				if ms, ok = fs.copyTo(ms, d, n, i, w.copyGroup, w.copyMaster); ok {
+				if ms, ok = fs.copyTo(ms, d, tree, i, w.copyGroup, w.copyMaster); ok {
 					made = true
 				}
 			}
@@ -224,42 +236,104 @@ func (fs *dfs) propagate(ms []dynMount, d, n int) []dynMount {
 		for i := 0; i < end; i++ {
 			m := ms[i]
 			switch {
-			case m.master != w.group || i == n:
+			case m.master != w.group || inTree[i]:
 			case m.group == 0:
-				ms, _ = fs.copyTo(ms, d, n, i, 0, from)
+				ms, _ = fs.copyTo(ms, d, tree, i, make([]int, len(tree)), from)
 			case !seen[m.group]:
 				seen[m.group] = true
-				waves = append(waves, wave{m.group, fs.newGroup(), from})
+				groups := make([]int, len(tree))
+				for k := range groups {
+					groups[k] = fs.newGroup()
+				}
+				waves = append(waves, wave{m.group, groups, from})
 			}
 		}
 	}
 	return ms
 }
 
-// copyTo mounts a copy of ms[n] (mounted in ms[d]) at the corresponding place
-// in ms[r], if r shows it, in peer group group receiving from master.
-func (fs *dfs) copyTo(ms []dynMount, d, n, r, group, master int) ([]dynMount, bool) {
-	at, ok := corresponding(ms, d, r, ms[n].at)
+// copyTo mounts a copy of the tree tree (as propagate takes it) at the place
+// in ms[r] corresponding to where its top is in ms[d], if r shows it, each
+// copy in the peer group groups names receiving from the one masters names.
+func (fs *dfs) copyTo(ms []dynMount, d int, tree []int, r int, groups, masters []int) ([]dynMount, bool) {
+	top := ms[tree[0]]
+	at, ok := corresponding(ms, d, r, top.at)
 	if !ok {
 		return ms, false
 	}
-	R, c := ms[r], ms[n]
-	c.id, c.parent, c.ns, c.at = fs.newMntID(), R.id, R.ns, at
-	c.group, c.master = group, master
-	c.pt = namespace.Loc{Path: at}
-	if ms[n].pt.Node != nil {
-		c.pt.FS, c.pt.Node = R.mfs, ms[n].pt.Node
-		if c.pt.FS == nil {
-			c.pt.FS = ms[n].pt.FS
+	R := ms[r]
+	ids := map[int]int{}
+	for k, t := range tree {
+		o := ms[t]
+		c := o
+		rel, _ := below(o.at, top.at)
+		c.id, c.ns, c.at = fs.newMntID(), R.ns, joinRel(at, rel)
+		c.group, c.master = groups[k], masters[k]
+		c.parent = ids[o.parent]
+		c.pt.Path = c.at
+		if k == 0 {
+			c.parent = R.id
+			c.pt = namespace.Loc{Path: at}
+			if o.pt.Node != nil {
+				c.pt.FS, c.pt.Node = R.mfs, o.pt.Node
+				if c.pt.FS == nil {
+					c.pt.FS = o.pt.FS
+				}
+			}
+		}
+		ids[o.id] = c.id
+		c.release = o.keep()
+		c.pin()
+		ms = append(ms, c)
+	}
+	return ms, true
+}
+
+// bindTree copies the mounts below ms[s] that a recursive bind of the place
+// src of ms[s] takes, after the bind ms[top] of it: those mounted at or below
+// src, each after its parent, but an unbindable one and those below it and a
+// bound mount namespace file, as Linux's copy_tree. It returns ms with the
+// copies and the bind's tree, top first.
+func (fs *dfs) bindTree(ms []dynMount, s int, src string, top int) ([]dynMount, []int) {
+	skip := map[int]bool{top: true}
+	for j, m := range ms {
+		if j == s || m.ns != ms[s].ns {
+			continue
+		}
+		if _, ok := below(m.at, src); m.parent == ms[s].id && !ok || m.unbindable || mntNsFile(m) {
+			skip[j] = true
 		}
 	}
-	c.release = ms[n].keep()
-	return append(ms, c), true
+	subs := preorder(ms, s, skip)[1:]
+	ids := map[int]int{ms[s].id: ms[top].id}
+	tree := []int{top}
+	for _, j := range subs {
+		o := ms[j]
+		c := o
+		rel, _ := below(o.at, src)
+		c.id, c.parent, c.ns = fs.newMntID(), ids[o.parent], ms[top].ns
+		c.at = joinRel(ms[top].at, rel)
+		c.pt.Path = c.at
+		if o.parent == ms[s].id && o.pt.Node != nil {
+			c.pt.FS = ms[top].mfs
+		}
+		c.release = o.keep()
+		c.pin()
+		ids[o.id] = c.id
+		tree = append(tree, len(ms))
+		ms = append(ms, c)
+	}
+	return ms, tree
+}
+
+// mntNsFile is whether m binds a mount namespace file.
+func mntNsFile(m dynMount) bool {
+	return m.desc.fstype == "nsfs" && strings.HasPrefix(m.root, "mnt:")
 }
 
 // umountSet is what an umount of ms[i] takes, i included: the mounts below
-// it for a detach, and each copy that a propagation from its parent reaches
-// at its place that has no mounts of its own.
+// it for a detach, and each copy that a propagation from the parent of one
+// of them reaches at its place that has no mounts of its own but those taken.
 func umountSet(ms []dynMount, i int, detach bool) map[int]bool {
 	set := map[int]bool{}
 	if detach {
@@ -267,24 +341,28 @@ func umountSet(ms []dynMount, i int, detach bool) map[int]bool {
 	} else {
 		set[i] = true
 	}
-	for _, j := range sortedKeys(set) {
-		p := indexOfID(ms, ms[j].parent)
-		if p < 0 || ms[p].ns != ms[j].ns {
-			continue
-		}
-		for _, r := range receivers(ms, p) {
-			at, ok := corresponding(ms, p, r, ms[j].at)
-			if !ok {
+	for changed := true; changed; {
+		changed = false
+		for _, j := range sortedKeys(set) {
+			p := indexOfID(ms, ms[j].parent)
+			if p < 0 || ms[p].ns != ms[j].ns {
 				continue
 			}
-			c := -1
-			for k, m := range ms {
-				if m.parent == ms[r].id && m.at == at && !m.base {
-					c = k
+			for _, r := range receivers(ms, p) {
+				at, ok := corresponding(ms, p, r, ms[j].at)
+				if !ok {
+					continue
 				}
-			}
-			if c >= 0 && !set[c] && !hasChild(ms, ms[c].id, set) {
-				set[c] = true
+				c := -1
+				for k, m := range ms {
+					if m.parent == ms[r].id && m.at == at && !m.base {
+						c = k
+					}
+				}
+				if c >= 0 && !set[c] && !hasChild(ms, ms[c].id, set) {
+					set[c] = true
+					changed = true
+				}
 			}
 		}
 	}
@@ -366,6 +444,61 @@ func pivotMounts(ms []dynMount, ns int, root, nl, ol namespace.Loc) ([]dynMount,
 		out = append(out, m)
 	}
 	return out, 0
+}
+
+// moveTree is ms after an MS_MOVE in namespace ns of the mount ms[oi], with
+// the mounts below it, onto pt, as Linux's do_move_mount: the mount must be a
+// mount of ns attached to a parent that is not shared, a shared destination
+// takes no unbindable mount, and a mount cannot move below itself (ELOOP).
+// The moved tree goes after the mounts already at its new place, which it
+// stacks on, and propagates from where it is mounted. dynMu held.
+func (fs *dfs) moveTree(ms []dynMount, ns, oi int, pt namespace.Loc) ([]dynMount, lxErrno) {
+	if oi < 0 {
+		return nil, lxEINVAL
+	}
+	p := indexOfID(ms, ms[oi].parent)
+	if p < 0 || ms[p].ns != ns || ms[p].group != 0 {
+		return nil, lxEINVAL
+	}
+	to := cleanAbs(pt.Path)
+	d := mtop(ms, ns, to)
+	if d < 0 {
+		return nil, lxEINVAL
+	}
+	in := map[int]bool{}
+	subtree(ms, oi, in)
+	if ms[d].group != 0 && slices.ContainsFunc(sortedKeys(in), func(i int) bool { return ms[i].unbindable }) {
+		return nil, lxEINVAL
+	}
+	if in[d] {
+		return nil, lxELOOP
+	}
+	tree := preorder(ms, oi, nil)
+	from := ms[oi].at
+	out := make([]dynMount, 0, len(ms))
+	for i, m := range ms {
+		if !in[i] {
+			out = append(out, m)
+		}
+	}
+	dest := indexOfID(out, ms[d].id)
+	moved := make([]int, 0, len(tree))
+	for _, i := range tree {
+		m := ms[i]
+		rel, _ := below(m.at, from)
+		m.at = joinRel(to, rel)
+		m.pt.Path = m.at
+		if i == oi {
+			m.parent, m.pt = ms[d].id, pt
+			m.pin()
+		}
+		if out[dest].group != 0 && m.group == 0 {
+			m.group = fs.newGroup()
+		}
+		moved = append(moved, len(out))
+		out = append(out, m)
+	}
+	return fs.propagate(out, dest, moved), 0
 }
 
 func sortedKeys(set map[int]bool) []int {
@@ -504,7 +637,7 @@ func (fs *dfs) baseMounts() {
 	var ids []int
 	for _, b := range list {
 		m := dynMount{at: cleanAbs(b.at), mfs: b.mfs, base: true, id: fs.newMntID(), root: "/", desc: b.desc,
-			release: func() {}, keep: func() func() { return func() {} }}
+			flags: optFlags(b.desc.opts), release: func() {}, keep: func() func() { return func() {} }}
 		m.sb, m.home = m.id, m.at
 		switch {
 		case b.parent >= 0:
@@ -517,6 +650,15 @@ func (fs *dfs) baseMounts() {
 		ids = append(ids, m.id)
 		fs.dynMounts = append(fs.dynMounts, m)
 	}
+}
+
+// optFlags is the per-mount flags mountinfo options name.
+func optFlags(opts string) uint64 {
+	var f uint64
+	for _, o := range strings.Split(opts, ",") {
+		f |= map[string]uint64{"nosuid": msNosuid, "nodev": msNodev, "noexec": msNoexec}[o]
+	}
+	return f
 }
 
 // fsTypeName is the filesystem type mountinfo names for mfs, by its statfs
@@ -541,10 +683,11 @@ func fsTypeName(mfs core.FileSystem) string {
 	return "none"
 }
 
-// mntOpts is the per-mount options a mount made with flags shows.
+// mntOpts is the per-mount options a mount of mfs (nil for a filesystem
+// each view makes itself, read-only as flags says) with flags shows.
 func mntOpts(mfs core.FileSystem, flags uint64) string {
 	o := "rw"
-	if core.IsReadOnly(mfs) {
+	if mfs == nil && flags&msRdonly != 0 || mfs != nil && core.IsReadOnly(mfs) {
 		o = "ro"
 	}
 	for _, f := range []struct {

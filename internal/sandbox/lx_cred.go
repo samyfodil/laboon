@@ -497,6 +497,12 @@ func (g *dguest) unshare(flags int64) int64 {
 	if flags&^(lxCloneNewMask|cloneFiles|cloneFs|cloneSysvsem) != 0 {
 		return sErr(lxEINVAL)
 	}
+	if flags&cloneNewUser != 0 && g.multithreaded() {
+		return sErr(lxEINVAL) // a new user namespace is the whole process's
+	}
+	if flags&lxCloneNewMask != 0 && flags&cloneNewUser == 0 && !g.ps.cred.capable(capSysAdmin) {
+		return sErr(lxEPERM)
+	}
 	if flags&cloneNewUser != 0 {
 		g.withCreds(func(c *creds) int64 {
 			c.userns = true
@@ -521,6 +527,13 @@ func (g *dguest) unshare(flags int64) int64 {
 		g.setPfs(g.pfs.clone())
 	}
 	return 0
+}
+
+// multithreaded is whether g's process has other threads.
+func (g *dguest) multithreaded() bool {
+	g.dfs.mu.Lock()
+	defer g.dfs.mu.Unlock()
+	return g.ps.threads > 1 || g.ps.leaderGone
 }
 
 // unshareNs gives the calling task alone a new nsproxy with the namespaces

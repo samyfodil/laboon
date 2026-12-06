@@ -57,6 +57,7 @@ func (d *dfile) releaseAll() {
 		d.dh.Close()
 	}
 	d.netPin.drop()
+	d.mntPin.drop()
 }
 
 func (g *dguest) ioctl(fd int64, req, arg uint64) int64 {

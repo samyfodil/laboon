@@ -105,7 +105,8 @@ type dfs struct {
 	nextPid  int
 	initNs   *pidns          // the host pid namespace (id 0, identity)
 	nextNsID int             // next pid-namespace id
-	mntUsers map[int]int     // the nsproxies in each CLONE_NEWNS mount namespace (nsproxy.go)
+	mntRefMu sync.Mutex      // guards mntUsers
+	mntUsers map[int]int     // the nsproxies and namespace files holding each CLONE_NEWNS mount namespace (nsproxy.go)
 	procs    map[int]*dproc  // by guest pid
 	pt       map[int]*pstate // processes (thread groups) by tgid, live and zombie
 	tracing  ptraceBackend
@@ -361,18 +362,35 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 		}
 		return nil
 	}
-	for _, home := range []string{"/proc", "/sys", cgRoot, "/dev"} {
-		ns.MountShadow(home, view(home, home))
-	}
-	if shm := fs.shmFS(); shm != nil {
-		ns.MountShadow("/dev/shm", shm)
-	}
 	fs.ensureBinds(g.cfg.Mounts)
 	fs.dynMu.Lock()
 	binds, dm := fs.binds, fs.dynMounts
 	fs.dynMu.Unlock()
+	// A base mount is at its home unless its namespace moved it away from
+	// there (MS_MOVE, pivot_root) and left none of it there.
+	away := map[string]bool{}
+	for _, m := range dm {
+		if m.base && m.ns == g.mntns() && m.at != m.home {
+			away[m.home] = true
+		}
+	}
+	for _, m := range dm {
+		if m.base && m.ns == g.mntns() && m.at == m.home {
+			delete(away, m.home)
+		}
+	}
+	for _, home := range []string{"/proc", "/sys", cgRoot, "/dev"} {
+		if !away[home] {
+			ns.MountShadow(home, view(home, home))
+		}
+	}
+	if shm := fs.shmFS(); shm != nil && !away["/dev/shm"] {
+		ns.MountShadow("/dev/shm", shm)
+	}
 	for _, m := range binds {
-		ns.MountShadow(m.at, m.mfs) // Config.Mounts host-directory binds
+		if !away[m.at] {
+			ns.MountShadow(m.at, m.mfs) // Config.Mounts host-directory binds
+		}
 	}
 	inNs := map[int]bool{}
 	for _, m := range dm {
@@ -847,6 +865,7 @@ type dfile struct {
 	pty      *ptmx    // set for any end of a supervisor terminal (tty.go)
 	mem      *memFile // set for a synthetic /proc or /sys file (no host file)
 	netPin   nsHold   // set for a bound network namespace file: the namespace it holds
+	mntPin   mntHold  // set for a mount namespace file: the namespace it holds
 	pipe     *pipeObj // set for a pipe end: both ends, for reopening via /proc/<pid>/fd
 	fifo     *fifoRv  // set for a named-pipe end: its open rendezvous, to drop its count on close
 	sk       *dsock   // set for a socket (f is the host socket)

@@ -355,6 +355,31 @@ func (fs *dfs) chrootRefs(ns int, old, top, nu namespace.Loc) {
 	}
 }
 
+// moveNsRefs follows a move of the mount at from to to in the root and
+// working directory of each task of mount namespace ns.
+func (fs *dfs) moveNsRefs(ns int, from, to string) {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	seen := map[*procFs]bool{}
+	for _, p := range fs.procs {
+		if p.g == nil || p.g.pfs == nil || p.g.nsGone || p.g.mntns() != ns || seen[p.g.pfs] {
+			continue
+		}
+		seen[p.g.pfs] = true
+		for _, ref := range []*atomic.Pointer[dirRef]{&p.g.pfs.root, &p.g.pfs.cwd} {
+			r := ref.Load()
+			if r == nil {
+				continue
+			}
+			if n, ok := movedPath(r.loc.Path, from, to); ok {
+				c := *r
+				c.loc.Path = n
+				ref.CompareAndSwap(r, &c)
+			}
+		}
+	}
+}
+
 // moveCwds follows a rename of op to np (and np to op, for an exchange) in
 // every live process's working and root directory.
 func (fs *dfs) moveCwds(op, np string, exchange bool) {
