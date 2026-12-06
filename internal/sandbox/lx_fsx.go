@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/samyfodil/laboon/core"
+	"github.com/samyfodil/laboon/filesystems/readonly"
 	"github.com/samyfodil/laboon/internal/namespace"
 )
 
@@ -374,6 +375,28 @@ func (fs *dfs) moveNsRefs(ns int, from, to string) {
 			if n, ok := movedPath(r.loc.Path, from, to); ok {
 				c := *r
 				c.loc.Path = n
+				ref.CompareAndSwap(r, &c)
+			}
+		}
+	}
+}
+
+// refsOnFS follows a mount's filesystem changing as m says in the root and
+// working directory of each task of its namespace held on it, so a walk from
+// there meets the mount as it is now.
+func (fs *dfs) refsOnFS(m fsMove) {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	seen := map[*procFs]bool{}
+	for _, p := range fs.procs {
+		if p.g == nil || p.g.pfs == nil || p.g.nsGone || p.g.mntns() != m.ns || seen[p.g.pfs] {
+			continue
+		}
+		seen[p.g.pfs] = true
+		for _, ref := range []*atomic.Pointer[dirRef]{&p.g.pfs.root, &p.g.pfs.cwd} {
+			if r := ref.Load(); r != nil && r.loc.FS == m.old {
+				c := *r
+				c.loc.FS = m.now
 				ref.CompareAndSwap(r, &c)
 			}
 		}
@@ -745,7 +768,7 @@ func (g *dguest) renameat2(odfd int64, oaddr uint64, ndfd int64, naddr uint64, f
 // fdOfPseudo returns the open file behind a /proc/<pid>/fd/<n> magic node, or
 // nil when n is not such a node.
 func fdOfPseudo(n core.Node) *dfile {
-	if pn, ok := n.(*pnodeNode); ok && pn.n != nil && pn.n.kind == pFdObj {
+	if pn, ok := readonly.UnwrapNode(n).(*pnodeNode); ok && pn.n != nil && pn.n.kind == pFdObj {
 		return pn.n.fd
 	}
 	return nil
@@ -755,7 +778,7 @@ func fdOfPseudo(n core.Node) *dfile {
 // fdOfPseudo returns, or a regular file the link jumps to. nil for any other
 // node.
 func fdOfLink(n core.Node) *dfile {
-	if pn, ok := n.(*pnodeNode); ok && pn.n != nil && (pn.n.kind == pFdObj || pn.n.kind == pLink) {
+	if pn, ok := readonly.UnwrapNode(n).(*pnodeNode); ok && pn.n != nil && (pn.n.kind == pFdObj || pn.n.kind == pLink) {
 		return pn.n.fd
 	}
 	return nil

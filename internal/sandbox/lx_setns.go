@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/samyfodil/laboon/filesystems/readonly"
 	"github.com/samyfodil/laboon/internal/namespace"
 )
 
@@ -263,7 +264,7 @@ func (d *dfile) pinnedNetns() (int32, bool) {
 // nsLink is the namespace file a walk found at loc (/proc/<pid>/ns/net and its
 // siblings as a proc mount serves them, or a file one was bound onto), or nil.
 func nsLink(loc namespace.Loc) *pnode {
-	if pn, ok := loc.Node.(*pnodeNode); ok && isNsLink(pn.n) {
+	if pn, ok := readonly.UnwrapNode(loc.Node).(*pnodeNode); ok && isNsLink(pn.n) {
 		return pn.n
 	}
 	return nil

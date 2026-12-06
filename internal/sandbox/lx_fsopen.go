@@ -312,6 +312,9 @@ func (g *dguest) openOnce(dirfd int64, p string, how *openHow) (fd int64) {
 	if wloc.Node != nil {
 		how.found = wloc.Node.ID()
 	}
+	if (creat || flags&lxOAccmod != lxORdonly || flags&lxOTrunc != 0) && readOnlyMount(wloc) {
+		return sErr(lxEROFS)
+	}
 	if !opath {
 		if fd, ok := g.openTTY(wloc, flags); ok {
 			return fd
@@ -319,9 +322,6 @@ func (g *dguest) openOnce(dirfd int64, p string, how *openHow) (fd int64) {
 		if fd, ok := g.pseudoOpen(wloc, flags); ok {
 			return fd // /proc, /sys, /dev (procfs_darwin.go)
 		}
-	}
-	if (creat || flags&lxOAccmod != lxORdonly || flags&lxOTrunc != 0) && readOnlyMount(wloc) {
-		return sErr(lxEROFS)
 	}
 	// A node the walk found that is gone by the time it is used is stale,
 	// not missing: its name may reach another object now.

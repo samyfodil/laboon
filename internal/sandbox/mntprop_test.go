@@ -57,6 +57,11 @@ func TestMountFlags(t *testing.T) { runC(t, "mntflags.c", "nodev checked\nALL OK
 // mountinfo); a bind ignores the flag until a remount sets it.
 func TestMountReadOnly(t *testing.T) { runC(t, "mntro.c", "ALL OK") }
 
+// A remount without MS_BIND makes the superblock read-only or writable: every
+// mount of the filesystem, in every namespace, the root and proc among them,
+// refuses writes while it is read-only, and a mount's own flag stays its own.
+func TestSuperblockReadOnly(t *testing.T) { runC(t, "mntsb.c", "ALL OK") }
+
 // noexec refuses execveat of a descriptor, execve of its /proc/self/fd link
 // and an executable mapping of a file on the mount.
 func TestNoexecDescriptor(t *testing.T) { runC(t, "noexecfd.c", "ALL OK") }

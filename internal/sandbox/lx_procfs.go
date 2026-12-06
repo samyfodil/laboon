@@ -16,6 +16,7 @@ import (
 
 	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
+	"github.com/samyfodil/laboon/filesystems/readonly"
 	"github.com/samyfodil/laboon/internal/namespace"
 )
 
@@ -407,7 +408,7 @@ func (g *dguest) pseudoMount(gp string) bool {
 // reports a node with no overlay entry behind it (a missing name under it is
 // missing, not left for the overlay).
 func pseudoNode(n core.Node) (pn *pnode, pure bool) {
-	switch n := n.(type) {
+	switch n := readonly.UnwrapNode(n).(type) {
 	case *pnodeNode:
 		return n.n, true
 	case *devNodeU:

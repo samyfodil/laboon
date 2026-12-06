@@ -19,6 +19,10 @@ func (*readOnlyFS) ReadOnlyMount() {}
 // Unwrap is the filesystem it makes read-only.
 func (r *readOnlyFS) Unwrap() FileSystem { return r.FileSystem }
 
+// UnwrapNode is the node a node of a read-only filesystem reads through to,
+// n itself for any other.
+func UnwrapNode(n Node) Node { return unwrap(n) }
+
 func (r *readOnlyFS) Root() Node { return wrap(r.FileSystem.Root()) }
 
 func (r *readOnlyFS) Lookup(dir Node, name string) (Node, error) {

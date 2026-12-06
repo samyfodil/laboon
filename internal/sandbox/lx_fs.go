@@ -339,7 +339,32 @@ func (fs *dfs) cgStore() *cgStore {
 }
 
 func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
-	ns := namespace.NewNamespace(fs.overlay)
+	fs.ensureBinds(g.cfg.Mounts)
+	fs.dynMu.Lock()
+	binds, dm := fs.binds, fs.dynMounts
+	fs.dynMu.Unlock()
+	// atHome is the base mounts of g's namespace at their homes.
+	atHome := map[string]dynMount{}
+	for _, m := range dm {
+		if m.base && m.ns == g.mntns() && m.at == m.home {
+			atHome[m.home] = m
+		}
+	}
+	// own is the filesystem of the base mount at, f where the view makes it,
+	// read-only while that mount or its superblock is.
+	own := func(at string, f core.FileSystem) core.FileSystem {
+		m, ok := atHome[at]
+		switch {
+		case !ok:
+			return f
+		case m.mfs != nil:
+			return m.mfs
+		case f != nil && (m.ro || m.sbRO):
+			return readonly.ReadOnly(f)
+		}
+		return f
+	}
+	ns := namespace.NewNamespace(own("/", fs.overlay))
 	// The kernel filesystems are there whether or not the image has their mount
 	// points.
 	// /dev unions the synthetic device nodes over the overlay's own /dev.
@@ -362,10 +387,6 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 		}
 		return nil
 	}
-	fs.ensureBinds(g.cfg.Mounts)
-	fs.dynMu.Lock()
-	binds, dm := fs.binds, fs.dynMounts
-	fs.dynMu.Unlock()
 	// A base mount is at its home unless its namespace moved it away from
 	// there (MS_MOVE, pivot_root) and left none of it there, or a mount
 	// covers it there (reached).
@@ -388,15 +409,15 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 	}
 	for _, home := range []string{"/proc", "/sys", cgRoot, "/dev"} {
 		if !away[home] {
-			ns.MountShadow(home, view(home, home))
+			ns.MountShadow(home, own(home, view(home, home)))
 		}
 	}
 	if shm := fs.shmFS(); shm != nil && !away["/dev/shm"] {
-		ns.MountShadow("/dev/shm", shm)
+		ns.MountShadow("/dev/shm", own("/dev/shm", shm))
 	}
 	for _, m := range binds {
 		if !away[m.at] {
-			ns.MountShadow(m.at, m.mfs) // Config.Mounts host-directory binds
+			ns.MountShadow(m.at, own(m.at, m.mfs)) // Config.Mounts host-directory binds
 		}
 	}
 	inNs := map[int]bool{}
@@ -418,7 +439,9 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 		if m.base {
 			f := m.mfs
 			if f == nil {
-				f = view(m.home, m.at)
+				if f = view(m.home, m.at); f != nil && (m.ro || m.sbRO) {
+					f = readonly.ReadOnly(f)
+				}
 			}
 			if f != nil {
 				ns.MountShadow(m.at, f)
