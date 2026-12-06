@@ -4,10 +4,12 @@
    before the thread's own mask, which lets it in, is back is taken before the
    call returns to the guest. The test orders the two takes and sends that
    SIGUSR1 (sigTakeHook); run alone, the takes may come in either order, and
-   the program says so. Prints "sigrestore: ok". */
+   the program says so. First, a ppoll under the same mask that returns a
+   ready descriptor puts the real mask back. Prints "sigrestore: ok". */
 // cross: x64
 #define _GNU_SOURCE
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -55,8 +57,15 @@ int main(void)
 	sigemptyset(&temp);
 	sigaddset(&temp, SIGUSR1);
 
-	if (pipe(pfd) != 0) {
+	int q[2];
+	if (pipe(pfd) != 0 || pipe(q) != 0 || write(q[1], "x", 1) != 1) {
 		perror("pipe");
+		return 1;
+	}
+	struct pollfd pf = {.fd = q[0], .events = POLLIN};
+	sigset_t cur;
+	if (ppoll(&pf, 1, NULL, &temp) != 1 || sigprocmask(SIG_BLOCK, NULL, &cur) != 0 || sigismember(&cur, SIGUSR1)) {
+		printf("sigrestore: the temporary mask outlived ppoll\n");
 		return 1;
 	}
 	pid_t c = fork();
