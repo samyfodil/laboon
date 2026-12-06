@@ -214,7 +214,7 @@ func (ns *Namespace) setMount(at string, mfs FileSystem) {
 	} else {
 		ns.mounts[at] = mfs
 		if o, ok := mfs.(OwnedNames); ok {
-			src := &genSrc{mp: at, whole: o.Gen}
+			src := &genSrc{mp: strings.TrimSuffix(at, "/"), whole: o.Gen}
 			if d, ok := mfs.(DirGenerational); ok {
 				src.whole, src.dirGen = d.Epoch, d.DirGen
 			}
@@ -229,7 +229,7 @@ func (ns *Namespace) setMount(at string, mfs FileSystem) {
 // srcOf is the versions of the filesystem mounted at mp, as MountOf names it,
 // or nil when that filesystem keeps none a walk can rely on.
 func (ns *Namespace) srcOf(mp string) *genSrc {
-	if mp == "/" {
+	if _, ok := ns.mounts["/"]; mp == "/" && !ok {
 		return ns.rootSrc
 	}
 	return ns.srcs[mp]
@@ -492,7 +492,7 @@ func (ns *Namespace) enter(st *walkState, mp string, src *genSrc) {
 	st.src = src
 	switch {
 	case src == nil:
-		if mp != "/" {
+		if _, on := ns.mounts["/"]; mp != "/" || on {
 			st.crossed = true
 		}
 	case st.track && src != ns.rootSrc:
@@ -1265,9 +1265,13 @@ func (ns *Namespace) IsMount(p string) bool {
 }
 
 // MountOf returns the mount point covering the clean absolute path p (the
-// longest at or above it, "/" for the root) and the filesystem mounted there.
+// longest at or above it, "/" for the root) and the filesystem mounted there:
+// at "/", one mounted on the root (a root moved there) over the root's own.
 func (ns *Namespace) MountOf(p string) (string, FileSystem) {
 	best, bestFS := "/", ns.root
+	if mfs, ok := ns.mounts["/"]; ok {
+		bestFS = mfs
+	}
 	for mp, mfs := range ns.mounts {
 		if (p == mp || strings.HasPrefix(p, mp+"/")) && len(mp) > len(best) {
 			best, bestFS = mp, mfs

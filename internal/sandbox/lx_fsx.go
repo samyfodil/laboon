@@ -1452,6 +1452,7 @@ func (g *dguest) statfs(dirfd int64, pathAddr, bufAddr uint64) int64 {
 	var fsp string
 	var fsys core.FileSystem
 	var nsFile, ro bool
+	var mf uint64
 	if pathAddr == 0 {
 		d, ok := g.ft.get(int(dirfd))
 		if !ok {
@@ -1460,6 +1461,9 @@ func (g *dguest) statfs(dirfd int64, pathAddr, bufAddr uint64) int64 {
 		nsFile = d.isNsFile()
 		fsp = d.name()
 		ro = d.reachedRO()
+		if l := d.mountLoc(); l.FS != nil {
+			mf = g.mountFlagsOf(l)
+		}
 		s, err = g.fdStatfs(d)
 		if !d.held() && !d.fx.opath {
 			fsp = "/dev" // stub-served stdio: the guest's /dev
@@ -1472,7 +1476,7 @@ func (g *dguest) statfs(dirfd int64, pathAddr, bufAddr uint64) int64 {
 		if loc.Node == nil {
 			return sErr(lxENOENT)
 		}
-		fsp, fsys, nsFile, ro = loc.Path, loc.FS, nsLink(loc) != nil, core.IsReadOnly(loc.FS)
+		fsp, fsys, nsFile, ro, mf = loc.Path, loc.FS, nsLink(loc) != nil, core.IsReadOnly(loc.FS), g.mountFlagsOf(loc)
 		s, err = g.statfsLoc(loc)
 	}
 	if err != nil {
@@ -1503,9 +1507,12 @@ func (g *dguest) statfs(dirfd int64, pathAddr, bufAddr uint64) int64 {
 	put64(b[48:], s.Ffree)
 	put32(b[56:], s.Fsid[0])
 	put32(b[60:], s.Fsid[1])
-	put64(b[64:], 255)             // f_namelen
-	put64(b[72:], s.Bsize)         // f_frsize
-	flags := uint64(0x20 | 0x1000) // ST_VALID|ST_RELATIME
+	put64(b[64:], 255)                                                            // f_namelen
+	put64(b[72:], s.Bsize)                                                        // f_frsize
+	flags := uint64(0x20) | mf&(msNosuid|msNodev|msNoexec|msNoatime|msNodiratime) // ST_VALID and the per-mount flags, whose ST_ bits are their MS_ ones
+	if mf&(msNoatime|msStrictatime) == 0 {
+		flags |= 0x1000 // ST_RELATIME
+	}
 	if ro {
 		flags |= 0x1 // ST_RDONLY
 	}
@@ -1543,6 +1550,22 @@ func fsMagicOf(fsys core.FileSystem) uint64 {
 }
 
 // reachedRO reports whether d's object was reached through a read-only mount.
+// mountLoc is where d's object was found, for the mount it was opened
+// through; FS is nil for a description of no named object.
+func (d *dfile) mountLoc() namespace.Loc {
+	switch {
+	case d.path.Node != nil:
+		l := d.path
+		l.Path = d.name()
+		return l
+	case d.nfs != nil:
+		return namespace.Loc{FS: d.nfs, Node: d.vn, Path: d.name()}
+	case d.dirFS != nil:
+		return namespace.Loc{FS: d.dirFS, Node: d.dirNode, Path: d.name()}
+	}
+	return namespace.Loc{}
+}
+
 func (d *dfile) reachedRO() bool {
 	for _, f := range []core.FileSystem{d.nfs, d.path.FS, d.dirFS} {
 		if f != nil {

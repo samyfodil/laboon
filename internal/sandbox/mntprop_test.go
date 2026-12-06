@@ -52,3 +52,25 @@ func TestMsMove(t *testing.T) { runC(t, "mntmove.c", "ALL OK") }
 // A noexec mount, or a bind of one, refuses execve, a nodev mount refuses a
 // device open, and a remount sets the per-mount flags it names.
 func TestMountFlags(t *testing.T) { runC(t, "mntflags.c", "nodev checked\nALL OK") }
+
+// A new mount made with MS_RDONLY is read-only (EROFS, ST_RDONLY, "ro" in
+// mountinfo); a bind ignores the flag until a remount sets it.
+func TestMountReadOnly(t *testing.T) { runC(t, "mntro.c", "ALL OK") }
+
+// noexec refuses execveat of a descriptor, execve of its /proc/self/fd link
+// and an executable mapping of a file on the mount.
+func TestNoexecDescriptor(t *testing.T) { runC(t, "noexecfd.c", "ALL OK") }
+
+// setns into the time namespace is EUSERS while the process has more than one
+// thread.
+func TestSetnsTimeThreads(t *testing.T) { runC(t, "timens.c", "ALL OK") }
+
+// A user namespace is an object: a fork stays in it, setns refuses the
+// caller's own and an ancestor, and its uid and gid maps are written once
+// and apply to every process in it.
+func TestUserNamespace(t *testing.T) { runC(t, "userns.c", "ALL OK") }
+
+// A mount covers the mounts below its mount point until it goes, and a root
+// moved onto / hides the old root's mounts from a chroot into it, its
+// mountinfo and a setns into its namespace.
+func TestOverMount(t *testing.T) { runC(t, "overmount.c", "ALL OK") }

@@ -440,8 +440,8 @@ func (g *dguest) pidDir(t *dguest, task bool) *pnode {
 			{"cgroup", pfileR(func(r *dguest) []byte { return r.procCgroup(p) })},
 			{"loginuid", ints("4294967295")},
 			{"sessionid", pstr("4294967295")},
-			{"uid_map", pmap("         0          0 4294967295\n", idMapPut(false))},
-			{"gid_map", pmap("         0          0 4294967295\n", idMapPut(true))},
+			{"uid_map", g.idMapNode(p, false)},
+			{"gid_map", g.idMapNode(p, true)},
 			{"setgroups", pmap("allow\n", func(*dguest, *opener, []byte) lxErrno { return 0 })},
 			{"ns", goneWith(g.nsDir(t), gone)},
 			{"personality", pstr("00000000\n")},
@@ -503,20 +503,16 @@ func (fs *dfs) threadsIn(p *dguest) []*dguest {
 
 // nsDir is /proc/<pid>/ns: the magic links naming the task's namespaces.
 // Chromium's sandbox checks these exist (access F_OK) before entering the
-// unprivileged user-namespace sandbox. A process that unshared CLONE_NEWUSER
-// gets a distinct user-namespace inode so a before/after comparison sees the
-// change.
+// unprivileged user-namespace sandbox. The user link names the process's
+// user namespace (userNsIno), the same for every process in it.
 func (g *dguest) nsDir(p *dguest) *pnode {
 	const initNs = 4026531835
 	return pdir(func() []pchild {
-		user := uint64(initNs + 2) // 4026531837, the init user namespace
-		if g.view(p).Userns {
-			user = 4026540000 + uint64(p.tgid)
-		}
 		n := p.namespaces()
 		g.dfs.mu.Lock()
-		pns := p.ps.ns
+		pns, uns := p.ps.ns, p.ps.cred.userns
 		g.dfs.mu.Unlock()
+		user := userNsIno(uns)
 		pidns := uint64(initNs+1) + uint64(pns.id)*0x10000
 		childns := pidns
 		if n.pidChild != nil {
@@ -526,10 +522,7 @@ func (g *dguest) nsDir(p *dguest) *pnode {
 		mntns := uint64(initNs+6) + uint64(n.mnt)*0x10000
 		netns := uint64(initNs+5) + uint64(n.net)*0x10000
 		uts := uint64(initNs+3) + uint64(n.uts.id)*0x10000
-		ref := &nsRef{mnt: n.mnt, uts: n.uts, pid: pns, cg: n.cgns}
-		if user != initNs+2 {
-			ref.user = p.tgid
-		}
+		ref := &nsRef{mnt: n.mnt, uts: n.uts, pid: pns, cg: n.cgns, user: uns}
 		child := *ref
 		if n.pidChild != nil {
 			child.pid = n.pidChild
@@ -1122,33 +1115,4 @@ func (g *dguest) mapsLines(p *dguest, es []mapEnt) []string {
 		out = append(out, line)
 	}
 	return out
-}
-
-// idMapPut applies a write to /proc/<pid>/uid_map or gid_map: the caller
-// becomes the first (inside) id, root in its user namespace, completing the
-// mapping a Chromium-style unprivileged sandbox sets up after unshare.
-func idMapPut(gid bool) func(w *dguest, by *opener, b []byte) lxErrno {
-	return func(w *dguest, _ *opener, b []byte) lxErrno {
-		f := strings.Fields(string(b))
-		if len(f) == 0 {
-			return lxEINVAL
-		}
-		id, err := strconv.ParseUint(f[0], 10, 32)
-		if err != nil {
-			return lxEINVAL
-		}
-		w.withCreds(func(c *creds) int64 {
-			if !c.userns {
-				return 0 // only a user-namespace member maps ids
-			}
-			u := uint32(id)
-			if gid {
-				c.rgid, c.egid, c.sgid, c.fsgid = u, u, u, u
-			} else {
-				c.ruid, c.euid, c.suid, c.fsuid = u, u, u, u
-			}
-			return 0
-		})
-		return 0
-	}
 }

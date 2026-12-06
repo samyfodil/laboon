@@ -19,6 +19,7 @@ type cloneReq struct {
 	pidfdAddr  uint64   // where CLONE_PIDFD stores the new pidfd
 	cg         *cgGroup // the cgroup CLONE_INTO_CGROUP puts the child in
 	slot       *taskSlot
+	userns     *userNs // the user namespace CLONE_NEWUSER makes for the child
 }
 
 // nrVforkWait is the stub's pseudo-syscall that parks a vfork parent.
@@ -153,6 +154,15 @@ func (g *dguest) clone(r cloneReq, cfg Config) int {
 		return fail(lxEINVAL) // a new ipc namespace cannot share the caller's semaphore undo list
 	case f&lxCloneNewMask != 0 && f&lxCloneNewUser == 0 && !g.ps.cred.capable(capSysAdmin):
 		return fail(lxEPERM)
+	}
+	if f&lxCloneNewUser != 0 {
+		g.dfs.mu.Lock()
+		u, e := g.dfs.newUserNs(g.ps.cred.userns)
+		g.dfs.mu.Unlock()
+		if e != 0 {
+			return fail(e)
+		}
+		r.userns = u
 	}
 	if r.cg != nil && f&lxCloneThread != 0 && r.cg != g.dfs.cgStore().cgOfLocked(g.ps) {
 		return fail(lxEOPNOTSUPP) // a thread cannot leave its process's cgroup
@@ -392,7 +402,7 @@ func (g *dguest) cloneNamespaces(child *dguest, ps *pstate, gpid int, r cloneReq
 	if flags&lxCloneNewUser != 0 {
 		// The child is root in its new user namespace, with every capability
 		// (a sandbox clones itself this way).
-		ps.cred.userns = true
+		ps.cred.userns = r.userns
 		ps.cred.capEff, ps.cred.capPrm, ps.cred.capBnd, ps.cred.capInh = capAll, capAll, capAll, capAll
 	}
 	if flags&lxCloneNewPid != 0 {

@@ -709,6 +709,11 @@ pub const Vmm = struct {
             NR_MMAP => {
                 const len = (sc.args[1] + 0xfff) & ~@as(u64, 0xfff);
                 if (len == 0) return neg(ENOMEM);
+                if (sc.args[3] & MAP_ANON == 0 and sc.args[2] & PROT_EXEC != 0) {
+                    // An executable mapping of a file on a noexec mount is EPERM.
+                    const k = v.serveSyscall(ch, .{ .nr = LC_MMAPFD, .args = .{ sc.args[4], 0, 0, 0, 2, 1 }, .elr = sc.elr, .spsr = sc.spsr }, exchange);
+                    if (isErrU(k)) return k;
+                }
                 if (sc.args[3] & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0) {
                     // The guest demands a specific address -- a Go/Rust runtime
                     // committing a range it reserved earlier (that reservation came
@@ -2152,7 +2157,7 @@ const LST_W: u8 = 2; // a shared page held writable
 const LST_COPY: u8 = 4; // a private page copied out of the backing
 const LST_LO: u8 = 8; // a filling page's part from its first backing page is copied
 const LST_HI: u8 = 0x80; // and its part from its second
-const LC_MMAPFD: u64 = 0x4c430001; // (guest fd, shared writable, shared executable, shared, lazy only) -> stub fd | kind << 32
+const LC_MMAPFD: u64 = 0x4c430001; // (guest fd, shared writable, shared executable, shared, lazy only (2: check only), executable) -> stub fd | kind << 32
 const LC_SYNCFILE: u64 = 0x4c430007; // (open-file id, lo, hi): msync of its shared mapping
 const LC_UNMAPFILE: u64 = 0x4c430008; // (open-file id): the last mapping of it here is gone
 const LC_PAGER: u64 = 0x4c430040; // (open-file id, offset, op, length) -> PG_BUS, or the ready run around the offset

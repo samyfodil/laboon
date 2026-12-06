@@ -74,11 +74,13 @@ func (fs *dfs) newGroup() int {
 }
 
 // mtop is the index of the mount of namespace ns that p is in: the topmost of
-// the deepest mount points at or above p; -1 if none.
+// the deepest mount points at or above p a walk reaches (reached); -1 if
+// none.
 func mtop(ms []dynMount, ns int, p string) int {
+	vis := reached(ms, ns)
 	best, bl := -1, -1
 	for i, m := range ms {
-		if m.ns != ns {
+		if m.ns != ns || !vis[i] {
 			continue
 		}
 		if _, ok := below(p, m.at); ok && len(m.at) >= bl {
@@ -86,6 +88,47 @@ func mtop(ms []dynMount, ns int, p string) int {
 		}
 	}
 	return best
+}
+
+// reached is the mounts of namespace ns a walk can reach, as Linux's path
+// walk enters the topmost mount on a mount point: a mount is reached when the
+// mount a walk is in at its mount point (the topmost of the deepest reached
+// mounts at or above it, those under it at its own place counting) is its
+// parent. A mount covered by one on an ancestor path, or on an ancestor's
+// mount point, is not, until that one goes. A mount whose parent is not in
+// ns is a root of it.
+func reached(ms []dynMount, ns int) map[int]bool {
+	in := map[int]bool{}
+	var order []int
+	for i, m := range ms {
+		if m.ns == ns {
+			in[m.id] = true
+			order = append(order, i)
+		}
+	}
+	depth := func(p string) int {
+		if p == "/" {
+			return 0
+		}
+		return strings.Count(p, "/")
+	}
+	slices.SortStableFunc(order, func(a, b int) int { return depth(ms[a].at) - depth(ms[b].at) })
+	vis := map[int]bool{}
+	for k, i := range order {
+		m := ms[i]
+		if !in[m.parent] {
+			vis[i] = true
+			continue
+		}
+		best, bl := -1, -1
+		for _, j := range order[:k] {
+			if _, ok := below(m.at, ms[j].at); ok && vis[j] && len(ms[j].at) >= bl {
+				best, bl = j, len(ms[j].at)
+			}
+		}
+		vis[i] = best >= 0 && ms[best].id == m.parent
+	}
+	return vis
 }
 
 // rootOf is the index of the mount of namespace ns whose root a walk found at
@@ -121,6 +164,26 @@ func mountOf(ms []dynMount, ns int, loc namespace.Loc) int {
 		return i
 	}
 	return mtop(ms, ns, cleanAbs(loc.Path))
+}
+
+// mountByFS is the index of the mount of namespace ns (any, for -1) with
+// filesystem fsys that the place p of it is in: the topmost of the deepest at
+// or above p, else the last; -1 if none.
+func mountByFS(ms []dynMount, ns int, fsys core.FileSystem, p string) int {
+	best, bl := -1, -1
+	for i, m := range ms {
+		if ns >= 0 && m.ns != ns || m.mfs == nil || m.mfs != fsys && m.rw != fsys {
+			continue
+		}
+		l := 0
+		if _, ok := below(p, m.at); ok {
+			l = len(m.at) + 1
+		}
+		if l >= bl {
+			best, bl = i, l
+		}
+	}
+	return best
 }
 
 func indexOfID(ms []dynMount, id int) int {
@@ -706,20 +769,30 @@ func mntOpts(mfs core.FileSystem, flags uint64) string {
 
 // mountTable is /proc/<pid>/mountinfo (or, info false, /proc/<pid>/mounts)
 // of p: the mounts of its namespace at or below its root, the mount points
-// relative to that root.
+// relative to that root. A root in a mount is reached from: that mount and
+// the mounts below it, as Linux shows only those with a path from the root,
+// covered or not (a root a chroot put on a mount stacked on the old root).
 func (g *dguest) mountTable(p *dguest, info bool) []byte {
 	fs := g.dfs
 	ns := p.mntns()
 	root := "/"
-	if r := p.rootLoc(); r.Node != nil {
+	r := p.rootLoc()
+	if r.Node != nil {
 		root = cleanAbs(r.Path)
 	}
 	fs.dynMu.Lock()
 	ms := fs.dynMounts
 	fs.dynMu.Unlock()
+	var under map[int]bool
+	if r.Node != nil {
+		if top := mountByFS(ms, ns, r.FS, root); top >= 0 {
+			under = map[int]bool{}
+			subtree(ms, top, under)
+		}
+	}
 	var b bytes.Buffer
-	for _, m := range ms {
-		if m.ns != ns {
+	for i, m := range ms {
+		if m.ns != ns || under != nil && !under[i] {
 			continue
 		}
 		rel, ok := below(m.at, root)
