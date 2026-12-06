@@ -174,7 +174,7 @@ type procView struct {
 	Rlim                 [rlimCount]rlimit
 	Start                time.Time
 	HostPid              int
-	Userns               bool // entered a new user namespace
+	Userns               bool // in a user namespace other than the initial one
 }
 
 // procView returns pid's snapshot (pid may also be one of its thread ids).
@@ -197,7 +197,7 @@ func (fs *dfs) procView(pid int) (procView, bool) {
 		Groups: append([]uint32(nil), ps.cred.groups...),
 		CapEff: ps.cred.capEff, CapPrm: ps.cred.capPrm, CapInh: ps.cred.capInh, CapBnd: ps.cred.capBnd,
 		Nice: ps.sched.nice, Rlim: ps.rlim, Start: ps.start, HostPid: ps.ospid,
-		Userns: ps.cred.userns,
+		Userns: ps.cred.userns != nil,
 	}
 	for tid, d := range fs.procs {
 		if d.ps == ps {

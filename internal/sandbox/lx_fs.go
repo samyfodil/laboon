@@ -81,7 +81,7 @@ type dfs struct {
 	dynGen    atomic.Uint64 // bumped on every dynMounts change; a guest rebuilds its view when its stamp is stale
 	nextMntID int           // on dynMu: mount ids and peer group ids (lx_mntprop.go)
 	nextGroup int
-	mntUserns map[int]bool // on dynMu: the mount namespaces made inside a user namespace
+	mntOwner  map[int]*userNs // on dynMu: the user namespace each mount namespace was made in, where it is not the initial one
 
 	bindOnce sync.Once  // builds the Config.Mounts file binds once
 	binds    []dynMount // Config.Mounts host-directory binds (a host dir at a guest path), shared by every guest
@@ -367,15 +367,22 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 	binds, dm := fs.binds, fs.dynMounts
 	fs.dynMu.Unlock()
 	// A base mount is at its home unless its namespace moved it away from
-	// there (MS_MOVE, pivot_root) and left none of it there.
+	// there (MS_MOVE, pivot_root) and left none of it there, or a mount
+	// covers it there (reached).
+	vis := reached(dm, g.mntns())
 	away := map[string]bool{}
 	for _, m := range dm {
 		if m.base && m.ns == g.mntns() && m.at != m.home {
 			away[m.home] = true
 		}
 	}
-	for _, m := range dm {
-		if m.base && m.ns == g.mntns() && m.at == m.home {
+	for i, m := range dm {
+		if m.base && m.ns == g.mntns() && m.at == m.home && !vis[i] {
+			away[m.home] = true
+		}
+	}
+	for i, m := range dm {
+		if m.base && m.ns == g.mntns() && m.at == m.home && vis[i] {
 			delete(away, m.home)
 		}
 	}
@@ -398,14 +405,14 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 			inNs[m.id] = true
 		}
 	}
-	for _, m := range dm {
+	for i, m := range dm {
 		// A guest sees the mounts of its own mount namespace, which started
 		// with a copy of its parent's (inheritMounts) and receives what
 		// propagates to it. A mount made in one namespace must not appear in
 		// a sibling's -- e.g. one nested container must not see another's mounts.
 		// A base mount is at its home, above, and also wherever a pivot_root
 		// moved it, the home then out of the moved processes' reach.
-		if m.base && m.at == m.home || m.ns != g.mntns() {
+		if m.base && m.at == m.home || m.ns != g.mntns() || !vis[i] {
 			continue
 		}
 		if m.base {

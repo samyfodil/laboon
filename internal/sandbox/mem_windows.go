@@ -113,6 +113,9 @@ func (dg *dguest) dropName(id uint64) int64 {
 // which the stub maps in the memory's place.
 func (g *wguest) mapFill(dg *dguest, fd, off, n, addr, lazy uint64) int64 {
 	dg.ch.page.args[4] = 0
+	if lazy == 0 && dg.noexecFd(fd) {
+		return sErr(lxEPERM) // an executable mapping of a file on a noexec mount
+	}
 	d, e := g.mapFile(dg, fd)
 	if e != 0 {
 		return sErr(e)
@@ -156,6 +159,9 @@ func (g *wguest) mapSection(dg *dguest, fd, off, n, prot uint64) int64 {
 	var key, size uint64
 	var err error
 	dg.ch.page.args[2], dg.ch.page.args[3], dg.ch.page.args[4] = 0, 0, 0
+	if prot&lxProtExec != 0 && fd != ^uint64(0) && dg.noexecFd(fd) {
+		return sErr(lxEPERM)
+	}
 	if fd != ^uint64(0) {
 		if d, e := g.mapFile(dg, fd); e != 0 {
 			return sErr(e)
@@ -633,6 +639,9 @@ func codeView(d *dfile, off, n uint64) ([]byte, func(), error) {
 // codeSize is the room the trampolines of a code mapping need: in each of
 // its areas, of which there may be one on either side of it.
 func (g *wguest) codeSize(dg *dguest, fd, off, n, addr uint64) int64 {
+	if dg.noexecFd(fd) {
+		return sErr(lxEPERM)
+	}
 	_, tr, _, release, e := g.codeFill(dg, fd, off, n, addr, nil)
 	if e != 0 {
 		return sErr(e)

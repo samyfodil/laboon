@@ -299,7 +299,7 @@ func (g *dguest) execDirSuffix(dirfd int64, prog string) lxErrno {
 // that may already be gone (crun bind-mounts its binary, O_PATHs it, then
 // unmounts and unlinks the name before execing the fd).
 func (g *dguest) descExec(d *dfile) (progOpen, lxErrno) {
-	if d.isDir || d.ev != nil || d.ep != nil || d.sk != nil || d.sf != nil || d.tfd != nil || d.pid != 0 {
+	if d.isDir || d.ev != nil || d.ep != nil || d.sk != nil || d.sf != nil || d.tfd != nil || d.pid != 0 || g.noexecDesc(d) {
 		return progOpen{}, lxEACCES
 	}
 	po, e := g.descProg(d)

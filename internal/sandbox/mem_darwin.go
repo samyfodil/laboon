@@ -22,7 +22,7 @@ import (
 
 // Supervisor services the stub posts like syscalls (outside the Linux range).
 const (
-	lcMmapFd  = 0x4c430001 // (guest fd, shared writable, shared executable) -> stub fd, or kindZero<<32 for /dev/zero
+	lcMmapFd  = 0x4c430001 // (guest fd, shared writable, shared executable, shared, lazy only, executable) -> stub fd, or kindZero<<32 for /dev/zero
 	lcRewrite = 0x4c430002 // (base, len, file off, guest fd): rewrite a copied-in text segment; args[4] = 1: only count its sites
 
 	lcShmat       = 0x4c430003 // (shmid) -> stub fd | pages<<32
@@ -56,8 +56,13 @@ const (
 func init() {
 	syscalls[lcMmapFd] = func(g *dguest, a [6]uint64) int64 {
 		// a[4]: the HVF stub, which maps only a file filled on demand
-		// itself and reads any other in.
-		if d, ok := g.ft.get(int(int32(a[0]))); a[4] != 0 && (!ok || !d.nonHost() || d.isZeroDev()) {
+		// itself and reads any other in, or (2) asks only whether an
+		// executable mapping (a[5]) may be made.
+		d, ok := g.ft.get(int(int32(a[0])))
+		if a[5] != 0 && ok && g.noexecDesc(d) {
+			return sErr(lxEPERM) // an executable mapping of a file on a noexec mount
+		}
+		if a[4] != 0 && (a[4] == 2 || !ok || !d.nonHost() || d.isZeroDev()) {
 			return 0
 		}
 		return g.mmapFd(int64(int32(a[0])), a[3] != 0, a[1] != 0, a[2] != 0)
