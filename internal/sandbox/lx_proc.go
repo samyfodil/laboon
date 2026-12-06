@@ -103,13 +103,8 @@ type pstate struct {
 	cpus        atomic.Uint64 // the CPU affinity mask, all the host's at first (darwin, windows: Linux pins the host threads)
 	seccomp     atomic.Int32  // SECCOMP_MODE_*: the mode the guest set; read lock-free on each syscall
 	seccompProg [][]byte      // installed seccomp-bpf filters, oldest first, each run on every syscall (under mu)
-	ns          *pidns        // pid namespace this process belongs to
-	childPidNs  *pidns        // set by unshare(CLONE_NEWPID): the namespace new children enter
-	netns       atomic.Int32  // network namespace id; 0 is the host network, nonzero an isolated empty one
-	uts         *utsState     // UTS namespace (node/domain names); shared until CLONE_NEWUTS
-	mntns       int           // mount namespace id; 0 is the root, nonzero a CLONE_NEWNS one whose mounts drop when it empties
+	ns          *pidns        // pid namespace this process belongs to; its other namespaces are each task's (nsproxy.go)
 	cg          *cgGroup      // its cgroup; nil is the root (cgroupfs.go)
-	cgns        *cgGroup      // the root of its cgroup namespace; nil is the hierarchy's
 }
 
 // newInitProc registers pid 1, the run's first process, and records its stub's
@@ -119,7 +114,7 @@ func (fs *dfs) newInitProc(ospid int, prog string, user *UserID) *pstate {
 		tgid: 1, pgid: 1, sid: 1, ospid: ospid, start: time.Now(),
 		exitSignal: lxSigchld, threads: 1, comm: map[int]string{1: commOf(prog)},
 		cred: initCreds(user), rlim: defaultRlimits(), sched: defaultSched(), dumpable: 1,
-		ns: fs.initNs, uts: &fs.uts,
+		ns: fs.initNs,
 	}
 	ps.cpus.Store(hostCPUMask())
 	fs.mu.Lock()
@@ -137,12 +132,10 @@ func (p *pstate) forkState(tgid, ppid, exitSignal int) *pstate {
 		exitSignal: exitSignal, threads: 1, comm: map[int]string{},
 		cred: p.cred.clone(), rlim: p.rlim, sched: p.sched.forked(), hvf: p.hvf, rosetta: p.rosetta,
 		personality: p.personality, dumpable: p.dumpable, noNewPrivs: p.noNewPrivs,
-		seccompProg: p.seccompProg, ns: p.ns, uts: p.uts, mntns: p.mntns,
-		cg: p.cg, cgns: p.cgns,
+		seccompProg: p.seccompProg, ns: p.ns, cg: p.cg,
 	}
 	ps.cpus.Store(p.cpus.Load())
 	ps.seccomp.Store(p.seccomp.Load())
-	ps.netns.Store(p.netns.Load())
 	return ps
 }
 
@@ -393,7 +386,7 @@ func (fs *dfs) processExit(ps *pstate, code int, clean bool) {
 		ps.status = lxSigkill
 	}
 	ps.zombie = true
-	dropNs := fs.leftMntns(ps)
+	var left nsLeft
 	held := false
 	if fs.tracing != nil {
 		autoReap = autoReap && !fs.tracing.owns(ps)
@@ -404,6 +397,9 @@ func (fs *dfs) processExit(ps *pstate, code int, clean bool) {
 	var pi *procInfo
 	for tid, p := range fs.procs {
 		if p.ps == ps {
+			if p.g != nil {
+				p.g.leaveNs(&left)
+			}
 			if tid == ps.tgid {
 				if p.g != nil {
 					pi = p.g.pi
@@ -447,10 +443,7 @@ func (fs *dfs) processExit(ps *pstate, code int, clean bool) {
 	fs.cond.Broadcast()
 	fs.mu.Unlock()
 
-	if dropNs != 0 {
-		fs.dropMntnsMounts(dropNs)
-	}
-	fs.netRelease(ps.netns.Swap(0))
+	fs.nsRelease(left)
 	if pi != nil {
 		pi.dropExe()
 	}

@@ -497,8 +497,6 @@ func (g *dguest) unshare(flags int64) int64 {
 	if flags&^(lxCloneNewMask|cloneFiles|cloneFs|cloneSysvsem) != 0 {
 		return sErr(lxEINVAL)
 	}
-	const cloneNewPid = 0x20000000
-	const cloneNewNet = 0x40000000
 	if flags&cloneNewUser != 0 {
 		g.withCreds(func(c *creds) int64 {
 			c.userns = true
@@ -506,56 +504,11 @@ func (g *dguest) unshare(flags int64) int64 {
 			return 0
 		})
 	}
-	if flags&cloneNewPid != 0 {
-		// unshare(CLONE_NEWPID) does not move the caller; its next children
-		// become pid 1 (then 2, ...) in a new pid namespace.
-		fs := g.dfs
-		fs.mu.Lock()
-		g.ps.childPidNs = g.ps.ns.child(fs.nextNsID)
-		fs.nextNsID++
-		fs.mu.Unlock()
+	if flags&(lxCloneNewPid|lxCloneNewNet|lxCloneNewUts|lxCloneNewNs|lxCloneNewCgroup) != 0 {
+		g.unshareNs(flags)
 	}
-	if flags&cloneNewNet != 0 {
-		// unshare(CLONE_NEWNET) moves the caller into a new empty network
-		// namespace, cutting it off from the host network.
-		fs := g.dfs
-		fs.mu.Lock()
-		id := fs.newNetns()
-		fs.mu.Unlock()
-		fs.setNetns(g.ps, id)
-	}
-	const cloneNewUts = 0x04000000
-	if flags&cloneNewUts != 0 {
-		// unshare(CLONE_NEWUTS) gives the caller a private copy of the node and
-		// domain names.
-		g.dfs.mu.Lock()
-		g.ps.uts = g.utsNS().clone()
-		g.dfs.mu.Unlock()
-	}
-	const cloneNewNs = 0x00020000
-	if flags&cloneNewNs != 0 {
-		// unshare(CLONE_NEWNS) moves the caller into a new mount namespace with
-		// a copy of its mounts; the mounts it then makes (a container runtime's
-		// relocated /proc and tmpfs mounts) are tagged with it and dropped when
-		// its last process exits or leaves it, as the one it leaves is here.
-		fs := g.dfs
-		fs.ensureBinds(g.cfg.Mounts)
-		fs.mu.Lock()
-		fs.inheritMounts(g.ps.mntns, fs.nextNsID, g.ps.cred.userns)
-		left := fs.leftMntns(g.ps)
-		g.ps.mntns = fs.nextNsID
-		fs.nextNsID++
-		fs.mu.Unlock()
-		if left != 0 {
-			fs.dropMntnsMounts(left)
-		}
-	}
-	if flags&lxCloneNewCgroup != 0 {
-		// unshare(CLONE_NEWCGROUP) roots the caller's cgroup namespace at its
-		// cgroup: /proc/<pid>/cgroup and a cgroup2 mount it makes start there.
-		g.dfs.mu.Lock()
-		g.dfs.cgStore().newCgroupNs(g.ps)
-		g.dfs.mu.Unlock()
+	if flags&lxCloneNewNs != 0 {
+		flags |= cloneFs // a new mount namespace needs a root and cwd of its own, as on Linux
 	}
 	if flags&cloneFs != 0 && g.pfs != nil {
 		// unshare(CLONE_FS) detaches this thread's root, cwd and umask from the
@@ -568,6 +521,53 @@ func (g *dguest) unshare(flags int64) int64 {
 		g.setPfs(g.pfs.clone())
 	}
 	return 0
+}
+
+// unshareNs gives the calling task alone a new nsproxy with the namespaces
+// flags names replaced, as Linux's unshare_nsproxy_namespaces: the threads it
+// shared its namespaces with keep them.
+func (g *dguest) unshareNs(flags int64) {
+	fs := g.dfs
+	if flags&lxCloneNewNs != 0 {
+		fs.ensureBinds(g.cfg.Mounts)
+	}
+	var left nsLeft
+	fs.mu.Lock()
+	n := g.namespaces().copied()
+	if flags&lxCloneNewPid != 0 {
+		// unshare(CLONE_NEWPID) does not move the caller; its next children
+		// become pid 1 (then 2, ...) in a new pid namespace.
+		n.pidChild = g.ps.ns.child(fs.nextNsID)
+		fs.nextNsID++
+	}
+	if flags&lxCloneNewNet != 0 {
+		// unshare(CLONE_NEWNET) moves the caller into a new empty network
+		// namespace, cutting it off from the host network.
+		n.net = fs.newNetns()
+	}
+	if flags&lxCloneNewUts != 0 {
+		// unshare(CLONE_NEWUTS) gives the caller a private copy of the node and
+		// domain names.
+		n.uts = n.uts.clone(fs.nextNsID)
+		fs.nextNsID++
+	}
+	if flags&lxCloneNewNs != 0 {
+		// unshare(CLONE_NEWNS) moves the caller into a new mount namespace with
+		// a copy of its mounts; the mounts it then makes (a container runtime's
+		// relocated /proc and tmpfs mounts) are tagged with it and dropped when
+		// the last task in it exits or leaves it, as the one it leaves is here.
+		fs.inheritMounts(n.mnt, fs.nextNsID, g.ps.cred.userns)
+		n.mnt = fs.nextNsID
+		fs.nextNsID++
+	}
+	if flags&lxCloneNewCgroup != 0 {
+		// unshare(CLONE_NEWCGROUP) roots the caller's cgroup namespace at its
+		// cgroup: /proc/<pid>/cgroup and a cgroup2 mount it makes start there.
+		n.cgns = fs.cgStore().cgOf(g.ps)
+	}
+	g.setNsproxy(n, &left)
+	fs.mu.Unlock()
+	fs.nsRelease(left)
 }
 
 // addrNoRandomize is personality(2)'s ADDR_NO_RANDOMIZE: the next execve

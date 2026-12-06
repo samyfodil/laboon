@@ -290,7 +290,7 @@ func (g *dguest) socket(family, typ, proto int) int64 {
 		}
 		d := newSockFile(fd, family, base, proto)
 		d.sk.virt = true
-		d.sk.netns = g.ps.netns.Load()
+		d.sk.netns = g.netns()
 		d.sk.nsRef.set(g.dfs, d.sk.netns)
 		return g.installSock(d, flags)
 	}
@@ -446,7 +446,7 @@ func (g *dguest) unixTarget(raw []byte) (unixReach, []byte, lxErrno) {
 	}
 	n := g.netState()
 	if abstract {
-		p := n.abstractPath(g.ps.netns.Load(), name)
+		p := n.abstractPath(g.netns(), name)
 		return func(op func(*unix.SockaddrUnix) error) error { return n.viaShort(p, op) }, canon, 0
 	}
 	loc, e := g.walkLocAt(lxAtFdcwd, name, true)
@@ -541,7 +541,7 @@ func (g *dguest) bind(fd int64, addr, addrlen uint64) int64 {
 		name := fmt.Sprintf("%05x", n.seq&0xfffff)
 		n.mu.Unlock()
 		canon = append([]byte{lxAFUnix, 0, 0}, name...)
-		host, abstract = n.abstractPath(g.ps.netns.Load(), name), true
+		host, abstract = n.abstractPath(g.netns(), name), true
 	} else {
 		name, abs, c, e := unixName(raw)
 		if e != 0 {
@@ -549,7 +549,7 @@ func (g *dguest) bind(fd int64, addr, addrlen uint64) int64 {
 		}
 		canon, abstract = c, abs
 		if abs {
-			host = n.abstractPath(g.ps.netns.Load(), name)
+			host = n.abstractPath(g.netns(), name)
 		} else {
 			sockPath = name
 		}

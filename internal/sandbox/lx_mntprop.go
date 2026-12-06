@@ -447,7 +447,7 @@ func (g *dguest) changePropagation(tgtAddr, flags uint64) int64 {
 	fs.dynMu.Lock()
 	defer fs.dynMu.Unlock()
 	ms := slices.Clone(fs.dynMounts)
-	i := rootOf(ms, g.ps.mntns, loc)
+	i := rootOf(ms, g.mntns(), loc)
 	if i < 0 {
 		return sErr(lxEINVAL)
 	}
@@ -566,9 +566,7 @@ func mntOpts(mfs core.FileSystem, flags uint64) string {
 // relative to that root.
 func (g *dguest) mountTable(p *dguest, info bool) []byte {
 	fs := g.dfs
-	fs.mu.Lock()
-	ns := p.ps.mntns
-	fs.mu.Unlock()
+	ns := p.mntns()
 	root := "/"
 	if r := p.rootLoc(); r.Node != nil {
 		root = cleanAbs(r.Path)

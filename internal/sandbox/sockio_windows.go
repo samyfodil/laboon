@@ -323,7 +323,7 @@ func (g *dguest) send(d *dfile, src sendSrc, total int, dest, ctl []byte, flags 
 					n.mu.Lock()
 					var e lxErrno
 					if !s.lo && !s.laddr.IsValid() {
-						e = n.toLoop(s, g.ps.netns.Load(), ap.Addr())
+						e = n.toLoop(s, g.netns(), ap.Addr())
 					}
 					n.mu.Unlock()
 					if e != 0 {

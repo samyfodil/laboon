@@ -36,7 +36,7 @@ func (g *dguest) netlinkSocket(typ, proto, flags int) int64 {
 	d := newSockFile(fds[0], lxAFNetlink, typ, proto)
 	unix.SetsockoptInt(fds[0], unix.SOL_SOCKET, unix.SO_RCVBUF, 1<<20)
 	d.sk.nl = &netlinkState{peer: fds[1], proto: proto, dump: newNlDump(g.guestPageSize())}
-	d.sk.netns = g.ps.netns.Load() // a netlink socket works in the netns it was created in
+	d.sk.netns = g.netns() // a netlink socket works in the netns it was created in
 	d.sk.nsRef.set(g.dfs, d.sk.netns)
 	return g.installSock(d, flags)
 }

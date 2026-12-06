@@ -320,9 +320,10 @@ func (fs *dfs) dirRefs(f func(*atomic.Pointer[dirRef])) {
 	}
 }
 
-// chrootRefs moves the root and working directory of each process of mount
-// namespace ns that is at old to nu, as pivot_root does: a directory without
-// a node is the namespace root, top.
+// chrootRefs moves the root and working directory of each task of mount
+// namespace ns that is at old to nu, as pivot_root does (Linux's
+// chroot_fs_refs): a directory without a node is the namespace root, top. A
+// task in another mount namespace keeps its own, whatever its process.
 func (fs *dfs) chrootRefs(ns int, old, top, nu namespace.Loc) {
 	at := func(r *dirRef) bool {
 		l := top
@@ -335,7 +336,7 @@ func (fs *dfs) chrootRefs(ns int, old, top, nu namespace.Loc) {
 	defer fs.mu.Unlock()
 	seen := map[*procFs]bool{}
 	for _, p := range fs.procs {
-		if p.g == nil || p.g.pfs == nil || p.ps.mntns != ns || seen[p.g.pfs] {
+		if p.g == nil || p.g.pfs == nil || p.g.nsGone || p.g.mntns() != ns || seen[p.g.pfs] {
 			continue
 		}
 		seen[p.g.pfs] = true

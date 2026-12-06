@@ -410,15 +410,15 @@ func (g *dguest) pidDir(t *dguest, task bool) *pnode {
 		pi.mu.Lock()
 		exe, exePin, argv, env := pi.exe, pi.exePin, pi.argv, pi.env
 		pi.mu.Unlock()
-		cr := p.cwdRef()
-		cwd, live := cr.where(p)
+		cr := t.cwdRef()
+		cwd, live := cr.where(t)
 		if !live {
 			cwd += " (deleted)"
 		}
 		kids := []pchild{
 			{"exe", p.exeNode(exe, exePin)},
 			{"cwd", jlink(cwd, cr.held())},
-			{"root", jlink("/", p.rootLoc())},
+			{"root", jlink("/", t.rootLoc())},
 			{"cmdline", pstr(nulJoin(argv))},
 			{"environ", pstr(nulJoin(env))},
 			{"comm", pwfile(g.commOf(p) + "\n")},
@@ -430,8 +430,8 @@ func (g *dguest) pidDir(t *dguest, task bool) *pnode {
 			{"smaps_rollup", pfileR(func(r *dguest) []byte { return r.pidSmaps(p, true) })},
 			{"auxv", pfileR(func(r *dguest) []byte { return r.auxvOf(p) })},
 			{"limits", pfileR(func(r *dguest) []byte { return r.pidLimits(p) })},
-			{"mountinfo", pfileR(func(r *dguest) []byte { return r.mountTable(p, true) })},
-			{"mounts", pfileR(func(r *dguest) []byte { return r.mountTable(p, false) })},
+			{"mountinfo", pfileR(func(r *dguest) []byte { return r.mountTable(t, true) })},
+			{"mounts", pfileR(func(r *dguest) []byte { return r.mountTable(t, false) })},
 			{"fd", goneWith(g.fdDir(p), gone)},
 			{"fdinfo", goneWith(g.fdinfoDir(p), gone)},
 			{"oom_score_adj", ints("0")},
@@ -443,7 +443,7 @@ func (g *dguest) pidDir(t *dguest, task bool) *pnode {
 			{"uid_map", pmap("         0          0 4294967295\n", idMapPut(false))},
 			{"gid_map", pmap("         0          0 4294967295\n", idMapPut(true))},
 			{"setgroups", pmap("allow\n", func(*dguest, *opener, []byte) lxErrno { return 0 })},
-			{"ns", goneWith(g.nsDir(p), gone)},
+			{"ns", goneWith(g.nsDir(t), gone)},
 			{"personality", pstr("00000000\n")},
 			{"wchan", pstr("0")},
 			{"io", pstr("rchar: 0\nwchar: 0\nsyscr: 0\nsyscw: 0\nread_bytes: 0\nwrite_bytes: 0\ncancelled_write_bytes: 0\n")},
@@ -501,7 +501,7 @@ func (fs *dfs) threadsIn(p *dguest) []*dguest {
 	return out
 }
 
-// nsDir is /proc/<pid>/ns: the magic links naming the process's namespaces.
+// nsDir is /proc/<pid>/ns: the magic links naming the task's namespaces.
 // Chromium's sandbox checks these exist (access F_OK) before entering the
 // unprivileged user-namespace sandbox. A process that unshared CLONE_NEWUSER
 // gets a distinct user-namespace inode so a before/after comparison sees the
@@ -513,17 +513,18 @@ func (g *dguest) nsDir(p *dguest) *pnode {
 		if g.view(p).Userns {
 			user = 4026540000 + uint64(p.tgid)
 		}
+		n := p.namespaces()
 		g.dfs.mu.Lock()
 		pidns := uint64(initNs+1) + uint64(p.ps.ns.id)*0x10000
-		childns := pidns
-		if p.ps.childPidNs != nil {
-			childns = uint64(initNs+1) + uint64(p.ps.childPidNs.id)*0x10000
-		}
-		cgns := g.dfs.cgStore().cgNsID(p.ps)
-		mntns := uint64(initNs+6) + uint64(p.ps.mntns)*0x10000
 		g.dfs.mu.Unlock()
-		netID := p.ps.netns.Load()
-		netns := uint64(initNs+5) + uint64(netID)*0x10000
+		childns := pidns
+		if n.pidChild != nil {
+			childns = uint64(initNs+1) + uint64(n.pidChild.id)*0x10000
+		}
+		cgns := cgNsID(n.cgns)
+		mntns := uint64(initNs+6) + uint64(n.mnt)*0x10000
+		netns := uint64(initNs+5) + uint64(n.net)*0x10000
+		uts := uint64(initNs+3) + uint64(n.uts.id)*0x10000
 		link := func(name string, ino uint64) pchild {
 			return pchild{name, plink(fmt.Sprintf("%s:[%d]", name, ino))}
 		}
@@ -531,13 +532,13 @@ func (g *dguest) nsDir(p *dguest) *pnode {
 			{"cgroup", plink(fmt.Sprintf("cgroup:[%d]", cgns))},
 			link("ipc", initNs+4),
 			link("mnt", mntns),
-			{"net", &pnode{kind: pLink, perm: 0o777, target: fmt.Sprintf("net:[%d]", netns), netns: netID}},
+			{"net", &pnode{kind: pLink, perm: 0o777, target: fmt.Sprintf("net:[%d]", netns), netns: n.net}},
 			link("pid", pidns),
 			{"pid_for_children", plink(fmt.Sprintf("pid:[%d]", childns))},
 			link("time", initNs-1),
 			{"time_for_children", plink(fmt.Sprintf("time:[%d]", initNs-1))},
 			link("user", user),
-			link("uts", initNs+3),
+			link("uts", uts),
 		}
 	})
 }

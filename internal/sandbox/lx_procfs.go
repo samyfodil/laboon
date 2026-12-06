@@ -802,7 +802,7 @@ func (g *dguest) opener() opener {
 	g.dfs.mu.Lock()
 	defer g.dfs.mu.Unlock()
 	c, dac := dacCredOf(&g.ps.cred)
-	return opener{cred: c, dac: dac, cgns: g.ps.cgns}
+	return opener{cred: c, dac: dac, cgns: g.namespaces().cgns}
 }
 
 type memFile struct {

@@ -16,3 +16,8 @@ func TestSetnsNotNamespace(t *testing.T) { runC(t, "setnsbad.c", "SETNSBAD-OK") 
 // change, a detaching umount and rmdir act on it, and makes the new root's
 // mount the root; its EINVAL, EBUSY and ENOTDIR cases are Linux's.
 func TestPivotRoot(t *testing.T) { runC(t, "pivotroot.c", "ALL OK") }
+
+// Namespaces are a task's: one thread's unshare of a mount (with dockerd's
+// rslave, bind, pivot_root and detach), network or UTS namespace moves only
+// that thread, and a thread made afterwards shares its creator's.
+func TestTaskNamespaces(t *testing.T) { runC(t, "taskns.c", "ALL OK") }

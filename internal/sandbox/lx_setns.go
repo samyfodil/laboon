@@ -62,7 +62,7 @@ func (g *dguest) setns(fd, nstype int64) int64 {
 		if !ok {
 			return sErr(lxEPERM)
 		}
-		g.dfs.setNetns(g.ps, ns)
+		g.setNetns(ns)
 		return 0
 	case d.pid != 0:
 		if nstype == 0 || nstype&^all != 0 {
@@ -76,16 +76,17 @@ func (g *dguest) setns(fd, nstype int64) int64 {
 	return sErr(lxEINVAL)
 }
 
-// joinNetnsOf moves g into the network namespace of the process pid.
+// joinNetnsOf moves g into the network namespace of the process pid, its
+// leader's as Linux's pidfd setns takes it.
 func (g *dguest) joinNetnsOf(pid int) lxErrno {
 	fs := g.dfs
 	fs.mu.Lock()
-	p := fs.pt[pid]
-	if p == nil || p.zombie {
+	p := fs.procs[pid]
+	if p == nil || p.g == nil || p.thread || p.ps.zombie || p.g.nsGone {
 		fs.mu.Unlock()
 		return lxESRCH
 	}
-	id := p.netns.Load()
+	id := p.g.netns()
 	fs.mu.Unlock()
 	if !g.mayEnterNetns(id) {
 		return lxEPERM
@@ -93,7 +94,7 @@ func (g *dguest) joinNetnsOf(pid int) lxErrno {
 	if !fs.netHoldLive(id) {
 		return lxESRCH
 	}
-	fs.setNetns(g.ps, id)
+	g.setNetns(id)
 	fs.netRelease(id)
 	return 0
 }
@@ -114,7 +115,7 @@ func nsKind(n *pnode) int64 {
 // a process still there. A handle taken holds its namespace for whoever later
 // uses it, as an fd kept across unshare or a bind made from the host network.
 func (g *dguest) mayEnterNetns(id int32) bool {
-	return id != 0 || g.ps.netns.Load() == 0
+	return id != 0 || g.netns() == 0
 }
 
 // pinnedNetns is the network namespace d holds, when d is an open network

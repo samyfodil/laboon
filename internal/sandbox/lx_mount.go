@@ -104,7 +104,7 @@ func (g *dguest) pivotRoot(newAddr, oldAddr uint64) int64 {
 	if root.Node == nil {
 		root = top
 	}
-	ns := g.ps.mntns
+	ns := g.mntns()
 	fs.dynMu.Lock()
 	ms, e := pivotMounts(fs.dynMounts, ns, root, nl, ol)
 	if e == 0 {
@@ -498,7 +498,7 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 	}
 	fs.dynMu.Lock()
 	ms := slices.Clone(fs.dynMounts)
-	ns := g.ps.mntns
+	ns := g.mntns()
 	n := dynMount{at: cleanAbs(pt.Path), mfs: mfs, ns: ns, pt: pt, id: fs.newMntID(), root: "/",
 		desc: mntDesc{fstype: src.fstype, source: src.source, opts: mntOpts(mfs, src.flags), super: "rw"}}
 	if s := bindSource(ms, ns, src.bind); s >= 0 {
@@ -733,21 +733,6 @@ func (fs *dfs) released(dropped []dynMount) {
 	}
 }
 
-// leftMntns is ps's mount namespace when ps, leaving it, was its last live
-// member, so its mounts are to be dropped; 0 otherwise. fs.mu held.
-func (fs *dfs) leftMntns(ps *pstate) int {
-	ns := ps.mntns
-	if ns == 0 {
-		return 0
-	}
-	for _, p := range fs.pt {
-		if p != ps && !p.zombie && p.mntns == ns {
-			return 0
-		}
-	}
-	return ns
-}
-
 // dropMntnsMounts tears down the mounts a mount namespace created once its last
 // process has exited, as the kernel frees a mount namespace when its final
 // member goes. Without it a container's relocated /proc and tmpfs mounts would
@@ -782,7 +767,7 @@ func (g *dguest) umount2(tgtAddr, flags uint64) int64 {
 	fs.dynMu.Lock()
 	idx := -1
 	if root.Node != nil {
-		idx = rootOf(fs.dynMounts, g.ps.mntns, root)
+		idx = rootOf(fs.dynMounts, g.mntns(), root)
 	}
 	if idx >= 0 && fs.dynMounts[idx].base && fs.dynMounts[idx].at == fs.dynMounts[idx].home {
 		idx = -1 // a view's own mount where it puts it stays

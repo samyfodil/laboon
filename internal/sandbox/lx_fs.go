@@ -105,6 +105,7 @@ type dfs struct {
 	nextPid  int
 	initNs   *pidns          // the host pid namespace (id 0, identity)
 	nextNsID int             // next pid-namespace id
+	mntUsers map[int]int     // the nsproxies in each CLONE_NEWNS mount namespace (nsproxy.go)
 	procs    map[int]*dproc  // by guest pid
 	pt       map[int]*pstate // processes (thread groups) by tgid, live and zombie
 	tracing  ptraceBackend
@@ -380,7 +381,7 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 		// a sibling's -- e.g. one nested container must not see another's mounts.
 		// A base mount is at its home, above, and also wherever a pivot_root
 		// moved it, the home then out of the moved processes' reach.
-		if m.base && m.at == m.home || m.ns != g.ps.mntns {
+		if m.base && m.at == m.home || m.ns != g.mntns() {
 			continue
 		}
 		if m.base {
@@ -757,7 +758,9 @@ type dguest struct {
 	forkWin  func()    // a fork child's: closes the fork window (pageCache.forkBegin) once its stub can be asked
 	forkMask []byte    // the forking thread's CPU affinity, for a fork child's first thread (Linux)
 
-	ps     *pstate // process state shared by the thread group (ids, limits, wait)
+	ps     *pstate                 // process state shared by the thread group (ids, limits, wait)
+	nsp    atomic.Pointer[nsproxy] // its namespaces: shared with the tasks it made or was made with until one unshares
+	nsGone bool                    // under dfs.mu: it exited, and holds nsp no longer
 	traced atomic.Bool
 
 	restart func() int64 // what restart_syscall resumes: Linux's restart_block (see lxRestartSyscall)
@@ -1058,6 +1061,11 @@ func (t *ftable) share() *ftable {
 
 func newDguest(fs *dfs, ch *hostChan, mem []byte, slot int, cfg Config) *dguest {
 	g := &dguest{dfs: fs, cfg: cfg, ch: ch, mem: mem, slot: slot, ft: newFtable(), pfs: newProcFs(), pi: fs.pst.boot}
+	n := &nsproxy{uts: &fs.uts}
+	fs.mu.Lock()
+	fs.nsGet(n)
+	fs.mu.Unlock()
+	g.nsp.Store(n)
 	for fd, f := range []any{cfg.Stdin, cfg.Stdout, cfg.Stderr} {
 		hf, _ := f.(*os.File)
 		if r := fs.stdReg[fd]; r != nil {
@@ -1078,10 +1086,12 @@ func newDguest(fs *dfs, ch *hostChan, mem []byte, slot int, cfg Config) *dguest 
 	return g
 }
 
-// child builds a derived guest sharing this one's dfs, cwd and the given fd
+// child builds a derived guest sharing this one's dfs, cwd, namespaces and the given fd
 // table. fork and cloneThread differ only in that table and the address space.
 func (g *dguest) child(ch *hostChan, slot, pid int, ft *ftable) *dguest {
-	return &dguest{dfs: g.dfs, cfg: g.cfg, ch: ch, mem: g.mem, slot: slot, pid: pid, tgid: pid, ppid: g.pid, ft: ft, pfs: g.pfs.share(), pi: g.pi}
+	c := &dguest{dfs: g.dfs, cfg: g.cfg, ch: ch, mem: g.mem, slot: slot, pid: pid, tgid: pid, ppid: g.pid, ft: ft, pfs: g.pfs.share(), pi: g.pi}
+	c.shareNs(g)
+	return c
 }
 
 // fork returns the child's copy of this process: same cwd, its own fd table
@@ -1104,6 +1114,7 @@ func (g *dguest) release() {
 	g.unpin()
 	g.endForkWin()
 	g.setPfs(nil)
+	g.dropNs()
 	g.dropVcpu()
 	if g.mp != nil {
 		g.mp.release(g)

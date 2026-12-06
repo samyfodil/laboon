@@ -42,6 +42,7 @@ const (
 type utsState struct {
 	mu           sync.Mutex
 	node, domain string
+	id           int // 0 is the run's; a CLONE_NEWUTS copy's namespace id
 }
 
 func (u *utsState) get() (node, domain string) {
@@ -67,21 +68,18 @@ func (u *utsState) set(domain bool, name string) {
 	}
 }
 
-// clone copies the names into a private UTS namespace, for unshare/clone
-// CLONE_NEWUTS.
-func (u *utsState) clone() *utsState {
+// clone copies the names into a private UTS namespace numbered id, for
+// unshare/clone CLONE_NEWUTS.
+func (u *utsState) clone(id int) *utsState {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	return &utsState{node: u.node, domain: u.domain}
+	return &utsState{node: u.node, domain: u.domain, id: id}
 }
 
-// utsNS is the process's UTS namespace, the run's shared one until it entered a
+// utsNS is the task's UTS namespace, the run's shared one until it entered a
 // private namespace with CLONE_NEWUTS.
 func (g *dguest) utsNS() *utsState {
-	if g.ps != nil && g.ps.uts != nil {
-		return g.ps.uts
-	}
-	return &g.dfs.uts
+	return g.namespaces().uts
 }
 
 func init() {

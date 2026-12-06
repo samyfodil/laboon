@@ -117,7 +117,7 @@ func (g *dguest) toVlo(d *dfile) lxErrno {
 	}
 	keepOpts(d.sk, hostFd(d.f))
 	d.swapFile(nf)
-	d.sk.virt, d.sk.netns = true, g.ps.netns.Load()
+	d.sk.virt, d.sk.netns = true, g.netns()
 	d.sk.nsRef.set(g.dfs, d.sk.netns)
 	return 0
 }
@@ -184,7 +184,7 @@ func (g *dguest) vloClaim(d *dfile, port uint16) lxErrno {
 		tab, name = n.vudps, "vudp"
 	}
 	n.mu.Lock()
-	k, vp, e := n.vreserve(tab, name, vkey{g.ps.netns.Load(), 0, port, sk.family == lxAFInet6}, hostV6only(d), g.hostShare(d), sk.typ == lxSockStream)
+	k, vp, e := n.vreserve(tab, name, vkey{g.netns(), 0, port, sk.family == lxAFInet6}, hostV6only(d), g.hostShare(d), sk.typ == lxSockStream)
 	n.mu.Unlock()
 	if e != 0 {
 		f.Close()
@@ -317,7 +317,7 @@ func (g *dguest) adoptVlo(d *dfile) {
 	d.sk.vlo = nil
 	d.sk.mu.Unlock()
 	d.swapFile(f)
-	d.sk.virt, d.sk.netns = true, g.ps.netns.Load()
+	d.sk.virt, d.sk.netns = true, g.netns()
 	d.sk.nsRef.set(g.dfs, d.sk.netns)
 }
 
@@ -337,7 +337,7 @@ func (g *dguest) vloSend(d *dfile, iovs [][2]uint64, dst uint32, port uint16, v6
 		dst = 127<<24 | 1
 	}
 	n := g.netState()
-	scope, keyIP, _ := n.scopeOf(g.ps.netns.Load(), dst)
+	scope, keyIP, _ := n.scopeOf(g.netns(), dst)
 	fd, src := g.vsrcFd(d, vloFd(d), dst, v6)
 	n.mu.Lock()
 	path := n.vudpTarget(scope, keyIP, port, v6, src)
@@ -395,7 +395,7 @@ func (g *dguest) dualIO(d *dfile, nonblock bool, timeo time.Duration, op func(h 
 func (g *dguest) vloAccepted(d *dfile, nfd int) *dfile {
 	vnetStreamBufs(nfd)
 	nd := newSockFile(nfd, d.sk.family, lxSockStream, d.sk.proto)
-	nd.sk.virt, nd.sk.netns = true, g.ps.netns.Load()
+	nd.sk.virt, nd.sk.netns = true, g.netns()
 	nd.sk.nsRef.set(g.dfs, nd.sk.netns)
 	c, dst := vkey{ip: 127<<24 | 1, port: d.sk.vk.port}, vkey{ip: 127<<24 | 1, port: d.sk.vk.port}
 	if src, to, ok := g.netState().vpeer(nfd, nd.sk.netns); ok {

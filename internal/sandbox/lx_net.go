@@ -10,7 +10,7 @@ import "time"
 // a sandbox does for a renderer) sees an empty network — no host reach — even
 // when -net is on.
 func (g *dguest) hostNet() bool {
-	return g.cfg.Net && g.ps.netns.Load() == 0
+	return g.cfg.Net && g.netns() == 0
 }
 
 // The socket system calls as the guest makes them: numbers, flags, sockaddr
