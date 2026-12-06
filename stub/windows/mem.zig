@@ -117,6 +117,11 @@ pub const LC_MAP_FILL: u64 = 0x4c430020;
 // -> 0, or -EACCES when the run refuses writable+executable memory.
 const LC_RWX: u64 = 0x4c430030;
 pub const LC_MAP_SECTION: u64 = 0x4c430021;
+// Or'd into a file mapping's name in the reply: the file is on a noexec mount.
+const NAME_NOEXEC: u64 = 1 << 62;
+// map_noexec is whether the file the mmap being served maps is on a noexec
+// mount (takeNoexec), for serve to mark the mapping with.
+var map_noexec = false;
 // An executable file mapping: the trampoline bytes its rewrite needs, then
 // the rewritten fill (fd, off, len, addr, tramp, tramp len).
 pub const LC_CODE_SIZE: u64 = 0x4c430023;
@@ -178,6 +183,7 @@ const Region = struct {
     dirtied: bool = false, // LAZY_PRIV: a page holds its own copy, which mapping the view again would lose
     paged: bool = false, // a lazy shared view made executable (protect): while writable, the supervisor holds its pages writable (holdPaged)
     stack: bool = false, // anon: a thread ran its code with its stack here, so its pages stay writable when they run (rewritePage)
+    noexec: bool = false, // a file mapping of a file on a noexec mount: mprotect may not make it executable (Linux's VM_MAYEXEC clear)
 };
 
 var regs: [MAXREG]Region = undefined;
@@ -501,6 +507,7 @@ fn allocAnon(i: usize, prot: u64) bool {
     regs[i].prot = prot;
     regs[i].file = false;
     regs[i].name = 0;
+    regs[i].noexec = false;
     return true;
 }
 
@@ -534,6 +541,7 @@ fn mapView(i: usize, sec: HANDLE, off: u64, prot: u64, key: u64, size: u64, wmax
     regs[i].kind = .view;
     regs[i].file = false;
     regs[i].name = 0;
+    regs[i].noexec = false;
     regs[i].prot = prot;
     regs[i].sec = sec;
     regs[i].key = key;
@@ -578,6 +586,7 @@ fn release(i: usize, lo: u64, hi: u64) bool {
                     ok = mapView(k, r.sec, r.off, r.prot, r.key, r.size, r.wmax, r.lazy) and ok;
                     regs[k].file = r.file;
                     regs[k].name = r.name;
+                    regs[k].noexec = r.noexec;
                     regs[k].shm = r.shm;
                     regs[k].fh = r.fh;
                     regs[k].paged = r.paged;
@@ -588,6 +597,7 @@ fn release(i: usize, lo: u64, hi: u64) bool {
                     ok = mapView(k, r.sec, r.off + (hi - r.lo), r.prot, r.key, r.size, r.wmax, r.lazy) and ok;
                     regs[k].file = r.file;
                     regs[k].name = r.name;
+                    regs[k].noexec = r.noexec;
                     regs[k].shm = r.shm;
                     regs[k].fh = r.fh;
                     regs[k].paged = r.paged;
@@ -638,6 +648,7 @@ fn toEof(k: usize, r: Region, off: u64) bool {
     regs[k].prot = r.prot;
     regs[k].file = true;
     regs[k].name = r.name;
+    regs[k].noexec = r.noexec;
     regs[k].off = off;
     regs[k].wmax = r.wmax;
     regs[k].key = r.key;
@@ -680,6 +691,7 @@ fn eofGrow(i: usize, page: u64) bool {
     }
     regs[k].file = true;
     regs[k].name = r.name;
+    regs[k].noexec = r.noexec;
     regs[k].fh = r.fh;
     regs[k].paged = r.paged;
     holdPaged(regs[k], 0, r.prot, r.lo, hi);
@@ -875,6 +887,7 @@ fn mapCode(lo: u64, len: u64, prot: u64, fd: u64, off: u64, sized: ?u64) u64 {
         sc[2 * i + 1] = tlen;
     }
     const r = root.request(LC_MAP_CODE, .{ fd, off, len, lo, n, 0 });
+    takeNoexec();
     if (@as(i64, @bitCast(r)) < 0) {
         _ = unmapRange(lo, lo + len);
         for (areas[0..n]) |c| _ = unmapRange(c, c + tlen);
@@ -896,6 +909,7 @@ fn mapCode(lo: u64, len: u64, prot: u64, fd: u64, off: u64, sized: ?u64) u64 {
 // maps in the memory's place.
 fn mapData(lo: u64, len: u64, prot: u64, fd: u64, off: u64) u64 {
     const r = root.request(LC_MAP_FILL, .{ fd, off, len, lo, @intFromBool(prot & PROT_EXEC == 0), 0 });
+    takeNoexec();
     if (@as(i64, @bitCast(r)) < 0) {
         _ = unmapRange(lo, lo + len);
         return r;
@@ -912,6 +926,30 @@ fn mapData(lo: u64, len: u64, prot: u64, fd: u64, off: u64) u64 {
     nameRange(lo, lo + len, root.slot().args[5], off);
     if (prot != PROT_READ | PROT_WRITE) _ = protect(lo, lo + len, prot);
     return lo;
+}
+
+// takeNoexec takes the noexec mark off the name in a file mapping's reply.
+fn takeNoexec() void {
+    const s = root.slot();
+    map_noexec = s.args[5] & NAME_NOEXEC != 0;
+    s.args[5] &= ~NAME_NOEXEC;
+}
+
+// markNoexec marks the regions of [lo, hi) as mapping a file on a noexec
+// mount.
+fn markNoexec(lo: u64, hi: u64) void {
+    var i = find(lo);
+    while (i < nreg and regs[i].lo < hi) : (i += 1) regs[i].noexec = true;
+}
+
+// anyNoexec reports whether a region in [lo, hi) maps a file on a noexec
+// mount.
+fn anyNoexec(lo: u64, hi: u64) bool {
+    var i = find(lo);
+    while (i < nreg and regs[i].lo < hi) : (i += 1) {
+        if (regs[i].noexec) return true;
+    }
+    return false;
 }
 
 // nameRange lists the regions of [lo, hi) in /proc/<pid>/maps as file
@@ -1133,6 +1171,7 @@ fn mmap(hint: u64, len0: u64, prot: u64, flags: u64, fd: u64, off: u64) u64 {
         return lo;
     }
     const r = root.request(LC_MAP_SECTION, .{ if (anon) ~@as(u64, 0) else fd, if (anon) 0 else off, len, prot, 0, 0 });
+    takeNoexec();
     if (@as(i64, @bitCast(r)) < 0) {
         if (root.slot().args[2] != 0) _ = NtClose(root.slot().args[2]);
         _ = release(i, lo, lo + len);
@@ -1297,6 +1336,7 @@ fn mprotect(addr: u64, len0: u64, prot: u64) u64 {
     if (hi == addr) return 0;
     if (prot & 6 == 6 and !rwxAllowed()) return neg(EACCES);
     if (prot & PROT_EXEC != 0 and !(inArea(addr, hi) and allMapped(addr, hi))) return neg(EACCES);
+    if (prot & PROT_EXEC != 0 and anyNoexec(addr, hi)) return neg(EACCES);
     if (prot & PROT_WRITE != 0 and !viewsWritable(addr, hi)) return neg(EACCES);
     if (!inArea(addr, hi)) {
         // The image and the stack, which the supervisor allocated.
@@ -1341,6 +1381,7 @@ fn mremap(old: u64, oldlen0: u64, newlen0: u64, flags: u64, newaddr: u64) u64 {
     if (regs[i].vdso) return moveVdso(i, old, oldlen, newlen, flags, newaddr);
     const prot = regs[i].prot;
     const name = regs[i].name;
+    const nx = regs[i].noexec;
     const off = regs[i].off + (old - regs[i].lo);
     // The range may span regions (a mapping grown in place is two): all
     // anonymous, alike, and not code, whose sites branch to fixed trampolines.
@@ -1361,6 +1402,7 @@ fn mremap(old: u64, oldlen0: u64, newlen0: u64, flags: u64, newaddr: u64) u64 {
             if (carve(old + oldlen, old + newlen)) |k| {
                 if (allocAnon(k, prot)) {
                     if (name != 0) nameRange(old + oldlen, old + newlen, name, off + oldlen);
+                    if (nx) markNoexec(old + oldlen, old + newlen);
                     return old;
                 }
             }
@@ -1379,6 +1421,7 @@ fn mremap(old: u64, oldlen0: u64, newlen0: u64, flags: u64, newaddr: u64) u64 {
     const n = @min(oldlen, newlen);
     @memcpy(@as([*]u8, @ptrFromInt(dst))[0..n], @as([*]const u8, @ptrFromInt(old))[0..n]);
     if (name != 0) nameRange(dst, dst + newlen, name, off);
+    if (nx) markNoexec(dst, dst + newlen);
     _ = unmapRange(old, old + oldlen);
     if (prot != PROT_READ | PROT_WRITE) _ = protect(dst, dst + newlen, prot);
     return dst;
@@ -1478,6 +1521,7 @@ fn placeView(k: usize, lo: u64, len: u64, sec: HANDLE, size: u64, voff: u64, r: 
     if (!mapView(k, sec, voff, r.prot, r.key, size, r.wmax, r.lazy)) return false;
     regs[k].file = r.file;
     regs[k].name = r.name;
+    regs[k].noexec = r.noexec;
     regs[k].fh = r.fh;
     regs[k].shm = r.shm;
     regs[k].paged = r.paged;
@@ -1545,6 +1589,7 @@ fn aliasView(old: u64, newlen: u64, flags: u64, newaddr: u64) u64 {
     }
     regs[k].file = r.file;
     regs[k].name = r.name;
+    regs[k].noexec = r.noexec;
     regs[k].shm = r.shm;
     bornFrozen(k);
     return lo;
@@ -2133,6 +2178,7 @@ fn snapView(i: usize) bool {
         return false;
     }
     regs[i].name = r.name;
+    regs[i].noexec = r.noexec;
     regs[i].off = r.off;
     @memcpy(@as([*]u8, @ptrFromInt(r.lo))[0..len], tmp[0..len]);
     if (r.prot != PROT_READ | PROT_WRITE) {
@@ -2292,6 +2338,7 @@ fn mapPiece(k: usize, r: Region, off: u64) bool {
     if (!mapView(k, r.sec, off, r.prot, r.key, r.size, r.wmax, r.lazy)) return false;
     regs[k].file = r.file;
     regs[k].name = r.name;
+    regs[k].noexec = r.noexec;
     regs[k].shm = r.shm;
     regs[k].fh = r.fh;
     regs[k].paged = r.paged;
@@ -3730,7 +3777,12 @@ pub fn serve(nr: u64, a: [6]u64) ?u64 {
         else => {},
     };
     return switch (nr) {
-        NR.mmap => mmap(a[0], a[1], a[2], a[3], a[4] & 0xffffffff, a[5]),
+        NR.mmap => blk: {
+            map_noexec = false;
+            const r = mmap(a[0], a[1], a[2], a[3], a[4] & 0xffffffff, a[5]);
+            if (map_noexec and @as(i64, @bitCast(r)) >= 0) markNoexec(r, r + up(a[1]));
+            break :blk r;
+        },
         NR.mprotect => mprotect(a[0], a[1], a[2]),
         NR.munmap => munmap(a[0], a[1]),
         NR.brk => brk(a[0]),

@@ -270,6 +270,19 @@ func (g *dguest) notePerm(addr, n, prot uint64) {
 	}
 }
 
+// noExec reports whether a mapping in [lo, hi) is of a file on a noexec
+// mount. g.mp.mu held.
+func (m *memProc) noExec(lo, hi uint64) bool {
+	m.vmMu.Lock()
+	defer m.vmMu.Unlock()
+	for i := sort.Search(len(m.vm.r), func(i int) bool { return m.vm.r[i].hi > lo }); i < len(m.vm.r) && m.vm.r[i].lo < hi; i++ {
+		if m.vm.r[i].what.noExec {
+			return true
+		}
+	}
+	return false
+}
+
 // writable reports whether the guest can write all of [lo, hi) as the
 // supervisor has its mappings: mapped, and not without PROT_WRITE. m.mu or
 // m.vmMu held.

@@ -77,7 +77,8 @@ func (g *wguest) mapFile(dg *dguest, fd uint64) (*dfile, lxErrno) {
 
 // mapName puts in the reply's args[5] the id /proc/<pid>/maps lists the
 // mapping of guest fd just made (r, its result) by: the file's, or 0 for
-// memory no file names (anonymous, /dev/zero, the vDSO). A host-backed file
+// memory no file names (anonymous, /dev/zero, the vDSO), with nameNoExec for
+// a file on a noexec mount. A host-backed file
 // is held under that id, shared or private, as a Linux VMA holds its file,
 // until the stub's last mapping of it goes (lcDropName).
 func (g *wguest) mapName(dg *dguest, fd uint64, r int64) int64 {
@@ -93,9 +94,16 @@ func (g *wguest) mapName(dg *dguest, fd uint64, r int64) int64 {
 			dg.mp.holdFileLocked(id, d)
 		}
 		dg.mp.mu.Unlock()
+		if dg.noexecDesc(d) {
+			dg.ch.page.args[5] |= nameNoExec
+		}
 	}
 	return r
 }
+
+// nameNoExec marks the name of a mapping of a file on a noexec mount, which
+// mprotect may not make executable (stub/windows/mem.zig takeNoexec).
+const nameNoExec = 1 << 62
 
 // dropName lets go of the file the stub's mappings named id held, once the
 // last of them is gone.

@@ -66,6 +66,11 @@ func TestSuperblockReadOnly(t *testing.T) { runC(t, "mntsb.c", "ALL OK") }
 // and an executable mapping of a file on the mount.
 func TestNoexecDescriptor(t *testing.T) { runC(t, "noexecfd.c", "ALL OK") }
 
+// A mapping of a file on a noexec mount refuses mprotect adding PROT_EXEC
+// (EACCES) for as long as it lives, wherever it moves; one made once the
+// mount is no longer noexec does not.
+func TestNoexecMprotect(t *testing.T) { runC(t, "noexecprot.c", "ALL OK") }
+
 // setns into the time namespace is EUSERS while the process has more than one
 // thread.
 func TestSetnsTimeThreads(t *testing.T) { runC(t, "timens.c", "ALL OK") }

@@ -149,7 +149,7 @@ const NR_PREADV2: u64 = 286;
 const NR_EPOLL_PWAIT2: u64 = 441;
 
 // Supervisor services the stub calls like syscalls (sandbox/mem_darwin.go).
-pub const LC_MMAPFD: u64 = 0x4c430001; // (guest fd, shared writable, shared executable, shared, 0, executable) -> stub fd | kind << 32
+pub const LC_MMAPFD: u64 = 0x4c430001; // (guest fd, shared writable, shared executable, shared, 0, executable) -> stub fd | kind << 32 | NOEXEC
 const LC_CODEFILE: u64 = 0x4c430006; // (open-file id): this stub maps that file shared and executable
 const LC_SYNCFILE: u64 = 0x4c430007; // (open-file id): msync of its MAP_SHARED mapping; write the backing back to the file
 const LC_UNMAPFILE: u64 = 0x4c430008; // (open-file id): this stub's last mapping of that file is gone
@@ -163,6 +163,7 @@ const LC_RWX: u64 = 0x4c430030; // -> 0, or -EACCES when the run refuses W+X mem
 const KIND_ZERO: u64 = 1; // /dev/zero: an anonymous mapping
 const KIND_LAZY: u64 = 2; // a non-host file's backing, filled on demand (mapLazy)
 const KIND_LAZY_RO: u64 = 3; // the same, through a descriptor not open for writing
+const NOEXEC: u64 = 1 << 40; // or'd in: the file is on a noexec mount, so mprotect may not make the mapping executable
 
 // Linux errnos, returned negated.
 const EPERM: i64 = 1;
@@ -588,6 +589,7 @@ const Vma = struct {
     lazy: u8 = 0, // LAZY with the guest's protection, for a mapping filled on demand (mapLazy)
     backed: bool = false, // maps a non-host file's backing, which its last unmap releases
     held: bool = false, // a lazy shared mapping made plain (unlazyLocked): the supervisor holds its pages writable until they go
+    noexec: bool = false, // of a file on a noexec mount: mprotect may not make it executable (Linux's VM_MAYEXEC clear)
 };
 const gpa = std.heap.page_allocator;
 var vmas: std.ArrayListUnmanaged(Vma) = .{};
@@ -1638,6 +1640,7 @@ fn mmap(addr: u64, len: u64, prot_in: u64, flags: u64, fd: u64, off: u64) u64 {
     const shared = typ != L_PRIVATE;
     var r: u64 = undefined;
     var file = false;
+    var noexec = false;
     // wx learns of the mapping before another thread can act on what it
     // replaced (see munmap).
     wx.hold();
@@ -1649,8 +1652,10 @@ fn mmap(addr: u64, len: u64, prot_in: u64, flags: u64, fd: u64, off: u64) u64 {
         // A file mapped shared and executable: the supervisor's writes to it
         // reach the shadows of its pages (wx.zig).
         const code: u64 = @intFromBool(shared and prot & PROT_EXEC != 0);
-        const k = root.hostCall(LC_MMAPFD, .{ fd, wshared, code, @intFromBool(shared), 0, @intFromBool(prot & PROT_EXEC != 0) });
-        if (isErr(k)) return k;
+        const kn = root.hostCall(LC_MMAPFD, .{ fd, wshared, code, @intFromBool(shared), 0, @intFromBool(prot & PROT_EXEC != 0) });
+        if (isErr(kn)) return kn;
+        noexec = kn & NOEXEC != 0;
+        const k = kn & ~NOEXEC;
         if (k >> 32 == KIND_ZERO) {
             r = mapAnon(hint, n, prot, flags, shared, fixed, noreplace);
         } else if (k >> 32 == KIND_LAZY or k >> 32 == KIND_LAZY_RO) {
@@ -1669,6 +1674,7 @@ fn mmap(addr: u64, len: u64, prot_in: u64, flags: u64, fd: u64, off: u64) u64 {
             }
         }
     }
+    if (!isErr(r) and noexec) markNoexec(r, r + n);
     if (!isErr(r)) {
         if (file and !shared and prot & 6 == 6) {
             // File code the guest may write runs only once rewritten (wx.zig).
@@ -1926,6 +1932,7 @@ fn mprotect(addr: u64, len: u64, prot: u64) u64 {
     if (n == 0) return 0;
     if (prot & 6 == 6 and !rwxAllowed()) return neg(EACCES);
     const p = prot & 7;
+    if (p & PROT_EXEC != 0 and anyNoexec(addr, addr + n)) return neg(EACCES);
     if (lazy_any.load(.monotonic)) return lazyProtect(addr, n, p);
     return protectPlain(addr, n, p);
 }
@@ -2044,6 +2051,29 @@ pub fn eachShared(ctx: anytype, f: fn (@TypeOf(ctx), u64, u64) void) void {
 }
 
 // anyText reports whether part of [lo, hi) is file code cleanText may find.
+// markNoexec marks the file mappings in [lo, hi) as of a file on a noexec
+// mount.
+fn markNoexec(lo: u64, hi: u64) void {
+    lock.lock();
+    defer lock.unlock();
+    vmaSplitAt(lo);
+    vmaSplitAt(hi);
+    for (vmas.items) |*e| {
+        if (e.kind == .file and e.lo >= lo and e.hi <= hi) e.noexec = true;
+    }
+}
+
+// anyNoexec reports whether a mapping in [lo, hi) is of a file on a noexec
+// mount.
+fn anyNoexec(lo: u64, hi: u64) bool {
+    lock.lock();
+    defer lock.unlock();
+    for (vmas.items) |e| {
+        if (e.noexec and e.lo < hi and lo < e.hi) return true;
+    }
+    return false;
+}
+
 fn anyText(lo: u64, hi: u64) bool {
     const pi = procinfo.info;
     if (lo < pi.main_hi and pi.main_lo < hi) return true;
@@ -2469,7 +2499,7 @@ fn dup(old: u64, nn: u64, flags: u64, new_addr: u64) u64 {
         if (e.kind != .file or e.hi <= old or e.lo >= old + nn) continue;
         const lo = @max(e.lo, old);
         const hi = @min(e.hi, old + nn);
-        _ = vmaAdd(.{ .lo = lo - old + d, .hi = hi - old + d, .id = e.id, .off = e.off + (lo - e.lo), .shared = e.shared });
+        _ = vmaAdd(.{ .lo = lo - old + d, .hi = hi - old + d, .id = e.id, .off = e.off + (lo - e.lo), .shared = e.shared, .noexec = e.noexec });
     }
     return d;
 }
