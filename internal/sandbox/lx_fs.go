@@ -1799,10 +1799,11 @@ func (g *dguest) fdStat(fd int64) (lxStat, lxErrno) {
 // /proc/<pid>/fd/<n>, whose magic link references this same object rather than
 // re-resolving the name it displays.
 func (g *dguest) fdStatOf(d *dfile) (lxStat, lxErrno) {
-	if d.ops != nil {
-		return d.ops.stat(g, d)
+	ops := d.ops
+	if ops == nil {
+		ops = opsFor(d) // an object no descriptor holds (the exec'd image)
 	}
-	return g.statGuest(d.name()) // O_PATH
+	return ops.stat(g, d)
 }
 
 func (g *dguest) putMem(addr uint64, b []byte) int64 {

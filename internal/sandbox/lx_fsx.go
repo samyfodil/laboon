@@ -1426,7 +1426,7 @@ func (g *dguest) statfs(dirfd int64, pathAddr, bufAddr uint64) int64 {
 	var err error
 	var fsp string
 	var fsys core.FileSystem
-	var nsFile bool
+	var nsFile, ro bool
 	if pathAddr == 0 {
 		d, ok := g.ft.get(int(dirfd))
 		if !ok {
@@ -1434,6 +1434,7 @@ func (g *dguest) statfs(dirfd int64, pathAddr, bufAddr uint64) int64 {
 		}
 		nsFile = d.isNsFile()
 		fsp = d.name()
+		ro = d.reachedRO()
 		s, err = g.fdStatfs(d)
 		if !d.held() && !d.fx.opath {
 			fsp = "/dev" // stub-served stdio: the guest's /dev
@@ -1446,7 +1447,7 @@ func (g *dguest) statfs(dirfd int64, pathAddr, bufAddr uint64) int64 {
 		if loc.Node == nil {
 			return sErr(lxENOENT)
 		}
-		fsp, fsys, nsFile = loc.Path, loc.FS, nsLink(loc) != nil
+		fsp, fsys, nsFile, ro = loc.Path, loc.FS, nsLink(loc) != nil, core.IsReadOnly(loc.FS)
 		s, err = g.statfsLoc(loc)
 	}
 	if err != nil {
@@ -1477,9 +1478,13 @@ func (g *dguest) statfs(dirfd int64, pathAddr, bufAddr uint64) int64 {
 	put64(b[48:], s.Ffree)
 	put32(b[56:], s.Fsid[0])
 	put32(b[60:], s.Fsid[1])
-	put64(b[64:], 255)         // f_namelen
-	put64(b[72:], s.Bsize)     // f_frsize
-	put64(b[80:], 0x20|0x1000) // ST_VALID|ST_RELATIME
+	put64(b[64:], 255)             // f_namelen
+	put64(b[72:], s.Bsize)         // f_frsize
+	flags := uint64(0x20 | 0x1000) // ST_VALID|ST_RELATIME
+	if ro {
+		flags |= 0x1 // ST_RDONLY
+	}
+	put64(b[80:], flags)
 	if err := g.writeMem(bufAddr, b[:]); err != nil {
 		return sErr(lxEFAULT)
 	}
@@ -1497,12 +1502,29 @@ func (g *dguest) fsMagic(gp string) uint64 {
 	return lxOverlayfsMagic
 }
 
-// fsMagicOf is fsMagic for an object of the filesystem fsys.
+// fsMagicOf is fsMagic for an object of the filesystem fsys, or of the one a
+// read-only remount or a quota wraps.
 func fsMagicOf(fsys core.FileSystem) uint64 {
-	if t, ok := fsys.(interface{ fsType() uint64 }); ok {
-		return t.fsType()
+	for {
+		if t, ok := fsys.(interface{ fsType() uint64 }); ok {
+			return t.fsType()
+		}
+		u, ok := fsys.(interface{ Unwrap() core.FileSystem })
+		if !ok {
+			return lxOverlayfsMagic
+		}
+		fsys = u.Unwrap()
 	}
-	return lxOverlayfsMagic
+}
+
+// reachedRO reports whether d's object was reached through a read-only mount.
+func (d *dfile) reachedRO() bool {
+	for _, f := range []core.FileSystem{d.nfs, d.path.FS, d.dirFS} {
+		if f != nil {
+			return core.IsReadOnly(f)
+		}
+	}
+	return false
 }
 
 // Magics of the kernel's internal filesystems an fd of no named object is on.

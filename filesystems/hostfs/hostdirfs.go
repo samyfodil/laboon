@@ -998,6 +998,9 @@ func (h hostFile) Stat() (core.Info, error) {
 		return nil, err
 	}
 	a := attrFromHostStat(st)
+	if a.Nlink <= 1 && unlinkedPin(h.File) {
+		a.Nlink = 0
+	}
 	id := core.NodeID{Dev: st.dev, Ino: st.ino}
 	applyMeta(&a, h.meta, id)
 	return core.FileInfo(h.name, a, id), nil

@@ -16,6 +16,9 @@ type readOnlyFS struct{ FileSystem }
 
 func (*readOnlyFS) ReadOnlyMount() {}
 
+// Unwrap is the filesystem it makes read-only.
+func (r *readOnlyFS) Unwrap() FileSystem { return r.FileSystem }
+
 func (r *readOnlyFS) Root() Node { return wrap(r.FileSystem.Root()) }
 
 func (r *readOnlyFS) Lookup(dir Node, name string) (Node, error) {
