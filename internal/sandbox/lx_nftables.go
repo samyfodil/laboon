@@ -77,7 +77,7 @@ const (
 	nftaRuleChain       = 2
 	nftaRuleHandle      = 3
 	nftaRuleExpressions = 4
-	nftaRulePad         = 9
+	nftaRulePad         = 8
 	nftaSetTable        = 1
 	nftaSetName         = 2
 	nftaSetHandle       = 4
