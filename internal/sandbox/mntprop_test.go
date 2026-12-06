@@ -57,9 +57,19 @@ func TestMountFlags(t *testing.T) { runC(t, "mntflags.c", "nodev checked\nALL OK
 // mountinfo); a bind ignores the flag until a remount sets it.
 func TestMountReadOnly(t *testing.T) { runC(t, "mntro.c", "ALL OK") }
 
+// A remount without MS_BIND makes the superblock read-only or writable: every
+// mount of the filesystem, in every namespace, the root and proc among them,
+// refuses writes while it is read-only, and a mount's own flag stays its own.
+func TestSuperblockReadOnly(t *testing.T) { runC(t, "mntsb.c", "ALL OK") }
+
 // noexec refuses execveat of a descriptor, execve of its /proc/self/fd link
 // and an executable mapping of a file on the mount.
 func TestNoexecDescriptor(t *testing.T) { runC(t, "noexecfd.c", "ALL OK") }
+
+// A mapping of a file on a noexec mount refuses mprotect adding PROT_EXEC
+// (EACCES) for as long as it lives, wherever it moves; one made once the
+// mount is no longer noexec does not.
+func TestNoexecMprotect(t *testing.T) { runC(t, "noexecprot.c", "ALL OK") }
 
 // setns into the time namespace is EUSERS while the process has more than one
 // thread.
@@ -69,6 +79,17 @@ func TestSetnsTimeThreads(t *testing.T) { runC(t, "timens.c", "ALL OK") }
 // caller's own and an ancestor, and its uid and gid maps are written once
 // and apply to every process in it.
 func TestUserNamespace(t *testing.T) { runC(t, "userns.c", "ALL OK") }
+
+// setns into a mount namespace needs CAP_SYS_ADMIN over the user namespace
+// it was made in: every capability in another user namespace is not enough.
+func TestSetnsMountOwner(t *testing.T) { runC(t, "mntowner.c", "ALL OK") }
+
+// A user namespace shows an id it does not map as the overflow id and
+// refuses one a process names there, and its maps are written as Linux's
+// map_write allows: the owner's own id alone, else with CAP_SETUID or
+// CAP_SETGID over the parent, a gid map unprivileged only after setgroups
+// "deny".
+func TestUserNamespaceMaps(t *testing.T) { runC(t, "usermap.c", "ALL OK") }
 
 // A mount covers the mounts below its mount point until it goes, and a root
 // moved onto / hides the old root's mounts from a chroot into it, its

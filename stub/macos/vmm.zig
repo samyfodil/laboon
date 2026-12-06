@@ -696,7 +696,16 @@ pub const Vmm = struct {
             return neg(ENOMEM);
         }
         if (!lazyArgs(v, ch, sc, exchange)) return neg(EFAULT);
+        var noexec = false;
+        if (sc.nr == NR_MMAP and sc.args[3] & MAP_ANON == 0) {
+            // An executable mapping of a file on a noexec mount is EPERM, and
+            // mprotect may not make one of it executable later.
+            const k = v.serveSyscall(ch, .{ .nr = LC_MMAPFD, .args = .{ sc.args[4], 0, 0, 0, 2, @intFromBool(sc.args[2] & PROT_EXEC != 0) }, .elr = sc.elr, .spsr = sc.spsr }, exchange);
+            if (isErrU(k)) return k;
+            noexec = k & NOEXEC != 0;
+        }
         const r = v.handleMem(ch, sc, exchange);
+        if (noexec) if (r) |a| if (!isErrU(a)) markNoexec(a, a + ((sc.args[1] + 0xfff) & ~@as(u64, 0xfff)));
         switch (sc.nr) {
             NR_MMAP, NR_MUNMAP, NR_MREMAP, NR_BRK => publishMem(),
             else => {},
@@ -709,11 +718,6 @@ pub const Vmm = struct {
             NR_MMAP => {
                 const len = (sc.args[1] + 0xfff) & ~@as(u64, 0xfff);
                 if (len == 0) return neg(ENOMEM);
-                if (sc.args[3] & MAP_ANON == 0 and sc.args[2] & PROT_EXEC != 0) {
-                    // An executable mapping of a file on a noexec mount is EPERM.
-                    const k = v.serveSyscall(ch, .{ .nr = LC_MMAPFD, .args = .{ sc.args[4], 0, 0, 0, 2, 1 }, .elr = sc.elr, .spsr = sc.spsr }, exchange);
-                    if (isErrU(k)) return k;
-                }
                 if (sc.args[3] & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0) {
                     // The guest demands a specific address -- a Go/Rust runtime
                     // committing a range it reserved earlier (that reservation came
@@ -781,6 +785,7 @@ pub const Vmm = struct {
                 return 0;
             },
             NR_MPROTECT => {
+                if (sc.args[2] & PROT_EXEC != 0 and anyNoexec(sc.args[0] & ~@as(u64, 0xfff), (sc.args[0] +% sc.args[1] +% 0xfff) & ~@as(u64, 0xfff))) return neg(EACCES);
                 const lr = lazyProtect(v, ch, sc.args[0] & ~@as(u64, 0xfff), (sc.args[0] +% sc.args[1] +% 0xfff) & ~@as(u64, 0xfff), sc.args[2], exchange);
                 if (lr != 0) return lr;
                 protectMaps(sc.args[0] & ~@as(u64, 0xfff), (sc.args[0] +% sc.args[1] +% 0xfff) & ~@as(u64, 0xfff), sc.args[2]);
@@ -1907,6 +1912,27 @@ pub fn addMap(lo: u64, hi: u64, prot: u64, kind: u64, shared: bool, off: u64, au
     g_maps.append(gpa, .{ .lo = lo, .hi = hi, .off = off, .aux = aux, .attr = kind << 8 | @as(u64, @intFromBool(shared)) << 3 | (prot & 7) }) catch {};
 }
 
+// A_NOEXEC marks a mapping of a file on a noexec mount, which mprotect may
+// not make executable (Linux's VM_MAYEXEC clear).
+const A_NOEXEC: u64 = 0x10;
+
+fn markNoexec(lo: u64, hi: u64) void {
+    g_maps_lock.lock();
+    defer g_maps_lock.unlock();
+    for (g_maps.items) |*e| {
+        if (e.lo >= lo and e.hi <= hi and e.attr >> 8 == M_FILE) e.attr |= A_NOEXEC;
+    }
+}
+
+fn anyNoexec(lo: u64, hi: u64) bool {
+    g_maps_lock.lock();
+    defer g_maps_lock.unlock();
+    for (g_maps.items) |e| {
+        if (e.attr & A_NOEXEC != 0 and e.lo < hi and lo < e.hi) return true;
+    }
+    return false;
+}
+
 fn dropMaps(lo: u64, hi: u64) void {
     g_maps_lock.lock();
     defer g_maps_lock.unlock();
@@ -2163,6 +2189,7 @@ const LC_UNMAPFILE: u64 = 0x4c430008; // (open-file id): the last mapping of it 
 const LC_PAGER: u64 = 0x4c430040; // (open-file id, offset, op, length) -> PG_BUS, or the ready run around the offset
 const KIND_LAZY: u64 = 2;
 const KIND_LAZY_RO: u64 = 3;
+const NOEXEC: u64 = 1 << 40; // LC_MMAPFD or's it in for a file on a noexec mount
 const PG_READ: u64 = 0;
 const PG_WRITE: u64 = 1;
 const PG_FILL: u64 = 2;
@@ -2664,7 +2691,7 @@ fn lazyMap(v: *Vmm, ch: *chan.Chan, sc: Syscall, region: u64, len: u64, fill: bo
     const wsh: u64 = @intFromBool(shared and prot & PROT_WRITE != 0);
     const k = v.serveSyscall(ch, .{ .nr = LC_MMAPFD, .args = .{ sc.args[4], wsh, 0, @intFromBool(shared), 1, 0 }, .elr = sc.elr, .spsr = sc.spsr }, exchange);
     if (isErrU(k)) return k;
-    const kind = k >> 32;
+    const kind = (k & ~NOEXEC) >> 32;
     if (kind != KIND_LAZY and kind != KIND_LAZY_RO) return null;
     const sfd: i32 = @intCast(k & 0xffffffff);
     const ro = kind == KIND_LAZY_RO;

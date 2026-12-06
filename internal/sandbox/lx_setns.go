@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/samyfodil/laboon/filesystems/readonly"
 	"github.com/samyfodil/laboon/internal/namespace"
 )
 
@@ -160,10 +161,10 @@ func (g *dguest) mayJoin(kinds int64, ref nsRef) lxErrno {
 		switch {
 		case ref.user == c.userns, g.ps.threads > 1 || g.ps.leaderGone || !own:
 			return lxEINVAL
-		case !c.userns.above(ref.user) || !c.capable(capSysAdmin):
-			return lxEPERM // CAP_SYS_ADMIN in the target: it must be below the caller's
+		case !c.nsCapable(ref.user, capSysAdmin):
+			return lxEPERM // CAP_SYS_ADMIN in the target
 		}
-		c.capEff = capAll
+		c.userns, c.capEff = ref.user, capAll
 	}
 	threaded := kinds&setnsNewTime != 0 && g.ps.threads > 1
 	if kinds == setnsNewTime && threaded {
@@ -171,6 +172,16 @@ func (g *dguest) mayJoin(kinds int64, ref nsRef) lxErrno {
 	}
 	if !c.capable(capSysAdmin) || kinds&setnsNewNs != 0 && !c.capable(capSysChroot) {
 		return lxEPERM
+	}
+	if kinds&setnsNewNs != 0 {
+		// As Linux's mntns_install: CAP_SYS_ADMIN over the user namespace
+		// the mount namespace was made in too.
+		g.dfs.dynMu.Lock()
+		owner := g.dfs.mntOwner[ref.mnt]
+		g.dfs.dynMu.Unlock()
+		if !c.nsCapable(owner, capSysAdmin) {
+			return lxEPERM
+		}
 	}
 	if kinds == setnsNewNs && !own {
 		return lxEINVAL
@@ -263,7 +274,7 @@ func (d *dfile) pinnedNetns() (int32, bool) {
 // nsLink is the namespace file a walk found at loc (/proc/<pid>/ns/net and its
 // siblings as a proc mount serves them, or a file one was bound onto), or nil.
 func nsLink(loc namespace.Loc) *pnode {
-	if pn, ok := loc.Node.(*pnodeNode); ok && isNsLink(pn.n) {
+	if pn, ok := readonly.UnwrapNode(loc.Node).(*pnodeNode); ok && isNsLink(pn.n) {
 		return pn.n
 	}
 	return nil

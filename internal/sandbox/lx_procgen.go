@@ -442,7 +442,7 @@ func (g *dguest) pidDir(t *dguest, task bool) *pnode {
 			{"sessionid", pstr("4294967295")},
 			{"uid_map", g.idMapNode(p, false)},
 			{"gid_map", g.idMapNode(p, true)},
-			{"setgroups", pmap("allow\n", func(*dguest, *opener, []byte) lxErrno { return 0 })},
+			{"setgroups", g.setgroupsNode(p)},
 			{"ns", goneWith(g.nsDir(t), gone)},
 			{"personality", pstr("00000000\n")},
 			{"wchan", pstr("0")},
@@ -681,8 +681,11 @@ func (g *dguest) pidStatus(t, p *dguest) []byte {
 	pgid, sid := g.nsPid(v.Pgid), g.nsPid(v.Sid)
 	fmt.Fprintf(&b, "Name:\t%s\nUmask:\t0022\nState:\t%s\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t%d\n",
 		g.commOf(t), st, tgid, pid, ppid, g.tracerPid(t.pid))
+	g.shownIDs(false, &v.Uid, &v.Euid, &v.Suid)
+	g.shownIDs(true, &v.Gid, &v.Egid, &v.Sgid)
 	var groups strings.Builder
 	for _, gid := range v.Groups {
+		g.shownIDs(true, &gid)
 		fmt.Fprintf(&groups, "%d ", gid)
 	}
 	fmt.Fprintf(&b, "Uid:\t%d\t%d\t%d\t%d\nGid:\t%d\t%d\t%d\t%d\nFDSize:\t%d\nGroups:\t%s\nNStgid:\t%d\nNSpid:\t%d\nNSpgid:\t%d\nNSsid:\t%d\n",

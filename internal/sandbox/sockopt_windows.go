@@ -140,6 +140,14 @@ func (g *dguest) getsockopt(fd int64, level, name int, val, lenAddr uint64) int6
 	if e != 0 {
 		return sErr(e)
 	}
+	if level == lxSolSocket && name == lxSoPeercred && le32(out[4:]) != noID {
+		// The peer's ids as the caller's user namespace shows them.
+		uid, gid := le32(out[4:]), le32(out[8:])
+		g.shownIDs(false, &uid)
+		g.shownIDs(true, &gid)
+		put32(out[4:], uid)
+		put32(out[8:], gid)
+	}
 	k := min(int(room), len(out))
 	if k > 0 {
 		if err := g.writeMem(val, out[:k]); err != nil {

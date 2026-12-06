@@ -126,7 +126,7 @@ func (g *dguest) execve(dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	g.dfs.mu.Unlock()
 	g.ch.page.args = [6]uint64{
 		uint64(len(prefix)), argvAddr, skip, envpAddr,
-		uint64(c.ruid) | uint64(c.euid)<<32, uint64(c.rgid) | uint64(c.egid)<<32,
+		uint64(c.shown(c.ruid, false)) | uint64(c.shown(c.euid, false))<<32, uint64(c.shown(c.rgid, true)) | uint64(c.shown(c.egid, true))<<32,
 	}
 	g.ch.reply(repExec)
 	return true
@@ -335,7 +335,7 @@ func (g *dguest) execRespawn(t *execTarget, main, interp *execSrc, mainSites, in
 	pg.state, pg.kind, pg.stubSleep, pg.supSleep, pg.rip = 0, 0, 0, 0, 0
 	run := fs.run
 	slotOff := uint64(g.slot * slotSize)
-	uids, gids := uint64(c.ruid)|uint64(c.euid)<<32, uint64(c.rgid)|uint64(c.egid)<<32
+	uids, gids := uint64(c.shown(c.ruid, false))|uint64(c.shown(c.euid, false))<<32, uint64(c.shown(c.rgid, true))|uint64(c.shown(c.egid, true))<<32
 	var cmd *stubCmd
 	var mp *memProc
 	var err error

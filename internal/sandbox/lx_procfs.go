@@ -16,6 +16,7 @@ import (
 
 	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
+	"github.com/samyfodil/laboon/filesystems/readonly"
 	"github.com/samyfodil/laboon/internal/namespace"
 )
 
@@ -95,11 +96,6 @@ func pwfile(s string) *pnode {
 	return &pnode{kind: pFile, perm: 0o644, gen: func(*dguest) []byte { return []byte(s) }, write: true}
 }
 
-// pmap is a writable /proc file (uid_map, gid_map, setgroups) whose write put
-// applies.
-func pmap(s string, put func(w *dguest, by *opener, b []byte) lxErrno) *pnode {
-	return &pnode{kind: pFile, perm: 0o644, gen: func(*dguest) []byte { return []byte(s) }, write: true, put: put}
-}
 func plink(t string) *pnode { return &pnode{kind: pLink, perm: 0o777, target: t} }
 
 // jlink is a magic link reading as t that a walk follows to the held object at
@@ -407,7 +403,7 @@ func (g *dguest) pseudoMount(gp string) bool {
 // reports a node with no overlay entry behind it (a missing name under it is
 // missing, not left for the overlay).
 func pseudoNode(n core.Node) (pn *pnode, pure bool) {
-	switch n := n.(type) {
+	switch n := readonly.UnwrapNode(n).(type) {
 	case *pnodeNode:
 		return n.n, true
 	case *devNodeU:

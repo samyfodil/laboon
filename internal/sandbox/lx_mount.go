@@ -48,8 +48,11 @@ const (
 type dynMount struct {
 	at  string
 	mfs core.FileSystem
-	rw  core.FileSystem // the filesystem mfs makes read-only, after a read-only remount
+	rw  core.FileSystem // the filesystem mfs makes read-only, while the mount refuses writes
 	ns  int
+	// ro is the mount's own read-only flag (MNT_READONLY); sbRO is its
+	// superblock's, which every mount of that filesystem shares.
+	ro, sbRO bool
 	// pt is the directory it is mounted on, held while mounted, so each
 	// view places the mount wherever that directory is now.
 	pt      namespace.Loc
@@ -259,7 +262,8 @@ func (g *dguest) mount(srcAddr, tgtAddr, fsAddr, flags, dataAddr uint64) int64 {
 		// The target then resolves to the source's node through a bind.Bind
 		// filesystem, on the same confined backend and chokepoint; MS_REC
 		// takes the mounts below the source along (bindTree).
-		return g.mountOn(pt, bind.Bind(src.FS, src.Node), mntSrc{bind: cleanAbs(src.Path), flags: flags, rec: flags&msRec != 0}, nil, nil)
+		bfs, bn := g.bindable(src)
+		return g.mountOn(pt, bind.Bind(bfs, bn), mntSrc{bind: cleanAbs(src.Path), flags: flags, rec: flags&msRec != 0}, nil, nil)
 	}
 	fstype, err := g.readCStr(fsAddr)
 	if err != nil {
@@ -297,6 +301,20 @@ func (g *dguest) mount(srcAddr, tgtAddr, fsAddr, flags, dataAddr uint64) int64 {
 	default:
 		return sErr(lxENOSYS)
 	}
+}
+
+// bindable is the filesystem and node a bind of src shows: those of the
+// mount src is in without the read-only wrapper the mount has while it refuses
+// writes, which the bind takes from the mount's flags instead (mountOn).
+func (g *dguest) bindable(src namespace.Loc) (core.FileSystem, core.Node) {
+	fs := g.dfs
+	fs.dynMu.Lock()
+	defer fs.dynMu.Unlock()
+	i := mountByFS(fs.dynMounts, g.mntns(), src.FS, cleanAbs(src.Path))
+	if i >= 0 && fs.dynMounts[i].rw != nil && fs.dynMounts[i].mfs == src.FS {
+		return fs.dynMounts[i].rw, readonly.UnwrapNode(src.Node)
+	}
+	return src.FS, src.Node
 }
 
 // mountOverlay services `mount -t overlay` (what a container runtime's overlay
@@ -393,30 +411,32 @@ func (g *dguest) mountMem(pt namespace.Loc, data string, src mntSrc) int64 {
 	return g.mountOn(pt, t, src, nil, nil)
 }
 
-// remount makes a mount read-only or writable again (MS_RDONLY), sets its
-// per-mount flags to those given, as Linux's remount does with or without
-// MS_BIND, and changes a tmpfs mount's size= and nr_inodes=.
+// remount serves a remount as Linux's do_remount and do_reconfigure_mnt: with
+// MS_BIND it sets the mount's own read-only flag and per-mount flags; without,
+// it reconfigures the superblock too, whose read-only flag every mount of the
+// filesystem shares, and changes a tmpfs's size= and nr_inodes=.
 func (g *dguest) remount(tgtAddr, flags, dataAddr uint64) int64 {
 	loc, e := g.lookupLoc(lxAtFdcwd, tgtAddr, true)
 	if e != 0 {
 		return sErr(e)
 	}
-	idx, base := g.dynMountAt(loc)
-	if idx < 0 {
-		base = loc.FS
+	fs := g.dfs
+	fs.dynMu.Lock()
+	i := g.remountTarget(fs.dynMounts, loc)
+	base := loc.FS
+	if i >= 0 && fs.dynMounts[i].mfs != nil {
+		base = fs.dynMounts[i].raw()
 	}
+	fs.dynMu.Unlock()
 	t, tmp := base.(tmpfsFS)
 	tmp = tmp && loc.Node != nil && loc.Node.ID() == t.Root().ID()
-	if idx < 0 && !tmp && !g.isMountRoot(loc) {
+	if i < 0 && !tmp {
 		return 0
 	}
 	if !g.ps.cred.capable(capSysAdmin) {
 		return sErr(lxEPERM)
 	}
-	if idx >= 0 {
-		g.setMountRO(loc, flags&msRdonly != 0)
-	}
-	g.setMountFlags(loc, flags)
+	g.remountMount(loc, flags)
 	if flags&msBind != 0 || !tmp {
 		return 0
 	}
@@ -431,43 +451,117 @@ func (g *dguest) remount(tgtAddr, flags, dataAddr uint64) int64 {
 	return 0
 }
 
-// isMountRoot is whether loc is the root of a mount of g's namespace.
-func (g *dguest) isMountRoot(loc namespace.Loc) bool {
-	fs := g.dfs
-	fs.dynMu.Lock()
-	defer fs.dynMu.Unlock()
-	return loc.Node != nil && rootOf(fs.dynMounts, g.mntns(), loc) >= 0
+// remountTarget is the index of the mount of g's namespace, else of the root
+// namespace, whose root loc is: one whose filesystem the table holds, or one a
+// view makes itself at loc's path. -1 if none.
+func (g *dguest) remountTarget(ms []dynMount, loc namespace.Loc) int {
+	if loc.Node == nil {
+		return -1
+	}
+	for _, ns := range []int{g.mntns(), 0} {
+		if i := rootOf(ms, ns, loc); i >= 0 {
+			return i
+		}
+		if loc.Node.ID() != loc.FS.Root().ID() {
+			continue
+		}
+		p := cleanAbs(loc.Path)
+		for i := len(ms) - 1; i >= 0; i-- {
+			if m := ms[i]; m.ns == ns && m.base && m.mfs == nil && m.at == p {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
-// setMountFlags sets the per-mount flags of the mount of g's namespace whose
-// root loc is, and the options mountinfo shows for it and, for a remount
-// without MS_BIND, its superblock's.
-func (g *dguest) setMountFlags(loc namespace.Loc, flags uint64) {
+// remountMount sets the read-only flag and per-mount flags of the mount whose
+// root loc is, and without MS_BIND its superblock's read-only flag, on every
+// mount of that filesystem in every namespace.
+func (g *dguest) remountMount(loc namespace.Loc, flags uint64) {
 	fs := g.dfs
 	fs.dynMu.Lock()
-	defer fs.dynMu.Unlock()
-	if loc.Node == nil {
-		return
-	}
-	i := rootOf(fs.dynMounts, g.mntns(), loc)
-	if i < 0 {
-		return
-	}
 	ms := slices.Clone(fs.dynMounts)
-	ms[i].flags = flags & msMntFlags
-	ms[i].desc.opts = mntOpts(ms[i].mfs, flags)
-	if flags&msBind == 0 {
-		// A remount without MS_BIND reconfigures the superblock too.
-		o := "rw"
-		if flags&msRdonly != 0 {
-			o = "ro"
-		}
-		if _, rest, ok := strings.Cut(ms[i].desc.super, ","); ok {
-			o += "," + rest
-		}
-		ms[i].desc.super = o
+	i := g.remountTarget(ms, loc)
+	if i < 0 {
+		fs.dynMu.Unlock()
+		return
 	}
+	ro := flags&msRdonly != 0
+	ms[i].ro, ms[i].flags = ro, flags&msMntFlags
+	var moved []fsMove
+	for j := range ms {
+		if j != i && (flags&msBind != 0 || ms[j].sb != ms[i].sb) {
+			continue
+		}
+		if flags&msBind == 0 {
+			ms[j].sbRO = ro
+			super := "rw"
+			if ro {
+				super = "ro"
+			}
+			if _, rest, ok := strings.Cut(ms[j].desc.super, ","); ok {
+				super += "," + rest
+			}
+			ms[j].desc.super = super
+		}
+		if m := rewrap(ms, j); m.old != nil {
+			moved = append(moved, m)
+		}
+	}
+	ms[i].desc.opts = ms[i].opts()
 	fs.dynMounts = ms
+	fs.dynMu.Unlock()
+	fs.dynGen.Add(1)
+	for _, m := range moved {
+		fs.refsOnFS(m)
+	}
+}
+
+// raw is the filesystem m mounts, without the read-only wrapper it has while
+// it refuses writes.
+func (m dynMount) raw() core.FileSystem {
+	if m.rw != nil {
+		return m.rw
+	}
+	return m.mfs
+}
+
+// opts is the per-mount options mountinfo shows for m.
+func (m dynMount) opts() string {
+	r := m.raw()
+	return mntOpts(m.ro || r != nil && core.IsReadOnly(r), m.flags)
+}
+
+// fsMove is a mount's filesystem changing from old to now, as its read-only
+// state changes, in mount namespace ns.
+type fsMove struct {
+	ns       int
+	old, now core.FileSystem
+}
+
+// rewrap wraps the filesystem of ms[i] read-only while the mount or its
+// superblock is read-only, as Linux's mnt_is_readonly, and unwraps it once
+// neither is; the mounts on it then stand on the filesystem it shows now.
+// A mount whose filesystem each view makes itself is wrapped there (guestNS).
+func rewrap(ms []dynMount, i int) fsMove {
+	m := &ms[i]
+	want := m.ro || m.sbRO
+	if m.mfs == nil || (m.rw != nil) == want {
+		return fsMove{}
+	}
+	old := m.mfs
+	if want {
+		m.mfs, m.rw = readonly.ReadOnly(old), old
+	} else {
+		m.mfs, m.rw = m.rw, nil
+	}
+	for j := range ms {
+		if ms[j].parent == m.id && ms[j].pt.FS == old {
+			ms[j].pt.FS = m.mfs
+		}
+	}
+	return fsMove{ns: m.ns, old: old, now: m.mfs}
 }
 
 // mountFlagsOf is the per-mount flags of the mount loc was found in: the
@@ -508,51 +602,6 @@ func (g *dguest) noexecFd(fd uint64) bool {
 func (g *dguest) noexecDesc(d *dfile) bool {
 	l := d.mountLoc()
 	return l.FS != nil && g.mountFlagsOf(l)&msNoexec != 0
-}
-
-// dynMountAt is the index of the mount(2) mount whose root loc is, as
-// umount2 finds it, and the filesystem it mounts, as it was before a read-only
-// remount; -1 when loc is no such mount's root.
-func (g *dguest) dynMountAt(loc namespace.Loc) (int, core.FileSystem) {
-	g.dfs.dynMu.Lock()
-	defer g.dfs.dynMu.Unlock()
-	return g.dynMountLocked(loc)
-}
-
-func (g *dguest) dynMountLocked(loc namespace.Loc) (int, core.FileSystem) {
-	if loc.Node == nil {
-		return -1, nil
-	}
-	for i := len(g.dfs.dynMounts) - 1; i >= 0; i-- {
-		m := g.dfs.dynMounts[i]
-		if m.mfs == loc.FS && loc.Node.ID() == m.mfs.Root().ID() && (m.ns == g.mntns() || m.ns == 0) {
-			if m.rw != nil {
-				return i, m.rw
-			}
-			return i, m.mfs
-		}
-	}
-	return -1, nil
-}
-
-// setMountRO makes the mount whose root loc is read-only, or writable again,
-// as a remount with or without MS_RDONLY changes the mount's flag.
-func (g *dguest) setMountRO(loc namespace.Loc, ro bool) {
-	fs := g.dfs
-	fs.dynMu.Lock()
-	defer fs.dynMu.Unlock()
-	idx, base := g.dynMountLocked(loc)
-	if idx < 0 || (fs.dynMounts[idx].rw != nil) == ro {
-		return
-	}
-	m := fs.dynMounts[idx]
-	m.mfs, m.rw = base, nil
-	if ro {
-		m.mfs, m.rw = readonly.ReadOnly(base), base
-	}
-	fs.dynMounts = slices.Clone(fs.dynMounts)
-	fs.dynMounts[idx] = m
-	fs.dynGen.Add(1)
 }
 
 // tmpfsOpts is what a tmpfs mount's options set: its root's mode and its
@@ -691,12 +740,6 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 		// above it waits for this mount and then carries it (moveMounts).
 		pt = namespace.Loc{Path: pt.Path}
 	}
-	var rw core.FileSystem
-	if src.bind == "" && src.flags&msRdonly != 0 {
-		// A new mount made read-only; a bind ignores MS_RDONLY and keeps its
-		// source's, as Linux's do_loopback does.
-		rw, mfs = mfs, readonly.ReadOnly(mfs)
-	}
 	if held == nil {
 		held = func() {}
 	}
@@ -706,10 +749,12 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 	fs.dynMu.Lock()
 	ms := slices.Clone(fs.dynMounts)
 	ns := g.mntns()
-	n := dynMount{at: cleanAbs(pt.Path), mfs: mfs, rw: rw, ns: ns, pt: pt, id: fs.newMntID(), root: "/", flags: src.flags & msMntFlags,
-		desc: mntDesc{fstype: src.fstype, source: src.source, opts: mntOpts(mfs, src.flags), super: "rw"}}
-	if rw != nil {
-		n.desc.super = "ro"
+	n := dynMount{at: cleanAbs(pt.Path), mfs: mfs, ns: ns, pt: pt, id: fs.newMntID(), root: "/", flags: src.flags & msMntFlags,
+		desc: mntDesc{fstype: src.fstype, source: src.source, super: "rw"}}
+	if src.bind == "" && src.flags&msRdonly != 0 {
+		// A new mount made read-only, the mount and its superblock; a bind
+		// ignores MS_RDONLY and keeps its source's, as Linux's do_loopback does.
+		n.ro, n.sbRO, n.desc.super = true, true, "ro"
 	}
 	s := bindSource(ms, ns, src.bind)
 	if s >= 0 {
@@ -721,8 +766,12 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 		rel, _ := below(src.bind, from.at)
 		n.sb, n.root, n.group, n.master = from.sb, joinRel(from.root, rel), from.group, from.master
 		n.desc.fstype, n.desc.source, n.desc.super, n.desc.dev = from.desc.fstype, from.desc.source, from.desc.super, from.desc.dev
-		n.flags, n.desc.opts = from.flags, mntOpts(mfs, from.flags) // a bind keeps its source's per-mount flags
+		n.flags, n.ro, n.sbRO = from.flags, from.ro, from.sbRO // a bind keeps its source's per-mount flags
 	}
+	if n.ro || n.sbRO {
+		n.mfs, n.rw = readonly.ReadOnly(mfs), mfs
+	}
+	n.desc.opts = n.opts()
 	if n.sb == 0 {
 		n.sb = n.id
 	}
@@ -753,7 +802,7 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 	}
 	fs.dynMounts = ms
 	fs.dynMu.Unlock()
-	v.MountOn(pt, mfs)
+	v.MountOn(pt, n.mfs)
 	fs.dynGen.Add(1)
 	return 0
 }

@@ -22,7 +22,7 @@ import (
 
 // Supervisor services the stub posts like syscalls (outside the Linux range).
 const (
-	lcMmapFd  = 0x4c430001 // (guest fd, shared writable, shared executable, shared, lazy only, executable) -> stub fd, or kindZero<<32 for /dev/zero
+	lcMmapFd  = 0x4c430001 // (guest fd, shared writable, shared executable, shared, lazy only, executable) -> stub fd, or kindZero<<32 for /dev/zero, with kindNoExec
 	lcRewrite = 0x4c430002 // (base, len, file off, guest fd): rewrite a copied-in text segment; args[4] = 1: only count its sites
 
 	lcShmat       = 0x4c430003 // (shmid) -> stub fd | pages<<32
@@ -35,6 +35,8 @@ const (
 	kindZero   = 1
 	kindLazy   = 2 // a non-host file's backing, filled on demand (pager_darwin.go)
 	kindLazyRO = 3 // the same, through a descriptor not open for writing
+
+	kindNoExec = 1 << 40 // or'd in: the file is on a noexec mount, so mprotect may not make the mapping executable
 )
 
 // repFdSync has the stub drop the closed ids packed in the slot scratch
@@ -59,13 +61,21 @@ func init() {
 		// itself and reads any other in, or (2) asks only whether an
 		// executable mapping (a[5]) may be made.
 		d, ok := g.ft.get(int(int32(a[0])))
-		if a[5] != 0 && ok && g.noexecDesc(d) {
-			return sErr(lxEPERM) // an executable mapping of a file on a noexec mount
+		var noExec int64
+		if ok && g.noexecDesc(d) {
+			if a[5] != 0 {
+				return sErr(lxEPERM) // an executable mapping of a file on a noexec mount
+			}
+			noExec = kindNoExec // nor may mprotect make the mapping executable
 		}
 		if a[4] != 0 && (a[4] == 2 || !ok || !d.nonHost() || d.isZeroDev()) {
-			return 0
+			return noExec
 		}
-		return g.mmapFd(int64(int32(a[0])), a[3] != 0, a[1] != 0, a[2] != 0)
+		r := g.mmapFd(int64(int32(a[0])), a[3] != 0, a[1] != 0, a[2] != 0)
+		if r < 0 {
+			return r
+		}
+		return r | noExec
 	}
 	syscalls[lcCodeFile] = func(g *dguest, a [6]uint64) int64 {
 		g.mp.mu.Lock()

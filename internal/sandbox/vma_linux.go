@@ -34,8 +34,13 @@ type vmaRun struct {
 }
 
 // mapWhat is a mapping's kind (mapEnt's) and, for a file, its key in
-// memProc.names; the zero value is anonymous memory.
-type mapWhat struct{ kind, id uint64 }
+// memProc.names; the zero value is anonymous memory. noExec marks a mapping
+// of a file on a noexec mount, which mprotect may not make executable (Linux
+// clears its VM_MAYEXEC).
+type mapWhat struct {
+	kind, id uint64
+	noExec   bool
+}
 
 // filed reports whether w shows a file, whose offsets run on with addresses.
 func (w mapWhat) filed() bool {

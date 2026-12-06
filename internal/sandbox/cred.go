@@ -34,6 +34,12 @@ func (g *dguest) sentCred(ctl []byte) ucred {
 				c.pid = uint32(gp)
 			}
 		}
+		if g.ps != nil {
+			g.dfs.mu.Lock()
+			g.ps.cred.kids(false, &ec.uid)
+			g.ps.cred.kids(true, &ec.gid)
+			g.dfs.mu.Unlock()
+		}
 		c.uid, c.gid = ec.uid, ec.gid
 	}
 	return c
@@ -46,6 +52,8 @@ func (g *dguest) credCmsg(c ucred, room int) ([]byte, uint32) {
 	if c.pid != 0 {
 		c.pid = uint32(g.nsPid(int(c.pid)))
 	}
+	g.shownIDs(false, &c.uid)
+	g.shownIDs(true, &c.gid)
 	return putCmsg(nil, room, lxSolSocket, lxScmCredentials, c.bytes())
 }
 

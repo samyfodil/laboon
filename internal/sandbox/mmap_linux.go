@@ -290,6 +290,9 @@ func (g *dguest) mprotect(addr, length, prot uint64) (r int64) {
 		return sErr(lxEACCES)
 	}
 	end := addr + alignUp(length)
+	if prot&unix.PROT_EXEC != 0 && g.mp.noExec(addr, end) {
+		return sErr(lxEACCES)
+	}
 	var sh runSet
 	if prot&unix.PROT_EXEC != 0 && prot&unix.PROT_WRITE == 0 {
 		sh = g.sharedRuns(addr, end)
@@ -637,12 +640,15 @@ func (g *dguest) mmapFile(a [6]uint64) (r int64) {
 	if !ok {
 		return sErr(lxEBADF)
 	}
+	noExec := g.noexecDesc(d)
 	defer func() {
 		if r >= 0 {
-			g.nameMap(uint64(r), a[1], g.fileWhat(d), a[5])
+			w := g.fileWhat(d)
+			w.noExec = noExec
+			g.nameMap(uint64(r), a[1], w, a[5])
 		}
 	}()
-	if a[2]&unix.PROT_EXEC != 0 && g.noexecDesc(d) {
+	if a[2]&unix.PROT_EXEC != 0 && noExec {
 		return sErr(lxEPERM)
 	}
 	if d.nonHost() {

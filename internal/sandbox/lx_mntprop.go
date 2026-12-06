@@ -695,7 +695,7 @@ func (fs *dfs) baseMounts() {
 		list = append(list, base{4, "/dev/shm", shm, mntDesc{fstype: "tmpfs", source: "shm", opts: "rw,nosuid,nodev", super: "rw"}})
 	}
 	for _, b := range fs.binds {
-		list = append(list, base{-2, b.at, b.mfs, mntDesc{fstype: fsTypeName(b.mfs), source: "none", opts: mntOpts(b.mfs, 0), super: "rw"}})
+		list = append(list, base{-2, b.at, b.mfs, mntDesc{fstype: fsTypeName(b.mfs), source: "none", opts: mntOpts(core.IsReadOnly(b.mfs), 0), super: "rw"}})
 	}
 	var ids []int
 	for _, b := range list {
@@ -746,11 +746,11 @@ func fsTypeName(mfs core.FileSystem) string {
 	return "none"
 }
 
-// mntOpts is the per-mount options a mount of mfs (nil for a filesystem
-// each view makes itself, read-only as flags says) with flags shows.
-func mntOpts(mfs core.FileSystem, flags uint64) string {
+// mntOpts is the per-mount options a mount, read-only or not, with flags
+// shows.
+func mntOpts(ro bool, flags uint64) string {
 	o := "rw"
-	if mfs == nil && flags&msRdonly != 0 || mfs != nil && core.IsReadOnly(mfs) {
+	if ro {
 		o = "ro"
 	}
 	for _, f := range []struct {

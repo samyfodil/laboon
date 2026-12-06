@@ -905,7 +905,9 @@ func (g *dguest) writeWaitid(ev waitEvent, infoAddr, ruAddr uint64) int64 {
 			put32(si[0:], lxSigchld)
 			put32(si[8:], uint32(ev.code))
 			put32(si[16:], uint32(ev.pid))
-			put32(si[20:], ev.uid)
+			uid := ev.uid
+			g.shownIDs(false, &uid)
+			put32(si[20:], uid)
 			put32(si[24:], uint32(ev.sistat))
 			put64(si[32:], uint64(ev.ru.utime/10_000_000))
 			put64(si[40:], uint64(ev.ru.stime/10_000_000))
