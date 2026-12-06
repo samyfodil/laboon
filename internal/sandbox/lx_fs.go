@@ -374,6 +374,12 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 	for _, m := range binds {
 		ns.MountShadow(m.at, m.mfs) // Config.Mounts host-directory binds
 	}
+	inNs := map[int]bool{}
+	for _, m := range dm {
+		if m.ns == g.mntns() {
+			inNs[m.id] = true
+		}
+	}
 	for _, m := range dm {
 		// A guest sees the mounts of its own mount namespace, which started
 		// with a copy of its parent's (inheritMounts) and receives what
@@ -395,12 +401,16 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 			continue
 		}
 		// The mount is on its directory wherever that is now; a directory no
-		// path reaches any more has had its mount detached.
+		// path reaches any more has had its mount detached. The root of the
+		// namespace's tree (a pivot_root's new root, whose old mount point
+		// went with the old root) is on no directory: it stays where it is.
 		if pt, ok := ns.Locate(m.pt); ok {
 			ns.MountOn(pt, m.mfs)
 			if cleanAbs(pt.Path) != m.at {
 				fs.relocated(m.id, cleanAbs(pt.Path))
 			}
+		} else if !inNs[m.parent] {
+			ns.MountShadow(m.at, m.mfs)
 		}
 	}
 	ns.OnMountMoved(func() { fs.dynGen.Add(1) })

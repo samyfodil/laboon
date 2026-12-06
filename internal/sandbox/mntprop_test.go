@@ -17,6 +17,12 @@ func TestSetnsNotNamespace(t *testing.T) { runC(t, "setnsbad.c", "SETNSBAD-OK") 
 // mount the root; its EINVAL, EBUSY and ENOTDIR cases are Linux's.
 func TestPivotRoot(t *testing.T) { runC(t, "pivotroot.c", "ALL OK") }
 
+// runc's pivot_root(".", ".") stacks the old root on the new one and detaches
+// it, leaving the new root the namespace's root mount: its own mounts stay
+// reachable though its mount point (in a bind the old root took with it) is
+// gone, as docker's daemon root bound on itself makes it.
+func TestPivotRootStacked(t *testing.T) { runC(t, "pivotstack.c", "ALL OK") }
+
 // Namespaces are a task's: one thread's unshare of a mount (with dockerd's
 // rslave, bind, pivot_root and detach), network or UTS namespace moves only
 // that thread, and a thread made afterwards shares its creator's.
