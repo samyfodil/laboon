@@ -353,3 +353,55 @@ func TestPathBoundXattr(t *testing.T) {
 		}
 	}
 }
+
+// TestPinReleasedInUse: a regular file whose name went to another object is
+// reached through its pin; the last hold released while an operation is
+// using the pin leaves that operation on the object, never on a closed
+// descriptor.
+func TestPinReleasedInUse(t *testing.T) {
+	root, f := objectTree(t)
+	at := func(n string) string { return filepath.Join(root, n) }
+	t.Cleanup(func() { pinTakenHook = nil })
+	taken := 0
+
+	// held is name's node, held, its name then given to another object; the
+	// next operation to take its pin releases the hold.
+	held := func(name string) *HostNode {
+		t.Helper()
+		mustWrite(t, at(name), "old")
+		n := lookupAll(t, f, name)[name].(*HostNode)
+		release := n.Hold()
+		pinTakenHook = func() {
+			release()
+			taken++
+		}
+		mustWrite(t, at("new"), "new!")
+		if err := os.Rename(at("new"), at(name)); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	a, err := held("s").Stat()
+	if err != nil || a.Size != 3 {
+		t.Errorf("stat: size %d, %v; want the held object's 3", a.Size, err)
+	}
+
+	mode := uint32(0o600)
+	if err := held("c").SetAttr(core.AttrUpdate{Mode: &mode}); err != nil {
+		t.Errorf("chmod: %v", err)
+	}
+
+	o, err := held("o").Open(os.O_RDONLY)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer o.Close()
+	b := make([]byte, 8)
+	if k, err := o.ReadAt(b, 0); string(b[:k]) != "old" {
+		t.Errorf("open read %q, %v; want the held object's", b[:k], err)
+	}
+	if taken != 3 {
+		t.Errorf("%d operations went through the pin, want 3", taken)
+	}
+}

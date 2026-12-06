@@ -180,21 +180,48 @@ func (fs *DarwinFS) unpinH(h *hostHandle) {
 	}
 }
 
+// pinDup is a descriptor of h's pin for the caller to close, taken while
+// the pin is kept, as the last hold's release may close the pin at any
+// time; false without one.
+func pinDup(h *hostHandle) (int, bool, error) {
+	h.mu.Lock()
+	if h.pin == nil {
+		h.mu.Unlock()
+		return -1, false, nil
+	}
+	fd, err := dupHandleFd(h.pin)
+	h.mu.Unlock()
+	if err != nil {
+		return -1, true, err
+	}
+	if pinTakenHook != nil {
+		pinTakenHook()
+	}
+	return fd, true, nil
+}
+
+// pinTakenHook, set only by tests, runs once pinDup has taken a pin.
+var pinTakenHook func()
+
 // openPin is a new descriptor of h's pin for an open with flags, which the
 // pin's own access must cover.
 func openPin(h *hostHandle, flags int) (int, error) {
-	pin := h.pinned()
-	if pin == nil {
+	fd, ok, err := pinDup(h)
+	if !ok {
 		return -1, unix.ENOENT
 	}
-	fl, err := unix.FcntlInt(pin.Fd(), unix.F_GETFL, 0)
 	if err != nil {
 		return -1, err
 	}
-	if flags&unix.O_ACCMODE != unix.O_RDONLY && fl&unix.O_ACCMODE != unix.O_RDWR {
-		return -1, unix.EACCES
+	fl, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
+	if err == nil && flags&unix.O_ACCMODE != unix.O_RDONLY && fl&unix.O_ACCMODE != unix.O_RDWR {
+		err = unix.EACCES
 	}
-	return unix.Dup(int(pin.Fd()))
+	if err != nil {
+		unix.Close(fd)
+		return -1, err
+	}
+	return fd, nil
 }
 
 func (fs *DarwinFS) statH(h *hostHandle) (os.FileInfo, error) {
@@ -205,8 +232,12 @@ func (fs *DarwinFS) statH(h *hostHandle) (os.FileInfo, error) {
 		}
 		return fi, err
 	}
-	if pin := h.pinned(); pin != nil {
-		return darwinStatFd(int(pin.Fd()))
+	if fd, ok, err := pinDup(h); ok {
+		if err != nil {
+			return nil, err
+		}
+		defer unix.Close(fd)
+		return darwinStatFd(fd)
 	}
 	var out *HostInfo
 	err := withName(h, func(_ int, _ string, fi *HostInfo) error {
@@ -259,8 +290,12 @@ func (fs *DarwinFS) readlinkH(h *hostHandle) (string, error) {
 // so another object renamed over it between the
 // check and the act is the one acted on.
 func withObject(h *hostHandle, op func(fd int) error, act func(dir int, name string) error) error {
-	if p := h.pinned(); p != nil {
-		return op(int(p.Fd()))
+	if fd, ok, err := pinDup(h); ok {
+		if err != nil {
+			return err
+		}
+		defer unix.Close(fd)
+		return op(fd)
 	}
 	if _, err := objectOpens(h.kind); err != nil {
 		return withName(h, func(dir int, name string, _ *HostInfo) error { return act(dir, name) })

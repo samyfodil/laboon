@@ -791,13 +791,6 @@ func holdRelease(h *hostHandle, p pinner) func() {
 	}
 }
 
-// pinned is h's pin, nil without one.
-func (h *hostHandle) pinned() *os.File {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.pin
-}
-
 func (f *HostDirFS) rootHandle() (*hostHandle, bool) {
 	if h := f.rootH.Load(); h != nil {
 		return h, true
