@@ -39,11 +39,21 @@ func (t *execTarget) drop() {
 // exePin is what /proc/<pid>/exe holds of the program an exec ran: an O_PATH
 // description of the descriptor's file when it ran one (its name may be gone),
 // else of loc, the file the loader opened, else of the file at the ELF's path.
-// nil leaves the link path-based.
+// An unnamed file (a memfd, an O_TMPFILE file) has no node to reopen: the link
+// holds a read-only description of the file itself, as Linux's exe_file does,
+// so a reopen shares its seals. nil leaves the link path-based.
 func (g *dguest) exePin(t *execTarget, loc namespace.Loc) *dfile {
 	var p *dfile
 	if d := t.from; d != nil {
 		t.from = nil
+		if d.fx.unnamed && d.vf != nil {
+			if p, e := (regOps{}).reopen(g, d, lxORdonly); e == 0 && p != d {
+				d.unref()
+				p.refs.Store(1)
+				return p
+			}
+			return d
+		}
 		switch {
 		case d.path.Node != nil:
 			p = pathDesc(d.path, d.gp)
