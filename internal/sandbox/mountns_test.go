@@ -106,7 +106,12 @@ func TestMountNsLeftByUnshare(t *testing.T) {
 		}
 		fs := g.dfs
 		fs.dynMu.Lock()
-		mounts = len(fs.dynMounts)
+		mounts = 0
+		for _, m := range fs.dynMounts {
+			if !m.base {
+				mounts++
+			}
+		}
 		fs.dynMu.Unlock()
 	}
 	t.Cleanup(func() { walkedHook = nil })

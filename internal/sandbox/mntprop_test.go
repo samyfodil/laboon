@@ -1,0 +1,13 @@
+package sandbox
+
+import "testing"
+
+// Mount propagation as Linux has it: shared peers (bind mounts and a new
+// mount namespace's copies) send and receive mounts and umounts, a slave only
+// receives, a private mount isolates, an unbindable one refuses a bind, and
+// mountinfo shows shared:, master:, propagate_from: and unbindable.
+func TestMountPropagation(t *testing.T) { runC(t, "mntprop.c", "ALL OK") }
+
+// setns through a descriptor that is not a namespace file, or a namespace
+// file of another kind than nstype, is EINVAL and moves the caller nowhere.
+func TestSetnsNotNamespace(t *testing.T) { runC(t, "setnsbad.c", "SETNSBAD-OK") }

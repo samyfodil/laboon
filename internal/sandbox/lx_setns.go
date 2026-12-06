@@ -25,43 +25,86 @@ const (
 	setnsNewPid    = 0x20000000
 	setnsNewNet    = 0x40000000
 	setnsNewNs     = 0x00020000
+	setnsNewTime   = 0x00000080
 )
 
 func init() {
 	syscalls[lxSetns] = func(g *dguest, a [6]uint64) int64 { return g.setns(int64(a[0]), int64(a[1])) }
 }
 
+// setns joins the namespace an open namespace file names, of the kind
+// nstype names (0 for any), or the namespaces nstype names of the process a
+// pidfd refers to. Anything else, or a namespace file of another kind than
+// nstype, is EINVAL, as on Linux.
 func (g *dguest) setns(fd, nstype int64) int64 {
 	d, ok := g.ft.get(int(fd))
 	if !ok {
 		return sErr(lxEBADF)
 	}
-	if nstype&^int64(setnsNewCgroup|setnsNewUts|setnsNewIpc|setnsNewUser|setnsNewPid|setnsNewNet|setnsNewNs) != 0 {
-		return sErr(lxEINVAL)
-	}
-	if nstype&setnsNewNet != 0 || nstype == 0 && d.isNetNsFile() {
-		// Join a network namespace. An open network namespace file holds the
-		// namespace it named when it was opened or bound, so joining through it
-		// enters that namespace (how a runtime hands a container's netns to the
-		// process that runs in it). One whose namespace the opener could not
-		// enter holds none, and joining through it is refused. Any other
-		// descriptor moves the caller into a fresh isolated namespace.
-		fs := g.dfs
-		ns, ok := d.pinnedNetns()
-		switch {
-		case ok:
-		case d.isNetNsFile():
-			return sErr(lxEPERM)
-		default:
-			fs.mu.Lock()
-			ns = fs.newNetns()
-			fs.mu.Unlock()
+	const all = setnsNewCgroup | setnsNewUts | setnsNewIpc | setnsNewUser | setnsNewPid | setnsNewNet | setnsNewNs | setnsNewTime
+	switch {
+	case d.isNsFile():
+		kind := nsKind(d.mem.n)
+		if nstype != 0 && nstype != kind {
+			return sErr(lxEINVAL)
 		}
-		fs.setNetns(g.ps, ns)
+		if kind != setnsNewNet {
+			// The other namespace kinds carry no state laboon changes here;
+			// accept the join so a runtime's namespace setup proceeds.
+			return 0
+		}
+		// An open network namespace file holds the namespace it named when
+		// it was opened or bound, so joining through it enters that namespace
+		// (how a runtime hands a container's netns to the process that runs
+		// in it). One whose namespace the opener could not enter holds none,
+		// and joining through it is refused.
+		ns, ok := d.pinnedNetns()
+		if !ok {
+			return sErr(lxEPERM)
+		}
+		g.dfs.setNetns(g.ps, ns)
+		return 0
+	case d.pid != 0:
+		if nstype == 0 || nstype&^all != 0 {
+			return sErr(lxEINVAL)
+		}
+		if nstype&setnsNewNet != 0 {
+			return sErr(g.joinNetnsOf(d.pid))
+		}
+		return 0
 	}
-	// The other namespace kinds carry no state laboon changes here; accept the
-	// join so a runtime's namespace setup proceeds.
+	return sErr(lxEINVAL)
+}
+
+// joinNetnsOf moves g into the network namespace of the process pid.
+func (g *dguest) joinNetnsOf(pid int) lxErrno {
+	fs := g.dfs
+	fs.mu.Lock()
+	p := fs.pt[pid]
+	if p == nil || p.zombie {
+		fs.mu.Unlock()
+		return lxESRCH
+	}
+	id := p.netns.Load()
+	fs.mu.Unlock()
+	if !g.mayEnterNetns(id) {
+		return lxEPERM
+	}
+	if !fs.netHoldLive(id) {
+		return lxESRCH
+	}
+	fs.setNetns(g.ps, id)
+	fs.netRelease(id)
 	return 0
+}
+
+// nsKind is the CLONE_NEW* flag of the namespace the namespace file n names.
+func nsKind(n *pnode) int64 {
+	kind, _, _ := strings.Cut(n.target, ":")
+	return map[string]int64{
+		"net": setnsNewNet, "uts": setnsNewUts, "ipc": setnsNewIpc, "pid": setnsNewPid,
+		"mnt": setnsNewNs, "cgroup": setnsNewCgroup, "user": setnsNewUser, "time": setnsNewTime,
+	}[kind]
 }
 
 // mayEnterNetns is whether g may take a handle that joins network namespace
@@ -103,8 +146,5 @@ func isNsLink(n *pnode) bool {
 
 // isNsFile is whether d is an open namespace file.
 func (d *dfile) isNsFile() bool { return d.mem != nil && isNsLink(d.mem.n) }
-
-// isNetNsFile is whether d is an open network namespace file.
-func (d *dfile) isNetNsFile() bool { return d.isNsFile() && isNetLink(d.mem.n) }
 
 func isNetLink(n *pnode) bool { return strings.HasPrefix(n.target, "net:") }

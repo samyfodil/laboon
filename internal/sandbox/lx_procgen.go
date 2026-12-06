@@ -430,8 +430,8 @@ func (g *dguest) pidDir(t *dguest, task bool) *pnode {
 			{"smaps_rollup", pfileR(func(r *dguest) []byte { return r.pidSmaps(p, true) })},
 			{"auxv", pfileR(func(r *dguest) []byte { return r.auxvOf(p) })},
 			{"limits", pfileR(func(r *dguest) []byte { return r.pidLimits(p) })},
-			{"mountinfo", pstr(mountinfo)},
-			{"mounts", pstr(mounts)},
+			{"mountinfo", pfileR(func(r *dguest) []byte { return r.mountTable(p, true) })},
+			{"mounts", pfileR(func(r *dguest) []byte { return r.mountTable(p, false) })},
 			{"fd", goneWith(g.fdDir(p), gone)},
 			{"fdinfo", goneWith(g.fdinfoDir(p), gone)},
 			{"oom_score_adj", ints("0")},
@@ -520,6 +520,7 @@ func (g *dguest) nsDir(p *dguest) *pnode {
 			childns = uint64(initNs+1) + uint64(p.ps.childPidNs.id)*0x10000
 		}
 		cgns := g.dfs.cgStore().cgNsID(p.ps)
+		mntns := uint64(initNs+6) + uint64(p.ps.mntns)*0x10000
 		g.dfs.mu.Unlock()
 		netID := p.ps.netns.Load()
 		netns := uint64(initNs+5) + uint64(netID)*0x10000
@@ -529,7 +530,7 @@ func (g *dguest) nsDir(p *dguest) *pnode {
 		return []pchild{
 			{"cgroup", plink(fmt.Sprintf("cgroup:[%d]", cgns))},
 			link("ipc", initNs+4),
-			link("mnt", initNs+6),
+			link("mnt", mntns),
 			{"net", &pnode{kind: pLink, perm: 0o777, target: fmt.Sprintf("net:[%d]", netns), netns: netID}},
 			link("pid", pidns),
 			{"pid_for_children", plink(fmt.Sprintf("pid:[%d]", childns))},
@@ -815,24 +816,6 @@ func (g *dguest) pidLimits(p *dguest) []byte {
 }
 
 const lxRlimInfinity = ^uint64(0)
-
-const mountinfo = `21 0 0:32 / / rw,relatime - overlay overlay rw
-22 21 0:22 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw
-23 21 0:21 / /sys ro,nosuid,nodev,noexec,relatime - sysfs sysfs ro
-24 23 0:26 / /sys/fs/cgroup ro,nosuid,nodev,noexec,relatime - cgroup2 cgroup2 rw,nsdelegate
-25 21 0:5 / /dev rw,nosuid,relatime - devtmpfs devtmpfs rw,mode=755
-26 25 0:23 / /dev/pts rw,nosuid,noexec,relatime - devpts devpts rw,gid=5,mode=620,ptmxmode=000
-27 25 0:24 / /dev/shm rw,nosuid,nodev - tmpfs shm rw
-`
-
-const mounts = `overlay / overlay rw,relatime 0 0
-proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
-sysfs /sys sysfs ro,nosuid,nodev,noexec,relatime 0 0
-cgroup2 /sys/fs/cgroup cgroup2 ro,nosuid,nodev,noexec,relatime,nsdelegate 0 0
-devtmpfs /dev devtmpfs rw,nosuid,relatime,mode=755 0 0
-devpts /dev/pts devpts rw,nosuid,noexec,relatime,gid=5,mode=620,ptmxmode=000 0 0
-shm /dev/shm tmpfs rw,nosuid,nodev 0 0
-`
 
 func (g *dguest) fdinfoDir(p *dguest) *pnode {
 	return pdir(func() []pchild {

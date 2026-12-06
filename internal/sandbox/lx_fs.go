@@ -79,6 +79,9 @@ type dfs struct {
 	dynMu     sync.Mutex    // guards dynMounts
 	dynMounts []dynMount    // mount(2) mounts, replayed into each guest namespace
 	dynGen    atomic.Uint64 // bumped on every dynMounts change; a guest rebuilds its view when its stamp is stale
+	nextMntID int           // on dynMu: mount ids and peer group ids (lx_mntprop.go)
+	nextGroup int
+	mntUserns map[int]bool // on dynMu: the mount namespaces made inside a user namespace
 
 	bindOnce sync.Once  // builds the Config.Mounts file binds once
 	binds    []dynMount // Config.Mounts host-directory binds (a host dir at a guest path), shared by every guest
@@ -357,19 +360,19 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 		ns.MountShadow(m.at, m.mfs) // Config.Mounts host-directory binds
 	}
 	for _, m := range dm {
-		// A guest sees the mount(2) mounts of its own mount namespace (which
-		// started with a copy of its parent's, inheritMounts), plus the root
-		// namespace's. A mount made in one namespace must not appear in a
-		// sibling's -- e.g. one nested container must not see another's mounts.
-		if m.ns != g.ps.mntns && m.ns != 0 {
+		// A guest sees the mounts of its own mount namespace, which started
+		// with a copy of its parent's (inheritMounts) and receives what
+		// propagates to it. A mount made in one namespace must not appear in
+		// a sibling's -- e.g. one nested container must not see another's mounts.
+		if m.base || m.ns != g.ps.mntns {
 			continue
 		}
 		// The mount is on its directory wherever that is now; a directory no
 		// path reaches any more has had its mount detached.
 		if pt, ok := ns.Locate(m.pt); ok {
 			ns.MountOn(pt, m.mfs)
-			if pt.Path != m.at {
-				fs.relocated(m.mfs, pt.Path)
+			if cleanAbs(pt.Path) != m.at {
+				fs.relocated(m.id, cleanAbs(pt.Path))
 			}
 		}
 	}
@@ -462,6 +465,9 @@ func (fs *dfs) ensureBinds(mounts []Mount) {
 				fs.dynMu.Unlock()
 			}
 		}
+		fs.dynMu.Lock()
+		fs.baseMounts()
+		fs.dynMu.Unlock()
 	})
 }
 

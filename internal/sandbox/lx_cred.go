@@ -539,8 +539,9 @@ func (g *dguest) unshare(flags int64) int64 {
 		// relocated /proc and tmpfs mounts) are tagged with it and dropped when
 		// its last process exits or leaves it, as the one it leaves is here.
 		fs := g.dfs
+		fs.ensureBinds(g.cfg.Mounts)
 		fs.mu.Lock()
-		fs.inheritMounts(g.ps.mntns, fs.nextNsID)
+		fs.inheritMounts(g.ps.mntns, fs.nextNsID, g.ps.cred.userns)
 		left := fs.leftMntns(g.ps)
 		g.ps.mntns = fs.nextNsID
 		fs.nextNsID++
