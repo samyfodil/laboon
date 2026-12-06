@@ -7,6 +7,7 @@
 // parent; setgroups "deny" is final and refuses setgroups(2), and a process
 // whose ids its namespace does not map makes no namespace below it.
 #include "t.h"
+#include <grp.h>
 #include <sched.h>
 #include <sys/stat.h>
 
