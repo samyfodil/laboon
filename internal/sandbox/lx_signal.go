@@ -1316,6 +1316,11 @@ func (g *dguest) rtSigaction(sig int, actAddr, oldAddr, size uint64) int64 {
 	return 0
 }
 
+// sigTakeHook, when set, runs as a thread takes a pending signal in allow
+// (wait: for a sigtimedwait): with sig -1 before the take, then with the
+// signal taken (0: none).
+var sigTakeHook func(g *dguest, allow uint64, wait bool, sig int)
+
 // sigCall serves the stubs' calls on the pending sets and actions, which only
 // the supervisor touches: lxSigTake, lxSigSettle, lxSigFault, lxSigRaise. A
 // signal taken, and an action, go to the slot's scratch: the 32-byte head of
@@ -1328,6 +1333,9 @@ func (g *dguest) sigCall(nr uint64, a [6]uint64) int64 {
 	}
 	switch nr {
 	case lxSigTake:
+		if sigTakeHook != nil {
+			sigTakeHook(g, a[0], a[1] != 0, -1)
+		}
 		var sig int
 		var si sigInfo
 		for {
@@ -1366,6 +1374,9 @@ func (g *dguest) sigCall(nr uint64, a [6]uint64) int64 {
 		sr.refreshFiles()
 		if sig != 0 {
 			g.putSigReply(sig, si, act)
+		}
+		if sigTakeHook != nil {
+			sigTakeHook(g, a[0], a[1] != 0, sig)
 		}
 		return int64(sig)
 	case lxSigSettle:
