@@ -1491,7 +1491,8 @@ noinline fn pendingAfter(frame: [*]u64, r_in: u64) ?u64 {
     clearKick(); // answered by the look for signals below; a restart issues the call again
     // A temporary mask stays in force for the handlers of the signals that
     // interrupted the call, whose frames restore the real one; otherwise the
-    // real one is back at once.
+    // real one is back at once, or, after an interrupted call no handler
+    // took, before the last look for signals, which must see what it lets in.
     const t = thr();
     var real: ?u64 = null;
     if (@atomicLoad(u32, &t.saved, .acquire) != 0) {
@@ -1502,7 +1503,6 @@ noinline fn pendingAfter(frame: [*]u64, r_in: u64) ?u64 {
             @atomicStore(u64, &t.mask, ld(&t.saved_mask), .release);
         }
     }
-    defer if (real) |m| @atomicStore(u64, &t.mask, m, .release);
     while (true) {
         var info: Info = undefined;
         var act: Act = undefined;
@@ -1548,6 +1548,10 @@ noinline fn pendingAfter(frame: [*]u64, r_in: u64) ?u64 {
                     return r0;
                 },
             }
+        }
+        if (real) |m| {
+            @atomicStore(u64, &t.mask, m, .release);
+            real = null;
         }
         if (isRestart(r0)) {
             // ERESTART_RESTARTBLOCK resumes as restart_syscall, which goes on

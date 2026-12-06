@@ -200,13 +200,24 @@ pub fn deliverable(t: *Thread) u64 {
     return (ld(&r.pending) | ld(&procOf(r).pending)) & ~ld(&r.mask);
 }
 
-// restoreSaved ends a sigsuspend's temporary mask when no handler ran.
+// restoreSaved ends a temporary mask (sigsuspend, pselect, ppoll,
+// epoll_pwait) when no handler ran. The store is fenced before the thread's
+// next look at what is pending: the supervisor wakes a thread only for a
+// signal its mask lets in, so the two must not each see the other's old value.
 pub fn restoreSaved(t: *Thread) void {
     const r = rec(t);
     if (r.saved != 0) {
         @atomicStore(u64, &r.mask, r.saved_mask, .seq_cst);
         r.saved = 0;
+        @fence(.seq_cst);
     }
+}
+
+// endCall ends a call's temporary mask as it returns r, unless the call failed
+// with EINTR with a signal the mask lets in to take: deliverAll takes that
+// one under the temporary mask and puts the real one back.
+pub fn endCall(t: *Thread, r: u64) void {
+    if (rec(t).saved != 0 and (r != EINTR or deliverable(t) == 0)) restoreSaved(t);
 }
 
 // call makes a supervisor call for the signal machinery and returns its
@@ -349,7 +360,13 @@ pub fn deliverAll(uc: [*]u8, rs: Restart) void {
         if (rs.pc != 0) trace.inCall(rs.orig);
         const s = take(~ld(&t.mask), &info, &act);
         trace.restore(uc);
-        if (s == 0) break;
+        if (s == 0) {
+            // Nothing more under a temporary mask: the real one is back
+            // before the last look, which must see what it lets in.
+            if (t.saved == 0 or restart) break;
+            restoreSaved(thr());
+            continue;
+        }
         switch (classify(s, act)) {
             .ignore => {},
             .stop => stopSelf(s),
