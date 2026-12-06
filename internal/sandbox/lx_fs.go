@@ -310,8 +310,12 @@ func (fs *dfs) buildNS() {
 // It is never nil for a live guest: buildNS always runs during newDfs.
 func (g *dguest) vns() *namespace.Namespace {
 	gen := g.dfs.dynGen.Load()
+	var root *dirRef
+	if g.pfs != nil {
+		root = g.pfs.root.Load()
+	}
 	g.pnsMu.Lock()
-	if (g.pns == nil || g.pnsGen != gen) && !g.pnsBuild {
+	if (g.pns == nil || g.pnsGen != gen || g.pnsRoot != root) && !g.pnsBuild {
 		// Building the namespace resolves each mount point, which can walk a
 		// /proc/<pid>/fd magic link whose lstat re-enters vns before the build
 		// finishes. Guard against that so it uses the in-progress view rather
@@ -321,7 +325,7 @@ func (g *dguest) vns() *namespace.Namespace {
 		g.pnsMu.Unlock()
 		ns := g.dfs.guestNS(g)
 		g.pnsMu.Lock()
-		g.pns, g.pnsGen, g.pnsBuild = ns, gen, false
+		g.pns, g.pnsGen, g.pnsRoot, g.pnsBuild = ns, gen, root, false
 	}
 	ns := g.pns
 	g.pnsMu.Unlock()
@@ -389,8 +393,8 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 	}
 	// A base mount is at its home unless its namespace moved it away from
 	// there (MS_MOVE, pivot_root) and left none of it there, or a mount
-	// covers it there (reached).
-	vis := reached(dm, g.mntns())
+	// covers it there or g's root is out of its reach (reached).
+	vis := reached(dm, g.rootSpot(dm))
 	away := map[string]bool{}
 	for _, m := range dm {
 		if m.base && m.ns == g.mntns() && m.at != m.home {
@@ -802,8 +806,9 @@ type dguest struct {
 	pi       *procInfo            // what /proc shows of this process; shared by its threads
 	pns      *namespace.Namespace // this guest's namespace view (overlay + its own /proc,/sys); built lazily by vns
 	pnsGen   uint64               // dfs.dynGen when pns was built; a mismatch rebuilds it to track mount/umount
+	pnsRoot  *dirRef              // the root pns was built for: a walk reaches the mounts its root reaches
 	pnsBuild bool                 // vns is building pns; guards re-entry (a mount point that walks a /proc fd link)
-	pnsMu    sync.Mutex           // guards pns, pnsGen and pnsBuild: another process's /proc entries walk this view
+	pnsMu    sync.Mutex           // guards pns, pnsGen, pnsRoot and pnsBuild: another process's /proc entries walk this view
 
 	isThread bool // created by clone(CLONE_VM): its exit (nr 93) retires only this slot
 	slotHeld bool // it led a process that outlived it, which keeps its slot (leaderExited)

@@ -73,14 +73,83 @@ func (fs *dfs) newGroup() int {
 	return fs.nextGroup
 }
 
-// mtop is the index of the mount of namespace ns that p is in: the topmost of
-// the deepest mount points at or above p a walk reaches (reached); -1 if
-// none.
-func mtop(ms []dynMount, ns int, p string) int {
-	vis := reached(ms, ns)
+// rootSpot is a task's root as Linux's fs->root holds it: a mount of its
+// mount namespace and a place in that mount. A walk starts there, so what is
+// mounted on that place or above it afterwards (a root moved or mounted onto
+// /) is out of its reach until a chroot or setns moves the root.
+type rootSpot struct {
+	ns  int
+	mnt int    // the mount's id, 0 when none is known
+	at  string // the root's path
+}
+
+// nsRoot is the root of a task of namespace ns that has not chrooted: the
+// namespace's root mount, whose parent is not in ns.
+func nsRoot(ms []dynMount, ns int) rootSpot {
+	r := rootSpot{ns: ns, at: "/"}
+	for _, m := range ms {
+		if m.ns == ns && !slices.ContainsFunc(ms, func(p dynMount) bool { return p.ns == ns && p.id == m.parent }) {
+			r.mnt = m.id
+			break
+		}
+	}
+	return r
+}
+
+// rootSpot is where g's root is in the mounts ms: the mount the held root
+// directory is in, by its filesystem, else by its path.
+func (g *dguest) rootSpot(ms []dynMount) rootSpot {
+	ns := g.mntns()
+	l := g.rootLoc()
+	if l.Node == nil {
+		return nsRoot(ms, ns)
+	}
+	r := rootSpot{ns: ns, at: cleanAbs(l.Path)}
+	i := mountByFS(ms, ns, l.FS, r.at)
+	if i < 0 {
+		i = mtop(ms, nsRoot(ms, ns), r.at)
+	}
+	if i >= 0 {
+		r.mnt = ms[i].id
+	}
+	return r
+}
+
+// cut is the mounts a walk from r cannot reach: each mounted on r's place or
+// on a place above it but r's mount and the mounts it is on, with the mounts
+// below it. A walk starts at r and never goes up past it.
+func cut(ms []dynMount, r rootSpot) map[int]bool {
+	set := map[int]bool{}
+	keep := map[int]bool{}
+	for id := r.mnt; id != 0 && !keep[id]; {
+		j := indexOfID(ms, id)
+		if j < 0 || ms[j].ns != r.ns {
+			break
+		}
+		keep[id] = true
+		id = ms[j].parent
+	}
+	if len(keep) == 0 {
+		return set
+	}
+	for j, m := range ms {
+		if m.ns != r.ns || keep[m.id] || set[j] {
+			continue
+		}
+		if _, ok := below(r.at, m.at); ok {
+			subtree(ms, j, set)
+		}
+	}
+	return set
+}
+
+// mtop is the index of the mount that p is in for a walk from r: the topmost
+// of the deepest mount points at or above p it reaches (reached); -1 if none.
+func mtop(ms []dynMount, r rootSpot, p string) int {
+	vis := reached(ms, r)
 	best, bl := -1, -1
 	for i, m := range ms {
-		if m.ns != ns || !vis[i] {
+		if m.ns != r.ns || !vis[i] {
 			continue
 		}
 		if _, ok := below(p, m.at); ok && len(m.at) >= bl {
@@ -90,18 +159,48 @@ func mtop(ms []dynMount, ns int, p string) int {
 	return best
 }
 
-// reached is the mounts of namespace ns a walk can reach, as Linux's path
-// walk enters the topmost mount on a mount point: a mount is reached when the
-// mount a walk is in at its mount point (the topmost of the deepest reached
-// mounts at or above it, those under it at its own place counting) is its
-// parent. A mount covered by one on an ancestor path, or on an ancestor's
-// mount point, is not, until that one goes. A mount whose parent is not in
-// ns is a root of it.
-func reached(ms []dynMount, ns int) map[int]bool {
+// target is the index of the mount a mount made at p for a walk from r goes
+// on, as Linux's lock_mount finds it: the mount p is in, or where p is that
+// mount's root, the topmost of the mounts stacked there, those a walk from r
+// does not enter (on its root) included. -1 if none.
+func target(ms []dynMount, r rootSpot, p string) int {
+	d := mtop(ms, r, p)
+	if d >= 0 && ms[d].at == p {
+		d = stackTop(ms, d)
+	}
+	return d
+}
+
+// stackTop is the topmost of the mounts stacked on the root of ms[i], ms[i]
+// itself when none is.
+func stackTop(ms []dynMount, i int) int {
+	for {
+		up := -1
+		for j, m := range ms {
+			if m.parent == ms[i].id && m.ns == ms[i].ns && m.at == ms[i].at {
+				up = j
+			}
+		}
+		if up < 0 {
+			return i
+		}
+		i = up
+	}
+}
+
+// reached is the mounts of r's namespace a walk from r can reach, as Linux's
+// path walk enters the topmost mount on a mount point: a mount is reached when
+// the mount a walk is in at its mount point (the topmost of the deepest
+// reached mounts at or above it, those under it at its own place counting) is
+// its parent. A mount covered by one on an ancestor path, or on an ancestor's
+// mount point, is not, until that one goes; nor is one cut off from r. A
+// mount whose parent is not in the namespace is a root of it.
+func reached(ms []dynMount, r rootSpot) map[int]bool {
+	gone := cut(ms, r)
 	in := map[int]bool{}
 	var order []int
 	for i, m := range ms {
-		if m.ns == ns {
+		if m.ns == r.ns && !gone[i] {
 			in[m.id] = true
 			order = append(order, i)
 		}
@@ -157,13 +256,12 @@ func rootOf(ms []dynMount, ns int, loc namespace.Loc) int {
 	return -1
 }
 
-// mountOf is the index of the mount of namespace ns a walk found loc in, -1
-// if none.
-func mountOf(ms []dynMount, ns int, loc namespace.Loc) int {
-	if i := rootOf(ms, ns, loc); i >= 0 {
+// mountOf is the index of the mount a walk from r found loc in, -1 if none.
+func mountOf(ms []dynMount, r rootSpot, loc namespace.Loc) int {
+	if i := rootOf(ms, r.ns, loc); i >= 0 {
 		return i
 	}
-	return mtop(ms, ns, cleanAbs(loc.Path))
+	return mtop(ms, r, cleanAbs(loc.Path))
 }
 
 // mountByFS is the index of the mount of namespace ns (any, for -1) with
@@ -454,8 +552,9 @@ func preorder(ms []dynMount, i int, skip map[int]bool) []int {
 // place keep their order, so a view stacks them the same way, and the old
 // root, on put_old, comes before the mounts below a new root it is put on, as
 // a walk from that root reaches those rather than the old root's.
-func pivotMounts(ms []dynMount, ns int, root, nl, ol namespace.Loc) ([]dynMount, lxErrno) {
-	ri, ni, oi := mountOf(ms, ns, root), mountOf(ms, ns, nl), mountOf(ms, ns, ol)
+func pivotMounts(ms []dynMount, r rootSpot, root, nl, ol namespace.Loc) ([]dynMount, lxErrno) {
+	ns := r.ns
+	ri, ni, oi := mountOf(ms, r, root), mountOf(ms, r, nl), mountOf(ms, r, ol)
 	if ri < 0 || ni < 0 || oi < 0 {
 		return nil, lxEINVAL
 	}
@@ -509,13 +608,15 @@ func pivotMounts(ms []dynMount, ns int, root, nl, ol namespace.Loc) ([]dynMount,
 	return out, 0
 }
 
-// moveTree is ms after an MS_MOVE in namespace ns of the mount ms[oi], with
-// the mounts below it, onto pt, as Linux's do_move_mount: the mount must be a
-// mount of ns attached to a parent that is not shared, a shared destination
-// takes no unbindable mount, and a mount cannot move below itself (ELOOP).
-// The moved tree goes after the mounts already at its new place, which it
-// stacks on, and propagates from where it is mounted. dynMu held.
-func (fs *dfs) moveTree(ms []dynMount, ns, oi int, pt namespace.Loc) ([]dynMount, lxErrno) {
+// moveTree is ms after an MS_MOVE, by a task whose root is r, of the mount
+// ms[oi], with the mounts below it, onto pt, as Linux's do_move_mount: the
+// mount must be a mount of the namespace attached to a parent that is not
+// shared, a shared destination takes no unbindable mount, and a mount cannot
+// move below itself (ELOOP). The moved tree goes after the mounts already at
+// its new place, which it stacks on, and propagates from where it is
+// mounted. dynMu held.
+func (fs *dfs) moveTree(ms []dynMount, r rootSpot, oi int, pt namespace.Loc) ([]dynMount, lxErrno) {
+	ns := r.ns
 	if oi < 0 {
 		return nil, lxEINVAL
 	}
@@ -524,9 +625,12 @@ func (fs *dfs) moveTree(ms []dynMount, ns, oi int, pt namespace.Loc) ([]dynMount
 		return nil, lxEINVAL
 	}
 	to := cleanAbs(pt.Path)
-	d := mtop(ms, ns, to)
+	d := target(ms, r, to)
 	if d < 0 {
 		return nil, lxEINVAL
+	}
+	if ms[d].at == to {
+		pt = namespace.Loc{Path: to} // on a mount's root, which each view places
 	}
 	in := map[int]bool{}
 	subtree(ms, oi, in)
@@ -706,7 +810,7 @@ func (fs *dfs) baseMounts() {
 		case b.parent >= 0:
 			m.parent = ids[b.parent]
 		case b.parent == -2:
-			if p := mtop(fs.dynMounts, 0, path.Dir(m.at)); p >= 0 {
+			if p := mtop(fs.dynMounts, nsRoot(fs.dynMounts, 0), path.Dir(m.at)); p >= 0 {
 				m.parent = fs.dynMounts[p].id
 			}
 		}

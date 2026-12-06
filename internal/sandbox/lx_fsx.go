@@ -104,9 +104,28 @@ func (r *dirRef) where(g *dguest) (string, bool) {
 	}
 	l, ok := g.vns().Locate(r.held())
 	if !ok {
-		return r.loc.Path, false
+		return r.loc.Path, g.unreached(r.loc.FS)
 	}
 	return l.Path, true
+}
+
+// unreached is whether fsys is the filesystem of a mount of g's namespace that
+// a walk from g's root does not reach (covered, or stacked on that root):
+// Linux names a directory in it by the mounts it is on, as its path in the
+// table.
+func (g *dguest) unreached(fsys core.FileSystem) bool {
+	fs := g.dfs
+	fs.dynMu.Lock()
+	ms := fs.dynMounts
+	fs.dynMu.Unlock()
+	r := g.rootSpot(ms)
+	vis := reached(ms, r)
+	for i, m := range ms {
+		if m.ns == r.ns && m.mfs != nil && (m.mfs == fsys || m.rw == fsys) && !vis[i] {
+			return true
+		}
+	}
+	return false
 }
 
 // dirLoc is the location a held directory d enters at path gp.
