@@ -470,35 +470,60 @@ func (g *dguest) setMountFlags(loc namespace.Loc, flags uint64) {
 	fs.dynMounts = ms
 }
 
-// mountFlagsOf is the per-mount flags of the mount of g's namespace a walk
-// found loc in: the deepest at or above its path whose filesystem it is in,
-// else, for a filesystem each view makes itself, the one its path is in.
+// mountFlagsOf is the per-mount flags of the mount loc was found in: the
+// deepest mount at or above its path whose filesystem it is in, of g's
+// namespace, else of another one (a descriptor passed in from there), else,
+// for a filesystem each view makes itself, the one its path is in. A
+// filesystem no mount shows any more is a detached mount's, whose flags went
+// with it: none.
 func (g *dguest) mountFlagsOf(loc namespace.Loc) uint64 {
 	fs := g.dfs
 	fs.dynMu.Lock()
 	ms := fs.dynMounts
 	fs.dynMu.Unlock()
 	ns, p := g.mntns(), cleanAbs(loc.Path)
-	best, bl := -1, -1
-	for i, m := range ms {
-		if m.ns != ns || m.mfs == nil || m.mfs != loc.FS && m.rw != loc.FS {
-			continue
+	byFS := func(any bool) int {
+		best, bl := -1, -1
+		for i, m := range ms {
+			if m.ns != ns && !any || m.mfs == nil || m.mfs != loc.FS && m.rw != loc.FS {
+				continue
+			}
+			l := 0
+			if _, ok := below(p, m.at); ok {
+				l = len(m.at) + 1
+			}
+			if l >= bl {
+				best, bl = i, l
+			}
 		}
-		l := 0
-		if _, ok := below(p, m.at); ok {
-			l = len(m.at) + 1
-		}
-		if l >= bl {
-			best, bl = i, l
-		}
+		return best
+	}
+	best := byFS(false)
+	if best < 0 {
+		best = byFS(true)
 	}
 	if best < 0 {
-		best = mtop(ms, ns, p)
+		if best = mtop(ms, ns, p); best >= 0 && ms[best].mfs != nil {
+			return 0
+		}
 	}
 	if best < 0 {
 		return 0
 	}
 	return ms[best].flags
+}
+
+// noexecFd is noexecDesc for the descriptor fd.
+func (g *dguest) noexecFd(fd uint64) bool {
+	d, ok := g.ft.get(int(int32(fd)))
+	return ok && g.noexecDesc(d)
+}
+
+// noexecDesc is whether the mount d's file was opened through is noexec,
+// which an exec of the file and an executable mapping of it refuse.
+func (g *dguest) noexecDesc(d *dfile) bool {
+	l := d.mountLoc()
+	return l.FS != nil && g.mountFlagsOf(l)&msNoexec != 0
 }
 
 // dynMountAt is the index of the mount(2) mount whose root loc is, as

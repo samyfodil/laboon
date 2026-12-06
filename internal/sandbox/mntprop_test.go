@@ -56,3 +56,7 @@ func TestMountFlags(t *testing.T) { runC(t, "mntflags.c", "nodev checked\nALL OK
 // A new mount made with MS_RDONLY is read-only (EROFS, ST_RDONLY, "ro" in
 // mountinfo); a bind ignores the flag until a remount sets it.
 func TestMountReadOnly(t *testing.T) { runC(t, "mntro.c", "ALL OK") }
+
+// noexec refuses execveat of a descriptor, execve of its /proc/self/fd link
+// and an executable mapping of a file on the mount.
+func TestNoexecDescriptor(t *testing.T) { runC(t, "noexecfd.c", "ALL OK") }
