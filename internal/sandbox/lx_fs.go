@@ -362,18 +362,35 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 		}
 		return nil
 	}
-	for _, home := range []string{"/proc", "/sys", cgRoot, "/dev"} {
-		ns.MountShadow(home, view(home, home))
-	}
-	if shm := fs.shmFS(); shm != nil {
-		ns.MountShadow("/dev/shm", shm)
-	}
 	fs.ensureBinds(g.cfg.Mounts)
 	fs.dynMu.Lock()
 	binds, dm := fs.binds, fs.dynMounts
 	fs.dynMu.Unlock()
+	// A base mount is at its home unless its namespace moved it away from
+	// there (MS_MOVE, pivot_root) and left none of it there.
+	away := map[string]bool{}
+	for _, m := range dm {
+		if m.base && m.ns == g.mntns() && m.at != m.home {
+			away[m.home] = true
+		}
+	}
+	for _, m := range dm {
+		if m.base && m.ns == g.mntns() && m.at == m.home {
+			delete(away, m.home)
+		}
+	}
+	for _, home := range []string{"/proc", "/sys", cgRoot, "/dev"} {
+		if !away[home] {
+			ns.MountShadow(home, view(home, home))
+		}
+	}
+	if shm := fs.shmFS(); shm != nil && !away["/dev/shm"] {
+		ns.MountShadow("/dev/shm", shm)
+	}
 	for _, m := range binds {
-		ns.MountShadow(m.at, m.mfs) // Config.Mounts host-directory binds
+		if !away[m.at] {
+			ns.MountShadow(m.at, m.mfs) // Config.Mounts host-directory binds
+		}
 	}
 	inNs := map[int]bool{}
 	for _, m := range dm {

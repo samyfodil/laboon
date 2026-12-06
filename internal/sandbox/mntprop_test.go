@@ -43,3 +43,8 @@ func TestCloneNamespaces(t *testing.T) { runC(t, "clonens.c", "ALL OK") }
 // one, propagates whole to its destination's peers, and a detaching umount of
 // it takes the copies too.
 func TestRecursiveBind(t *testing.T) { runC(t, "rbind.c", "ALL OK") }
+
+// MS_MOVE moves a mount with the mounts below it and the working directories
+// in it, refuses what Linux's do_move_mount refuses, and propagates into a
+// shared destination.
+func TestMsMove(t *testing.T) { runC(t, "mntmove.c", "ALL OK") }

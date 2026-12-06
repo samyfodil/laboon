@@ -283,6 +283,7 @@ func (fs *dfs) copyTo(ms []dynMount, d int, tree []int, r int, groups, masters [
 		}
 		ids[o.id] = c.id
 		c.release = o.keep()
+		c.pin()
 		ms = append(ms, c)
 	}
 	return ms, true
@@ -317,6 +318,7 @@ func (fs *dfs) bindTree(ms []dynMount, s int, src string, top int) ([]dynMount, 
 			c.pt.FS = ms[top].mfs
 		}
 		c.release = o.keep()
+		c.pin()
 		ids[o.id] = c.id
 		tree = append(tree, len(ms))
 		ms = append(ms, c)
@@ -442,6 +444,61 @@ func pivotMounts(ms []dynMount, ns int, root, nl, ol namespace.Loc) ([]dynMount,
 		out = append(out, m)
 	}
 	return out, 0
+}
+
+// moveTree is ms after an MS_MOVE in namespace ns of the mount ms[oi], with
+// the mounts below it, onto pt, as Linux's do_move_mount: the mount must be a
+// mount of ns attached to a parent that is not shared, a shared destination
+// takes no unbindable mount, and a mount cannot move below itself (ELOOP).
+// The moved tree goes after the mounts already at its new place, which it
+// stacks on, and propagates from where it is mounted. dynMu held.
+func (fs *dfs) moveTree(ms []dynMount, ns, oi int, pt namespace.Loc) ([]dynMount, lxErrno) {
+	if oi < 0 {
+		return nil, lxEINVAL
+	}
+	p := indexOfID(ms, ms[oi].parent)
+	if p < 0 || ms[p].ns != ns || ms[p].group != 0 {
+		return nil, lxEINVAL
+	}
+	to := cleanAbs(pt.Path)
+	d := mtop(ms, ns, to)
+	if d < 0 {
+		return nil, lxEINVAL
+	}
+	in := map[int]bool{}
+	subtree(ms, oi, in)
+	if ms[d].group != 0 && slices.ContainsFunc(sortedKeys(in), func(i int) bool { return ms[i].unbindable }) {
+		return nil, lxEINVAL
+	}
+	if in[d] {
+		return nil, lxELOOP
+	}
+	tree := preorder(ms, oi, nil)
+	from := ms[oi].at
+	out := make([]dynMount, 0, len(ms))
+	for i, m := range ms {
+		if !in[i] {
+			out = append(out, m)
+		}
+	}
+	dest := indexOfID(out, ms[d].id)
+	moved := make([]int, 0, len(tree))
+	for _, i := range tree {
+		m := ms[i]
+		rel, _ := below(m.at, from)
+		m.at = joinRel(to, rel)
+		m.pt.Path = m.at
+		if i == oi {
+			m.parent, m.pt = ms[d].id, pt
+			m.pin()
+		}
+		if out[dest].group != 0 && m.group == 0 {
+			m.group = fs.newGroup()
+		}
+		moved = append(moved, len(out))
+		out = append(out, m)
+	}
+	return fs.propagate(out, dest, moved), 0
 }
 
 func sortedKeys(set map[int]bool) []int {

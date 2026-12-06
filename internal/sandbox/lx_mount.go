@@ -24,6 +24,7 @@ const (
 	msRdonly     = 0x1
 	msRemount    = 0x20
 	msBind       = 0x1000
+	msMove       = 0x2000
 	msRec        = 0x4000
 	msPrivate    = 0x40000
 	msSlave      = 0x80000
@@ -50,6 +51,9 @@ type dynMount struct {
 	// a bound network namespace) and returns its release, for a copy of the
 	// mount in a new mount namespace.
 	keep func() func()
+	// unpin lets go of the directory it is on, which it holds so it stays on
+	// it wherever it goes (pin).
+	unpin func()
 
 	id, parent int
 	base       bool   // a mount each view makes itself, not replayed from here
@@ -70,6 +74,25 @@ type mntSrc struct {
 	bind           string
 	rec            bool   // a recursive bind: the mounts below the source come too
 	root           string // the root mountinfo names, where it is not the filesystem's own
+}
+
+// pin holds the directory m is on. Another mount point cannot be renamed or
+// removed while mounted, so only a rename above it moves it, which
+// moveMounts follows; holding a host file would also keep an NTFS host from
+// renaming any directory above it.
+func (m *dynMount) pin() {
+	m.unpin = func() {}
+	if m.pt.Node != nil && m.pt.Node.Kind() == core.Dir {
+		m.unpin = core.Hold(m.pt.Node)
+	}
+}
+
+// end lets go of what m holds, as it is unmounted.
+func (m dynMount) end() {
+	m.release()
+	if m.unpin != nil {
+		m.unpin()
+	}
 }
 
 // on is whether the mount is on the object at.
@@ -123,8 +146,60 @@ func (g *dguest) pivotRoot(newAddr, oldAddr uint64) int64 {
 	return 0
 }
 
+// moveMount serves mount(2) with MS_MOVE: the mount whose root src is, with
+// the mounts below it, moves to target (moveTree), and the root and working
+// directory of each task of the namespace in it move with it.
+func (g *dguest) moveMount(srcAddr, tgtAddr uint64) int64 {
+	old, e := g.lookupLoc(lxAtFdcwd, srcAddr, true)
+	if e != 0 {
+		return sErr(e)
+	}
+	at, e := g.lookupLoc(lxAtFdcwd, tgtAddr, true)
+	if e != 0 {
+		return sErr(e)
+	}
+	if old.Node == nil || at.Node == nil {
+		return sErr(lxENOENT)
+	}
+	defer core.Hold(at.Node)()
+	walked(g, "mount", at)
+	if (old.Node.Kind() == core.Dir) != (at.Node.Kind() == core.Dir) {
+		return sErr(lxEINVAL)
+	}
+	fs := g.dfs
+	fs.mountMu.Lock()
+	defer fs.mountMu.Unlock()
+	v := g.vns()
+	pt, ok := v.Locate(at)
+	if !ok {
+		return sErr(lxENOENT)
+	}
+	if v.IsMount(pt.Path) {
+		pt = namespace.Loc{Path: pt.Path}
+	}
+	ns := g.mntns()
+	fs.dynMu.Lock()
+	oi := rootOf(fs.dynMounts, ns, old)
+	ms, e := fs.moveTree(fs.dynMounts, ns, oi, pt)
+	var unpin func()
+	if e == 0 {
+		unpin = fs.dynMounts[oi].unpin
+		fs.dynMounts = ms
+	}
+	fs.dynMu.Unlock()
+	if e != 0 {
+		return sErr(e)
+	}
+	if unpin != nil {
+		unpin()
+	}
+	fs.dynGen.Add(1)
+	fs.moveNsRefs(ns, cleanAbs(old.Path), cleanAbs(pt.Path))
+	return 0
+}
+
 // mount serves a guest mount(2), dispatching as Linux's path_mount: a
-// remount, a bind, a propagation change, else a new filesystem. A remount of
+// remount, a bind, a propagation change, a move, else a new filesystem. A remount of
 // unmodelled flags is accepted. A new filesystem is added to the vfs Namespace
 // as a core.FileSystem, so paths under it resolve through the same confined
 // chokepoint; it is never a direct host path.
@@ -146,6 +221,9 @@ func (g *dguest) mount(srcAddr, tgtAddr, fsAddr, flags, dataAddr uint64) int64 {
 	}
 	if !g.ps.cred.capable(capSysAdmin) {
 		return sErr(lxEPERM)
+	}
+	if flags&(msBind|msMove) == msMove {
+		return g.moveMount(srcAddr, tgtAddr)
 	}
 	pt, e := g.lookupLoc(lxAtFdcwd, tgtAddr, true)
 	if e != 0 {
@@ -525,34 +603,11 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 		// above it waits for this mount and then carries it (moveMounts).
 		pt = namespace.Loc{Path: pt.Path}
 	}
-	// A directory is held so the mount stays on it wherever it goes. Another
-	// mount point cannot be renamed or removed while mounted, so only a rename
-	// above it moves it, which moveMounts follows; holding a host file would
-	// also keep an NTFS host from renaming any directory above it.
-	holdDir := func() func() {
-		if pt.Node != nil && pt.Node.Kind() == core.Dir {
-			return core.Hold(pt.Node)
-		}
-		return func() {}
+	if held == nil {
+		held = func() {}
 	}
-	again := func() func() {
-		d := holdDir()
-		if keep == nil {
-			return d
-		}
-		k := keep()
-		return func() {
-			d()
-			k()
-		}
-	}
-	end := holdDir()
-	if held != nil {
-		d := end
-		end = func() {
-			d()
-			held()
-		}
+	if keep == nil {
+		keep = func() func() { return func() {} }
 	}
 	fs.dynMu.Lock()
 	ms := slices.Clone(fs.dynMounts)
@@ -564,8 +619,7 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 		from := ms[s]
 		if from.unbindable {
 			fs.dynMu.Unlock()
-			end()
-			return sErr(lxEINVAL)
+			return fail(lxEINVAL)
 		}
 		rel, _ := below(src.bind, from.at)
 		n.sb, n.root, n.group, n.master = from.sb, joinRel(from.root, rel), from.group, from.master
@@ -584,7 +638,8 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 			n.group = fs.newGroup()
 		}
 	}
-	n.release, n.keep = end, again
+	n.release, n.keep = held, keep
+	n.pin()
 	ms = append(ms, n)
 	tree := []int{len(ms) - 1}
 	if src.rec && s >= 0 {
@@ -697,6 +752,7 @@ func (fs *dfs) inheritMounts(parent, child int, userns bool) {
 		}
 		c := m
 		c.id, c.parent, c.ns, c.release = fs.newMntID(), ids[m.parent], child, m.keep()
+		c.pin()
 		ids[m.id] = c.id
 		if toSlave && c.group != 0 {
 			c.master, c.group = c.group, 0
@@ -720,7 +776,7 @@ func (fs *dfs) dropMounts() {
 	fs.dynMounts = nil
 	fs.dynMu.Unlock()
 	for _, m := range dm {
-		m.release()
+		m.end()
 	}
 }
 
@@ -818,7 +874,7 @@ func (fs *dfs) detachMounts(gone namespace.Loc) {
 // rebuilt without them.
 func (fs *dfs) released(dropped []dynMount) {
 	for _, m := range dropped {
-		m.release()
+		m.end()
 	}
 	if len(dropped) > 0 {
 		fs.dynGen.Add(1)
