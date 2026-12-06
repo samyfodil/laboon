@@ -80,6 +80,10 @@ func TestSetnsTimeThreads(t *testing.T) { runC(t, "timens.c", "ALL OK") }
 // and apply to every process in it.
 func TestUserNamespace(t *testing.T) { runC(t, "userns.c", "ALL OK") }
 
+// setns into a mount namespace needs CAP_SYS_ADMIN over the user namespace
+// it was made in: every capability in another user namespace is not enough.
+func TestSetnsMountOwner(t *testing.T) { runC(t, "mntowner.c", "ALL OK") }
+
 // A user namespace shows an id it does not map as the overflow id and
 // refuses one a process names there, and its maps are written as Linux's
 // map_write allows: the owner's own id alone, else with CAP_SETUID or
