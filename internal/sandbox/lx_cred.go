@@ -57,7 +57,7 @@ type creds struct {
 	capEff, capPrm, capInh, capBnd, capAmb uint64
 	keepcaps                               bool
 	securebits                             uint32
-	userns                                 bool // in a new user namespace (unshare CLONE_NEWUSER)
+	userns                                 *userNs // the user namespace it is in; nil is the initial one
 }
 
 func rootCreds() creds {
@@ -504,11 +504,17 @@ func (g *dguest) unshare(flags int64) int64 {
 		return sErr(lxEPERM)
 	}
 	if flags&cloneNewUser != 0 {
-		g.withCreds(func(c *creds) int64 {
-			c.userns = true
+		if r := g.withCreds(func(c *creds) int64 {
+			u, e := g.dfs.newUserNs(c.userns)
+			if e != 0 {
+				return sErr(e)
+			}
+			c.userns = u
 			c.capEff, c.capPrm, c.capBnd, c.capInh = capAll, capAll, capAll, capAll
 			return 0
-		})
+		}); r != 0 {
+			return r
+		}
 	}
 	if flags&(lxCloneNewPid|lxCloneNewNet|lxCloneNewUts|lxCloneNewNs|lxCloneNewCgroup) != 0 {
 		g.unshareNs(flags)

@@ -81,7 +81,7 @@ type dfs struct {
 	dynGen    atomic.Uint64 // bumped on every dynMounts change; a guest rebuilds its view when its stamp is stale
 	nextMntID int           // on dynMu: mount ids and peer group ids (lx_mntprop.go)
 	nextGroup int
-	mntUserns map[int]bool // on dynMu: the mount namespaces made inside a user namespace
+	mntOwner  map[int]*userNs // on dynMu: the user namespace each mount namespace was made in, where it is not the initial one
 
 	bindOnce sync.Once  // builds the Config.Mounts file binds once
 	binds    []dynMount // Config.Mounts host-directory binds (a host dir at a guest path), shared by every guest

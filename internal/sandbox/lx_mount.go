@@ -846,17 +846,17 @@ func nsSrc(b *pnode) mntSrc {
 // tree. A copy is child's own mount, holding what the original holds, so it
 // outlives parent's mounts, and is a peer of its original if that is shared,
 // so the two namespaces then propagate to each other through it. A namespace
-// made from a user namespace other than its parent's (userns, where parent's
-// was made outside one) gets the shared ones as slaves instead, as Linux's
+// made in a user namespace (userns) other than the one its parent was made in
+// gets the shared ones as slaves instead, as Linux's
 // CL_SHARED_TO_SLAVE: they receive from the original's group, never send to it.
-func (fs *dfs) inheritMounts(parent, child int, userns bool) {
+func (fs *dfs) inheritMounts(parent, child int, userns *userNs) {
 	fs.dynMu.Lock()
-	toSlave := userns && !fs.mntUserns[parent]
-	if userns {
-		if fs.mntUserns == nil {
-			fs.mntUserns = map[int]bool{}
+	toSlave := userns != fs.mntOwner[parent]
+	if userns != nil {
+		if fs.mntOwner == nil {
+			fs.mntOwner = map[int]*userNs{}
 		}
-		fs.mntUserns[child] = true
+		fs.mntOwner[child] = userns
 	}
 	dm := slices.Clone(fs.dynMounts)
 	ids := map[int]int{}
@@ -1008,7 +1008,7 @@ func (fs *dfs) dropMntnsMounts(ns int) {
 	if len(dropped) > 0 {
 		fs.dynMounts = kept
 	}
-	delete(fs.mntUserns, ns)
+	delete(fs.mntOwner, ns)
 	fs.dynMu.Unlock()
 	fs.released(dropped)
 }

@@ -64,3 +64,8 @@ func TestNoexecDescriptor(t *testing.T) { runC(t, "noexecfd.c", "ALL OK") }
 // setns into the time namespace is EUSERS while the process has more than one
 // thread.
 func TestSetnsTimeThreads(t *testing.T) { runC(t, "timens.c", "ALL OK") }
+
+// A user namespace is an object: a fork stays in it, setns refuses the
+// caller's own and an ancestor, and its uid and gid maps are written once
+// and apply to every process in it.
+func TestUserNamespace(t *testing.T) { runC(t, "userns.c", "ALL OK") }

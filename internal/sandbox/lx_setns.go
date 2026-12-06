@@ -38,14 +38,14 @@ func init() {
 // nsRef is the namespaces of the task a namespace file was taken from, but
 // its network namespace (pnode.netns): its mount, UTS and cgroup namespaces,
 // the pid namespace the file names (the task's own, or its children's for
-// pid_for_children) and its user namespace, by the leader that made it (0 is
-// the initial one). The ipc and time namespaces are the run's only ones.
+// pid_for_children) and its user namespace (nil is the initial one). The ipc
+// and time namespaces are the run's only ones.
 type nsRef struct {
 	mnt  int
 	uts  *utsState
 	pid  *pidns
 	cg   *cgGroup
-	user int
+	user *userNs
 }
 
 // setns joins the namespace an open namespace file names, of the kind
@@ -100,10 +100,7 @@ func (g *dguest) joinNs(kinds int64, ref nsRef, net int32, pid int) lxErrno {
 			return lxESRCH
 		}
 		pn := p.g.namespaces()
-		ref = nsRef{mnt: pn.mnt, uts: pn.uts, pid: p.ps.ns, cg: pn.cgns}
-		if p.ps.cred.userns {
-			ref.user = p.ps.tgid
-		}
+		ref = nsRef{mnt: pn.mnt, uts: pn.uts, pid: p.ps.ns, cg: pn.cgns, user: p.ps.cred.userns}
 		net = pn.net
 		if kinds&setnsNewNet != 0 && !g.mayEnterNetns(net) {
 			fs.mu.Unlock()
@@ -116,7 +113,7 @@ func (g *dguest) joinNs(kinds int64, ref nsRef, net int32, pid int) lxErrno {
 	}
 	if kinds&setnsNewUser != 0 {
 		c := &g.ps.cred
-		c.userns = true
+		c.userns = ref.user
 		c.capEff, c.capPrm, c.capBnd, c.capInh = capAll, capAll, capAll, capAll
 	}
 	n := g.namespaces().copied()
@@ -158,17 +155,13 @@ func (g *dguest) joinNs(kinds int64, ref nsRef, net int32, pid int) lxErrno {
 // caller holds fs.mu.
 func (g *dguest) mayJoin(kinds int64, ref nsRef) lxErrno {
 	c := g.ps.cred
-	user := 0
-	if c.userns {
-		user = g.ps.tgid
-	}
 	own := g.pfs == nil || g.pfs.users.Load() == 1
 	if kinds&setnsNewUser != 0 {
 		switch {
-		case ref.user == user, g.ps.threads > 1 || g.ps.leaderGone || !own:
+		case ref.user == c.userns, g.ps.threads > 1 || g.ps.leaderGone || !own:
 			return lxEINVAL
-		case ref.user == 0 || !c.capable(capSysAdmin):
-			return lxEPERM
+		case !c.userns.above(ref.user) || !c.capable(capSysAdmin):
+			return lxEPERM // CAP_SYS_ADMIN in the target: it must be below the caller's
 		}
 		c.capEff = capAll
 	}
