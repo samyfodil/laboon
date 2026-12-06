@@ -81,16 +81,16 @@ func (r *imageRewriter) sizingAreas(addr, n uint64) []trampArea {
 // place puts the islands in areas: each site's goes in the first one its b
 // reaches. The stub's syscall entry moves to its own stack, and exit sites
 // switch to it before anything is written (see stub/windows/aarch64.zig).
+// Islands reach both entries through the TEB, so a rewritten image holds no
+// address of its stub and its cache entry serves any.
 func (r *imageRewriter) place(areas []trampArea) {
 	as := make([]rewrite.A64Area, len(areas))
 	for i, a := range areas {
 		as[i] = rewrite.A64Area{Base: a.base, Size: a.size}
 	}
-	r.w = rewrite.NewA64Areas(as, r.g.entry)
-	r.w.OwnStack()
-	if r.g.exitEntry != 0 {
-		r.w.ExitStack(tebSlotStk, r.g.exitEntry)
-	}
+	r.w = rewrite.NewA64Areas(as, 0)
+	r.w.EntrySlot(tebSlotEntry)
+	r.w.ExitStack(tebSlotStk, tebSlotExit)
 }
 
 // rewritesRawSyscalls: an image whose syscalls stay raw (NoRewrite) still has

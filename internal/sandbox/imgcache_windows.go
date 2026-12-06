@@ -28,12 +28,13 @@ import (
 // (NewCache), so a cache in memory only keeps none, and only images of
 // stable files (imageSrc.stable) are kept: a binary a guest builds and runs
 // would add one each run. The directory is bounded (imgStore). An entry is
-// keyed by the file's identity, the stub, its entry points and the build of
-// the supervisor that rewrote it, since the trampolines are that build's
-// code; a rebuilt supervisor's entries replace the old ones as they go
-// unused. A position-independent image is stored at the bias it was first
-// loaded at and moved to each load's (wimage.relocate): its trampolines
-// address the guest only relative to the code.
+// keyed by the file's identity and the build of the supervisor that rewrote
+// it, since the trampolines are that build's code; a rebuilt supervisor's
+// entries replace the old ones as they go unused. The trampolines reach the
+// stub through the TEB (EntrySlot), never by address, so any stub maps an
+// entry another saved. A position-independent image is stored at the bias it
+// was first loaded at and moved to each load's (wimage.relocate): its
+// trampolines address the guest only relative to the code.
 
 type imgView struct {
 	sec  windows.Handle
@@ -51,9 +52,10 @@ type imgMeta struct {
 	Tramps                           [][2]uint64
 }
 
-// buildKey names what a prepared image depends on besides its file: the
-// stub, this supervisor's build and the entry format. A supervisor with no
-// build ID (linked with -buildid=) is named by its executable's identity.
+// buildKey names what a prepared image depends on besides its file: this
+// supervisor's build, with the stub it embeds, and the entry format. A
+// supervisor with no build ID (linked with -buildid=) is named by its
+// executable's identity.
 var buildKey = sync.OnceValue(func() []byte {
 	exe, err := os.Executable()
 	if err != nil {
@@ -77,7 +79,7 @@ var buildKey = sync.OnceValue(func() []byte {
 })
 
 // imgCacheVersion changes when what an entry holds does.
-const imgCacheVersion = 4
+const imgCacheVersion = 5
 
 func idBytes(id rewrite.FileID) []byte {
 	b := binary.LittleEndian.AppendUint64(nil, id.Dev)
@@ -98,9 +100,6 @@ func (g *wguest) imgEntryOf(src imageSrc) (*imgStore, string) {
 	}
 	b := append([]byte(guestArch), key...)
 	b = append(b, idBytes(src.id)...)
-	for _, v := range []uint64{g.entry, g.exitEntry} {
-		b = binary.LittleEndian.AppendUint64(b, v)
-	}
 	if g.cfg.NoRewrite {
 		b = append(b, 'n')
 	}
@@ -162,11 +161,11 @@ func cachedImage(st *imgStore, name string) *wimage {
 }
 
 // saveImage stores img as name, prepared by loadELF with its trampolines at
-// its lo and no read-only segment past view, so later loads can map it. A
-// failure only costs those loads the work.
-func saveImage(st *imgStore, name string, img *wimage, view uint64) {
+// its lo and no read-only segment past view, so later loads can map it, and
+// reports whether it did. A failure only costs those loads the work.
+func saveImage(st *imgStore, name string, img *wimage, view uint64) bool {
 	if st == nil || view == 0 || view > img.hi-img.lo {
-		return
+		return false
 	}
 	tail := img.bytes[view:]
 	for len(tail) > 0 && tail[len(tail)-1] == 0 {
@@ -185,24 +184,25 @@ func saveImage(st *imgStore, name string, img *wimage, view uint64) {
 	}
 	mb, err := json.Marshal(m)
 	if err != nil {
-		return
+		return false
 	}
 	size := int64(view) + int64(len(tail)) + int64(len(mb))
 	if !st.fits(size) {
-		return
+		return false
 	}
 	if err := os.MkdirAll(st.dir, 0o700); err != nil {
-		return
+		return false
 	}
 	// The data first, the metadata last: an entry is only used whole.
 	path := st.path(name)
 	if writeImgAtomic(path, img.bytes[:view], tail) != nil {
-		return
+		return false
 	}
 	if writeImgAtomic(path+imgMetaExt, mb, nil) != nil {
-		return
+		return false
 	}
 	st.saved(name)
+	return true
 }
 
 var (

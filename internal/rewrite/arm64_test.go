@@ -1,7 +1,9 @@
 package rewrite
 
 import (
+	"bytes"
 	"encoding/binary"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -199,13 +201,13 @@ func TestA64Sysreg(t *testing.T) {
 
 // TestA64OwnStackExit checks the OwnStack epilogue and that, with
 // ExitStack, an exit site branches to an island that switches stacks before
-// it jumps to the exit entry.
+// it jumps to the exit entry the stub keeps in its TEB.
 func TestA64OwnStackExit(t *testing.T) {
-	const base, vaddr, entry, exit = 0x100000, 0x200000, 0x6f0000001000, 0x6f0000002000
+	const base, vaddr, entry = 0x100000, 0x200000, 0x6f0000001000
 	code := put32(put32(put32(nil, a64SVC0), 0xd2800ba8), a64SVC0) // svc; mov x8, #93; svc
 	w := NewA64(base, 1<<20, entry)
 	w.OwnStack()
-	w.ExitStack(0x1660, exit)
+	w.ExitStack(0x1660, 0x1650)
 	w.Apply([]int{0, 8}, code, vaddr)
 	tr := w.Trampolines()
 	island := uint64(base + headerSize)
@@ -217,14 +219,51 @@ func TestA64OwnStackExit(t *testing.T) {
 		t.Fatalf("exit site = %#x, want b exit island", le32(code[8:]))
 	}
 	e := tr[ex-base:]
-	want := []uint32{0xd53bd050, 0xf94b3210, 0x9100021f, encLdrLit(ex+12, ex+24, 16), 0xd61f0200}
+	want := []string{"MRS X16, S3_3_C13_C0_2", "LDR X17, [X16,#5728]", "MOV SP, X17", "LDR X16, [X16,#5712]", "BR X16"}
 	for i, ins := range want {
-		if got := le32(e[4*i:]); got != ins {
-			t.Fatalf("exit island word %d = %#x, want %#x", i, got, ins)
+		in, err := arm64asm.Decode(e[4*i:])
+		if err != nil || in.String() != ins {
+			t.Fatalf("exit island word %d = %v (%v), want %s", i, in, err, ins)
 		}
 	}
-	if got := binary.LittleEndian.Uint64(e[24:]); got != exit {
-		t.Fatalf("exit entry = %#x", got)
+}
+
+// TestA64EntrySlot: with EntrySlot an island reaches the stub through its
+// TEB and holds no address of it, so islands built for two stubs are the
+// same bytes.
+func TestA64EntrySlot(t *testing.T) {
+	const base, vaddr = 0x100000, 0x200000
+	build := func(entry uint64) ([]byte, []byte) {
+		code := put32(put32(put32(nil, a64SVC0), 0xd2800ba8), a64SVC0)
+		w := NewA64(base, 1<<20, entry)
+		w.EntrySlot(0x1648)
+		w.ExitStack(0x1660, 0x1650)
+		w.Apply([]int{0, 8}, code, vaddr)
+		if w.Fast != 1 {
+			t.Fatalf("fast = %d", w.Fast)
+		}
+		return code, w.Trampolines()[headerSize:]
+	}
+	code, tr := build(0x6f0000001000)
+	code2, tr2 := build(0x7f0000002000)
+	if !bytes.Equal(code, code2) || !bytes.Equal(tr, tr2) {
+		t.Fatal("the rewrite depends on the stub's entry")
+	}
+	island := uint64(base + headerSize)
+	want := map[int]string{
+		4:  "ADR X16, .+0x1c",
+		20: "MRS X16, S3_3_C13_C0_2",
+		24: "LDR X16, [X16,#5704]",
+		28: "BR X16",
+		32: "LDP X16, X17, [SP,#16]",
+		36: "ADD SP, SP, #0xa0",
+		40: fmt.Sprintf("B .+%#x", vaddr+4-(island+40)),
+	}
+	for off, ins := range want {
+		in, err := arm64asm.Decode(tr[off:])
+		if err != nil || in.String() != ins {
+			t.Fatalf("island word %d = %v (%v), want %s", off, in, err, ins)
+		}
 	}
 }
 

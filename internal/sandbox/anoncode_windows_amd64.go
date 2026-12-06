@@ -38,12 +38,11 @@ func (g *wguest) anonTramps(dg *dguest, page uint64, n int, area, room uint64, r
 	if len(plan.Sites) == 0 || read(page, code) != nil {
 		return
 	}
-	w := rewrite.New(area, room, g.entry)
+	w := rewrite.New(area, room, 0)
 	w.NoStray = true
 	w.SegmentSlot(tebSlotTP)
-	if g.exitEntry != 0 {
-		w.ExitStack(tebSlotStk, g.exitEntry)
-	}
+	w.EntrySlot(tebSlotEntry)
+	w.ExitStack(tebSlotStk, tebSlotExit)
 	patched := slices.Clone(code)
 	w.Apply(plan, patched, page)
 	tr := w.Trampolines()

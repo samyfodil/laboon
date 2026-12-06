@@ -43,9 +43,11 @@ const (
 	allocGran = 0x10000 // VirtualAlloc reservation granularity
 	pageSize  = 0x1000
 
-	// TEB TLS slots the stub claims; see stub/stub/windows.zig.
-	tebSlotStk = 0x1480 + 60*8
-	tebSlotTP  = 0x1480 + 63*8
+	// TEB TLS slots the stub claims; see stub/windows/stub.zig.
+	tebSlotEntry = 0x1480 + 57*8
+	tebSlotExit  = 0x1480 + 58*8
+	tebSlotStk   = 0x1480 + 60*8
+	tebSlotTP    = 0x1480 + 63*8
 
 	exeBias = 0x555555550000
 )
@@ -302,8 +304,6 @@ func (r *procRun) boot(dg *dguest, src imageSrc, argv, env []string, ready func(
 	if err := r.adoptStub(sp.proc, pg.args[1]); err != nil {
 		return w, err
 	}
-	w.entry = pg.args[0]
-	w.exitEntry = pg.args[5]
 	reported := pg.args
 
 	// A base drawn where the host already has something close below (its own
@@ -433,25 +433,21 @@ func (r *procRun) boot(dg *dguest, src imageSrc, argv, env []string, ready func(
 	return w, nil
 }
 
-// wguest is a guest process's stub: the process, the entry points it
-// reported, and the loader that fills it. The threads of a process, and a
+// wguest is a guest process's stub: the process and the loader that fills
+// it. The threads of a process, and a
 // CLONE_VM child until it execs, share it (through their memProc).
 type wguest struct {
-	run   *procRun
-	cfg   Config
-	cache *rewrite.Cache
-	sp    *stubProc
-	st    *winStub // the signal injector's record of this stub
-	entry uint64
-	// exitEntry is the stub's lc_exit_entry (x86-64), where exit sites go
-	// once on the stub's stack.
-	exitEntry uint64
-	segs      []mapEnt   // the images' segments, as hostMaps reports them
-	brkAt     uint64     // the brk area, drawn per execve
-	brkEnd    uint64     // its end: brkMax past it, or where the host has something
-	anon      anonCode   // what is known of its code made executable at run time (anoncode.go)
-	link      *winLink   // its stub's service thread, for the shared-code registry (codereg_windows.go)
-	traps     *codeTraps // where the rewriter left traps in its file code (traps_windows.go)
+	run    *procRun
+	cfg    Config
+	cache  *rewrite.Cache
+	sp     *stubProc
+	st     *winStub   // the signal injector's record of this stub
+	segs   []mapEnt   // the images' segments, as hostMaps reports them
+	brkAt  uint64     // the brk area, drawn per execve
+	brkEnd uint64     // its end: brkMax past it, or where the host has something
+	anon   anonCode   // what is known of its code made executable at run time (anoncode.go)
+	link   *winLink   // its stub's service thread, for the shared-code registry (codereg_windows.go)
+	traps  *codeTraps // where the rewriter left traps in its file code (traps_windows.go)
 }
 
 // imageSrc is an ELF file to rewrite: its bytes, or the open file they are
@@ -813,6 +809,7 @@ func (g *wguest) loadELF(src imageSrc, dynBias uint64) (*wimage, error) {
 	st, name := g.imgEntryOf(src)
 	if st != nil {
 		if img := cachedImage(st, name); img != nil {
+			g.tracef("[lc] image %s: mapped from the cache\n", name)
 			if img.base != 0 { // position-independent: it moves whole, trampolines with it
 				img.relocate(dynBias - img.base)
 			}
@@ -935,8 +932,8 @@ func (g *wguest) loadELF(src imageSrc, dynBias uint64) (*wimage, error) {
 		copy(img.bytes[a.base-img.lo:], code[i])
 		img.prots = append(img.prots, wrun{a.base, a.base + a.size, windows.PAGE_EXECUTE_READ})
 	}
-	if areas[0].base == img.lo && roEnd <= wLo {
-		saveImage(st, name, img, wLo-img.lo)
+	if areas[0].base == img.lo && roEnd <= wLo && saveImage(st, name, img, wLo-img.lo) {
+		g.tracef("[lc] image %s: saved to the cache\n", name)
 	}
 	return img, nil
 }

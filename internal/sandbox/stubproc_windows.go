@@ -192,6 +192,9 @@ var stubMitigations = [2]uint64{
 	1 << 56, // no file-system control system calls
 }
 
+// testStubExe, when set by a test, is the stub executable started.
+var testStubExe string
+
 // startStub launches the stub in the LPAC with handles inherited (and only
 // those), under stubMitigations, in the run's kill-on-close job. The handles'
 // values, then extra, are on its command line in hex.
@@ -199,6 +202,9 @@ func startStub(job windows.Handle, handles []windows.Handle, extra ...uint64) (*
 	exe, err := stubPath()
 	if err != nil {
 		return nil, err
+	}
+	if testStubExe != "" {
+		exe = testStubExe
 	}
 	sid, err := appContainerSID()
 	if err != nil {

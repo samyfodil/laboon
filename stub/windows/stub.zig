@@ -22,6 +22,9 @@
 //              switch to before anything is written
 //   SLOT_CONT  pointer to this thread's canonical sig.Return, consumed by
 //              lc_guest_return on both architectures
+//   SLOT_ENTRY lc_syscall_entry and lc_exit_entry, which the rewriter's
+//   SLOT_EXIT  trampolines jump through, so a rewritten image holds no
+//              address of the stub and is cached for any stub to map
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -46,6 +49,8 @@ pub const arch = switch (builtin.cpu.arch) {
 // instrcb is the syscall backstop (the seccomp analog).
 const instrcb = @import("instrcb.zig");
 
+pub const SLOT_ENTRY = 0x1480 + 57 * 8;
+pub const SLOT_EXIT = 0x1480 + 58 * 8;
 pub const SLOT_CONT = 0x1480 + 59 * 8;
 pub const SLOT_STK = 0x1480 + 60 * 8;
 pub const SLOT_CHAN = 0x1480 + 61 * 8;
@@ -467,7 +472,7 @@ fn cmdArgs(out: *[4]usize) void {
 // TlsAlloc in loaded system code never hands them out.
 fn claimTls() void {
     const bits: *u32 = @ptrFromInt(peb() + 0x84);
-    bits.* |= 0xF8000000; // reserve TLS slots 59..63, so TlsAlloc never hands one out
+    bits.* |= 0xFE000000; // reserve TLS slots 57..63, so TlsAlloc never hands one out
 }
 
 // imageRange records the stub's own image (PEB ImageBaseAddress, SizeOfImage
@@ -540,7 +545,7 @@ pub export fn wWinMainCRTStartup() callconv(win.WINAPI) noreturn {
     var si = idx;
     while (true) {
         ch.kind = MSG_READY;
-        ch.args = .{ @intFromPtr(&arch.lc_syscall_entry), base, 0, 0, 0, 0 };
+        ch.args = .{ 0, base, 0, 0, 0, 0 };
         arch.readyAux(&ch.args);
         exchange(ch);
         if (ch.kind != REP_ADOPT) break;

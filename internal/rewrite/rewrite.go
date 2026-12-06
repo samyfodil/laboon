@@ -44,9 +44,12 @@ type Rewriter struct {
 	tramp []byte
 	// Nonzero when the thread pointer lives at %gs:tpSlot; see SegmentSlot.
 	tpSlot uint32
-	// Nonzero when exit sites switch to the stack at %gs:exitSlot; see
-	// ExitStack.
-	exitSlot uint32
+	// Nonzero when exit sites switch to the stack at %gs:exitSlot and jump to
+	// the entry at %gs:exitEntry; see ExitStack.
+	exitSlot, exitEntry uint32
+	// Nonzero when the stub keeps its syscall entry at %gs:entrySlot; see
+	// EntrySlot.
+	entrySlot uint32
 	// Nonzero when the stub owns %gs as a per-thread anchor: a syscall
 	// trampoline saves the guest sp at %gs:spSlot and services on the stack
 	// whose top is %gs:scratchSlot, never the guest's own stack. busySlot and
@@ -102,9 +105,8 @@ func (w *Rewriter) Trampolines() []byte { return w.tramp }
 // servicing frame underflowing into a neighbor.
 // GsAnchor also records the busy and kicked flag offsets (so the island can
 // hold off redirection across the service) and stores latekick, the stub's
-// lc_latekick entry, in the area header (the slot ExitStack uses on Windows,
-// unused under the %gs anchor): the island jumps there to deliver a kick it
-// caught in its exit epilogue.
+// lc_latekick entry, in the area header's second slot: the island jumps
+// there to deliver a kick it caught in its exit epilogue.
 func (w *Rewriter) GsAnchor(sp, scratch, busy, kicked uint32, latekick uint64) {
 	w.spSlot, w.scratchSlot, w.busySlot, w.kickedSlot = sp, scratch, busy, kicked
 	binary.LittleEndian.PutUint64(w.tramp[8:], latekick)
@@ -222,13 +224,31 @@ func loadsExit(ins []byte) bool {
 	return bytes.Equal(ins, []byte{0xb8, 0x3c, 0, 0, 0}) || bytes.Equal(ins, []byte{0x48, 0xc7, 0xc0, 0x3c, 0, 0, 0})
 }
 
-// ExitStack makes exit sites jump to entry on the stack whose top the stub
-// keeps at %gs:slot, without touching the guest's stack: a host whose
-// exceptions are dispatched on the faulting stack (Windows) cannot serve the
-// trap there either. entry is stored in the area header.
-func (w *Rewriter) ExitStack(slot uint32, entry uint64) {
-	w.exitSlot = slot
-	binary.LittleEndian.PutUint64(w.tramp[8:], entry)
+// ExitStack makes exit sites jump to the entry the stub keeps at %gs:entry,
+// on the stack whose top it keeps at %gs:slot, without touching the guest's
+// stack: a host whose exceptions are dispatched on the faulting stack
+// (Windows) cannot serve the trap there either.
+func (w *Rewriter) ExitStack(slot, entry uint32) {
+	w.exitSlot, w.exitEntry = slot, entry
+}
+
+// EntrySlot makes trampolines jump to the syscall entry the stub keeps at
+// %gs:slot for each of its threads, instead of the one in the area header:
+// they then hold no address of the stub, so an image rewritten for one stub
+// runs in any other.
+func (w *Rewriter) EntrySlot(slot uint32) {
+	w.entrySlot = slot
+}
+
+// jmpEntry appends a jump to the stub's syscall entry to t, the area's
+// contents so far: through %gs (EntrySlot), else through the area header.
+func (w *Rewriter) jmpEntry(t []byte) []byte {
+	if w.entrySlot != 0 {
+		t = append(t, 0x65, 0xff, 0x24, 0x25)
+		return binary.LittleEndian.AppendUint32(t, w.entrySlot)
+	}
+	t = append(t, 0xff, 0x25)
+	return binary.LittleEndian.AppendUint32(t, uint32(int32(0-(len(t)+4))))
 }
 
 // exitTrampoline emits, for an exit site whose instruction at code[ins:sc]
@@ -236,7 +256,7 @@ func (w *Rewriter) ExitStack(slot uint32, entry uint64) {
 //
 //	<instruction>
 //	mov rsp, %gs:exitSlot
-//	jmp [rip+header+8]
+//	jmp %gs:exitEntry
 func (w *Rewriter) exitTrampoline(code []byte, vaddr uint64, ins, sc int) {
 	at := uint64(len(w.tramp))
 	if at+trampMax > w.limit {
@@ -245,8 +265,8 @@ func (w *Rewriter) exitTrampoline(code []byte, vaddr uint64, ins, sc int) {
 	t := append(w.tramp, code[ins:sc]...)
 	t = append(t, 0x65, 0x48, 0x8b, 0x24, 0x25)
 	t = binary.LittleEndian.AppendUint32(t, w.exitSlot)
-	t = append(t, 0xff, 0x25)
-	t = binary.LittleEndian.AppendUint32(t, uint32(int32(8-(len(t)+4))))
+	t = append(t, 0x65, 0xff, 0x24, 0x25)
+	t = binary.LittleEndian.AppendUint32(t, w.exitEntry)
 	w.tramp = t
 	jmpOver(code, ins, vaddr+uint64(ins), w.base+at)
 	w.Fast++
@@ -260,7 +280,7 @@ func (w *Rewriter) exitTrampoline(code []byte, vaddr uint64, ins, sc int) {
 // than a Go goroutine has:
 //
 //	lea rcx, [rip+R]            ; the resume address
-//	jmp [rip+entry]             ; the stub resumes the guest at R
+//	jmp [entry]                 ; the stub resumes the guest at R
 //	ud2                         ; R-2: where a restart resumes
 //	R: <compare>
 //	jmp <after the compare>
@@ -277,8 +297,7 @@ func (w *Rewriter) afterTrampoline(code []byte, vaddr uint64, sc int) {
 	t := w.tramp
 	t = append(t, 0x48, 0x8d, 0x0d, 0, 0, 0, 0) // lea rcx, [rip+R], patched below
 	lea := len(t)
-	t = append(t, 0xff, 0x25)
-	t = binary.LittleEndian.AppendUint32(t, uint32(int32(0-(len(t)+4))))
+	t = w.jmpEntry(t)
 	t = append(t, 0x0f, 0x0b)
 	r := len(t)
 	w.Restarts = append(w.Restarts, w.base+uint64(r-2))
@@ -415,7 +434,7 @@ func jmpOver(code []byte, ins int, src, dst uint64) {
 //
 //	<instruction>
 //	lea rcx, [rip+after]
-//	jmp [rip+entry]
+//	jmp [entry]
 func (w *Rewriter) trampoline(code []byte, vaddr uint64, ins, sc int) {
 	if at, ok := w.emit(code, vaddr, ins, sc); ok {
 		jmpOver(code, ins, vaddr+uint64(ins), w.base+at)
@@ -466,9 +485,7 @@ func (w *Rewriter) emit(code []byte, vaddr uint64, ins, sc int) (uint64, bool) {
 	if w.tpSlot != 0 {
 		t = append(t, 0x48, 0x8d, 0x0d) // lea rcx, [rip+disp32]
 		t = binary.LittleEndian.AppendUint32(t, uint32(int32(after-(w.base+uint64(len(t))+4))))
-		t = append(t, 0xff, 0x25) // jmp [rip+entry]
-		t = binary.LittleEndian.AppendUint32(t, uint32(int32(0-(len(t)+4))))
-		w.tramp = t
+		w.tramp = w.jmpEntry(t)
 		return at, true
 	}
 	// lea r11, [rip+disp32] to the resume address.
