@@ -48,3 +48,7 @@ func TestRecursiveBind(t *testing.T) { runC(t, "rbind.c", "ALL OK") }
 // in it, refuses what Linux's do_move_mount refuses, and propagates into a
 // shared destination.
 func TestMsMove(t *testing.T) { runC(t, "mntmove.c", "ALL OK") }
+
+// A noexec mount, or a bind of one, refuses execve, a nodev mount refuses a
+// device open, and a remount sets the per-mount flags it names.
+func TestMountFlags(t *testing.T) { runC(t, "mntflags.c", "nodev checked\nALL OK") }

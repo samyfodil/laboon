@@ -25,6 +25,10 @@ const (
 	msRemount    = 0x20
 	msBind       = 0x1000
 	msMove       = 0x2000
+	msNosuid     = 0x2
+	msNodev      = 0x4
+	msNoexec     = 0x8
+	msMntFlags   = msNosuid | msNodev | msNoexec | 0x400 | 0x800 | 0x200000 | 0x1000000 // the per-mount flags it keeps: nosuid, nodev, noexec and the atime ones
 	msRec        = 0x4000
 	msPrivate    = 0x40000
 	msSlave      = 0x80000
@@ -63,6 +67,7 @@ type dynMount struct {
 	group      int    // its peer group, 0 if it is not shared
 	master     int    // the peer group it receives from, 0 if it is not a slave
 	unbindable bool
+	flags      uint64 // its per-mount flags (msMntFlags)
 	desc       mntDesc
 }
 
@@ -385,9 +390,9 @@ func (g *dguest) mountMem(pt namespace.Loc, data string, src mntSrc) int64 {
 	return g.mountOn(pt, t, src, nil, nil)
 }
 
-// remount makes a mount read-only or writable again (MS_RDONLY), and changes a
-// tmpfs mount's size= and nr_inodes= as the kernel's remount does. Other
-// remounts change only flags laboon does not model.
+// remount makes a mount read-only or writable again (MS_RDONLY), sets its
+// per-mount flags to those given, as Linux's remount does with or without
+// MS_BIND, and changes a tmpfs mount's size= and nr_inodes=.
 func (g *dguest) remount(tgtAddr, flags, dataAddr uint64) int64 {
 	loc, e := g.lookupLoc(lxAtFdcwd, tgtAddr, true)
 	if e != 0 {
@@ -399,7 +404,7 @@ func (g *dguest) remount(tgtAddr, flags, dataAddr uint64) int64 {
 	}
 	t, tmp := base.(tmpfsFS)
 	tmp = tmp && loc.Node != nil && loc.Node.ID() == t.Root().ID()
-	if idx < 0 && !tmp {
+	if idx < 0 && !tmp && !g.isMountRoot(loc) {
 		return 0
 	}
 	if !g.ps.cred.capable(capSysAdmin) {
@@ -408,6 +413,7 @@ func (g *dguest) remount(tgtAddr, flags, dataAddr uint64) int64 {
 	if idx >= 0 {
 		g.setMountRO(loc, flags&msRdonly != 0)
 	}
+	g.setMountFlags(loc, flags)
 	if flags&msBind != 0 || !tmp {
 		return 0
 	}
@@ -420,6 +426,64 @@ func (g *dguest) remount(tgtAddr, flags, dataAddr uint64) int64 {
 		return sErr(osErrno(err))
 	}
 	return 0
+}
+
+// isMountRoot is whether loc is the root of a mount of g's namespace.
+func (g *dguest) isMountRoot(loc namespace.Loc) bool {
+	fs := g.dfs
+	fs.dynMu.Lock()
+	defer fs.dynMu.Unlock()
+	return loc.Node != nil && rootOf(fs.dynMounts, g.mntns(), loc) >= 0
+}
+
+// setMountFlags sets the per-mount flags of the mount of g's namespace whose
+// root loc is, and the options mountinfo shows for it.
+func (g *dguest) setMountFlags(loc namespace.Loc, flags uint64) {
+	fs := g.dfs
+	fs.dynMu.Lock()
+	defer fs.dynMu.Unlock()
+	if loc.Node == nil {
+		return
+	}
+	i := rootOf(fs.dynMounts, g.mntns(), loc)
+	if i < 0 {
+		return
+	}
+	ms := slices.Clone(fs.dynMounts)
+	ms[i].flags = flags & msMntFlags
+	ms[i].desc.opts = mntOpts(ms[i].mfs, flags)
+	fs.dynMounts = ms
+}
+
+// mountFlagsOf is the per-mount flags of the mount of g's namespace a walk
+// found loc in: the deepest at or above its path whose filesystem it is in,
+// else, for a filesystem each view makes itself, the one its path is in.
+func (g *dguest) mountFlagsOf(loc namespace.Loc) uint64 {
+	fs := g.dfs
+	fs.dynMu.Lock()
+	ms := fs.dynMounts
+	fs.dynMu.Unlock()
+	ns, p := g.mntns(), cleanAbs(loc.Path)
+	best, bl := -1, -1
+	for i, m := range ms {
+		if m.ns != ns || m.mfs == nil || m.mfs != loc.FS {
+			continue
+		}
+		l := 0
+		if _, ok := below(p, m.at); ok {
+			l = len(m.at) + 1
+		}
+		if l >= bl {
+			best, bl = i, l
+		}
+	}
+	if best < 0 {
+		best = mtop(ms, ns, p)
+	}
+	if best < 0 {
+		return 0
+	}
+	return ms[best].flags
 }
 
 // dynMountAt is the index of the mount(2) mount whose root loc is, as
@@ -612,7 +676,7 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 	fs.dynMu.Lock()
 	ms := slices.Clone(fs.dynMounts)
 	ns := g.mntns()
-	n := dynMount{at: cleanAbs(pt.Path), mfs: mfs, ns: ns, pt: pt, id: fs.newMntID(), root: "/",
+	n := dynMount{at: cleanAbs(pt.Path), mfs: mfs, ns: ns, pt: pt, id: fs.newMntID(), root: "/", flags: src.flags & msMntFlags,
 		desc: mntDesc{fstype: src.fstype, source: src.source, opts: mntOpts(mfs, src.flags), super: "rw"}}
 	s := bindSource(ms, ns, src.bind)
 	if s >= 0 {
@@ -624,6 +688,7 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 		rel, _ := below(src.bind, from.at)
 		n.sb, n.root, n.group, n.master = from.sb, joinRel(from.root, rel), from.group, from.master
 		n.desc.fstype, n.desc.source, n.desc.super, n.desc.dev = from.desc.fstype, from.desc.source, from.desc.super, from.desc.dev
+		n.flags, n.desc.opts = from.flags, mntOpts(mfs, from.flags) // a bind keeps its source's per-mount flags
 	}
 	if n.sb == 0 {
 		n.sb = n.id

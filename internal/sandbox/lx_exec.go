@@ -334,6 +334,9 @@ func (g *dguest) progExec(po progOpen) lxErrno {
 	if c, ok := g.fsCred(); ok && !g.dacFile(&c, fi, mayExec) {
 		return lxEACCES
 	}
+	if po.loc.Node != nil && g.mountFlagsOf(po.loc)&msNoexec != 0 {
+		return lxEACCES
+	}
 	return 0
 }
 

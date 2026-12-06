@@ -637,7 +637,7 @@ func (fs *dfs) baseMounts() {
 	var ids []int
 	for _, b := range list {
 		m := dynMount{at: cleanAbs(b.at), mfs: b.mfs, base: true, id: fs.newMntID(), root: "/", desc: b.desc,
-			release: func() {}, keep: func() func() { return func() {} }}
+			flags: optFlags(b.desc.opts), release: func() {}, keep: func() func() { return func() {} }}
 		m.sb, m.home = m.id, m.at
 		switch {
 		case b.parent >= 0:
@@ -650,6 +650,15 @@ func (fs *dfs) baseMounts() {
 		ids = append(ids, m.id)
 		fs.dynMounts = append(fs.dynMounts, m)
 	}
+}
+
+// optFlags is the per-mount flags mountinfo options name.
+func optFlags(opts string) uint64 {
+	var f uint64
+	for _, o := range strings.Split(opts, ",") {
+		f |= map[string]uint64{"nosuid": msNosuid, "nodev": msNodev, "noexec": msNoexec}[o]
+	}
+	return f
 }
 
 // fsTypeName is the filesystem type mountinfo names for mfs, by its statfs
@@ -674,10 +683,11 @@ func fsTypeName(mfs core.FileSystem) string {
 	return "none"
 }
 
-// mntOpts is the per-mount options a mount made with flags shows.
+// mntOpts is the per-mount options a mount of mfs (nil for a filesystem
+// each view makes itself, read-only as flags says) with flags shows.
 func mntOpts(mfs core.FileSystem, flags uint64) string {
 	o := "rw"
-	if core.IsReadOnly(mfs) {
+	if mfs == nil && flags&msRdonly != 0 || mfs != nil && core.IsReadOnly(mfs) {
 		o = "ro"
 	}
 	for _, f := range []struct {
