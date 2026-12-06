@@ -38,3 +38,8 @@ func TestSetnsAll(t *testing.T) { runC(t, "setnsall.c", "ALL OK") }
 // cloned without CLONE_FS has its own working directory, and clone refuses
 // the flag combinations and the unprivileged caller Linux refuses.
 func TestCloneNamespaces(t *testing.T) { runC(t, "clonens.c", "ALL OK") }
+
+// A recursive bind takes the mounts below its source along but an unbindable
+// one, propagates whole to its destination's peers, and a detaching umount of
+// it takes the copies too.
+func TestRecursiveBind(t *testing.T) { runC(t, "rbind.c", "ALL OK") }

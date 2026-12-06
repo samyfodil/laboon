@@ -68,6 +68,7 @@ type mntSrc struct {
 	fstype, source string
 	flags          uint64
 	bind           string
+	rec            bool   // a recursive bind: the mounts below the source come too
 	root           string // the root mountinfo names, where it is not the filesystem's own
 }
 
@@ -170,9 +171,9 @@ func (g *dguest) mount(srcAddr, tgtAddr, fsAddr, flags, dataAddr uint64) int64 {
 			return g.mountNs(pt, n)
 		}
 		// The target then resolves to the source's node through a bind.Bind
-		// filesystem, on the same confined backend and chokepoint. MS_REC is a
-		// plain bind: submounts under the source are not replicated.
-		return g.mountOn(pt, bind.Bind(src.FS, src.Node), mntSrc{bind: cleanAbs(src.Path), flags: flags}, nil, nil)
+		// filesystem, on the same confined backend and chokepoint; MS_REC
+		// takes the mounts below the source along (bindTree).
+		return g.mountOn(pt, bind.Bind(src.FS, src.Node), mntSrc{bind: cleanAbs(src.Path), flags: flags, rec: flags&msRec != 0}, nil, nil)
 	}
 	fstype, err := g.readCStr(fsAddr)
 	if err != nil {
@@ -558,7 +559,8 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 	ns := g.mntns()
 	n := dynMount{at: cleanAbs(pt.Path), mfs: mfs, ns: ns, pt: pt, id: fs.newMntID(), root: "/",
 		desc: mntDesc{fstype: src.fstype, source: src.source, opts: mntOpts(mfs, src.flags), super: "rw"}}
-	if s := bindSource(ms, ns, src.bind); s >= 0 {
+	s := bindSource(ms, ns, src.bind)
+	if s >= 0 {
 		from := ms[s]
 		if from.unbindable {
 			fs.dynMu.Unlock()
@@ -584,8 +586,17 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 	}
 	n.release, n.keep = end, again
 	ms = append(ms, n)
+	tree := []int{len(ms) - 1}
+	if src.rec && s >= 0 {
+		ms, tree = fs.bindTree(ms, s, src.bind, tree[0])
+	}
 	if d >= 0 {
-		ms = fs.propagate(ms, d, len(ms)-1)
+		for _, t := range tree[1:] {
+			if ms[d].group != 0 && ms[t].group == 0 {
+				ms[t].group = fs.newGroup()
+			}
+		}
+		ms = fs.propagate(ms, d, tree)
 	}
 	fs.dynMounts = ms
 	fs.dynMu.Unlock()
