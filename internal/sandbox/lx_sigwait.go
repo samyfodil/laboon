@@ -98,7 +98,14 @@ func (g *dguest) rtSigtimedwait(setAddr, infoAddr, tsAddr, size uint64) int64 {
 	}
 	t := sr.thread(g.pid)
 	for {
-		if s, si := g.dequeue(set); s != 0 {
+		if sigTakeHook != nil {
+			sigTakeHook(g, set, true, -1)
+		}
+		s, si := g.dequeue(set)
+		if sigTakeHook != nil {
+			sigTakeHook(g, set, true, s)
+		}
+		if s != 0 {
 			if infoAddr != 0 {
 				var ib [128]byte
 				put32(ib[:], uint32(s))
