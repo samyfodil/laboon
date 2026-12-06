@@ -146,12 +146,12 @@ func (g *dguest) cgroupOfFd(fd uint64) (*cgGroup, lxErrno) {
 	return cg, 0
 }
 
-// cgNsOf is the root of ps's cgroup namespace. The caller holds dfs.mu.
-func (s *cgStore) cgNsOf(ps *pstate) *cgGroup {
-	if ps.cgns == nil {
+// cgNsOf is the root of cgroup namespace ns, nil being the hierarchy's.
+func (s *cgStore) cgNsOf(ns *cgGroup) *cgGroup {
+	if ns == nil {
 		return s.root
 	}
-	return ps.cgns
+	return ns
 }
 
 // tasks is how many tasks ps counts as in a pids cgroup: its threads, a
@@ -676,27 +676,22 @@ func (s *cgStore) pidsCurrentOf(g *cgGroup, _ *dguest) string {
 	return fmt.Sprintf("%d\n", s.counts()[g])
 }
 
-// procCgroup is /proc/<pid>/cgroup of p as r reads it: p's cgroup's path from
-// r's cgroup namespace's root.
+// procCgroup is /proc/<pid>/cgroup of p as g reads it: p's cgroup's path from
+// g's cgroup namespace's root.
 func (g *dguest) procCgroup(p *dguest) []byte {
 	s := g.dfs.cgStore()
 	g.dfs.mu.Lock()
 	defer g.dfs.mu.Unlock()
-	return []byte("0::" + s.cgOf(p.ps).rel(s.cgNsOf(g.ps)) + "\n")
+	return []byte("0::" + s.cgOf(p.ps).rel(s.cgNsOf(g.namespaces().cgns)) + "\n")
 }
 
-// cgNsID is the inode of ps's cgroup namespace, for /proc/<pid>/ns/cgroup.
-// The caller holds dfs.mu.
-func (s *cgStore) cgNsID(ps *pstate) uint64 {
-	if ps.cgns == nil {
+// cgNsID is the inode of cgroup namespace ns, for /proc/<pid>/ns/cgroup.
+func cgNsID(ns *cgGroup) uint64 {
+	if ns == nil {
 		return 4026531835 // the initial cgroup namespace
 	}
-	return 4026540000 + 0x10000 + uint64(ps.cgns.id)
+	return 4026540000 + 0x10000 + uint64(ns.id)
 }
-
-// newCgroupNs roots ps's cgroup namespace at its cgroup, as clone or unshare
-// with CLONE_NEWCGROUP does. The caller holds dfs.mu.
-func (s *cgStore) newCgroupNs(ps *pstate) { ps.cgns = s.cgOf(ps) }
 
 // cgroupMountRoot is the cgroup a cgroup2 mount by g shows as its root: its
 // cgroup namespace's.
@@ -704,5 +699,5 @@ func (g *dguest) cgroupMountRoot() string {
 	s := g.dfs.cgStore()
 	g.dfs.mu.Lock()
 	defer g.dfs.mu.Unlock()
-	return s.cgNsOf(g.ps).path
+	return s.cgNsOf(g.namespaces().cgns).path
 }

@@ -1,0 +1,29 @@
+package sandbox
+
+import "testing"
+
+// Mount propagation as Linux has it: shared peers (bind mounts and a new
+// mount namespace's copies) send and receive mounts and umounts, a slave only
+// receives, a private mount isolates, an unbindable one refuses a bind, and
+// mountinfo shows shared:, master:, propagate_from: and unbindable.
+func TestMountPropagation(t *testing.T) { runC(t, "mntprop.c", "ALL OK") }
+
+// setns through a descriptor that is not a namespace file, or a namespace
+// file of another kind than nstype, is EINVAL and moves the caller nowhere.
+func TestSetnsNotNamespace(t *testing.T) { runC(t, "setnsbad.c", "SETNSBAD-OK") }
+
+// pivot_root moves the old root's mount to put_old, where a propagation
+// change, a detaching umount and rmdir act on it, and makes the new root's
+// mount the root; its EINVAL, EBUSY and ENOTDIR cases are Linux's.
+func TestPivotRoot(t *testing.T) { runC(t, "pivotroot.c", "ALL OK") }
+
+// runc's pivot_root(".", ".") stacks the old root on the new one and detaches
+// it, leaving the new root the namespace's root mount: its own mounts stay
+// reachable though its mount point (in a bind the old root took with it) is
+// gone, as docker's daemon root bound on itself makes it.
+func TestPivotRootStacked(t *testing.T) { runC(t, "pivotstack.c", "ALL OK") }
+
+// Namespaces are a task's: one thread's unshare of a mount (with dockerd's
+// rslave, bind, pivot_root and detach), network or UTS namespace moves only
+// that thread, and a thread made afterwards shares its creator's.
+func TestTaskNamespaces(t *testing.T) { runC(t, "taskns.c", "ALL OK") }

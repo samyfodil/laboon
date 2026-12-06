@@ -127,3 +127,31 @@ func TestNftDispatch(t *testing.T) {
 
 // cstrb is a NUL-terminated string attribute value.
 func cstrb(s string) []byte { return append([]byte(s), 0) }
+
+// A dumped rule's handle is 8-byte aligned, the padding before it being
+// NFTA_RULE_PAD (8 in linux/netfilter/nf_tables.h): libnftnl validates
+// NFTA_RULE_ID (9) as a u32, so an empty attribute of that type makes
+// iptables-nft abort its listing ("kernel ABI is broken").
+func TestNftRuleMsgPad(t *testing.T) {
+	const rulePad, ruleID = 8, 9
+	for _, table := range []string{"nat", "filter"} {
+		tbl := &nftTable{family: 2, name: table}
+		m := tbl.ruleMsg(&nftChain{name: "F1"}, &nftRule{handle: 3, exprs: []byte{4, 0, 1, 0}}, 0, 1, 1)
+		b := m[nlmsgHdrLen+nfgenmsgLen:]
+		for off := 0; off+4 <= len(b); {
+			l, typ := int(rd16(b[off:])), rd16(b[off+2:])&0x3fff
+			switch typ {
+			case nftaRuleHandle:
+				if (nlmsgHdrLen+nfgenmsgLen+off+4)%8 != 0 {
+					t.Errorf("%s: handle at %d is not 8-byte aligned", table, off)
+				}
+			case ruleID:
+				t.Errorf("%s: an NFTA_RULE_ID attribute of %d bytes", table, l-4)
+			case rulePad, nftaRuleTable, nftaRuleChain, nftaRuleExpressions:
+			default:
+				t.Errorf("%s: unexpected attribute %d", table, typ)
+			}
+			off += (l + 3) &^ 3
+		}
+	}
+}

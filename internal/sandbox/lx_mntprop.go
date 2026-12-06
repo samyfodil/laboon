@@ -1,0 +1,656 @@
+package sandbox
+
+import (
+	"bytes"
+	"fmt"
+	"path"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/samyfodil/laboon/core"
+	"github.com/samyfodil/laboon/internal/namespace"
+)
+
+// Mount propagation, as Documentation/filesystems/sharedsubtree.rst has it.
+// Every mount of every mount namespace is a record in dfs.dynMounts: the ones
+// each view mounts itself (the root, the pseudo filesystems, Config.Mounts)
+// as base records, and the mount(2) mounts. A record names its peer group
+// (group) and the group it receives from (master), as mountinfo shows them;
+// a mount or umount under a shared mount reaches the corresponding place in
+// every peer of it and, one way, in every slave.
+
+const (
+	msSilent  = 0x8000
+	mntDetach = 2
+)
+
+// mntDesc is what mountinfo shows of a mount besides its place in the tree.
+type mntDesc struct {
+	fstype, source string
+	opts, super    string // the mount's options and its filesystem's
+	dev            uint64 // where the record has no filesystem of its own (a per-view pseudo filesystem)
+}
+
+// cleanAbs is p as a clean absolute path.
+func cleanAbs(p string) string { return path.Clean("/" + p) }
+
+// below is p's path under the directory at ("" for at itself), false when p
+// is neither at nor under it. Both are clean absolute paths.
+func below(p, at string) (string, bool) {
+	switch {
+	case p == at:
+		return "", true
+	case at == "/":
+		return p, true
+	case strings.HasPrefix(p, at+"/"):
+		return p[len(at):], true
+	}
+	return "", false
+}
+
+// joinRel is the path rel (as below gives it) under at.
+func joinRel(at, rel string) string {
+	switch {
+	case rel == "":
+		return at
+	case at == "/":
+		return rel
+	}
+	return at + rel
+}
+
+func (fs *dfs) newMntID() int {
+	if fs.nextMntID == 0 {
+		fs.nextMntID = 21
+	}
+	fs.nextMntID++
+	return fs.nextMntID - 1
+}
+
+func (fs *dfs) newGroup() int {
+	fs.nextGroup++
+	return fs.nextGroup
+}
+
+// mtop is the index of the mount of namespace ns that p is in: the topmost of
+// the deepest mount points at or above p; -1 if none.
+func mtop(ms []dynMount, ns int, p string) int {
+	best, bl := -1, -1
+	for i, m := range ms {
+		if m.ns != ns {
+			continue
+		}
+		if _, ok := below(p, m.at); ok && len(m.at) >= bl {
+			best, bl = i, len(m.at)
+		}
+	}
+	return best
+}
+
+// rootOf is the index of the mount of namespace ns whose root a walk found at
+// loc: the topmost at loc's path, else, for a held directory whose path is
+// stale, the mount whose filesystem's root it is; -1 when loc is not a
+// mount's root.
+func rootOf(ms []dynMount, ns int, loc namespace.Loc) int {
+	p := cleanAbs(loc.Path)
+	for i := len(ms) - 1; i >= 0; i-- {
+		m := ms[i]
+		if m.ns != ns || m.at != p {
+			continue
+		}
+		if m.mfs == nil || loc.FS == m.mfs || loc.Node != nil && loc.Node.ID() == m.mfs.Root().ID() {
+			return i
+		}
+	}
+	if loc.Node == nil {
+		return -1
+	}
+	for i := len(ms) - 1; i >= 0; i-- {
+		if m := ms[i]; m.ns == ns && m.mfs != nil && loc.FS == m.mfs && loc.Node.ID() == m.mfs.Root().ID() {
+			return i
+		}
+	}
+	return -1
+}
+
+// mountOf is the index of the mount of namespace ns a walk found loc in, -1
+// if none.
+func mountOf(ms []dynMount, ns int, loc namespace.Loc) int {
+	if i := rootOf(ms, ns, loc); i >= 0 {
+		return i
+	}
+	return mtop(ms, ns, cleanAbs(loc.Path))
+}
+
+func indexOfID(ms []dynMount, id int) int {
+	return slices.IndexFunc(ms, func(m dynMount) bool { return m.id == id })
+}
+
+func hasChild(ms []dynMount, id int, skip map[int]bool) bool {
+	for i, m := range ms {
+		if m.parent == id && !skip[i] {
+			return true
+		}
+	}
+	return false
+}
+
+// subtree adds the mounts below ms[i] (its children, theirs...) to set.
+func subtree(ms []dynMount, i int, set map[int]bool) {
+	set[i] = true
+	for j, m := range ms {
+		if m.parent == ms[i].id && m.ns == ms[i].ns && !set[j] {
+			subtree(ms, j, set)
+		}
+	}
+}
+
+// receivers is the mounts a propagation from ms[d] reaches: its peers and
+// the slaves of its group, theirs in turn, d excluded.
+func receivers(ms []dynMount, d int) []int {
+	if ms[d].group == 0 {
+		return nil
+	}
+	var out []int
+	seen := map[int]bool{ms[d].group: true}
+	groups := []int{ms[d].group}
+	for len(groups) > 0 {
+		g := groups[0]
+		groups = groups[1:]
+		for i, m := range ms {
+			switch {
+			case i == d:
+			case m.group == g:
+				out = append(out, i)
+			case m.master == g && m.group == 0:
+				out = append(out, i)
+			case m.master == g && !seen[m.group]:
+				seen[m.group] = true
+				groups = append(groups, m.group)
+			}
+		}
+	}
+	return out
+}
+
+// corresponding is where in ms[r] the place p of ms[d] (a mount of the same
+// filesystem) is, false when ms[r] does not show it.
+func corresponding(ms []dynMount, d, r int, p string) (string, bool) {
+	D, R := ms[d], ms[r]
+	if D.sb != R.sb {
+		return "", false
+	}
+	rel, ok := below(p, D.at)
+	if !ok {
+		return "", false
+	}
+	in, ok := below(joinRel(D.root, rel), R.root)
+	if !ok {
+		return "", false
+	}
+	return joinRel(R.at, in), true
+}
+
+// propagate copies the new mount ms[n], mounted in ms[d], into every mount a
+// propagation from d reaches and shows its mount point. A copy in a peer of d
+// is a peer of n; one in a slave receives from n's group, and is a peer of
+// the other copies in that slave's own peer group if it has one. A slave
+// receives from the nearest group up its chain that got a copy.
+func (fs *dfs) propagate(ms []dynMount, d, n int) []dynMount {
+	if ms[d].group == 0 {
+		return ms
+	}
+	type wave struct{ group, copyGroup, copyMaster int }
+	waves := []wave{{ms[d].group, ms[n].group, ms[n].master}}
+	seen := map[int]bool{ms[d].group: true}
+	end := len(ms)
+	for len(waves) > 0 {
+		w := waves[0]
+		waves = waves[1:]
+		made := false
+		for i := 0; i < end; i++ {
+			if i != d && i != n && ms[i].group == w.group {
+				var ok bool
+				if ms, ok = fs.copyTo(ms, d, n, i, w.copyGroup, w.copyMaster); ok {
+					made = true
+				}
+			}
+		}
+		from := w.copyMaster
+		if made || w.group == ms[d].group {
+			from = w.copyGroup
+		}
+		for i := 0; i < end; i++ {
+			m := ms[i]
+			switch {
+			case m.master != w.group || i == n:
+			case m.group == 0:
+				ms, _ = fs.copyTo(ms, d, n, i, 0, from)
+			case !seen[m.group]:
+				seen[m.group] = true
+				waves = append(waves, wave{m.group, fs.newGroup(), from})
+			}
+		}
+	}
+	return ms
+}
+
+// copyTo mounts a copy of ms[n] (mounted in ms[d]) at the corresponding place
+// in ms[r], if r shows it, in peer group group receiving from master.
+func (fs *dfs) copyTo(ms []dynMount, d, n, r, group, master int) ([]dynMount, bool) {
+	at, ok := corresponding(ms, d, r, ms[n].at)
+	if !ok {
+		return ms, false
+	}
+	R, c := ms[r], ms[n]
+	c.id, c.parent, c.ns, c.at = fs.newMntID(), R.id, R.ns, at
+	c.group, c.master = group, master
+	c.pt = namespace.Loc{Path: at}
+	if ms[n].pt.Node != nil {
+		c.pt.FS, c.pt.Node = R.mfs, ms[n].pt.Node
+		if c.pt.FS == nil {
+			c.pt.FS = ms[n].pt.FS
+		}
+	}
+	c.release = ms[n].keep()
+	return append(ms, c), true
+}
+
+// umountSet is what an umount of ms[i] takes, i included: the mounts below
+// it for a detach, and each copy that a propagation from its parent reaches
+// at its place that has no mounts of its own.
+func umountSet(ms []dynMount, i int, detach bool) map[int]bool {
+	set := map[int]bool{}
+	if detach {
+		subtree(ms, i, set)
+	} else {
+		set[i] = true
+	}
+	for _, j := range sortedKeys(set) {
+		p := indexOfID(ms, ms[j].parent)
+		if p < 0 || ms[p].ns != ms[j].ns {
+			continue
+		}
+		for _, r := range receivers(ms, p) {
+			at, ok := corresponding(ms, p, r, ms[j].at)
+			if !ok {
+				continue
+			}
+			c := -1
+			for k, m := range ms {
+				if m.parent == ms[r].id && m.at == at && !m.base {
+					c = k
+				}
+			}
+			if c >= 0 && !set[c] && !hasChild(ms, ms[c].id, set) {
+				set[c] = true
+			}
+		}
+	}
+	return set
+}
+
+// preorder is ms[i] and the mounts below it, each before the mounts on it and
+// those in slice order, leaving out skip's and theirs.
+func preorder(ms []dynMount, i int, skip map[int]bool) []int {
+	out := []int{i}
+	for j, m := range ms {
+		if m.parent == ms[i].id && m.ns == ms[i].ns && j != i && !skip[j] {
+			out = append(out, preorder(ms, j, skip)...)
+		}
+	}
+	return out
+}
+
+// pivotMounts is ms after a pivot_root(new_root, put_old) in namespace ns by a
+// process whose root is root, nl and ol being where the walks of new_root and
+// put_old ended, as Linux's: the mount new_root is the root of takes the old
+// root mount's place, and the old root mount goes onto put_old, which is at
+// or below new_root. The mounts keep the run's coordinates, the process root
+// being where the new root mount is: the new root's stay where they are, and
+// the old root's move below put_old. A mount and the one under it at one
+// place keep their order, so a view stacks them the same way, and the old
+// root, on put_old, comes before the mounts below a new root it is put on, as
+// a walk from that root reaches those rather than the old root's.
+func pivotMounts(ms []dynMount, ns int, root, nl, ol namespace.Loc) ([]dynMount, lxErrno) {
+	ri, ni, oi := mountOf(ms, ns, root), mountOf(ms, ns, nl), mountOf(ms, ns, ol)
+	if ri < 0 || ni < 0 || oi < 0 {
+		return nil, lxEINVAL
+	}
+	shared := func(id int) bool {
+		j := indexOfID(ms, id)
+		return j >= 0 && ms[j].ns == ns && ms[j].group != 0
+	}
+	if ms[oi].group != 0 || shared(ms[ni].parent) || shared(ms[ri].parent) {
+		return nil, lxEINVAL
+	}
+	if ni == ri || oi == ri {
+		return nil, lxEBUSY
+	}
+	if rootOf(ms, ns, root) != ri || rootOf(ms, ns, nl) != ni {
+		return nil, lxEINVAL // not a mount point
+	}
+	inRoot, inNew := map[int]bool{}, map[int]bool{}
+	subtree(ms, ri, inRoot)
+	subtree(ms, ni, inNew)
+	put, from := cleanAbs(ol.Path), ms[ri].at
+	if _, ok := below(put, ms[ni].at); !ok || !inNew[oi] || !inRoot[ni] {
+		return nil, lxEINVAL
+	}
+	newSeq, oldSeq := preorder(ms, ni, nil), preorder(ms, ri, inNew)
+	seq := slices.Concat(newSeq, oldSeq)
+	if put == ms[ni].at {
+		seq = slices.Concat(newSeq[:1], oldSeq, newSeq[1:])
+	}
+	out := make([]dynMount, 0, len(ms))
+	for i, m := range ms {
+		if !inRoot[i] {
+			out = append(out, m)
+		}
+	}
+	for _, i := range seq {
+		m := ms[i]
+		switch i {
+		case ri:
+			m.parent = ms[oi].id
+		case ni:
+			m.parent = ms[ri].parent
+		}
+		if !inNew[i] {
+			if rel, ok := below(m.at, from); ok {
+				m.at = joinRel(put, rel)
+				m.pt.Path = m.at
+			}
+		}
+		out = append(out, m)
+	}
+	return out, 0
+}
+
+func sortedKeys(set map[int]bool) []int {
+	out := make([]int, 0, len(set))
+	for i := range set {
+		out = append(out, i)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// dropRecs splits ms into the records kept and those in drop. A peer group
+// left with no member passes its slaves to its master, as Linux's
+// umount_tree leaves them, or makes them private when it had none.
+func dropRecs(ms []dynMount, drop func(int, dynMount) bool) (kept, gone []dynMount) {
+	for i, m := range ms {
+		if drop(i, m) {
+			gone = append(gone, m)
+		} else {
+			kept = append(kept, m)
+		}
+	}
+	for changed := len(gone) > 0; changed; {
+		changed = false
+		for _, r := range gone {
+			if r.group == 0 || slices.ContainsFunc(kept, func(k dynMount) bool { return k.group == r.group }) {
+				continue
+			}
+			for j := range kept {
+				if kept[j].master == r.group {
+					kept[j].master = r.master
+					changed = true
+				}
+			}
+		}
+	}
+	return kept, gone
+}
+
+// makeSlave makes ms[i] a slave of its peer group, as Linux's do_make_slave:
+// one with no peers keeps its own master (none makes it private) and passes
+// its slaves to that master.
+func makeSlave(ms []dynMount, i int) {
+	g, master := ms[i].group, ms[i].master
+	if g == 0 {
+		return
+	}
+	ms[i].group = 0
+	for j, m := range ms {
+		if j != i && m.group == g {
+			ms[i].master = g
+			return
+		}
+	}
+	for j := range ms {
+		if ms[j].master == g {
+			ms[j].master = master
+		}
+	}
+}
+
+// changePropagation serves mount(2) with a propagation flag: the target must
+// be a mount's root, and MS_REC changes the mounts below it too.
+func (g *dguest) changePropagation(tgtAddr, flags uint64) int64 {
+	typ := flags &^ (msRec | msSilent)
+	switch typ {
+	case msShared, msSlave, msPrivate, msUnbindable:
+	default:
+		return sErr(lxEINVAL)
+	}
+	if !g.ps.cred.capable(capSysAdmin) {
+		return sErr(lxEPERM)
+	}
+	loc, e := g.lookupLoc(lxAtFdcwd, tgtAddr, true)
+	if e != 0 {
+		return sErr(e)
+	}
+	fs := g.dfs
+	fs.dynMu.Lock()
+	defer fs.dynMu.Unlock()
+	ms := slices.Clone(fs.dynMounts)
+	i := rootOf(ms, g.mntns(), loc)
+	if i < 0 {
+		return sErr(lxEINVAL)
+	}
+	set := map[int]bool{i: true}
+	if flags&msRec != 0 {
+		subtree(ms, i, set)
+	}
+	for _, j := range sortedKeys(set) {
+		switch typ {
+		case msShared:
+			if ms[j].group == 0 {
+				ms[j].group = fs.newGroup()
+			}
+			ms[j].unbindable = false
+		default:
+			makeSlave(ms, j)
+			if typ != msSlave {
+				ms[j].master = 0
+				ms[j].unbindable = typ == msUnbindable
+			}
+		}
+	}
+	fs.dynMounts = ms
+	return 0
+}
+
+// baseMounts records the mounts every view of the root namespace makes
+// itself. They start private, as the kernel makes them and a container's
+// are: no init system has made them shared, so a new mount namespace's copy
+// of them receives nothing from the root namespace until a mount is made
+// shared. dynMu held.
+func (fs *dfs) baseMounts() {
+	type base struct {
+		parent int
+		at     string
+		mfs    core.FileSystem
+		desc   mntDesc
+	}
+	const pseudo = "rw,nosuid,nodev,noexec,relatime"
+	list := []base{
+		{-1, "/", fs.overlay, mntDesc{fstype: "overlay", source: "overlay", opts: "rw,relatime", super: "rw"}},
+		{0, "/proc", nil, mntDesc{fstype: "proc", source: "proc", opts: pseudo, super: "rw", dev: devProc}},
+		{0, "/sys", nil, mntDesc{fstype: "sysfs", source: "sysfs", opts: "ro,nosuid,nodev,noexec,relatime", super: "ro", dev: devSys}},
+		{2, cgRoot, nil, mntDesc{fstype: "cgroup2", source: "cgroup2", opts: "ro,nosuid,nodev,noexec,relatime", super: "rw,nsdelegate", dev: lxMakedev(0, 26)}},
+		{0, "/dev", nil, mntDesc{fstype: "devtmpfs", source: "devtmpfs", opts: "rw,nosuid,relatime", super: "rw,mode=755", dev: devDevtmp}},
+		{4, "/dev/pts", nil, mntDesc{fstype: "devpts", source: "devpts", opts: "rw,nosuid,noexec,relatime", super: "rw,gid=5,mode=620,ptmxmode=000", dev: lxMakedev(0, 23)}},
+	}
+	if shm := fs.shmFS(); shm != nil {
+		list = append(list, base{4, "/dev/shm", shm, mntDesc{fstype: "tmpfs", source: "shm", opts: "rw,nosuid,nodev", super: "rw"}})
+	}
+	for _, b := range fs.binds {
+		list = append(list, base{-2, b.at, b.mfs, mntDesc{fstype: fsTypeName(b.mfs), source: "none", opts: mntOpts(b.mfs, 0), super: "rw"}})
+	}
+	var ids []int
+	for _, b := range list {
+		m := dynMount{at: cleanAbs(b.at), mfs: b.mfs, base: true, id: fs.newMntID(), root: "/", desc: b.desc,
+			release: func() {}, keep: func() func() { return func() {} }}
+		m.sb, m.home = m.id, m.at
+		switch {
+		case b.parent >= 0:
+			m.parent = ids[b.parent]
+		case b.parent == -2:
+			if p := mtop(fs.dynMounts, 0, path.Dir(m.at)); p >= 0 {
+				m.parent = fs.dynMounts[p].id
+			}
+		}
+		ids = append(ids, m.id)
+		fs.dynMounts = append(fs.dynMounts, m)
+	}
+}
+
+// fsTypeName is the filesystem type mountinfo names for mfs, by its statfs
+// magic.
+func fsTypeName(mfs core.FileSystem) string {
+	if sf, ok := mfs.(core.StatFSer); ok {
+		if st, err := sf.StatFS(mfs.Root()); err == nil {
+			switch uint64(st.Type) {
+			case tmpfsMagic:
+				return "tmpfs"
+			case lxOverlayfsMagic:
+				return "overlay"
+			case procMagic:
+				return "proc"
+			case sysfsMagic:
+				return "sysfs"
+			case nsfsMagic:
+				return "nsfs"
+			}
+		}
+	}
+	return "none"
+}
+
+// mntOpts is the per-mount options a mount made with flags shows.
+func mntOpts(mfs core.FileSystem, flags uint64) string {
+	o := "rw"
+	if core.IsReadOnly(mfs) {
+		o = "ro"
+	}
+	for _, f := range []struct {
+		bit  uint64
+		name string
+	}{{2, "nosuid"}, {4, "nodev"}, {8, "noexec"}, {0x400, "noatime"}, {0x800, "nodiratime"}} {
+		if flags&f.bit != 0 {
+			o += "," + f.name
+		}
+	}
+	if flags&(0x400|0x1000000) == 0 {
+		o += ",relatime"
+	}
+	return o
+}
+
+// mountTable is /proc/<pid>/mountinfo (or, info false, /proc/<pid>/mounts)
+// of p: the mounts of its namespace at or below its root, the mount points
+// relative to that root.
+func (g *dguest) mountTable(p *dguest, info bool) []byte {
+	fs := g.dfs
+	ns := p.mntns()
+	root := "/"
+	if r := p.rootLoc(); r.Node != nil {
+		root = cleanAbs(r.Path)
+	}
+	fs.dynMu.Lock()
+	ms := fs.dynMounts
+	fs.dynMu.Unlock()
+	var b bytes.Buffer
+	for _, m := range ms {
+		if m.ns != ns {
+			continue
+		}
+		rel, ok := below(m.at, root)
+		if !ok {
+			continue
+		}
+		mp := mangle(joinRel("/", rel))
+		if !info {
+			opts := m.desc.opts
+			for _, o := range strings.Split(m.desc.super, ",") {
+				if o != "rw" && o != "ro" && o != "" {
+					opts += "," + o
+				}
+			}
+			fmt.Fprintf(&b, "%s %s %s %s 0 0\n", mangle(m.desc.source), mp, m.desc.fstype, opts)
+			continue
+		}
+		dev := m.desc.dev
+		if dev == 0 && m.mfs != nil {
+			dev = m.mfs.Root().ID().Dev
+		}
+		fmt.Fprintf(&b, "%d %d %d:%d %s %s %s", m.id, m.parent, lxMajor(dev), lxMinor(dev), mangle(m.root), mp, m.desc.opts)
+		if m.group != 0 {
+			b.WriteString(" shared:" + strconv.Itoa(m.group))
+		}
+		if m.master != 0 {
+			b.WriteString(" master:" + strconv.Itoa(m.master))
+			if dom := dominating(ms, m.master, ns, root); dom != 0 && dom != m.master {
+				b.WriteString(" propagate_from:" + strconv.Itoa(dom))
+			}
+		}
+		if m.unbindable {
+			b.WriteString(" unbindable")
+		}
+		fmt.Fprintf(&b, " - %s %s %s\n", m.desc.fstype, mangle(m.desc.source), m.desc.super)
+	}
+	return b.Bytes()
+}
+
+// dominating is the nearest group up the master chain from group that has a
+// member in namespace ns at or below root, 0 if none, as Linux's
+// get_dominating_id.
+func dominating(ms []dynMount, group, ns int, root string) int {
+	seen := map[int]bool{}
+	for group != 0 && !seen[group] {
+		seen[group] = true
+		next := 0
+		for _, m := range ms {
+			if m.group != group {
+				continue
+			}
+			if _, ok := below(m.at, root); ok && m.ns == ns {
+				return group
+			}
+			next = m.master
+		}
+		group = next
+	}
+	return 0
+}
+
+// mangle escapes a mountinfo field as Linux's seq_escape does.
+func mangle(s string) string {
+	if !strings.ContainsAny(s, " \t\n\\") {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; c {
+		case ' ', '\t', '\n', '\\':
+			fmt.Fprintf(&b, "\\%03o", c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}

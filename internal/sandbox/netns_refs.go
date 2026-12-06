@@ -56,12 +56,6 @@ func (fs *dfs) netRelease(id int32) {
 	}
 }
 
-// setNetns moves process ps into network namespace id.
-func (fs *dfs) setNetns(ps *pstate, id int32) {
-	fs.netHold(id)
-	fs.netRelease(ps.netns.Swap(id))
-}
-
 // newNetns is a fresh, empty network namespace id; the caller holds fs.mu.
 func (fs *dfs) newNetns() int32 {
 	id := int32(fs.nextNsID)

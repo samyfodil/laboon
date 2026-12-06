@@ -47,16 +47,16 @@ func TestNsBindWalkedNetnsEnds(t *testing.T) {
 			hit = true
 			fs := g.dfs
 			fs.mu.Lock()
-			var in []*pstate
-			for _, p := range fs.pt {
-				if !p.zombie && p.netns.Load() == n.netns {
-					in = append(in, p)
+			var in []*dguest
+			for _, p := range fs.procs {
+				if p.g != nil && !p.g.nsGone && p.g.netns() == n.netns {
+					in = append(in, p.g)
 				}
 			}
 			id := fs.newNetns()
 			fs.mu.Unlock()
-			for _, p := range in {
-				fs.setNetns(p, id)
+			for _, t := range in {
+				t.setNetns(id)
 			}
 		})
 	}
@@ -106,7 +106,12 @@ func TestMountNsLeftByUnshare(t *testing.T) {
 		}
 		fs := g.dfs
 		fs.dynMu.Lock()
-		mounts = len(fs.dynMounts)
+		mounts = 0
+		for _, m := range fs.dynMounts {
+			if !m.base {
+				mounts++
+			}
+		}
 		fs.dynMu.Unlock()
 	}
 	t.Cleanup(func() { walkedHook = nil })

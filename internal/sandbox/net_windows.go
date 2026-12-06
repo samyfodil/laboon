@@ -383,7 +383,7 @@ func (g *dguest) socket(family, typ, proto int) int64 {
 	default:
 		return sErr(lxEAFNOSUPPORT)
 	}
-	s := g.netState().newSock(family, typ, proto, g.creds(), g.ps.netns.Load())
+	s := g.netState().newSock(family, typ, proto, g.creds(), g.netns())
 	s.nsRef.set(g.dfs, s.netns)
 	if family == lxAFNetlink {
 		s.nl = newNlDump(g.guestPageSize())
@@ -414,7 +414,7 @@ func (g *dguest) socketpair(family, typ, proto int, svAddr uint64) int64 {
 	}
 	n := g.netState()
 	cr := g.creds()
-	ns := g.ps.netns.Load()
+	ns := g.netns()
 	a, b := n.newSock(family, typ, 0, cr, ns), n.newSock(family, typ, 0, cr, ns)
 	a.pair, b.pair = b, a
 	a.state, b.state = skConnected, skConnected
@@ -751,7 +751,7 @@ func (g *dguest) bind(fd int64, addr, addrlen uint64) int64 {
 	}
 	if ap.Addr().Unmap().IsLoopback() { // the run's own loopback (loopnet_windows.go)
 		n.mu.Lock()
-		s.loop, s.netns = true, g.ps.netns.Load()
+		s.loop, s.netns = true, g.netns()
 		n.mu.Unlock()
 		s.nsRef.set(g.dfs, s.netns)
 		return g.loopBind(s, raw)
@@ -1008,7 +1008,7 @@ func (g *dguest) connect(fd int64, addr, addrlen uint64) int64 {
 				}
 				return sErr(lxEINVAL)
 			}
-			e := n.toLoop(s, g.ps.netns.Load(), ap.Addr())
+			e := n.toLoop(s, g.netns(), ap.Addr())
 			n.mu.Unlock()
 			if e != 0 {
 				return sErr(e)

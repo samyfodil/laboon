@@ -168,15 +168,16 @@ func TestUmountWalkedSwap(t *testing.T) {
 
 // setns through a bound namespace file joins the namespace bound on the file
 // its open walked to, though a rename between the walk and the open put an
-// unbound file at that name.
+// unbound file at that name; through that plain file it is EINVAL, as on Linux.
 func TestSetnsWalkedSwap(t *testing.T) {
 	needHvf(t)
 	out := runSwapped(t, "open", "/t/nst/x", [][2]string{{"/t/nst", "/t/old"}, {"/t/new", "/t/nst"}},
 		`mkdir -p /t/a /t/new && touch /t/a/x /t/new/x && mv /t/a /t/nst && mount --bind /proc/self/ns/net /t/nst/x && `+
-			`readlink /proc/self/ns/net && nsenter --net=/t/nst/x readlink /proc/self/ns/net && nsenter --net=/t/nst/x readlink /proc/self/ns/net`)
+			`readlink /proc/self/ns/net && nsenter --net=/t/nst/x readlink /proc/self/ns/net && `+
+			`{ nsenter --net=/t/nst/x readlink /proc/self/ns/net 2>/dev/null || echo refused; }`)
 	l := strings.Split(strings.TrimSpace(out), "\n")
-	if len(l) != 3 || l[0] != l[1] || l[2] == l[0] {
-		t.Fatalf("out = %q, want the walked file's namespace the bound one and the new file's another", out)
+	if len(l) != 3 || l[0] != l[1] || l[2] != "refused" {
+		t.Fatalf("out = %q, want the walked file's namespace the bound one and the new file refused", out)
 	}
 }
 
@@ -196,15 +197,16 @@ func TestNsBindOnName(t *testing.T) {
 }
 
 // setns through a bound namespace file joins the namespace bound on that
-// file, wherever a rename took it, and a file that took its name pins none.
+// file, wherever a rename took it, and a file that took its name is not a
+// namespace file: setns through it is EINVAL.
 func TestSetnsHeldBind(t *testing.T) {
 	needHvf(t)
 	out := runSwapped(t, "mount", "/t/nst/x", nil,
 		`mkdir -p /t/nst && touch /t/nst/x && mount --bind /proc/self/ns/net /t/nst/x && readlink /proc/self/ns/net && `+
 			`mv /t/nst /t/old && mkdir /t/nst && touch /t/nst/x && `+
-			`nsenter --net=/t/old/x readlink /proc/self/ns/net && nsenter --net=/t/nst/x readlink /proc/self/ns/net`)
+			`nsenter --net=/t/old/x readlink /proc/self/ns/net && { nsenter --net=/t/nst/x readlink /proc/self/ns/net 2>/dev/null || echo refused; }`)
 	l := strings.Split(strings.TrimSpace(out), "\n")
-	if len(l) != 3 || l[0] != l[1] || l[2] == l[0] {
-		t.Fatalf("out = %q, want the moved file's namespace the bound one and the new file's another", out)
+	if len(l) != 3 || l[0] != l[1] || l[2] != "refused" {
+		t.Fatalf("out = %q, want the moved file's namespace the bound one and the new file refused", out)
 	}
 }
