@@ -14,7 +14,9 @@ const (
 	bpfProgDetach = 9
 	bpfProgQuery  = 16
 
+	bpfProgTypeCgroupSkb    = 8  // BPF_PROG_TYPE_CGROUP_SKB
 	bpfProgTypeCgroupDevice = 15 // BPF_PROG_TYPE_CGROUP_DEVICE: prog_type is attr[0]
+	bpfCgroupDevice         = 6  // BPF_CGROUP_DEVICE, the device controller's attach type
 )
 
 func init() {
@@ -22,15 +24,17 @@ func init() {
 }
 
 // bpf models the one eBPF use laboon can honor: the cgroup v2 device controller.
-// A container runtime (crun) loads a BPF_PROG_TYPE_CGROUP_DEVICE program and
-// attaches it to the container's cgroup to allow/deny device access; laboon does
-// not run eBPF but already mediates device access through the synthetic /dev set,
-// so for that one program type the filter is a no-op (PROG_LOAD hands back a
-// usable descriptor so attach and the later close succeed, attach/detach report
-// success, a query reports nothing attached). Any OTHER program type is NOT
-// modeled, so PROG_LOAD rejects it with EINVAL rather than hand back a filter
-// that silently does nothing -- a guest that loads a socket filter, LSM or XDP
-// program must see it fail, not believe it is enforcing.
+// A container runtime (crun, runc) loads a BPF_PROG_TYPE_CGROUP_DEVICE program
+// and attaches it to the container's cgroup to allow/deny device access; laboon
+// does not run eBPF but already mediates device access through the synthetic
+// /dev set, so for that one program type the filter is a no-op (PROG_LOAD hands
+// back a usable descriptor so attach and the later close succeed, attach/detach
+// report success, a query reports nothing attached). A CGROUP_SKB program
+// loads, as cilium/ebpf's probe for BPF_PROG_ATTACH (runc's) loads one, but
+// does not attach. Any OTHER program type is NOT modeled, so PROG_LOAD rejects
+// it with EINVAL rather than hand back a filter that silently does nothing -- a
+// guest that loads a socket filter, LSM or XDP program, or attaches a packet
+// filter, must see it fail, not believe it is enforcing.
 func (g *dguest) bpf(cmd, attrAddr, size uint64) int64 {
 	switch cmd {
 	case bpfProgLoad:
@@ -39,14 +43,32 @@ func (g *dguest) bpf(cmd, attrAddr, size uint64) int64 {
 		if err != nil {
 			return sErr(lxEFAULT)
 		}
-		if le32(pt) != bpfProgTypeCgroupDevice {
+		typ := le32(pt)
+		if typ != bpfProgTypeCgroupDevice && typ != bpfProgTypeCgroupSkb {
 			return sErr(lxEINVAL)
 		}
-		d := &dfile{gp: "anon_inode:bpf-prog", stub: -1, ops: bpfOps{}}
+		d := &dfile{gp: "anon_inode:bpf-prog", stub: -1, ops: bpfOps{typ: typ}}
 		fd := g.ft.add(d, 0)
 		g.ft.setCloexec(fd, true) // the kernel creates bpf fds close-on-exec
 		return int64(fd)
-	case bpfProgAttach, bpfProgDetach:
+	case bpfProgAttach:
+		// target_fd, attach_bpf_fd and attach_type lead the attr.
+		a, err := g.readMem(attrAddr, 12)
+		if err != nil {
+			return sErr(lxEFAULT)
+		}
+		if _, ok := g.ft.get(int(int32(le32(a[0:])))); !ok {
+			return sErr(lxEBADF)
+		}
+		p, ok := g.ft.get(int(int32(le32(a[4:]))))
+		if !ok {
+			return sErr(lxEBADF)
+		}
+		if o, ok := p.ops.(bpfOps); !ok || o.typ != bpfProgTypeCgroupDevice || le32(a[8:]) != bpfCgroupDevice {
+			return sErr(lxEINVAL)
+		}
+		return 0
+	case bpfProgDetach:
 		return 0
 	case bpfProgQuery:
 		// Report zero attached programs. prog_cnt is a u32 at offset 24 of the
@@ -66,6 +88,9 @@ func (g *dguest) bpf(cmd, attrAddr, size uint64) int64 {
 
 // bpfOps is a loaded program's file, anon_inode:bpf-prog: no I/O, no poll of
 // its own.
-type bpfOps struct{ anonOps }
+type bpfOps struct {
+	anonOps
+	typ uint32 // the program's type
+}
 
 func (bpfOps) poll(*dguest, *dfile, *waiter) (uint16, pollKind) { return pollDefaultMask, pollFixed }

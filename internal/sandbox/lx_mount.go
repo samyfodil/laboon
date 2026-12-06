@@ -12,6 +12,7 @@ import (
 	"github.com/samyfodil/laboon/filesystems/hostfs"
 	"github.com/samyfodil/laboon/filesystems/overlayfs"
 	"github.com/samyfodil/laboon/filesystems/quota"
+	"github.com/samyfodil/laboon/filesystems/readonly"
 	"github.com/samyfodil/laboon/internal/namespace"
 )
 
@@ -20,6 +21,7 @@ const (
 	lxUmount2    = 39
 	lxMount      = 40
 	lxPivotRoot  = 41
+	msRdonly     = 0x1
 	msRemount    = 0x20
 	msBind       = 0x1000
 	msRec        = 0x4000
@@ -36,6 +38,7 @@ const (
 type dynMount struct {
 	at  string
 	mfs core.FileSystem
+	rw  core.FileSystem // the filesystem mfs makes read-only, after a read-only remount
 	ns  int
 	// pt is the directory it is mounted on, held while mounted, so each
 	// view places the mount wherever that directory is now.
@@ -249,22 +252,31 @@ func (g *dguest) mountMem(pt namespace.Loc, data string) int64 {
 	return g.mountOn(pt, t, nil, nil)
 }
 
-// remount changes a tmpfs mount's size= and nr_inodes= as the kernel's
-// remount does. Other remounts change only flags laboon does not model.
+// remount makes a mount read-only or writable again (MS_RDONLY), and changes a
+// tmpfs mount's size= and nr_inodes= as the kernel's remount does. Other
+// remounts change only flags laboon does not model.
 func (g *dguest) remount(tgtAddr, flags, dataAddr uint64) int64 {
-	if flags&msBind != 0 {
-		return 0
-	}
 	loc, e := g.lookupLoc(lxAtFdcwd, tgtAddr, true)
 	if e != 0 {
 		return sErr(e)
 	}
-	t, ok := loc.FS.(tmpfsFS)
-	if !ok || loc.Node == nil || loc.Node.ID() != t.Root().ID() {
+	idx, base := g.dynMountAt(loc)
+	if idx < 0 {
+		base = loc.FS
+	}
+	t, tmp := base.(tmpfsFS)
+	tmp = tmp && loc.Node != nil && loc.Node.ID() == t.Root().ID()
+	if idx < 0 && !tmp {
 		return 0
 	}
 	if !g.ps.cred.capable(capSysAdmin) {
 		return sErr(lxEPERM)
+	}
+	if idx >= 0 {
+		g.setMountRO(loc, flags&msRdonly != 0)
+	}
+	if flags&msBind != 0 || !tmp {
+		return 0
 	}
 	data, _ := g.readCStr(dataAddr)
 	o, e := parseTmpfs(data)
@@ -275,6 +287,51 @@ func (g *dguest) remount(tgtAddr, flags, dataAddr uint64) int64 {
 		return sErr(osErrno(err))
 	}
 	return 0
+}
+
+// dynMountAt is the index of the mount(2) mount whose root loc is, as
+// umount2 finds it, and the filesystem it mounts, as it was before a read-only
+// remount; -1 when loc is no such mount's root.
+func (g *dguest) dynMountAt(loc namespace.Loc) (int, core.FileSystem) {
+	g.dfs.dynMu.Lock()
+	defer g.dfs.dynMu.Unlock()
+	return g.dynMountLocked(loc)
+}
+
+func (g *dguest) dynMountLocked(loc namespace.Loc) (int, core.FileSystem) {
+	if loc.Node == nil {
+		return -1, nil
+	}
+	for i := len(g.dfs.dynMounts) - 1; i >= 0; i-- {
+		m := g.dfs.dynMounts[i]
+		if m.mfs == loc.FS && loc.Node.ID() == m.mfs.Root().ID() && (m.ns == g.ps.mntns || m.ns == 0) {
+			if m.rw != nil {
+				return i, m.rw
+			}
+			return i, m.mfs
+		}
+	}
+	return -1, nil
+}
+
+// setMountRO makes the mount whose root loc is read-only, or writable again,
+// as a remount with or without MS_RDONLY changes the mount's flag.
+func (g *dguest) setMountRO(loc namespace.Loc, ro bool) {
+	fs := g.dfs
+	fs.dynMu.Lock()
+	defer fs.dynMu.Unlock()
+	idx, base := g.dynMountLocked(loc)
+	if idx < 0 || (fs.dynMounts[idx].rw != nil) == ro {
+		return
+	}
+	m := fs.dynMounts[idx]
+	m.mfs, m.rw = base, nil
+	if ro {
+		m.mfs, m.rw = readonly.ReadOnly(base), base
+	}
+	fs.dynMounts = slices.Clone(fs.dynMounts)
+	fs.dynMounts[idx] = m
+	fs.dynGen.Add(1)
 }
 
 // tmpfsOpts is what a tmpfs mount's options set: its root's mode and its

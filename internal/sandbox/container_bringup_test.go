@@ -26,3 +26,9 @@ func TestUmountSeq(t *testing.T) { runC(t, "umountseq.c", "UMOUNTSEQ-OK") }
 
 // bpf fakes the cgroup device controller: attach is a no-op, others ENOSYS.
 func TestBpfDev(t *testing.T) { runC(t, "bpfdev.c", "BPFDEV-OK") }
+
+// A read-only bind remount refuses writes and statfs reports it, until a
+// remount makes it writable; a program run from a held file of a detached
+// read-only bind of /proc/self/exe (crun's self-clone) finds its
+// /proc/self/exe on that read-only mount.
+func TestBindExe(t *testing.T) { runC(t, "bindexe.c", "BINDEXE-OK") }

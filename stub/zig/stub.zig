@@ -600,6 +600,7 @@ pub fn handle(ch: *Chan, f: *arch.Frame, site: u64, resume_at: u64, sp: u64, uc:
         const t = sig.thr();
         if (!sig.isRestart(r)) {
             trace.result(r);
+            sig.endCall(t, r);
             return r;
         }
         // The kick that cut the call short is answered by this look for a
