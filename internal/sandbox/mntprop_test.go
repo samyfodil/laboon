@@ -60,3 +60,7 @@ func TestMountReadOnly(t *testing.T) { runC(t, "mntro.c", "ALL OK") }
 // noexec refuses execveat of a descriptor, execve of its /proc/self/fd link
 // and an executable mapping of a file on the mount.
 func TestNoexecDescriptor(t *testing.T) { runC(t, "noexecfd.c", "ALL OK") }
+
+// setns into the time namespace is EUSERS while the process has more than one
+// thread.
+func TestSetnsTimeThreads(t *testing.T) { runC(t, "timens.c", "ALL OK") }
