@@ -52,3 +52,7 @@ func TestMsMove(t *testing.T) { runC(t, "mntmove.c", "ALL OK") }
 // A noexec mount, or a bind of one, refuses execve, a nodev mount refuses a
 // device open, and a remount sets the per-mount flags it names.
 func TestMountFlags(t *testing.T) { runC(t, "mntflags.c", "nodev checked\nALL OK") }
+
+// A new mount made with MS_RDONLY is read-only (EROFS, ST_RDONLY, "ro" in
+// mountinfo); a bind ignores the flag until a remount sets it.
+func TestMountReadOnly(t *testing.T) { runC(t, "mntro.c", "ALL OK") }

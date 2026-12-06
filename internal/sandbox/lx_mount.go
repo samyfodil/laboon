@@ -18,22 +18,25 @@ import (
 
 // Mount flags (uapi/linux/mount.h).
 const (
-	lxUmount2    = 39
-	lxMount      = 40
-	lxPivotRoot  = 41
-	msRdonly     = 0x1
-	msRemount    = 0x20
-	msBind       = 0x1000
-	msMove       = 0x2000
-	msNosuid     = 0x2
-	msNodev      = 0x4
-	msNoexec     = 0x8
-	msMntFlags   = msNosuid | msNodev | msNoexec | 0x400 | 0x800 | 0x200000 | 0x1000000 // the per-mount flags it keeps: nosuid, nodev, noexec and the atime ones
-	msRec        = 0x4000
-	msPrivate    = 0x40000
-	msSlave      = 0x80000
-	msShared     = 0x100000
-	msUnbindable = 0x20000
+	lxUmount2     = 39
+	lxMount       = 40
+	lxPivotRoot   = 41
+	msRdonly      = 0x1
+	msRemount     = 0x20
+	msBind        = 0x1000
+	msMove        = 0x2000
+	msNosuid      = 0x2
+	msNodev       = 0x4
+	msNoexec      = 0x8
+	msNoatime     = 0x400
+	msNodiratime  = 0x800
+	msStrictatime = 0x1000000
+	msMntFlags    = msNosuid | msNodev | msNoexec | msNoatime | msNodiratime | 0x200000 | msStrictatime // the per-mount flags it keeps: nosuid, nodev, noexec and the atime ones
+	msRec         = 0x4000
+	msPrivate     = 0x40000
+	msSlave       = 0x80000
+	msShared      = 0x100000
+	msUnbindable  = 0x20000
 )
 
 // dynMount is a mount of a mount namespace, kept on the dfs so each guest's
@@ -437,7 +440,8 @@ func (g *dguest) isMountRoot(loc namespace.Loc) bool {
 }
 
 // setMountFlags sets the per-mount flags of the mount of g's namespace whose
-// root loc is, and the options mountinfo shows for it.
+// root loc is, and the options mountinfo shows for it and, for a remount
+// without MS_BIND, its superblock's.
 func (g *dguest) setMountFlags(loc namespace.Loc, flags uint64) {
 	fs := g.dfs
 	fs.dynMu.Lock()
@@ -452,6 +456,17 @@ func (g *dguest) setMountFlags(loc namespace.Loc, flags uint64) {
 	ms := slices.Clone(fs.dynMounts)
 	ms[i].flags = flags & msMntFlags
 	ms[i].desc.opts = mntOpts(ms[i].mfs, flags)
+	if flags&msBind == 0 {
+		// A remount without MS_BIND reconfigures the superblock too.
+		o := "rw"
+		if flags&msRdonly != 0 {
+			o = "ro"
+		}
+		if _, rest, ok := strings.Cut(ms[i].desc.super, ","); ok {
+			o += "," + rest
+		}
+		ms[i].desc.super = o
+	}
 	fs.dynMounts = ms
 }
 
@@ -466,7 +481,7 @@ func (g *dguest) mountFlagsOf(loc namespace.Loc) uint64 {
 	ns, p := g.mntns(), cleanAbs(loc.Path)
 	best, bl := -1, -1
 	for i, m := range ms {
-		if m.ns != ns || m.mfs == nil || m.mfs != loc.FS {
+		if m.ns != ns || m.mfs == nil || m.mfs != loc.FS && m.rw != loc.FS {
 			continue
 		}
 		l := 0
@@ -667,6 +682,12 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 		// above it waits for this mount and then carries it (moveMounts).
 		pt = namespace.Loc{Path: pt.Path}
 	}
+	var rw core.FileSystem
+	if src.bind == "" && src.flags&msRdonly != 0 {
+		// A new mount made read-only; a bind ignores MS_RDONLY and keeps its
+		// source's, as Linux's do_loopback does.
+		rw, mfs = mfs, readonly.ReadOnly(mfs)
+	}
 	if held == nil {
 		held = func() {}
 	}
@@ -676,8 +697,11 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 	fs.dynMu.Lock()
 	ms := slices.Clone(fs.dynMounts)
 	ns := g.mntns()
-	n := dynMount{at: cleanAbs(pt.Path), mfs: mfs, ns: ns, pt: pt, id: fs.newMntID(), root: "/", flags: src.flags & msMntFlags,
+	n := dynMount{at: cleanAbs(pt.Path), mfs: mfs, rw: rw, ns: ns, pt: pt, id: fs.newMntID(), root: "/", flags: src.flags & msMntFlags,
 		desc: mntDesc{fstype: src.fstype, source: src.source, opts: mntOpts(mfs, src.flags), super: "rw"}}
+	if rw != nil {
+		n.desc.super = "ro"
+	}
 	s := bindSource(ms, ns, src.bind)
 	if s >= 0 {
 		from := ms[s]
