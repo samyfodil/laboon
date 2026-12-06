@@ -69,3 +69,8 @@ func TestSetnsTimeThreads(t *testing.T) { runC(t, "timens.c", "ALL OK") }
 // caller's own and an ancestor, and its uid and gid maps are written once
 // and apply to every process in it.
 func TestUserNamespace(t *testing.T) { runC(t, "userns.c", "ALL OK") }
+
+// A mount covers the mounts below its mount point until it goes, and a root
+// moved onto / hides the old root's mounts from a chroot into it, its
+// mountinfo and a setns into its namespace.
+func TestOverMount(t *testing.T) { runC(t, "overmount.c", "ALL OK") }

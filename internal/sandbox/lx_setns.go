@@ -191,7 +191,9 @@ func (g *dguest) mayJoin(kinds int64, ref nsRef) lxErrno {
 }
 
 // toMntnsRoot sets g's root and working directory to the root of its mount
-// namespace, the topmost mount there, as Linux's mntns_install.
+// namespace, the topmost mount there, as Linux's mntns_install looks it up
+// with LOOKUP_DOWN: past the mounts stacked on the namespace's root mount (a
+// root moved onto / with MS_MOVE).
 func (g *dguest) toMntnsRoot() {
 	fs := g.dfs
 	ns := g.mntns()
@@ -199,11 +201,27 @@ func (g *dguest) toMntnsRoot() {
 	fs.dynMu.Lock()
 	ms := fs.dynMounts
 	fs.dynMu.Unlock()
-	for _, m := range ms {
+	top := -1
+	for i, m := range ms {
 		if m.ns == ns && !slices.ContainsFunc(ms, func(p dynMount) bool { return p.ns == ns && p.id == m.parent }) {
-			at = m.at
+			at, top = m.at, i
 			break
 		}
+	}
+	for down := top >= 0; down; {
+		down = false
+		for i, m := range ms {
+			if m.ns == ns && m.parent == ms[top].id && m.at == at && m.mfs != nil {
+				top, down = i, true
+				break
+			}
+		}
+	}
+	if top >= 0 && at == "/" && !ms[top].base {
+		loc := namespace.Loc{FS: ms[top].mfs, Node: ms[top].mfs.Root(), Path: "/"}
+		g.setRoot(loc)
+		g.setCwd(loc)
+		return
 	}
 	loc := namespace.Loc{Path: "/"}
 	if at != "/" {

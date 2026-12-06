@@ -482,25 +482,9 @@ func (g *dguest) mountFlagsOf(loc namespace.Loc) uint64 {
 	ms := fs.dynMounts
 	fs.dynMu.Unlock()
 	ns, p := g.mntns(), cleanAbs(loc.Path)
-	byFS := func(any bool) int {
-		best, bl := -1, -1
-		for i, m := range ms {
-			if m.ns != ns && !any || m.mfs == nil || m.mfs != loc.FS && m.rw != loc.FS {
-				continue
-			}
-			l := 0
-			if _, ok := below(p, m.at); ok {
-				l = len(m.at) + 1
-			}
-			if l >= bl {
-				best, bl = i, l
-			}
-		}
-		return best
-	}
-	best := byFS(false)
+	best := mountByFS(ms, ns, loc.FS, p)
 	if best < 0 {
-		best = byFS(true)
+		best = mountByFS(ms, -1, loc.FS, p)
 	}
 	if best < 0 {
 		if best = mtop(ms, ns, p); best >= 0 && ms[best].mfs != nil {
