@@ -16,10 +16,10 @@ type A64Rewriter struct {
 	Result
 	// Sysregs counts system-register accesses moved to islands (Sysreg).
 	Sysregs int
-	// ownStack and exitSlot: see OwnStack and ExitStack.
-	ownStack  bool
-	exitSlot  uint32
-	exitEntry uint64
+	// ownStack, entrySlot, exitSlot and exitEntry: see OwnStack, EntrySlot
+	// and ExitStack.
+	ownStack                       bool
+	entrySlot, exitSlot, exitEntry uint32
 }
 
 type a64Area struct {
@@ -103,7 +103,7 @@ func (w *A64Rewriter) Apply(sites []int, code []byte, vaddr uint64) {
 			}
 		} else if w.exitSlot != 0 {
 			if a, at := w.room(pc, a64IslandSize, -1); a != nil {
-				w.exitIsland(a, at)
+				w.exitIsland(a)
 				putLE32(code[off:], encB(pc, at))
 				continue
 			}
@@ -123,34 +123,44 @@ func (w *A64Rewriter) Apply(sites []int, code []byte, vaddr uint64) {
 // guest's stack pointer but the island's 160 bytes.
 func (w *A64Rewriter) OwnStack() { w.ownStack = true }
 
+// EntrySlot makes islands jump to the syscall entry the stub keeps at
+// [tpidr_el0 + slot] for each of its threads, instead of one they hold: they
+// then hold no address of the stub, so an image rewritten for one stub runs
+// in any other. It implies OwnStack, whose shorter epilogue leaves the
+// island room for the load.
+func (w *A64Rewriter) EntrySlot(slot uint32) {
+	w.ownStack, w.entrySlot = true, slot
+}
+
 // ExitStack gives exit sites an island that switches to the stack whose top
-// the stub keeps at [tpidr_el0 + slot] and jumps to entry with the guest's
-// x0, without touching the guest's stack: a host whose exceptions are
-// dispatched on the faulting stack (Windows) cannot serve the trap there.
-func (w *A64Rewriter) ExitStack(slot uint32, entry uint64) {
-	w.exitSlot = slot
-	w.exitEntry = entry
+// the stub keeps at [tpidr_el0 + slot] and jumps to the entry it keeps at
+// [tpidr_el0 + entry] with the guest's x0, without touching the guest's
+// stack: a host whose exceptions are dispatched on the faulting stack
+// (Windows) cannot serve the trap there.
+func (w *A64Rewriter) ExitStack(slot, entry uint32) {
+	w.exitSlot, w.exitEntry = slot, entry
 }
 
 // exitIsland emits an exit site's island at the end of the area:
 //
 //	mrs x16, tpidr_el0
-//	ldr x16, [x16, #slot]
-//	mov sp, x16
-//	ldr x16, Lexit
+//	ldr x17, [x16, #slot]
+//	mov sp, x17
+//	ldr x16, [x16, #entry]
 //	br  x16
-//	nop
-//	.quad entry
-func (w *A64Rewriter) exitIsland(a *a64Area, at uint64) {
+func (w *A64Rewriter) exitIsland(a *a64Area) {
 	t := a.tramp
 	t = binary.LittleEndian.AppendUint32(t, a64MrsTpidr|16)
-	t = binary.LittleEndian.AppendUint32(t, 0xf9400210|w.exitSlot/8<<10)
-	t = binary.LittleEndian.AppendUint32(t, 0x9100021f)
-	t = binary.LittleEndian.AppendUint32(t, encLdrLit(at+12, at+24, 16))
+	t = binary.LittleEndian.AppendUint32(t, a64LdrX16Imm(w.exitSlot, 17))
+	t = binary.LittleEndian.AppendUint32(t, 0x9100023f)
+	t = binary.LittleEndian.AppendUint32(t, a64LdrX16Imm(w.exitEntry, 16))
 	t = binary.LittleEndian.AppendUint32(t, 0xd61f0200)
-	t = binary.LittleEndian.AppendUint32(t, a64NOP)
-	t = binary.LittleEndian.AppendUint64(t, w.exitEntry)
 	a.tramp = t
+}
+
+// a64LdrX16Imm is `ldr xRt, [x16, #off]`.
+func a64LdrX16Imm(off, rt uint32) uint32 {
+	return 0xf9400200 | off/8<<10 | rt
 }
 
 // Replace turns the function at off of code (loaded at vaddr) into a call to
@@ -218,23 +228,38 @@ func a64LoadsExit(code []byte, off int) bool {
 //	56: .quad entry
 //
 // With OwnStack the epilogue is `ldp x16, x17, [sp, #16]; add sp, sp, #160;
-// nop`: the stub returns with sp at the island's push. Guest addresses are
-// all PC-relative, so the island moves with the code it serves by any page
-// multiple; only the stub's entry is absolute.
+// nop`: the stub returns with sp at the island's push. With EntrySlot, 20
+// and 24 are `mrs x16, tpidr_el0; ldr x16, [x16, #slot]`, the OwnStack
+// epilogue moves to 32 without its nop and the island holds no entry. Guest
+// addresses are all PC-relative, so the island moves with the code it serves
+// by any page multiple; only the stub's entry is absolute.
 func (w *A64Rewriter) island(a *a64Area, at, resume uint64) {
+	epilogue := at + 28
+	if w.entrySlot != 0 {
+		epilogue = at + 32
+	}
 	t := a.tramp
 	t = binary.LittleEndian.AppendUint32(t, 0xa9b747f0)
-	t = binary.LittleEndian.AppendUint32(t, encADR(at+4, at+28, 16))
+	t = binary.LittleEndian.AppendUint32(t, encADR(at+4, epilogue, 16))
 	t = binary.LittleEndian.AppendUint32(t, 0xf81f0ff0)
 	t = binary.LittleEndian.AppendUint32(t, encADRP(at+12, resume, 17))
 	t = binary.LittleEndian.AppendUint32(t, 0x91000000|uint32(resume&0xfff)<<10|17<<5|17) // add x17, x17, #lo12
-	t = binary.LittleEndian.AppendUint32(t, encLdrLit(at+20, at+56, 16))
+	if w.entrySlot != 0 {
+		t = binary.LittleEndian.AppendUint32(t, a64MrsTpidr|16)
+		t = binary.LittleEndian.AppendUint32(t, a64LdrX16Imm(w.entrySlot, 16))
+	} else {
+		t = binary.LittleEndian.AppendUint32(t, encLdrLit(at+20, at+56, 16))
+	}
 	t = binary.LittleEndian.AppendUint32(t, 0xd61f0200)
-	if w.ownStack {
+	switch {
+	case w.entrySlot != 0:
+		t = binary.LittleEndian.AppendUint32(t, 0xa94147f0)
+		t = binary.LittleEndian.AppendUint32(t, 0x910283ff)
+	case w.ownStack:
 		t = binary.LittleEndian.AppendUint32(t, 0xa94147f0)
 		t = binary.LittleEndian.AppendUint32(t, 0x910283ff)
 		t = binary.LittleEndian.AppendUint32(t, a64NOP)
-	} else {
+	default:
 		t = binary.LittleEndian.AppendUint32(t, 0xf94047f1)
 		t = binary.LittleEndian.AppendUint32(t, 0xf94043f0)
 		t = binary.LittleEndian.AppendUint32(t, 0x9106c3ff)
@@ -243,7 +268,12 @@ func (w *A64Rewriter) island(a *a64Area, at, resume uint64) {
 	t = binary.LittleEndian.AppendUint32(t, a64NOP)
 	t = binary.LittleEndian.AppendUint32(t, a64NOP)
 	t = binary.LittleEndian.AppendUint32(t, a64NOP)
-	t = binary.LittleEndian.AppendUint64(t, w.entry)
+	if w.entrySlot != 0 {
+		t = binary.LittleEndian.AppendUint32(t, a64NOP)
+		t = binary.LittleEndian.AppendUint32(t, a64NOP)
+	} else {
+		t = binary.LittleEndian.AppendUint64(t, w.entry)
+	}
 	a.tramp = t
 }
 

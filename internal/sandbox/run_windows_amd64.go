@@ -99,19 +99,20 @@ func (r *imageRewriter) sizingAreas(addr, n uint64) []trampArea {
 }
 
 // place puts the trampolines in the first area, which a rel32 jmp reaches
-// from any code a mapping holds; with none, every site traps.
+// from any code a mapping holds; with none, every site traps. They reach the
+// stub's entries through the TEB, so a rewritten image holds no address of
+// its stub and its cache entry serves any.
 func (r *imageRewriter) place(areas []trampArea) {
 	var tramp, size uint64
 	if len(areas) > 0 {
 		tramp, size = areas[0].base, areas[0].size
 	}
 	r.areas = len(areas)
-	r.w = rewrite.New(tramp, size, r.g.entry)
+	r.w = rewrite.New(tramp, size, 0)
 	r.w.NoStray = r.g.cfg.Trace == nil && !r.g.cfg.StrictRewrite // the scan only feeds the trace and the strict policy
 	r.w.SegmentSlot(tebSlotTP)
-	if r.g.exitEntry != 0 {
-		r.w.ExitStack(tebSlotStk, r.g.exitEntry)
-	}
+	r.w.EntrySlot(tebSlotEntry)
+	r.w.ExitStack(tebSlotStk, tebSlotExit)
 }
 
 // imagePlan is the plan of every executable segment of src, by its file

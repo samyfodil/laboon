@@ -125,7 +125,6 @@ pub fn readyAux(a: *[6]u64) void {
     a[2] = @intFromPtr(&lc_sig_redirect);
     a[3] = @intFromPtr(&thread.lc_sig_apc);
     a[4] = @truncate(tebLoad(0x48));
-    a[5] = @intFromPtr(&lc_exit_entry);
 }
 
 const EINVAL: u64 = @bitCast(@as(i64, -22));
@@ -342,8 +341,8 @@ pub fn prefaultStack() void {
 }
 
 // markStubStack records the current stack pointer as this thread's stub stack
-// before it leaves for the guest: nothing below it is live once the thread
-// runs guest code.
+// before it leaves for the guest, where nothing below it is live, and the
+// entries the trampolines reach through the TEB.
 fn markStubStack() void {
     const sp = asm volatile ("mov %%rsp, %[v]"
         : [v] "=r" (-> u64),
@@ -351,6 +350,8 @@ fn markStubStack() void {
     const top = (sp - 64) & ~@as(u64, 15);
     tebStore(stub.SLOT_STK, top);
     sig.setStubSp(top);
+    tebStore(stub.SLOT_ENTRY, @intFromPtr(&lc_syscall_entry));
+    tebStore(stub.SLOT_EXIT, @intFromPtr(&lc_exit_entry));
 }
 
 // resumeFrame enters the guest at rip on stack sp with f's registers and a

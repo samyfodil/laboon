@@ -117,13 +117,12 @@ pub fn start(_: u64, idx: usize) void {
     sig.setThread(false, 0);
 }
 
-// readyAux adds the signal-delivery entry points, the main thread's OS id
-// and the exit sites' entry to the MSG_READY reply.
+// readyAux adds the signal-delivery entry points and the main thread's OS id
+// to the MSG_READY reply.
 pub fn readyAux(a: *[6]u64) void {
     a[2] = @intFromPtr(&lc_sig_redirect);
     a[3] = @intFromPtr(&thread.lc_sig_apc);
     a[4] = @truncate(tebLoad(0x48));
-    a[5] = @intFromPtr(&lc_exit_entry);
 }
 
 // hookDispatcher patches KiUserExceptionDispatcher's first instruction with
@@ -625,12 +624,14 @@ fn curSp() u64 {
 }
 
 // markStubStack records the current stack pointer as this thread's stub stack
-// before it leaves for the guest: nothing below it is live once the thread
-// runs guest code.
+// before it leaves for the guest, where nothing below it is live, and the
+// entries the trampolines reach through the TEB.
 fn markStubStack() void {
     const top = (curSp() - 64) & ~@as(u64, 15);
     tebStore(stub.SLOT_STK, top);
     sig.setStubSp(top);
+    tebStore(stub.SLOT_ENTRY, @intFromPtr(&lc_syscall_entry));
+    tebStore(stub.SLOT_EXIT, @intFromPtr(&lc_exit_entry));
 }
 
 // resumeFrame enters the guest at pc on stack sp with f's registers and a

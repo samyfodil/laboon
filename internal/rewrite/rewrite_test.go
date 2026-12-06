@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"slices"
 	"testing"
+
+	"golang.org/x/arch/x86/x86asm"
 )
 
 func TestPatch(t *testing.T) {
@@ -280,23 +282,59 @@ func TestExitKeepsTrap(t *testing.T) {
 }
 
 // With ExitStack, an exit site jumps to a trampoline that switches to the
-// stub's stack before anything is written.
+// stub's stack before anything is written, then to the exit entry the stub
+// keeps in its TEB.
 func TestExitStack(t *testing.T) {
 	code := []byte{0xb8, 0x3c, 0, 0, 0, 0x0f, 0x05, 0xc3}
 	w := New(0x300000, 4096, 0x6f0000001234)
 	w.SegmentSlot(0x1678)
-	w.ExitStack(0x1660, 0x6f0000005678)
+	w.ExitStack(0x1660, 0x1650)
 	w.Patch(code, 0x401000)
 	if w.Fast != 1 || code[0] != 0xe9 || code[5] != 0x0f || code[6] != 0x0b {
 		t.Fatalf("fast=%d code=% x", w.Fast, code)
 	}
 	tr := w.Trampolines()
-	want := []byte{0xb8, 0x3c, 0, 0, 0, 0x65, 0x48, 0x8b, 0x24, 0x25, 0x60, 0x16, 0, 0, 0xff, 0x25}
-	if binary.LittleEndian.Uint64(tr[8:]) != 0x6f0000005678 || !bytes.Equal(tr[16:16+len(want)], want) {
+	want := []byte{0xb8, 0x3c, 0, 0, 0, 0x65, 0x48, 0x8b, 0x24, 0x25, 0x60, 0x16, 0, 0, 0x65, 0xff, 0x24, 0x25, 0x50, 0x16, 0, 0}
+	if !bytes.Equal(tr[16:], want) {
 		t.Fatalf("trampolines % x", tr)
 	}
-	if d := int32(binary.LittleEndian.Uint32(tr[16+len(want):])); 16+len(want)+4+int(d) != 8 {
-		t.Fatalf("entry disp %d", d)
+}
+
+// TestEntrySlot: with EntrySlot the trampolines reach the stub through %gs
+// and hold no address of it, so a rewrite for two stubs is the same bytes.
+func TestEntrySlot(t *testing.T) {
+	build := func(entry uint64) ([]byte, []byte) {
+		code := []byte{0xb8, 0x27, 0, 0, 0, 0x0f, 0x05, 0x48, 0x3d, 0x01, 0xf0, 0xff, 0xff, 0xc3, 0x0f, 0x05, 0x48, 0x3d, 0x01, 0xf0, 0xff, 0xff, 0xc3}
+		w := New(0x300000, 4096, entry)
+		w.SegmentSlot(0x1678)
+		w.EntrySlot(0x1648)
+		w.Apply(Plan{Sites: []Site{{Off: 5, Steal: 5}, {Off: 14}}}, code, 0x401000)
+		if w.Fast != 2 {
+			t.Fatalf("fast = %d", w.Fast)
+		}
+		return code, w.Trampolines()[headerSize:]
+	}
+	code, tr := build(0x6f0000001234)
+	code2, tr2 := build(0x7f0000005678)
+	if !bytes.Equal(code, code2) || !bytes.Equal(tr, tr2) {
+		t.Fatal("the rewrite depends on the stub's entry")
+	}
+	jmps := 0
+	for p := 0; p < len(tr); {
+		in, err := x86asm.Decode(tr[p:], 64)
+		if err != nil {
+			t.Fatalf("trampolines % x: %v", tr, err)
+		}
+		if m, ok := in.Args[0].(x86asm.Mem); in.Op == x86asm.JMP && ok && m.Segment != 0 {
+			if got := x86asm.IntelSyntax(in, 0, nil); got != "jmp qword ptr gs:[0x1648]" {
+				t.Fatalf("entry jump %q", got)
+			}
+			jmps++
+		}
+		p += in.Len
+	}
+	if jmps != 2 {
+		t.Fatalf("%d jumps through %%gs in % x", jmps, tr)
 	}
 }
 
