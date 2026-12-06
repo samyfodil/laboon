@@ -89,7 +89,9 @@ func mtop(ms []dynMount, ns int, p string) int {
 }
 
 // rootOf is the index of the mount of namespace ns whose root a walk found at
-// loc, -1 when loc is not a mount's root.
+// loc: the topmost at loc's path, else, for a held directory whose path is
+// stale, the mount whose filesystem's root it is; -1 when loc is not a
+// mount's root.
 func rootOf(ms []dynMount, ns int, loc namespace.Loc) int {
 	p := cleanAbs(loc.Path)
 	for i := len(ms) - 1; i >= 0; i-- {
@@ -101,7 +103,24 @@ func rootOf(ms []dynMount, ns int, loc namespace.Loc) int {
 			return i
 		}
 	}
+	if loc.Node == nil {
+		return -1
+	}
+	for i := len(ms) - 1; i >= 0; i-- {
+		if m := ms[i]; m.ns == ns && m.mfs != nil && loc.FS == m.mfs && loc.Node.ID() == m.mfs.Root().ID() {
+			return i
+		}
+	}
 	return -1
+}
+
+// mountOf is the index of the mount of namespace ns a walk found loc in, -1
+// if none.
+func mountOf(ms []dynMount, ns int, loc namespace.Loc) int {
+	if i := rootOf(ms, ns, loc); i >= 0 {
+		return i
+	}
+	return mtop(ms, ns, cleanAbs(loc.Path))
 }
 
 func indexOfID(ms []dynMount, id int) int {
@@ -272,6 +291,83 @@ func umountSet(ms []dynMount, i int, detach bool) map[int]bool {
 	return set
 }
 
+// preorder is ms[i] and the mounts below it, each before the mounts on it and
+// those in slice order, leaving out skip's and theirs.
+func preorder(ms []dynMount, i int, skip map[int]bool) []int {
+	out := []int{i}
+	for j, m := range ms {
+		if m.parent == ms[i].id && m.ns == ms[i].ns && j != i && !skip[j] {
+			out = append(out, preorder(ms, j, skip)...)
+		}
+	}
+	return out
+}
+
+// pivotMounts is ms after a pivot_root(new_root, put_old) in namespace ns by a
+// process whose root is root, nl and ol being where the walks of new_root and
+// put_old ended, as Linux's: the mount new_root is the root of takes the old
+// root mount's place, and the old root mount goes onto put_old, which is at
+// or below new_root. The mounts keep the run's coordinates, the process root
+// being where the new root mount is: the new root's stay where they are, and
+// the old root's move below put_old. A mount and the one under it at one
+// place keep their order, so a view stacks them the same way, and the old
+// root, on put_old, comes before the mounts below a new root it is put on, as
+// a walk from that root reaches those rather than the old root's.
+func pivotMounts(ms []dynMount, ns int, root, nl, ol namespace.Loc) ([]dynMount, lxErrno) {
+	ri, ni, oi := mountOf(ms, ns, root), mountOf(ms, ns, nl), mountOf(ms, ns, ol)
+	if ri < 0 || ni < 0 || oi < 0 {
+		return nil, lxEINVAL
+	}
+	shared := func(id int) bool {
+		j := indexOfID(ms, id)
+		return j >= 0 && ms[j].ns == ns && ms[j].group != 0
+	}
+	if ms[oi].group != 0 || shared(ms[ni].parent) || shared(ms[ri].parent) {
+		return nil, lxEINVAL
+	}
+	if ni == ri || oi == ri {
+		return nil, lxEBUSY
+	}
+	if rootOf(ms, ns, root) != ri || rootOf(ms, ns, nl) != ni {
+		return nil, lxEINVAL // not a mount point
+	}
+	inRoot, inNew := map[int]bool{}, map[int]bool{}
+	subtree(ms, ri, inRoot)
+	subtree(ms, ni, inNew)
+	put, from := cleanAbs(ol.Path), ms[ri].at
+	if _, ok := below(put, ms[ni].at); !ok || !inNew[oi] || !inRoot[ni] {
+		return nil, lxEINVAL
+	}
+	newSeq, oldSeq := preorder(ms, ni, nil), preorder(ms, ri, inNew)
+	seq := slices.Concat(newSeq, oldSeq)
+	if put == ms[ni].at {
+		seq = slices.Concat(newSeq[:1], oldSeq, newSeq[1:])
+	}
+	out := make([]dynMount, 0, len(ms))
+	for i, m := range ms {
+		if !inRoot[i] {
+			out = append(out, m)
+		}
+	}
+	for _, i := range seq {
+		m := ms[i]
+		switch i {
+		case ri:
+			m.parent = ms[oi].id
+		case ni:
+			m.parent = ms[ri].parent
+		}
+		if !inNew[i] {
+			if rel, ok := below(m.at, from); ok {
+				m.at = joinRel(put, rel)
+				m.pt.Path = m.at
+			}
+		}
+		out = append(out, m)
+	}
+	return out, 0
+}
+
 func sortedKeys(set map[int]bool) []int {
 	out := make([]int, 0, len(set))
 	for i := range set {
@@ -409,7 +505,7 @@ func (fs *dfs) baseMounts() {
 	for _, b := range list {
 		m := dynMount{at: cleanAbs(b.at), mfs: b.mfs, base: true, id: fs.newMntID(), root: "/", desc: b.desc,
 			release: func() {}, keep: func() func() { return func() {} }}
-		m.sb = m.id
+		m.sb, m.home = m.id, m.at
 		switch {
 		case b.parent >= 0:
 			m.parent = ids[b.parent]

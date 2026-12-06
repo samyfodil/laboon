@@ -65,11 +65,10 @@ const (
 // process entered, held, and the guest path that reaches it, which a rename of
 // it (or of a directory above it), by any process, moves along.
 type procFs struct {
-	umask   atomic.Uint32
-	cwd     atomic.Pointer[dirRef]
-	root    atomic.Pointer[dirRef] // chroot: the directory the guest sees as "/", nil for the overlay root
-	pivoted atomic.Bool            // a pivot_root left an old root stacked here, awaiting one umount
-	users   atomic.Int32           // the guests sharing it
+	umask atomic.Uint32
+	cwd   atomic.Pointer[dirRef]
+	root  atomic.Pointer[dirRef] // chroot: the directory the guest sees as "/", nil for the overlay root
+	users atomic.Int32           // the guests sharing it
 }
 
 // dirRef is a directory a process keeps: the object, held, which walks begin
@@ -161,7 +160,6 @@ func (p *procFs) clone() *procFs {
 	n.umask.Store(p.umask.Load())
 	n.cwd.Store(p.cwd.Load().again())
 	n.root.Store(p.root.Load().again())
-	n.pivoted.Store(p.pivoted.Load())
 	n.users.Store(1)
 	return n
 }
@@ -319,6 +317,40 @@ func (fs *dfs) dirRefs(f func(*atomic.Pointer[dirRef])) {
 		seen[p.g.pfs] = true
 		f(&p.g.pfs.cwd)
 		f(&p.g.pfs.root)
+	}
+}
+
+// chrootRefs moves the root and working directory of each process of mount
+// namespace ns that is at old to nu, as pivot_root does: a directory without
+// a node is the namespace root, top.
+func (fs *dfs) chrootRefs(ns int, old, top, nu namespace.Loc) {
+	at := func(r *dirRef) bool {
+		l := top
+		if r != nil && r.held().Node != nil {
+			l = r.held()
+		}
+		return namespace.SameObject(l, old)
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	seen := map[*procFs]bool{}
+	for _, p := range fs.procs {
+		if p.g == nil || p.g.pfs == nil || p.ps.mntns != ns || seen[p.g.pfs] {
+			continue
+		}
+		seen[p.g.pfs] = true
+		for _, ref := range []*atomic.Pointer[dirRef]{&p.g.pfs.root, &p.g.pfs.cwd} {
+			r := ref.Load()
+			if !at(r) {
+				continue
+			}
+			n := &dirRef{loc: dirLoc(nu.Path, nu.Node, nu.FS), pin: pinDir(nu.Node)}
+			if !ref.CompareAndSwap(r, n) {
+				n.pin.drop()
+			} else if r != nil {
+				r.pin.drop()
+			}
+		}
 	}
 }
 

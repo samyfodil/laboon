@@ -11,3 +11,8 @@ func TestMountPropagation(t *testing.T) { runC(t, "mntprop.c", "ALL OK") }
 // setns through a descriptor that is not a namespace file, or a namespace
 // file of another kind than nstype, is EINVAL and moves the caller nowhere.
 func TestSetnsNotNamespace(t *testing.T) { runC(t, "setnsbad.c", "SETNSBAD-OK") }
+
+// pivot_root moves the old root's mount to put_old, where a propagation
+// change, a detaching umount and rmdir act on it, and makes the new root's
+// mount the root; its EINVAL, EBUSY and ENOTDIR cases are Linux's.
+func TestPivotRoot(t *testing.T) { runC(t, "pivotroot.c", "ALL OK") }

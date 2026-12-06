@@ -50,6 +50,7 @@ type dynMount struct {
 
 	id, parent int
 	base       bool   // a mount each view makes itself, not replayed from here
+	home       string // where a base mount's view puts it; a pivot_root moves it from there
 	sb         int    // the filesystem instance shown; a bind shows its source's
 	root       string // the directory of that filesystem at the mount's root
 	group      int    // its peer group, 0 if it is not shared
@@ -75,26 +76,46 @@ func (m dynMount) on(at namespace.Loc) bool {
 func init() {
 	syscalls[lxMount] = func(g *dguest, a [6]uint64) int64 { return g.mount(a[0], a[1], a[2], a[3], a[4]) }
 	syscalls[lxUmount2] = func(g *dguest, a [6]uint64) int64 { return g.umount2(a[0], a[1]) }
-	syscalls[lxPivotRoot] = func(g *dguest, a [6]uint64) int64 { return g.pivotRoot(a[0]) }
+	syscalls[lxPivotRoot] = func(g *dguest, a [6]uint64) int64 { return g.pivotRoot(a[0], a[1]) }
 }
 
-// pivotRoot makes new_root the process's root, as a container runtime does
-// after assembling the container's mounts. laboon tracks a per-process root
-// (like chroot), so this re-roots the caller and the processes it goes on to
-// exec; the old root is simply dropped rather than relocated to put_old (the
-// runtime unmounts and removes it immediately). This is a single mount
-// namespace, so the re-root is not isolated from unrelated processes.
-func (g *dguest) pivotRoot(newAddr uint64) int64 {
+// pivotRoot serves pivot_root(2): the mount of new_root becomes the root
+// of the caller's mount namespace and the old root's mount moves to put_old,
+// each with the mounts on it (pivotMounts), and each process of the namespace
+// whose root or working directory is the old root moves to the new one.
+func (g *dguest) pivotRoot(newAddr, oldAddr uint64) int64 {
 	if !g.capableFs(capSysAdmin) {
 		return sErr(lxEPERM)
 	}
-	loc, e := g.enterable(newAddr)
+	nl, e := g.enterable(newAddr)
 	if e != 0 {
 		return sErr(e)
 	}
-	walked(g, "pivot_root", loc)
-	g.setRoot(loc)
-	g.pfs.pivoted.Store(true) // the old root is now stacked here, awaiting one umount
+	ol, e := g.enterable(oldAddr)
+	if e != 0 {
+		return sErr(e)
+	}
+	walked(g, "pivot_root", nl)
+	g.ensurePfs()
+	fs := g.dfs
+	fs.mountMu.Lock()
+	defer fs.mountMu.Unlock()
+	top, root := g.vns().RootLoc(), g.rootLoc()
+	if root.Node == nil {
+		root = top
+	}
+	ns := g.ps.mntns
+	fs.dynMu.Lock()
+	ms, e := pivotMounts(fs.dynMounts, ns, root, nl, ol)
+	if e == 0 {
+		fs.dynMounts = ms
+	}
+	fs.dynMu.Unlock()
+	if e != 0 {
+		return sErr(e)
+	}
+	fs.dynGen.Add(1)
+	fs.chrootRefs(ns, root, top, nl)
 	return 0
 }
 
@@ -745,7 +766,7 @@ func (fs *dfs) dropMntnsMounts(ns int) {
 	fs.released(dropped)
 }
 
-// umount2 removes a mount made with mount(2), and the copies of it a
+// umount2 removes a mount, and the copies of it a
 // propagation from the mount it is on placed elsewhere (umountSet). A mount
 // with mounts on it is busy unless MNT_DETACH takes them with it. A container
 // runtime unmounts the old root in a loop until umount fails, so a target
@@ -760,13 +781,11 @@ func (g *dguest) umount2(tgtAddr, flags uint64) int64 {
 	fs := g.dfs
 	fs.dynMu.Lock()
 	idx := -1
-	for i, m := range fs.dynMounts {
-		if root.Node == nil || m.base || m.ns != g.ps.mntns || m.mfs != root.FS || root.Node.ID() != m.mfs.Root().ID() {
-			continue
-		}
-		if idx < 0 || fs.dynMounts[idx].at != cleanAbs(root.Path) || m.at == cleanAbs(root.Path) {
-			idx = i
-		}
+	if root.Node != nil {
+		idx = rootOf(fs.dynMounts, g.ps.mntns, root)
+	}
+	if idx >= 0 && fs.dynMounts[idx].base && fs.dynMounts[idx].at == fs.dynMounts[idx].home {
+		idx = -1 // a view's own mount where it puts it stays
 	}
 	var dropped []dynMount
 	busy := false
@@ -783,12 +802,6 @@ func (g *dguest) umount2(tgtAddr, flags uint64) int64 {
 		return sErr(lxEBUSY)
 	case idx >= 0:
 		fs.released(dropped) // every view rebuilds without them, with what they covered back
-		return 0
-	}
-	// pivot_root stacks the old root for one detach; the first umount after it
-	// (the old root, not a tracked mount) succeeds, later ones report EINVAL so
-	// a runtime's "unmount until it fails" loop terminates.
-	if g.pfs != nil && g.pfs.pivoted.CompareAndSwap(true, false) {
 		return 0
 	}
 	return sErr(lxEINVAL) // nothing mounted here

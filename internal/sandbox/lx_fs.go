@@ -340,15 +340,29 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 	ns := namespace.NewNamespace(fs.overlay)
 	// The kernel filesystems are there whether or not the image has their mount
 	// points.
-	ns.MountShadow("/proc", newPnodeFS(g.procRoot(), devProc, procMagic, "/proc"))
-	ns.MountShadow("/sys", newPnodeFS(sysRoot(fs.cgStore()), devSys, sysfsMagic, "/sys"))
-	ns.MountShadow(cgRoot, newCgroupFS(fs.cgStore(), cgRoot, cgRoot))
 	// /dev unions the synthetic device nodes over the overlay's own /dev.
 	var ovDev core.Node
 	if loc, err := fs.ns.Resolve("/dev", true); err == nil {
 		ovDev = loc.Node
 	}
-	ns.MountShadow("/dev", &devFS{syn: g.devRoot(), ovFS: fs.overlay, ovDev: ovDev, dev: devDevtmp, born: time.Now().UnixNano()})
+	dev := &devFS{syn: g.devRoot(), ovFS: fs.overlay, ovDev: ovDev, dev: devDevtmp, born: time.Now().UnixNano()}
+	// view is the filesystem of the base mount whose home is home, put at at.
+	view := func(home, at string) core.FileSystem {
+		switch home {
+		case "/proc":
+			return newPnodeFS(g.procRoot(), devProc, procMagic, at)
+		case "/sys":
+			return newPnodeFS(sysRoot(fs.cgStore()), devSys, sysfsMagic, at)
+		case cgRoot:
+			return newCgroupFS(fs.cgStore(), cgRoot, at)
+		case "/dev":
+			return dev
+		}
+		return nil
+	}
+	for _, home := range []string{"/proc", "/sys", cgRoot, "/dev"} {
+		ns.MountShadow(home, view(home, home))
+	}
 	if shm := fs.shmFS(); shm != nil {
 		ns.MountShadow("/dev/shm", shm)
 	}
@@ -364,7 +378,19 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 		// with a copy of its parent's (inheritMounts) and receives what
 		// propagates to it. A mount made in one namespace must not appear in
 		// a sibling's -- e.g. one nested container must not see another's mounts.
-		if m.base || m.ns != g.ps.mntns {
+		// A base mount is at its home, above, and also wherever a pivot_root
+		// moved it, the home then out of the moved processes' reach.
+		if m.base && m.at == m.home || m.ns != g.ps.mntns {
+			continue
+		}
+		if m.base {
+			f := m.mfs
+			if f == nil {
+				f = view(m.home, m.at)
+			}
+			if f != nil {
+				ns.MountShadow(m.at, f)
+			}
 			continue
 		}
 		// The mount is on its directory wherever that is now; a directory no
