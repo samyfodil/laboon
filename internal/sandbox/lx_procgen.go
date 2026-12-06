@@ -515,8 +515,9 @@ func (g *dguest) nsDir(p *dguest) *pnode {
 		}
 		n := p.namespaces()
 		g.dfs.mu.Lock()
-		pidns := uint64(initNs+1) + uint64(p.ps.ns.id)*0x10000
+		pns := p.ps.ns
 		g.dfs.mu.Unlock()
+		pidns := uint64(initNs+1) + uint64(pns.id)*0x10000
 		childns := pidns
 		if n.pidChild != nil {
 			childns = uint64(initNs+1) + uint64(n.pidChild.id)*0x10000
@@ -525,20 +526,28 @@ func (g *dguest) nsDir(p *dguest) *pnode {
 		mntns := uint64(initNs+6) + uint64(n.mnt)*0x10000
 		netns := uint64(initNs+5) + uint64(n.net)*0x10000
 		uts := uint64(initNs+3) + uint64(n.uts.id)*0x10000
-		link := func(name string, ino uint64) pchild {
-			return pchild{name, plink(fmt.Sprintf("%s:[%d]", name, ino))}
+		ref := &nsRef{mnt: n.mnt, uts: n.uts, pid: pns, cg: n.cgns}
+		if user != initNs+2 {
+			ref.user = p.tgid
+		}
+		child := *ref
+		if n.pidChild != nil {
+			child.pid = n.pidChild
+		}
+		link := func(name string, ino uint64, r *nsRef) pchild {
+			return pchild{name, &pnode{kind: pLink, perm: 0o777, target: fmt.Sprintf("%s:[%d]", name, ino), ns: r}}
 		}
 		return []pchild{
-			{"cgroup", plink(fmt.Sprintf("cgroup:[%d]", cgns))},
-			link("ipc", initNs+4),
-			link("mnt", mntns),
-			{"net", &pnode{kind: pLink, perm: 0o777, target: fmt.Sprintf("net:[%d]", netns), netns: n.net}},
-			link("pid", pidns),
-			{"pid_for_children", plink(fmt.Sprintf("pid:[%d]", childns))},
-			link("time", initNs-1),
-			{"time_for_children", plink(fmt.Sprintf("time:[%d]", initNs-1))},
-			link("user", user),
-			link("uts", uts),
+			{"cgroup", &pnode{kind: pLink, perm: 0o777, target: fmt.Sprintf("cgroup:[%d]", cgns), ns: ref}},
+			link("ipc", initNs+4, ref),
+			link("mnt", mntns, ref),
+			{"net", &pnode{kind: pLink, perm: 0o777, target: fmt.Sprintf("net:[%d]", netns), netns: n.net, ns: ref}},
+			link("pid", pidns, ref),
+			{"pid_for_children", &pnode{kind: pLink, perm: 0o777, target: fmt.Sprintf("pid:[%d]", childns), ns: &child}},
+			link("time", initNs-1, ref),
+			{"time_for_children", &pnode{kind: pLink, perm: 0o777, target: fmt.Sprintf("time:[%d]", initNs-1), ns: ref}},
+			link("user", user, ref),
+			link("uts", uts, ref),
 		}
 	})
 }

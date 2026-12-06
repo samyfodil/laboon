@@ -603,7 +603,10 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 // namespace its maker could join by opening n (mayEnterNetns), and only one
 // still live: the walk that found n held nothing.
 func (g *dguest) mountNs(at namespace.Loc, n *pnode) int64 {
-	b := &pnode{kind: pLink, perm: n.perm, target: n.target}
+	b := &pnode{kind: pLink, perm: n.perm, target: n.target, ns: n.ns}
+	if nsKind(n) == setnsNewNs && n.ns != nil {
+		return g.mountMntNs(at, b)
+	}
 	if !isNetLink(n) {
 		return g.mountOn(at, newPnodeFS(b, devProc, nsfsMagic, at.Path), nsSrc(b), nil, nil)
 	}
@@ -621,6 +624,27 @@ func (g *dguest) mountNs(at namespace.Loc, n *pnode) int64 {
 		return release
 	}
 	return g.mountOn(at, newPnodeFS(b, devProc, nsfsMagic, at.Path), nsSrc(b), release, keep)
+}
+
+// mountMntNs binds the mount namespace file b onto the file at, holding the
+// namespace while mounted. It binds only into a namespace older than the one
+// it names, as Linux's mnt_ns_loop has it, so no chain of binds makes a
+// namespace hold itself.
+func (g *dguest) mountMntNs(at namespace.Loc, b *pnode) int64 {
+	fs, id := g.dfs, b.ns.mnt
+	if id <= g.mntns() {
+		return sErr(lxEINVAL)
+	}
+	h := &mntHold{}
+	if !h.hold(fs, id) {
+		return sErr(lxENOENT)
+	}
+	keep := func() func() {
+		k := &mntHold{}
+		k.hold(fs, id)
+		return k.drop
+	}
+	return g.mountOn(at, newPnodeFS(b, devProc, nsfsMagic, at.Path), nsSrc(b), h.drop, keep)
 }
 
 // bindSource is the index of the mount of namespace ns a bind of p shows

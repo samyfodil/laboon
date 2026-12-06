@@ -105,7 +105,8 @@ type dfs struct {
 	nextPid  int
 	initNs   *pidns          // the host pid namespace (id 0, identity)
 	nextNsID int             // next pid-namespace id
-	mntUsers map[int]int     // the nsproxies in each CLONE_NEWNS mount namespace (nsproxy.go)
+	mntRefMu sync.Mutex      // guards mntUsers
+	mntUsers map[int]int     // the nsproxies and namespace files holding each CLONE_NEWNS mount namespace (nsproxy.go)
 	procs    map[int]*dproc  // by guest pid
 	pt       map[int]*pstate // processes (thread groups) by tgid, live and zombie
 	tracing  ptraceBackend
@@ -847,6 +848,7 @@ type dfile struct {
 	pty      *ptmx    // set for any end of a supervisor terminal (tty.go)
 	mem      *memFile // set for a synthetic /proc or /sys file (no host file)
 	netPin   nsHold   // set for a bound network namespace file: the namespace it holds
+	mntPin   mntHold  // set for a mount namespace file: the namespace it holds
 	pipe     *pipeObj // set for a pipe end: both ends, for reopening via /proc/<pid>/fd
 	fifo     *fifoRv  // set for a named-pipe end: its open rendezvous, to drop its count on close
 	sk       *dsock   // set for a socket (f is the host socket)

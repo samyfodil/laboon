@@ -27,3 +27,9 @@ func TestPivotRootStacked(t *testing.T) { runC(t, "pivotstack.c", "ALL OK") }
 // rslave, bind, pivot_root and detach), network or UTS namespace moves only
 // that thread, and a thread made afterwards shares its creator's.
 func TestTaskNamespaces(t *testing.T) { runC(t, "taskns.c", "ALL OK") }
+
+// setns joins each namespace kind a namespace file or pidfd names: mount
+// (held by an open file, the root and working directory moved to its root,
+// refused to a task sharing them), UTS, cgroup, pid_for_children, a pidfd's
+// kinds all or none, and never the caller's own user namespace.
+func TestSetnsAll(t *testing.T) { runC(t, "setnsall.c", "ALL OK") }

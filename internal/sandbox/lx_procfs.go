@@ -69,6 +69,7 @@ type pnode struct {
 	chown  func(uid, gid uint32) error                   // gives an owned node another owner and group
 	netns  int32                                         // a "net:[...]" pLink: the network namespace it names
 	pins   bool                                          // a bound network namespace file: any open of it may hold netns
+	ns     *nsRef                                        // a namespace pLink: the namespaces of the task it was taken from
 }
 
 // owner is n's owner, group and permission bits.
@@ -752,6 +753,9 @@ func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
 		d = &dfile{gp: gp, stub: -1, mem: &memFile{n: n, id: loc.Node.ID(), name: path.Base(gp), rd: true}}
 		if isNsLink(n) && isNetLink(n) && (n.pins || g.mayEnterNetns(n.netns)) && !d.netPin.hold(g.dfs, n.netns) {
 			return sErr(lxENOENT), true // the namespace the walk found has ended
+		}
+		if isNsLink(n) && nsKind(n) == setnsNewNs && n.ns != nil && !d.mntPin.hold(g.dfs, n.ns.mnt) {
+			return sErr(lxENOENT), true
 		}
 	default:
 		return sErr(lxELOOP), true
