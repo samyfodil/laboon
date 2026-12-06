@@ -33,3 +33,8 @@ func TestTaskNamespaces(t *testing.T) { runC(t, "taskns.c", "ALL OK") }
 // refused to a task sharing them), UTS, cgroup, pid_for_children, a pidfd's
 // kinds all or none, and never the caller's own user namespace.
 func TestSetnsAll(t *testing.T) { runC(t, "setnsall.c", "ALL OK") }
+
+// A thread cloned with CLONE_NEW* flags is in new namespaces of its own, one
+// cloned without CLONE_FS has its own working directory, and clone refuses
+// the flag combinations and the unprivileged caller Linux refuses.
+func TestCloneNamespaces(t *testing.T) { runC(t, "clonens.c", "ALL OK") }

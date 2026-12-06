@@ -296,6 +296,7 @@ func (g *dguest) cloneThread(r cloneReq, cfg Config) int {
 	child.tgid = g.tgid
 	child.ppid = g.ppid
 	child.ps = g.ps
+	g.threadContext(child, r.flags)
 	if cloneHook != nil {
 		cloneHook(g)
 	}

@@ -62,6 +62,8 @@ const (
 	lxCloneNewPid      = 0x20000000
 	lxCloneNewNet      = 0x40000000
 	lxCloneNewUts      = 0x04000000
+	lxCloneNewIpc      = 0x08000000
+	lxCloneSysvsem     = 0x00040000
 )
 
 // cloneArgs decodes clone(flags, stack, ptid, tls, ctid).
@@ -141,12 +143,16 @@ func (g *dguest) clone(r cloneReq, cfg Config) int {
 		return fail(lxEINVAL)
 	case f&lxClonePidfd != 0 && f&lxCloneThread != 0:
 		return fail(lxEINVAL)
-	case f&lxCloneNewNs != 0 && f&cloneFs != 0:
-		return fail(lxEINVAL) // a new mount namespace cannot share the caller's root and cwd
+	case f&(lxCloneNewNs|lxCloneNewUser) != 0 && f&cloneFs != 0:
+		return fail(lxEINVAL) // a new mount or user namespace cannot share the caller's root and cwd
 	case f&(lxCloneNewUser|lxCloneNewPid) != 0 && f&(lxCloneThread|lxCloneParent) != 0:
 		return fail(lxEINVAL)
 	case f&lxCloneThread != 0 && g.namespaces().pidChild != nil:
 		return fail(lxEINVAL) // a thread is in its creator's pid namespace, which unshare left
+	case f&lxCloneNewIpc != 0 && f&lxCloneSysvsem != 0:
+		return fail(lxEINVAL) // a new ipc namespace cannot share the caller's semaphore undo list
+	case f&lxCloneNewMask != 0 && f&lxCloneNewUser == 0 && !g.ps.cred.capable(capSysAdmin):
+		return fail(lxEPERM)
 	}
 	if r.cg != nil && f&lxCloneThread != 0 && r.cg != g.dfs.cgStore().cgOfLocked(g.ps) {
 		return fail(lxEOPNOTSUPP) // a thread cannot leave its process's cgroup
@@ -164,6 +170,51 @@ func (g *dguest) clone(r cloneReq, cfg Config) int {
 		return g.cloneVMProc(r, cfg)
 	}
 	return g.forkProc(r, cfg)
+}
+
+// newNamespaces gives child, a task g cloned with flags in process ps, an
+// nsproxy of its own when flags name new namespaces or g's children go to a
+// pid namespace g unshared: a copy of g's with those namespaces new, whose
+// children start in their own pid namespace. The caller holds fs.mu.
+func (g *dguest) newNamespaces(child *dguest, flags uint64, ps *pstate) {
+	fs := g.dfs
+	from := g.namespaces()
+	if flags&(lxCloneNewNet|lxCloneNewUts|lxCloneNewNs|lxCloneNewCgroup) == 0 && from.pidChild == nil {
+		return
+	}
+	n := from.copied()
+	n.pidChild = nil
+	if flags&lxCloneNewNet != 0 {
+		n.net = fs.newNetns() // empty: no host network there
+	}
+	if flags&lxCloneNewUts != 0 {
+		n.uts = n.uts.clone(fs.nextNsID)
+		fs.nextNsID++
+	}
+	if flags&lxCloneNewNs != 0 {
+		fs.ensureBinds(g.cfg.Mounts)
+		fs.inheritMounts(from.mnt, fs.nextNsID, ps.cred.userns)
+		n.mnt = fs.nextNsID // its mounts are dropped when it empties
+		fs.nextNsID++
+	}
+	if flags&lxCloneNewCgroup != 0 {
+		n.cgns = fs.cgStore().cgOf(ps)
+	}
+	var left nsLeft
+	child.setNsproxy(n, &left) // g still holds from: nothing is left to release
+}
+
+// threadContext gives a thread g cloned with flags what its flags make its
+// own, as Linux's copy_fs and copy_namespaces: its root, working directory
+// and umask without CLONE_FS, and the namespaces CLONE_NEW* names.
+func (g *dguest) threadContext(child *dguest, flags uint64) {
+	if flags&cloneFs == 0 && g.pfs != nil {
+		child.setPfs(g.pfs.clone())
+	}
+	fs := g.dfs
+	fs.mu.Lock()
+	g.newNamespaces(child, flags, g.ps)
+	fs.mu.Unlock()
 }
 
 // vforkHold answers the parent stub's vfork pseudo-syscall once the child has
@@ -344,34 +395,12 @@ func (g *dguest) cloneNamespaces(child *dguest, ps *pstate, gpid int, r cloneReq
 		ps.cred.userns = true
 		ps.cred.capEff, ps.cred.capPrm, ps.cred.capBnd, ps.cred.capInh = capAll, capAll, capAll, capAll
 	}
-	from := g.namespaces()
-	if flags&(lxCloneNewPid|lxCloneNewNet|lxCloneNewUts|lxCloneNewNs|lxCloneNewCgroup) != 0 || from.pidChild != nil {
-		n := from.copied()
-		n.pidChild = nil // its children start in its own pid namespace
-		if flags&lxCloneNewPid != 0 {
-			ps.ns = g.ps.ns.child(fs.nextNsID) // where the child is pid 1
-			fs.nextNsID++
-		} else if from.pidChild != nil {
-			ps.ns = from.pidChild // a prior unshare(CLONE_NEWPID) placed the caller's children here
-		}
-		if flags&lxCloneNewNet != 0 {
-			n.net = fs.newNetns() // empty: no host network there
-		}
-		if flags&lxCloneNewUts != 0 {
-			n.uts = n.uts.clone(fs.nextNsID)
-			fs.nextNsID++
-		}
-		if flags&lxCloneNewNs != 0 {
-			fs.ensureBinds(g.cfg.Mounts)
-			fs.inheritMounts(from.mnt, fs.nextNsID, ps.cred.userns)
-			n.mnt = fs.nextNsID // its mounts are dropped when it empties
-			fs.nextNsID++
-		}
-		if flags&lxCloneNewCgroup != 0 {
-			n.cgns = fs.cgStore().cgOf(ps)
-		}
-		var left nsLeft
-		child.setNsproxy(n, &left) // g still holds from: nothing is left to release
+	if flags&lxCloneNewPid != 0 {
+		ps.ns = g.ps.ns.child(fs.nextNsID) // where the child is pid 1
+		fs.nextNsID++
+	} else if pc := g.namespaces().pidChild; pc != nil {
+		ps.ns = pc // a prior unshare(CLONE_NEWPID) placed the caller's children here
 	}
+	g.newNamespaces(child, flags, ps)
 	ps.ns.register(gpid)
 }
