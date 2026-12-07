@@ -301,8 +301,8 @@ type memProc struct {
 	closed []uint64            // ids to drop at the next sync
 	refs   int
 
-	shm    map[uint64]*shmAttach  // SysV segments attached, by address
-	semadj map[int]map[uint16]int // SEM_UNDO adjustments, by set and semaphore
+	shm    map[uint64]*shmAttach     // SysV segments attached, by address
+	semadj map[semKey]map[uint16]int // SEM_UNDO adjustments, by set and semaphore
 
 	backing map[uint64]*backingRef     // open-file id -> the backing the stub maps for it (sharedback.go)
 	files   map[uint64]*fileHold       // open-file id -> the host-backed file the stub maps shared (filehold_stub.go)
@@ -331,7 +331,7 @@ func newMemProc() (*memProc, *os.File, error) {
 	}
 	unix.CloseOnExec(fds[0])
 	unix.CloseOnExec(fds[1])
-	m := &memProc{sock: fds[0], sent: map[uint64]int32{}, sentf: map[uint64]*os.File{}, names: map[uint64]fileName{}, refs: 1, shm: map[uint64]*shmAttach{}, semadj: map[int]map[uint16]int{}, backing: map[uint64]*backingRef{}, held: map[uint64]map[int64]int32{}}
+	m := &memProc{sock: fds[0], sent: map[uint64]int32{}, sentf: map[uint64]*os.File{}, names: map[uint64]fileName{}, refs: 1, shm: map[uint64]*shmAttach{}, semadj: map[semKey]map[uint16]int{}, backing: map[uint64]*backingRef{}, held: map[uint64]map[int64]int32{}}
 	return m, os.NewFile(uintptr(fds[1]), "fdlink"), nil
 }
 
@@ -348,16 +348,7 @@ func (m *memProc) share() *memProc {
 // (exec_darwin.go execRespawn): SEM_UNDO adjustments survive exec, the old
 // stub's fds and SysV attachments do not.
 func (m *memProc) renew(g *dguest, nm *memProc) *memProc {
-	ns := g.ipc()
-	ns.mu.Lock()
-	m.mu.Lock()
-	nm.semadj, m.semadj = m.semadj, map[int]map[uint16]int{}
-	if len(nm.semadj) > 0 {
-		ns.undo[nm] = true
-	}
-	delete(ns.undo, m)
-	m.mu.Unlock()
-	ns.mu.Unlock()
+	m.moveUndo(nm)
 	m.release(g)
 	return nm
 }

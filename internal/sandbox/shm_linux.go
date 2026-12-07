@@ -26,8 +26,8 @@ func (g *dguest) shmat(id int, addr uint64, flg int64) int64 {
 	} else if addr%pageSize != 0 {
 		return sErr(lxEINVAL)
 	}
-	c := g.ipcCaller()
 	ns := g.ipc()
+	c := g.ipcCaller(ns)
 	ns.mu.Lock()
 	s := ns.shm[id]
 	if s == nil {
@@ -74,11 +74,8 @@ func (g *dguest) shmat(id int, addr uint64, flg int64) int64 {
 		return r
 	}
 	ns.mu.Lock()
-	s.nattch++
-	s.atime = now()
-	s.lpid = g.tgid
+	g.mp.shm[uint64(r)] = ns.attach(id, s, g.tgid)
 	ns.mu.Unlock()
-	g.mp.shm[uint64(r)] = &shmAttach{id: id, seg: s}
 	return r
 }
 
@@ -95,6 +92,6 @@ func (g *dguest) shmdt(addr uint64) int64 {
 	g.untrack(addr, alignUp(at.seg.size))
 	g.host(unix.SYS_MUNMAP, addr, alignUp(at.seg.size))
 	g.mp.mu.Unlock()
-	g.ipc().detach(g.tgid, at)
+	at.detach(g.tgid)
 	return 0
 }

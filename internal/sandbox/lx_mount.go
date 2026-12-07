@@ -928,6 +928,9 @@ func (g *dguest) mountNs(at namespace.Loc, n *pnode) int64 {
 	if nsKind(n) == setnsNewNs && n.ns != nil {
 		return g.mountMntNs(at, b)
 	}
+	if nsKind(n) == setnsNewIpc && n.ns != nil {
+		return g.mountIPCNs(at, b)
+	}
 	if !isNetLink(n) {
 		return g.mountOn(at, newPnodeFS(b, devProc, nsfsMagic, at.Path), nsSrc(b), nil, nil)
 	}
@@ -966,6 +969,22 @@ func (g *dguest) mountMntNs(at namespace.Loc, b *pnode) int64 {
 		return k.drop
 	}
 	return g.mountOn(at, newPnodeFS(b, devProc, nsfsMagic, at.Path), nsSrc(b), h.drop, keep)
+}
+
+// mountIPCNs binds the IPC namespace file b onto the file at, holding the
+// namespace while mounted.
+func (g *dguest) mountIPCNs(at namespace.Loc, b *pnode) int64 {
+	ns := b.ns.ipc
+	h := &ipcNsHold{}
+	if !h.hold(ns) {
+		return sErr(lxENOENT)
+	}
+	keep := func() func() {
+		k := &ipcNsHold{}
+		k.hold(ns)
+		return k.release
+	}
+	return g.mountOn(at, newPnodeFS(b, devProc, nsfsMagic, at.Path), nsSrc(b), h.release, keep)
 }
 
 // bindSource is the index of the mount a bind of src shows part of, -1 for a

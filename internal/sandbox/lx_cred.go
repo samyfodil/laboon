@@ -589,7 +589,12 @@ func (g *dguest) unshare(flags int64) int64 {
 			return r
 		}
 	}
-	if flags&(lxCloneNewPid|lxCloneNewNet|lxCloneNewUts|lxCloneNewNs|lxCloneNewCgroup) != 0 {
+	if flags&(lxCloneNewIpc|cloneSysvsem) != 0 {
+		// The undo list is left behind, as exit_sem: the sets of the
+		// namespace left are out of reach.
+		g.leaveUndo()
+	}
+	if flags&(lxCloneNewPid|lxCloneNewNet|lxCloneNewUts|lxCloneNewIpc|lxCloneNewNs|lxCloneNewCgroup) != 0 {
 		g.unshareNs(flags)
 	}
 	if flags&lxCloneNewNs != 0 {
@@ -642,6 +647,11 @@ func (g *dguest) unshareNs(flags int64) {
 		// domain names.
 		n.uts = n.uts.clone(fs.nextNsID)
 		fs.nextNsID++
+	}
+	if flags&lxCloneNewIpc != 0 {
+		// unshare(CLONE_NEWIPC) moves the caller into a new empty IPC
+		// namespace owned by its user namespace.
+		n.ipc = fs.newChildIPC(g.ps.cred.userns)
 	}
 	if flags&lxCloneNewNs != 0 {
 		// unshare(CLONE_NEWNS) moves the caller into a new mount namespace with

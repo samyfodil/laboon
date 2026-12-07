@@ -791,6 +791,9 @@ func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
 		if isNsLink(n) && nsKind(n) == setnsNewNs && n.ns != nil && !d.mntPin.hold(g.dfs, n.ns.mnt) {
 			return sErr(lxENOENT), true
 		}
+		if isNsLink(n) && nsKind(n) == setnsNewIpc && n.ns != nil && !d.ipcPin.hold(n.ns.ipc) {
+			return sErr(lxENOENT), true
+		}
 	default:
 		return sErr(lxELOOP), true
 	}

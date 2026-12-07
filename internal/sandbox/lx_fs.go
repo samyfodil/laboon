@@ -120,6 +120,10 @@ type dfs struct {
 	term    termState
 	pst     procState // /proc, /sys, /dev
 	uts     utsState
+	ipcMu   sync.Mutex      // guards ipcAll
+	ipcAll  map[*ipcNS]bool // every IPC namespace not yet freed
+	ipcOnce sync.Once       // makes ipcRoot
+	ipcRoot *ipcNS          // the run's IPC namespace
 	netOnce sync.Once
 	net     *dnet // sockets' shared state, set up on first use
 
@@ -930,19 +934,20 @@ type dfile struct {
 	dirNode  core.Node                 // a directory's node as its open found it, which fchdir enters
 	dirFS    core.FileSystem
 	dirMnt   *namespace.Mount
-	dirRel   func()   // releases a directory description's hold of dirNode
-	tfd      *timerfd // set for a timerfd (f is its readiness pipe's read end)
-	pty      *ptmx    // set for any end of a supervisor terminal (tty.go)
-	mem      *memFile // set for a synthetic /proc or /sys file (no host file)
-	netPin   nsHold   // set for a bound network namespace file: the namespace it holds
-	mntPin   mntHold  // set for a mount namespace file: the namespace it holds
-	pipe     *pipeObj // set for a pipe end: both ends, for reopening via /proc/<pid>/fd
-	fifo     *fifoRv  // set for a named-pipe end: its open rendezvous, to drop its count on close
-	sk       *dsock   // set for a socket (f is the host socket)
-	pid      int      // set for a pidfd: the process it refers to
-	px       *pidExit // a pidfd's process exit
-	sf       *sigFile // set for a signalfd (f is its readiness pipe)
-	null     bool     // the run's null device for discarded stdio (windows: the stub serves it)
+	dirRel   func()    // releases a directory description's hold of dirNode
+	tfd      *timerfd  // set for a timerfd (f is its readiness pipe's read end)
+	pty      *ptmx     // set for any end of a supervisor terminal (tty.go)
+	mem      *memFile  // set for a synthetic /proc or /sys file (no host file)
+	netPin   nsHold    // set for a bound network namespace file: the namespace it holds
+	mntPin   mntHold   // set for a mount namespace file: the namespace it holds
+	ipcPin   ipcNsHold // set for an IPC namespace file: the namespace it holds
+	pipe     *pipeObj  // set for a pipe end: both ends, for reopening via /proc/<pid>/fd
+	fifo     *fifoRv   // set for a named-pipe end: its open rendezvous, to drop its count on close
+	sk       *dsock    // set for a socket (f is the host socket)
+	pid      int       // set for a pidfd: the process it refers to
+	px       *pidExit  // a pidfd's process exit
+	sf       *sigFile  // set for a signalfd (f is its readiness pipe)
+	null     bool      // the run's null device for discarded stdio (windows: the stub serves it)
 
 	devUp atomic.Pointer[core.File] // a device opened in a lower layer: a handle on its copy-up, which replaces hf for its metadata
 }
@@ -1160,7 +1165,7 @@ func (t *ftable) share() *ftable {
 
 func newDguest(fs *dfs, ch *hostChan, mem []byte, slot int, cfg Config) *dguest {
 	g := &dguest{dfs: fs, cfg: cfg, ch: ch, mem: mem, slot: slot, ft: newFtable(), pfs: newProcFs(), pi: fs.pst.boot}
-	n := &nsproxy{uts: &fs.uts}
+	n := &nsproxy{uts: &fs.uts, ipc: fs.rootIPC()}
 	fs.mu.Lock()
 	fs.nsGet(n)
 	fs.mu.Unlock()
