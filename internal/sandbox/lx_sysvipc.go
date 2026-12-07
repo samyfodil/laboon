@@ -125,6 +125,52 @@ func (g *dguest) ipcLimits() ipcLimits {
 
 func (l ipcLimits) pages(size uint64) uint64 { return (size + l.page - 1) / l.page }
 
+// ipcUse is what IPC objects take of the supervisor: segment bytes and
+// segments (each a host file), semaphores and sets, queues, and queued
+// message bytes.
+type ipcUse struct {
+	shm                     uint64
+	segs, sems, sets, queue int
+	msg                     uint64
+}
+
+// ipcPool is what every IPC namespace of a run takes from together, up to
+// the limits one namespace has: however many namespaces a guest makes, the
+// supervisor's memory, files and descriptors their objects hold stay bounded.
+type ipcPool struct {
+	mu   sync.Mutex
+	used ipcUse
+}
+
+func (l ipcLimits) pool() ipcUse {
+	return ipcUse{shm: l.shmAll * l.page, segs: shmMni, sems: semMns, sets: semMni, queue: msgMni, msg: msgPool}
+}
+
+// take charges u to the pool if it fits under max.
+func (p *ipcPool) take(u, max ipcUse) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := p.used
+	n.shm, n.segs, n.sems, n.sets, n.queue, n.msg = n.shm+u.shm, n.segs+u.segs, n.sems+u.sems, n.sets+u.sets, n.queue+u.queue, n.msg+u.msg
+	if u.shm > 0 && n.shm > max.shm || u.segs > 0 && n.segs > max.segs || u.sems > 0 && n.sems > max.sems ||
+		u.sets > 0 && n.sets > max.sets || u.queue > 0 && n.queue > max.queue || u.msg > 0 && n.msg > max.msg {
+		return false
+	}
+	p.used = n
+	return true
+}
+
+func (p *ipcPool) give(u ipcUse) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.used.shm -= u.shm
+	p.used.segs -= u.segs
+	p.used.sems -= u.sems
+	p.used.sets -= u.sets
+	p.used.queue -= u.queue
+	p.used.msg -= u.msg
+}
+
 func init() {
 	syscalls[lxShmget] = func(g *dguest, a [6]uint64) int64 { return g.ipc().shmget(g, int32(a[0]), a[1], int64(a[2])) }
 	syscalls[lcShmat] = func(g *dguest, a [6]uint64) int64 { return g.ipc().shmat(g, int(int32(a[0])), int64(a[1])) }
@@ -168,7 +214,8 @@ type ipcNS struct {
 	keys [3]map[int32]int
 	next [3]int
 	// shmTot counts the bytes of every segment's pages, semUsed every
-	// semaphore and msgBytes every queued message's charge.
+	// semaphore and msgBytes every queued message's charge, here; the run's
+	// pool counts them in all namespaces.
 	shmTot   uint64
 	semUsed  int
 	msgBytes uint64
@@ -265,6 +312,7 @@ func (ns *ipcNS) free() {
 		return
 	}
 	ns.dead = true
+	ns.fs.ipcPool.give(ipcUse{shm: ns.shmTot, segs: len(ns.shm), sems: ns.semUsed, sets: len(ns.sem), queue: len(ns.msg), msg: ns.msgBytes})
 	for id, s := range ns.shm {
 		delete(ns.shm, id)
 		s.d.unref()
@@ -537,16 +585,19 @@ func (ns *ipcNS) shmget(g *dguest, key int32, size uint64, flg int64) int64 {
 		return sErr(lxEINVAL)
 	}
 	charge := l.pages(size) * l.page
-	if ns.shmTot+charge > l.shmAll*l.page || len(ns.shm) >= shmMni {
+	use := ipcUse{shm: charge, segs: 1}
+	if ns.dead || !g.dfs.ipcPool.take(use, l.pool()) {
 		return sErr(lxENOSPC)
 	}
 	f, err := os.CreateTemp(g.dfs.tmpDir, "lc-shm-")
 	if err != nil {
+		g.dfs.ipcPool.give(use)
 		return sErr(lxENOSPC)
 	}
 	os.Remove(f.Name())
 	if err := f.Truncate(int64(pageUp(size))); err != nil {
 		f.Close()
+		g.dfs.ipcPool.give(use)
 		return sErr(lxENOSPC)
 	}
 	d := &dfile{f: f, gp: "SYSV", stub: -1, ops: shmOps{}}
@@ -661,6 +712,7 @@ func (ns *ipcNS) destroyShm(id int, s *shmSeg) {
 	if ns.shm[id] == s {
 		delete(ns.shm, id)
 		ns.shmTot -= s.charge
+		ns.fs.ipcPool.give(ipcUse{shm: s.charge, segs: 1})
 		s.d.unref()
 	}
 }
@@ -852,7 +904,7 @@ func (ns *ipcNS) semget(g *dguest, key int32, nsems, flg int64) int64 {
 	if nsems == 0 {
 		return sErr(lxEINVAL)
 	}
-	if ns.semUsed+int(nsems) > semMns || len(ns.sem) >= semMni {
+	if ns.dead || !g.dfs.ipcPool.take(ipcUse{sems: int(nsems), sets: 1}, g.ipcLimits().pool()) {
 		return sErr(lxENOSPC)
 	}
 	ns.semUsed += int(nsems)
@@ -1049,6 +1101,7 @@ func (ns *ipcNS) semctl(g *dguest, id, num int, cmd int64, arg uint64) int64 {
 		s.removed = true
 		delete(ns.sem, id)
 		ns.semUsed -= len(s.vals)
+		g.dfs.ipcPool.give(ipcUse{sems: len(s.vals), sets: 1})
 		ns.clearUndo(id, -1)
 		if ns.keys[kSem][s.perm.key] == id {
 			delete(ns.keys[kSem], s.perm.key)
@@ -1274,7 +1327,7 @@ func (ns *ipcNS) msgget(g *dguest, key int32, flg int64) int64 {
 		}
 		return int64(id)
 	}
-	if len(ns.msg) >= msgMni {
+	if ns.dead || !g.dfs.ipcPool.take(ipcUse{queue: 1}, g.ipcLimits().pool()) {
 		return sErr(lxENOSPC)
 	}
 	id = ns.newID(kMsg, key)
@@ -1309,7 +1362,7 @@ func (ns *ipcNS) msgsnd(g *dguest, id int, addr uint64, size, flg int64) int64 {
 			return sErr(lxEIDRM)
 		}
 		if q.cbytes+uint64(size) <= q.qbytes && uint64(len(q.msgs)) < q.qbytes {
-			if ns.msgBytes+uint64(size)+msgHdr > msgPool {
+			if !g.dfs.ipcPool.take(ipcUse{msg: uint64(size) + msgHdr}, g.ipcLimits().pool()) {
 				return sErr(lxENOMEM)
 			}
 			q.msgs = append(q.msgs, m)
@@ -1368,6 +1421,7 @@ func (ns *ipcNS) msgrcv(g *dguest, id int, addr uint64, size, typ, flg int64) in
 			q.msgs = append(q.msgs[:i], q.msgs[i+1:]...)
 			q.cbytes -= uint64(len(m.text))
 			ns.msgBytes -= uint64(len(m.text)) + msgHdr
+			g.dfs.ipcPool.give(ipcUse{msg: uint64(len(m.text)) + msgHdr})
 			q.rtime = now()
 			q.lrpid = g.tgid
 			ns.cond.Broadcast()
@@ -1465,6 +1519,7 @@ func (ns *ipcNS) msgctl(g *dguest, id int, cmd int64, buf uint64) int64 {
 		q.removed = true
 		delete(ns.msg, id)
 		ns.msgBytes -= q.cbytes + uint64(len(q.msgs))*msgHdr
+		g.dfs.ipcPool.give(ipcUse{queue: 1, msg: q.cbytes + uint64(len(q.msgs))*msgHdr})
 		if ns.keys[kMsg][q.perm.key] == id {
 			delete(ns.keys[kMsg], q.perm.key)
 		}

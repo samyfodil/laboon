@@ -37,3 +37,23 @@ func TestSemRmidClearsUndo(t *testing.T) {
 		}
 	}
 }
+
+// A run's IPC namespaces take their objects from one pool, so a guest that
+// makes many namespaces holds no more of the supervisor than one could; a
+// namespace freed gives its share back.
+func TestIPCPoolShared(t *testing.T) {
+	fs := &dfs{nextNsID: 1}
+	g := &dguest{mp: newMemProc(os.Getpid()), dfs: fs, ps: &pstate{cred: rootCreds()}}
+	defer dropIPC(fs)
+	a, b := fs.newChildIPC(nil), fs.newChildIPC(nil)
+	a.get()
+	for a.semget(g, 0, semMsl, ipcCreat|0o600) >= 0 {
+	}
+	if r := b.semget(g, 0, semMsl, ipcCreat|0o600); r != sErr(lxENOSPC) {
+		t.Fatalf("semget in another namespace with the pool spent: %d", r)
+	}
+	a.put()
+	if r := b.semget(g, 0, semMsl, ipcCreat|0o600); r < 0 {
+		t.Fatalf("semget after the first namespace was freed: %d", r)
+	}
+}

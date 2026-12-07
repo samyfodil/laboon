@@ -124,6 +124,7 @@ type dfs struct {
 	ipcAll  map[*ipcNS]bool // every IPC namespace not yet freed
 	ipcOnce sync.Once       // makes ipcRoot
 	ipcRoot *ipcNS          // the run's IPC namespace
+	ipcPool ipcPool         // what all its IPC namespaces' objects take
 	netOnce sync.Once
 	net     *dnet // sockets' shared state, set up on first use
 
