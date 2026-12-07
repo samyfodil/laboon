@@ -21,15 +21,36 @@ import (
 // is a per-reader view (pid-namespace-relative), so each guest mounts its own.
 type pnodeFS struct {
 	root  *pnode
-	dev   uint64 // the mount's device number (devProc/devSys/devDevtmp)
-	base  string // the mount's guest path ("/proc"), for inode hashing
-	magic uint64 // f_type statfs reports (PROC_SUPER_MAGIC, ...)
-	born  int64  // when it was made: its nodes' times, as an inode's are its instantiation's
-	cg    string // a cgroup2 mount's root cgroup, its path under cgRoot
+	dev   uint64   // the mount's device number (devProc/devSys/devDevtmp)
+	base  string   // the mount's guest path ("/proc"), for inode hashing
+	magic uint64   // f_type statfs reports (PROC_SUPER_MAGIC, ...)
+	born  int64    // when it was made: its nodes' times, as an inode's are its instantiation's
+	cg    string   // a cgroup2 mount's root cgroup, its path under cgRoot
+	of    *pnodeFS // a reader's view: the mounted instance it shows (forReader)
 }
 
 func newPnodeFS(root *pnode, dev, magic uint64, base string) *pnodeFS {
 	return &pnodeFS{root: root, dev: dev, base: base, magic: magic, born: time.Now().UnixNano()}
+}
+
+// forReader is how a mounted filesystem shows to g: a mount(2) proc instance
+// as g's own tree (self, the links' paths), as each view makes its base /proc.
+func forReader(f core.FileSystem, g *dguest) core.FileSystem {
+	p, ok := f.(*pnodeFS)
+	if !ok || p.magic != procMagic || p.of != nil {
+		return f
+	}
+	v := *p
+	v.root, v.of = g.procRoot(), p
+	return &v
+}
+
+// mounted is the mounted filesystem f shows: the instance a reader's view is of.
+func mounted(f core.FileSystem) core.FileSystem {
+	if p, ok := f.(*pnodeFS); ok && p.of != nil {
+		return p.of
+	}
+	return f
 }
 
 // statfs f_type of the synthetic and volatile filesystems.

@@ -236,6 +236,7 @@ func reached(ms []dynMount, r rootSpot) map[int]bool {
 // mount's root.
 func rootOf(ms []dynMount, ns int, loc namespace.Loc) int {
 	p := cleanAbs(loc.Path)
+	loc.FS = mounted(loc.FS)
 	for i := len(ms) - 1; i >= 0; i-- {
 		m := ms[i]
 		if m.ns != ns || m.at != p {
@@ -268,6 +269,7 @@ func mountOf(ms []dynMount, r rootSpot, loc namespace.Loc) int {
 // filesystem fsys that the place p of it is in: the topmost of the deepest at
 // or above p, else the last; -1 if none.
 func mountByFS(ms []dynMount, ns int, fsys core.FileSystem, p string) int {
+	fsys = mounted(fsys)
 	best, bl := -1, -1
 	for i, m := range ms {
 		if ns >= 0 && m.ns != ns || m.mfs == nil || m.mfs != fsys && m.rw != fsys {

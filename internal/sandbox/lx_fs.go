@@ -457,12 +457,12 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 		// namespace's tree (a pivot_root's new root, whose old mount point
 		// went with the old root) is on no directory: it stays where it is.
 		if pt, ok := ns.Locate(m.pt); ok {
-			ns.MountOn(pt, m.mfs)
+			ns.MountOn(pt, forReader(m.mfs, g))
 			if cleanAbs(pt.Path) != m.at {
 				fs.relocated(m.id, cleanAbs(pt.Path))
 			}
 		} else if !inNs[m.parent] {
-			ns.MountShadow(m.at, m.mfs)
+			ns.MountShadow(m.at, forReader(m.mfs, g))
 		}
 	}
 	ns.OnMountMoved(func() { fs.dynGen.Add(1) })
