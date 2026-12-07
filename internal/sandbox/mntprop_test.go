@@ -95,3 +95,9 @@ func TestUserNamespaceMaps(t *testing.T) { runC(t, "usermap.c", "ALL OK") }
 // moved onto / hides the old root's mounts from a chroot into it, its
 // mountinfo and a setns into its namespace.
 func TestOverMount(t *testing.T) { runC(t, "overmount.c", "ALL OK") }
+
+// A root moved onto / is a mount stacked on the old root: a task that has not
+// chrooted, the mover and a task forked before included, keeps the old root
+// at /, a relative walk from the moved root stays in it, and chroot(".")
+// there enters it, with its own / and .., /proc/self/root and mountinfo.
+func TestMoveOntoRoot(t *testing.T) { runC(t, "moveroot.c", "ALL OK") }
