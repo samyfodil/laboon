@@ -1038,20 +1038,21 @@ func darwinRdev(r uint64) uint64 {
 
 // ---- /proc/<pid>/fd ----------------------------------------------------------
 
-// fdNode is the magic link /proc/<pid>/fd/<n> of t: an ordinary symlink to a
-// file's guest path, or a pFdObj for an object without one (a pipe, socket,
-// stdio, or a file since unlinked), which open reopens.
-func (t *dguest) fdNode(d *dfile) *pnode {
+// fdNode is the magic link /proc/<pid>/fd/<n> to d as g reads it: one to a
+// path-backed object reads as Linux's d_path of it (heldPath) and leads to the
+// object; a pipe, socket, stdio, or unnamed file is a pFdObj, which open
+// reopens.
+func (g *dguest) fdNode(d *dfile) *pnode {
 	name := d.name()
 	if d.fx.unnamed && strings.HasPrefix(name, "/") {
 		return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: name}
 	}
 	if (d.held() || d.mem != nil || d.fx.opath) && strings.HasPrefix(name, "/") {
-		if t.pseudoMount(name) {
+		if g.pseudoMount(name) {
 			return plink(name)
 		}
 		if l, ok := d.heldDir(); ok {
-			return jlink(t.shownAt(name, l), l)
+			return jlink(g.heldPath(name, l), l)
 		}
 		if d.fx.opath && d.path.Node != nil && !d.isDir {
 			// An O_PATH fd pins its inode; /proc/<pid>/fd/<n> is the kernel's magic
@@ -1062,14 +1063,9 @@ func (t *dguest) fdNode(d *dfile) *pnode {
 			// the container, once the fifo sits outside the new root. A followed
 			// stat reports the object's own identity (fdLinkStat), so fstat(fd) and
 			// stat(/proc/self/fd/<n>) agree the way a runtime's fifo check expects.
-			if !t.reaches(name, d.path.Node) {
-				if l, ok := t.vns().Locate(namespace.Loc{FS: d.path.FS, Node: d.path.Node, Path: name}); ok {
-					name = l.Path
-				} else {
-					name += " (deleted)"
-				}
-			}
-			return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: name}
+			l := d.path
+			l.Path = name
+			return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: g.heldPath(name, l)}
 		}
 		if !d.held() {
 			return plink(name) // a memfd named by a path: no host object to reopen
@@ -1080,28 +1076,28 @@ func (t *dguest) fdNode(d *dfile) *pnode {
 			// filesystem follows wherever its names go and, once none is
 			// left, the walk pins through the description's File.
 			var n *pnode
-			if at, ok := t.vns().Locate(l); ok {
+			if at, ok := g.vns().Locate(l); ok {
 				// A name still reaches it: the node found there, the object's
 				// own, which a node bound to the path it was found at needs.
-				n = jlink(at.Path, at)
+				n = jlink(g.heldPath(name, l), at)
 			} else {
-				n = jlink(name+" (deleted)", l)
+				n = jlink(g.heldPath(name, l), l)
 				n.pin = true
 			}
 			n.fd = d
 			return n
 		}
-		if t.sameObject(d, namespace.Loc{Path: name}) {
+		if g.sameObject(d, namespace.Loc{Path: name}) {
 			return plink(name)
 		}
-		if l, ok := t.locateOpen(d, name); ok {
+		if l, ok := g.locateOpen(d, name); ok {
 			return plink(l.Path)
 		}
 		// The name is gone, or names another object now, but the descriptor
 		// still pins the object: reopen it.
 		return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: name + " (deleted)"}
 	}
-	return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: t.fdTarget(d)}
+	return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: g.fdTarget(d)}
 }
 
 // heldDir is the directory d holds, an opened directory or an O_PATH one.
@@ -1115,18 +1111,6 @@ func (d *dfile) heldDir() (namespace.Loc, bool) {
 		return l, true
 	}
 	return namespace.Loc{}, false
-}
-
-// shownAt is the path a link to the held l reads as: name while it still
-// reaches l, else where l is now, else name marked deleted.
-func (t *dguest) shownAt(name string, l namespace.Loc) string {
-	if t.reaches(name, l.Node) {
-		return name
-	}
-	if at, ok := t.vns().Locate(l); ok {
-		return at.Path
-	}
-	return name + " (deleted)"
 }
 
 // fdLinkStat answers a followed stat of /proc/<pid>/fd/<n> that names an object
@@ -1175,22 +1159,22 @@ func (g *dguest) fdTarget(d *dfile) string {
 	return "anon_inode:[unknown]"
 }
 
-func (fs *dfs) fdDir(t *dguest) *pnode {
-	n := fs.fdList(t)
+func (g *dguest) fdDir(t *dguest) *pnode {
+	n := g.fdList(t)
 	n.look = func(name string) *pnode {
 		fd, err := strconv.Atoi(name)
 		if err != nil || fd < 0 || strconv.Itoa(fd) != name {
 			return nil
 		}
 		if d, ok := t.ft.get(fd); ok {
-			return t.fdNode(d)
+			return g.fdNode(d)
 		}
 		return nil
 	}
 	return n
 }
 
-func (fs *dfs) fdList(t *dguest) *pnode {
+func (g *dguest) fdList(t *dguest) *pnode {
 	return pdir(func() []pchild {
 		t.ft.mu.Lock()
 		fds := make([]int, 0, len(t.ft.fds))
@@ -1205,7 +1189,7 @@ func (fs *dfs) fdList(t *dguest) *pnode {
 		sort.Ints(fds)
 		out := make([]pchild, 0, len(fds))
 		for _, fd := range fds {
-			out = append(out, pchild{strconv.Itoa(fd), t.fdNode(files[fd])})
+			out = append(out, pchild{strconv.Itoa(fd), g.fdNode(files[fd])})
 		}
 		return out
 	})

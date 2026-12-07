@@ -125,3 +125,10 @@ func TestProcMountPidNamespace(t *testing.T) { runC(t, "procpidns.c", "ALL OK") 
 // umount2(MNT_DETACH) detached (its own or a parent's), at a moved mount's new
 // place, marked deleted once unlinked; following the link opens the file.
 func TestExeLinkDetached(t *testing.T) { runC(t, "exelink.c", "ALL OK") }
+
+// /proc/self/fd/<n> of a file, a directory and an O_PATH descriptor reads as
+// Linux's d_path of the open object once its mount has moved or gone: within
+// a mount umount2(MNT_DETACH) detached (its own or a parent's), at a moved
+// mount's new place, marked deleted once removed; following the link reaches
+// the object.
+func TestFdLinkDetached(t *testing.T) { runC(t, "fdlink.c", "ALL OK") }

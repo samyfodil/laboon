@@ -538,7 +538,7 @@ func (g *dguest) openRest(loc namespace.Loc, fi os.FileInfo, flags int64, wr boo
 			}
 			g.fileModified(nf)
 		}
-		fd := g.install(loc.FS, loc.Node, nf, gp, flags)
+		fd := g.install(loc, nf, gp, flags)
 		if fd >= 0 && flags&lxOTrunc != 0 {
 			g.notify(gp, inModify, 0)
 		}
@@ -551,7 +551,7 @@ func (g *dguest) openRest(loc namespace.Loc, fi os.FileInfo, flags int64, wr boo
 	if err != nil {
 		return sErr(osErrno(err))
 	}
-	return g.install(loc.FS, loc.Node, nf, gp, flags)
+	return g.install(loc, nf, gp, flags)
 }
 
 // readOnlyMount reports whether the walk found a regular file, directory or
@@ -673,7 +673,7 @@ func (g *dguest) createFile(at namespace.Loc, flags, mode int64) int64 {
 	// Create the empty file in the backend (copy-up of parents, mode floor and
 	// sub-floor override all there), then open it for the fd: in the
 	// directory the walk looked the name up in, whatever was renamed since.
-	ploc := namespace.Loc{FS: at.FS, Node: at.Dir, Path: path.Dir(gp)}
+	ploc := namespace.Loc{FS: at.FS, Node: at.Dir, Path: path.Dir(gp), Mnt: at.Mnt}
 	if at.Dir == nil {
 		var err error
 		if ploc, err = g.vns().Resolve(path.Dir(gp), true); err != nil {
@@ -688,7 +688,7 @@ func (g *dguest) createFile(at namespace.Loc, flags, mode int64) int64 {
 	if err != nil {
 		return sErr(osErrno(err))
 	}
-	fd := g.install(ploc.FS, c, nf, gp, flags)
+	fd := g.install(namespace.Loc{FS: ploc.FS, Node: c, Mnt: ploc.Mnt}, nf, gp, flags)
 	if fd >= 0 {
 		g.notify(gp, inCreate, 0)
 	}
@@ -713,17 +713,17 @@ func (g *dguest) openTmpfile(dir string, flags, mode int64) int64 {
 // O_NONBLOCK. A regular file is its File alone: its bytes go through it at
 // laboon's offset, whatever backs it, and one the host can map lends its object
 // for one mapping at a time (core.Mapper).
-func (g *dguest) install(fsys core.FileSystem, node core.Node, nf core.File, gp string, flags int64) int64 {
-	d, e := g.describe(fsys, node, nf, gp)
+func (g *dguest) install(loc namespace.Loc, nf core.File, gp string, flags int64) int64 {
+	d, e := g.describe(loc, nf, gp)
 	if e != 0 {
 		return sErr(e)
 	}
 	return g.installD(d, flags)
 }
 
-// describe is a new description of the regular file nf, opened through node at
-// gp in fsys.
-func (g *dguest) describe(fsys core.FileSystem, node core.Node, nf core.File, gp string) (*dfile, lxErrno) {
+// describe is a new description of the regular file nf, opened through loc at
+// gp.
+func (g *dguest) describe(loc namespace.Loc, nf core.File, gp string) (*dfile, lxErrno) {
 	info, err := nf.Stat()
 	if err != nil {
 		nf.Close()
@@ -733,7 +733,7 @@ func (g *dguest) describe(fsys core.FileSystem, node core.Node, nf core.File, gp
 		nf.Close()
 		return nil, lxENXIO // the name was given to a special since its lookup
 	}
-	d := &dfile{gp: gp, stub: -1, vf: nf, vn: node, fs: g.dfs, nfs: fsys}
+	d := &dfile{gp: gp, stub: -1, vf: nf, vn: loc.Node, fs: g.dfs, nfs: loc.FS, vmnt: loc.Mnt}
 	if hostBacked(nf) {
 		d.hf = nf
 	}
@@ -776,7 +776,7 @@ func (g *dguest) reopenPath(d *dfile, flags int64) (*dfile, lxErrno) {
 	if err != nil {
 		return nil, osErrno(err)
 	}
-	return g.describe(loc.FS, loc.Node, nf, d.gp)
+	return g.describe(loc, nf, d.gp)
 }
 
 // pathDesc is an O_PATH description of the object at loc, reached at gp: it
