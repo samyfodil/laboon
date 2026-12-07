@@ -291,10 +291,10 @@ func (dg *dguest) setupImages(exe, interp *image, argv, env []string, lay layout
 		6, pageSize, // AT_PAGESZ
 		7, interpBase, // AT_BASE
 		9, exe.entry, // AT_ENTRY
-		11, 0, 12, 0, 13, 0, 14, 0, // AT_UID, AT_EUID, AT_GID, AT_EGID
 		17, lxUserHZ, // AT_CLKTCK
 		23, 0, // AT_SECURE
 	}
+	auxv = append(auxv, dg.auxIDs()...)
 	dg.mp.mu.Lock()
 	dg.restoreSpecial()
 	dg.mp.mu.Unlock()

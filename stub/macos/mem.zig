@@ -156,7 +156,7 @@ const LC_UNMAPFILE: u64 = 0x4c430008; // (open-file id): this stub's last mappin
 pub const LC_REWRITE: u64 = 0x4c430002; // (base, len, file off, guest fd, count only): rewrite, or count, a text range's sites
 const REWRITE_ASK_IMAGE: u64 = 2; // LC_REWRITE's 5th argument: 1 if the file is an image (sandbox/run_darwin.go rewriteAskImage)
 pub const LC_FS_PATCH: u64 = 0x4c430039; // (text, len, file off, guest fd, area, area len | tp << 32): move x86-64 %fs sites to islands in area
-const LC_SHMAT: u64 = 0x4c430003; // (shmid) -> stub fd | pages << 32
+const LC_SHMAT: u64 = 0x4c430003; // (shmid, shmflg) -> stub fd | pages << 32
 const LC_SHMATTACHED: u64 = 0x4c430004; // (shmid) -> attachment cookie
 const LC_SHMGONE: u64 = 0x4c430005; // (cookie): its last range is unmapped
 const LC_RWX: u64 = 0x4c430030; // -> 0, or -EACCES when the run refuses W+X memory
@@ -3000,7 +3000,7 @@ fn shmat(shmid: u64, addr_in: u64, flg: u64) u64 {
             addr &= ~(PAGE - 1);
         } else if (addr & (PAGE - 1) != 0) return neg(EINVAL);
     }
-    const k = root.hostCall(LC_SHMAT, .{ shmid, 0, 0, 0, 0, 0 });
+    const k = root.hostCall(LC_SHMAT, .{ shmid, flg, 0, 0, 0, 0 });
     if (isErr(k)) return k;
     const sfd: i32 = @intCast(k & 0xffffffff);
     const n = (k >> 32) * PAGE;
