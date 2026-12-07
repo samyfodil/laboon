@@ -96,7 +96,6 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	// call on the guest's stack, which must not go underfoot; the new image
 	// replaces the old one in place (MAP_FIXED) and the old regions go with
 	// the process.
-	dg.closeExec()
 	execHook(dg)
 	if dg.isThread {
 		// The leader's host thread ends with the other threads, and the
@@ -115,6 +114,10 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 			dg.dfs.unpinSlot(r.slot)
 		}
 	}
+	// Close-on-exec descriptors go once the other threads have, as Linux
+	// closes them after de_thread: a thread waiting on one ends in its wait
+	// and never sees it closed under it.
+	dg.closeExec()
 	dg.dfs.mu.Lock()
 	dg.ps.execing = false
 	dg.dfs.mu.Unlock()

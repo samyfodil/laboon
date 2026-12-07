@@ -782,7 +782,6 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	fs := dg.dfs
 	old := dg.mp.w
 	shared := dg.sharedStub()
-	dg.closeExec()
 	execHook(dg)
 	dg.endRseq()
 	fs.mu.Lock()
@@ -801,6 +800,7 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 		// The retired threads' host threads stay in the shared stub, so
 		// their slots stay held.
 		dg.takeOverGroup()
+		dg.closeExec() // once the other threads have gone, as Linux after de_thread
 	} else {
 		// The process passes to this thread before its old stub ends, so the
 		// old leader's serve loop, which sees that end, finds itself
@@ -809,6 +809,7 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 		ru := hostRusage(dg.ps.ospid)
 		windows.TerminateProcess(old.sp.proc, 0)
 		windows.WaitForSingleObject(old.sp.proc, windows.INFINITE)
+		dg.closeExec()
 		for _, r := range retired {
 			if r.slot >= 0 {
 				fs.unpinSlot(r.slot)
