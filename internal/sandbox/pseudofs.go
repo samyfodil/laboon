@@ -27,6 +27,7 @@ type pnodeFS struct {
 	born  int64    // when it was made: its nodes' times, as an inode's are its instantiation's
 	cg    string   // a cgroup2 mount's root cgroup, its path under cgRoot
 	of    *pnodeFS // a reader's view: the mounted instance it shows (forReader)
+	pidns *pidns   // a mount(2) proc's: the mounter's pid namespace, which it shows
 }
 
 func newPnodeFS(root *pnode, dev, magic uint64, base string) *pnodeFS {
@@ -34,14 +35,15 @@ func newPnodeFS(root *pnode, dev, magic uint64, base string) *pnodeFS {
 }
 
 // forReader is how a mounted filesystem shows to g: a mount(2) proc instance
-// as g's own tree (self, the links' paths), as each view makes its base /proc.
+// as g reads it (self, the links' paths), in the pid namespace it was mounted
+// in.
 func forReader(f core.FileSystem, g *dguest) core.FileSystem {
 	p, ok := f.(*pnodeFS)
 	if !ok || p.magic != procMagic || p.of != nil {
 		return f
 	}
 	v := *p
-	v.root, v.of = g.procRoot(), p
+	v.root, v.of = g.procRoot(p.pidns), p
 	return &v
 }
 
@@ -214,7 +216,12 @@ func (n *pnodeNode) SetAttr(u core.AttrUpdate) error {
 	return nil
 }
 
-func (n *pnodeNode) Readlink() (string, error)   { return n.n.target, nil }
+func (n *pnodeNode) Readlink() (string, error) {
+	if n.n.kind == pLink && n.n.target == "" {
+		return "", &fs.PathError{Op: "readlink", Path: n.p, Err: fs.ErrNotExist}
+	}
+	return n.n.target, nil
+}
 func (n *pnodeNode) Open(int) (core.File, error) { return nil, errPseudoOpen }
 
 // Jump is where a walk through a link to a held object continues.

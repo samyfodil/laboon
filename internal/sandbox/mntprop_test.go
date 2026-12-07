@@ -114,3 +114,8 @@ func TestMoveOntoRoot(t *testing.T) { runC(t, "moveroot.c", "ALL OK") }
 // ".." from its root climbs above the mount point, where the covering mount
 // is entered, and ".." up to the covered root enters the mount stacked there.
 func TestCoveredMountWalk(t *testing.T) { runC(t, "mntcover.c", "ALL OK") }
+
+// A proc mount shows the pid namespace it was mounted in, whoever reads it:
+// its pids, its self and thread-self (nothing for a reader outside it), and
+// the ids in its status files.
+func TestProcMountPidNamespace(t *testing.T) { runC(t, "procpidns.c", "ALL OK") }

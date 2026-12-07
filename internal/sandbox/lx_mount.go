@@ -295,7 +295,9 @@ func (g *dguest) mount(srcAddr, tgtAddr, fsAddr, flags, dataAddr uint64) int64 {
 	case "devpts":
 		return g.mountOn(pt, newPnodeFS(g.ptsDir(), devDevtmp, devptsMagic, target), src, nil, nil)
 	case "proc":
-		return g.mountOn(pt, newPnodeFS(g.procRoot(), devProc, procMagic, target), src, nil, nil)
+		f := newPnodeFS(g.procRoot(g.ps.ns), devProc, procMagic, target)
+		f.pidns = g.ps.ns
+		return g.mountOn(pt, f, src, nil, nil)
 	case "sysfs":
 		return g.mountOn(pt, newPnodeFS(sysRoot(g.cgStore()), devSys, sysfsMagic, target), src, nil, nil)
 	case "cgroup2":

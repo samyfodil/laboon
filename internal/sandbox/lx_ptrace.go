@@ -75,11 +75,11 @@ func (fs *dfs) processTraced(pid int) bool {
 	return fs.tracing != nil && fs.tracing.owns(fs.pt[pid])
 }
 
-func (g *dguest) tracerPid(tid int) int {
+func (g *dguest) tracerPid(ns *pidns, tid int) int {
 	g.dfs.mu.Lock()
 	defer g.dfs.mu.Unlock()
 	if g.tracing == nil {
 		return 0
 	}
-	return g.ps.ns.localOf(g.tracing.tracer(tid))
+	return ns.localOf(g.tracing.tracer(tid))
 }
