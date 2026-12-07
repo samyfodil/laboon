@@ -120,6 +120,7 @@ func (g *dguest) unreached(fsys core.FileSystem) bool {
 	fs.dynMu.Unlock()
 	r := g.rootSpot(ms)
 	vis := reached(ms, r)
+	fsys = mounted(fsys)
 	for i, m := range ms {
 		if m.ns == r.ns && m.mfs != nil && (m.mfs == fsys || m.rw == fsys) && !vis[i] {
 			return true
@@ -268,28 +269,53 @@ func (g *dguest) chroot(pathAddr uint64) int64 {
 	return 0
 }
 
-// visibleCwd maps an overlay-absolute working directory to what the guest sees
-// through its chroot: paths under the chroot lose the prefix, a chroot that the
-// cwd is no longer within reads as unreachable, as Linux reports.
+// visibleCwd is getcwd's answer for the working directory at the namespace
+// path cwd: its path under g's root, or, outside it, its whole path marked
+// unreachable, as Linux reports.
 func (g *dguest) visibleCwd(cwd string) string {
-	if g.pfs == nil {
-		return cwd
+	if rel, ok := g.rootRel(cwd); ok {
+		return rel
 	}
-	r := g.pfs.root.Load()
-	if r == nil {
-		return cwd
+	return "(unreachable)" + cwd
+}
+
+// dPath is how a /proc link shows g the namespace path p, as Linux's d_path:
+// under g's root when it is there, else whole.
+func (g *dguest) dPath(p string) string {
+	rel, _ := g.rootRel(p)
+	return rel
+}
+
+// rootRel is the namespace path p as a path from g's root, and whether p is
+// at or under that root (p itself when not).
+func (g *dguest) rootRel(p string) (string, bool) {
+	root := "/"
+	if g.pfs != nil {
+		if r := g.pfs.root.Load(); r != nil {
+			root, _ = r.where(g)
+		}
 	}
-	root, _ := r.where(g)
 	if root == "/" {
-		return cwd
+		return p, true
 	}
-	if cwd == root {
-		return "/"
+	if p == root {
+		return "/", true
 	}
-	if rest, ok := strings.CutPrefix(cwd, root+"/"); ok {
-		return "/" + rest
+	if rest, ok := strings.CutPrefix(p, root+"/"); ok {
+		return "/" + rest, true
 	}
-	return "(unreachable)/"
+	return p, false
+}
+
+// rootWhere is the namespace path of t's root as g finds it.
+func (t *dguest) rootWhere(g *dguest) string {
+	if t.pfs != nil {
+		if r := t.pfs.root.Load(); r != nil {
+			p, _ := r.where(g)
+			return p
+		}
+	}
+	return "/"
 }
 
 // capableFs reports whether the process holds a capability, for the fs layer.

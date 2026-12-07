@@ -311,6 +311,9 @@ func (g *dguest) bindable(src namespace.Loc) (core.FileSystem, core.Node) {
 	if i >= 0 && fs.dynMounts[i].rw != nil && fs.dynMounts[i].mfs == src.FS {
 		return fs.dynMounts[i].rw, readonly.UnwrapNode(src.Node)
 	}
+	if m := mounted(src.FS); m != src.FS && src.Node.ID() == src.FS.Root().ID() {
+		return m, m.Root() // a bind of a whole proc mount shows each reader its own
+	}
 	return src.FS, src.Node
 }
 

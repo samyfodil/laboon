@@ -36,12 +36,12 @@ static int listed(const char *mp) {
     return n;
 }
 
+static char got[256];
+
 static int linkis(const char *p, const char *want) {
-    char b[256];
-    ssize_t n = readlink(p, b, sizeof b - 1);
-    if (n < 0) return 0;
-    b[n] = 0;
-    return strcmp(b, want) == 0;
+    ssize_t n = readlink(p, got, sizeof got - 1);
+    got[n < 0 ? 0 : n] = 0;
+    return n >= 0 && strcmp(got, want) == 0;
 }
 
 static int cwdis(const char *want) {
@@ -73,6 +73,34 @@ static void forked(int go, int done) {
     oldview("forked, after the mover's chroot");
 }
 
+// chrooted: a task chrooted into /nr reads its root and cwd, and is read by
+// its parent, relative to each reader's own root.
+static void chrooted(void) {
+    int ready[2], quit[2];
+    char c = 'x', p[64];
+    CHECK(mk("/od") && pipe(ready) == 0 && pipe(quit) == 0, "chrooted: setup");
+    pid_t pid = fork();
+    if (pid == 0) {
+        char b[256];
+        CHECK(chdir("/od") == 0 && chroot("/nr") == 0, "chrooted: chroot");
+        long n = syscall(SYS_getcwd, b, sizeof b);
+        CHECK(n > 0 && strcmp(b, "(unreachable)/od") == 0, "chrooted: getcwd outside its root: %s", n > 0 ? b : "");
+        CHECK(linkis("/proc/self/cwd", "/od"), "chrooted: its cwd link outside its root: %s", got);
+        CHECK(chdir("/etc") == 0 && linkis("/proc/self/cwd", "/etc"), "chrooted: its cwd link: %s", got);
+        CHECK(linkis("/proc/self/root", "/"), "chrooted: its root link: %s", got);
+        write(ready[1], &c, 1);
+        read(quit[0], &c, 1);
+        _exit(fails);
+    }
+    CHECK(read(ready[0], &c, 1) == 1, "chrooted: ready");
+    snprintf(p, sizeof p, "/proc/%d/root", pid);
+    CHECK(linkis(p, "/nr"), "chrooted: its root as its parent reads it: %s", got);
+    snprintf(p, sizeof p, "/proc/%d/cwd", pid);
+    CHECK(linkis(p, "/nr/etc"), "chrooted: its cwd as its parent reads it: %s", got);
+    write(quit[1], &c, 1);
+    CHECK(reap(pid) == 0, "chrooted child");
+}
+
 int main(void) {
     setvbuf(stdout, 0, _IONBF, 0);
     CHECK(unshare(CLONE_NEWNS) == 0 && mount("none", "/", 0, MS_REC | MS_PRIVATE, 0) == 0, "private namespace");
@@ -80,6 +108,7 @@ int main(void) {
     CHECK(tmpfs("/nr") && mk("/nr/etc") && touch("/nr/etc/newmarker") && mk("/nr/proc"), "new root");
     CHECK(tmpfs("/nr/sub") && touch("/nr/sub/inner"), "a mount in it");
     CHECK(mount("proc", "/nr/proc", "proc", 0, 0) == 0, "its proc");
+    chrooted();
 
     int go[2], done[2];
     CHECK(pipe(go) == 0 && pipe(done) == 0, "pipes");
