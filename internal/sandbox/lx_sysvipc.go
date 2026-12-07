@@ -14,9 +14,9 @@ import (
 
 // System V IPC: shared memory, semaphores and message queues, in IPC
 // namespaces as Linux has them: the run's, shared by every guest process in
-// it, and the ones CLONE_NEWIPC makes. A shared memory segment is an unlinked host file that
-// each attaching process maps MAP_SHARED from a host fd passed to its stub, so
-// forked guests see each other's stores. Semaphores and queues live here and
+// it, and the ones CLONE_NEWIPC makes. A shared memory segment is an
+// unlinked host file that each attaching process maps MAP_SHARED from a host
+// fd passed to its stub, so forked guests see each other's stores. Semaphores and queues live here and
 // block the calling guest thread's serve goroutine.
 
 const (
@@ -92,10 +92,11 @@ const (
 	capSysResource = 24
 )
 
-// Where Linux's default is effectively unlimited the namespace holds these
-// instead, so the supervisor's own resources stay bounded: shmDefault bytes of
-// segment backing (SHMMAX and SHMALL; Linux's defaults before 3.16 allowed
-// 8 GiB of segments), semMns semaphores in all (32 MiB of supervisor heap,
+// Where Linux's default is effectively unlimited, a namespace, and all the
+// run's together (ipcPool), hold these instead, so the supervisor's own
+// resources stay bounded: shmDefault bytes of segment backing (SHMMAX and
+// SHMALL; Linux's defaults before 3.16 allowed 8 GiB of segments), semMns
+// semaphores in all (32 MiB of supervisor heap,
 // where Linux's SEMMNI*SEMMSL would be 32 GiB) and msgPool bytes of queued
 // messages, each charged msgHdr more than its text. A send the pool cannot
 // hold fails with ENOMEM, as Linux's does when its allocation is refused.
