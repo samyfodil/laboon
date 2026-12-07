@@ -96,26 +96,37 @@ func (d *dfile) held() bool {
 // through, until the description goes: its filesystem follows the node from
 // the open (core.Follow), the File pins it (core.NodePinner) once a
 // /proc/<pid>/fd link to the file is followed where no name reaches the file,
-// and an open for writing counts as a writer of the object (textBusy).
+// and an open for writing is a writer of the object (textBusy).
 type vnUse struct {
 	mu     sync.Mutex
 	follow func()
 	pin    func()
 	busy   *textBusy
-	id     core.NodeID
+	w      *writeHold
 	done   bool
 }
 
-// useVn starts d's use of the node it was opened through.
-func (d *dfile) useVn(busy *textBusy) {
+// useVn starts d's use of the node it was opened through. A file opened for
+// writing through a mount made read-only since its walk is refused (EROFS),
+// as Linux's mnt_want_write is.
+func (g *dguest) useVn(d *dfile) lxErrno {
 	if d.fx.opath || d.vf == nil || d.vn == nil {
-		return
+		return 0
 	}
 	d.vuse.follow = core.Follow(d.vn)
-	if !d.fx.pseudo && d.writable() {
-		d.vuse.busy, d.vuse.id = busy, d.vn.ID()
-		busy.add(&d.vuse, namespace.Loc{FS: d.nfs, Node: d.vn})
+	if d.fx.pseudo || !d.writable() {
+		return 0
 	}
+	busy := &g.dfs.busy
+	w := &writeHold{loc: namespace.Loc{FS: d.nfs, Node: d.vn}}
+	busy.mu.Lock()
+	defer busy.mu.Unlock()
+	if g.writerMount(d, w) {
+		return lxEROFS
+	}
+	busy.addLocked(w)
+	d.vuse.busy, d.vuse.w = busy, w
+	return 0
 }
 
 // fileLoc is the node the regular file d was opened through, which its
@@ -141,8 +152,8 @@ func (d *dfile) pinVn() {
 // unuseVn ends d's use of its node, for good.
 func (d *dfile) unuseVn() {
 	d.vuse.mu.Lock()
-	pin, follow, busy := d.vuse.pin, d.vuse.follow, d.vuse.busy
-	d.vuse.follow, d.vuse.pin, d.vuse.busy, d.vuse.done = nil, nil, nil, true
+	pin, follow, busy, w := d.vuse.pin, d.vuse.follow, d.vuse.busy, d.vuse.w
+	d.vuse.follow, d.vuse.pin, d.vuse.busy, d.vuse.w, d.vuse.done = nil, nil, nil, nil, true
 	d.vuse.mu.Unlock()
 	for _, rel := range []func(){pin, follow} {
 		if rel != nil {
@@ -150,44 +161,65 @@ func (d *dfile) unuseVn() {
 		}
 	}
 	if busy != nil {
-		busy.done(&d.vuse, d.vuse.id)
+		busy.done(w)
 	}
 }
 
-// textBusy counts, by object, the regular files open for writing, which
-// execve refuses to run with ETXTBSY, as Linux's deny_write_access does. A
-// writer in a filesystem whose nodes of one object can differ in ID (a
-// core.Samer: an overlay's from before a copy-up, and one found at a name
-// only the copy has) is kept by its node too, which its filesystem keeps
-// current, for busy to ask the filesystem.
+// writer is another hold of d's writer, for a mapping made from d, which
+// holds its file as long as it lives, as a Linux VMA holds its struct file;
+// nil when d is no writer.
+func (d *dfile) writer() func() {
+	d.vuse.mu.Lock()
+	busy, w := d.vuse.busy, d.vuse.w
+	d.vuse.mu.Unlock()
+	if busy == nil {
+		return nil
+	}
+	c := *w
+	busy.mu.Lock()
+	busy.addLocked(&c)
+	busy.mu.Unlock()
+	return func() { busy.done(&c) }
+}
+
+// writeHold is a writer of an object: a regular file open for writing, as
+// Linux's file with FMODE_WRITER, whose execve it refuses (ETXTBSY) and a
+// remount read-only of the mount it was opened through or of that mount's
+// superblock (EBUSY).
+type writeHold struct {
+	loc     namespace.Loc
+	mnt, sb int // the mount it was opened through and its superblock; 0 for none
+}
+
+// textBusy holds the writers of the run, which execve and a remount
+// read-only refuse to run with, as Linux's deny_write_access and
+// mnt_make_readonly do. A writer in a filesystem whose nodes of one object
+// can differ in ID (a core.Samer: an overlay's from before a copy-up, and one
+// found at a name only the copy has) is matched by its node too, which its
+// filesystem keeps current, for busy to ask the filesystem. mu also orders a
+// writer's start against a remount read-only of its mount.
 type textBusy struct {
 	mu sync.Mutex
 	n  map[core.NodeID]int
-	w  map[*vnUse]namespace.Loc
+	w  map[*writeHold]struct{}
 }
 
-func (t *textBusy) add(u *vnUse, l namespace.Loc) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+func (t *textBusy) addLocked(w *writeHold) {
 	if t.n == nil {
-		t.n = map[core.NodeID]int{}
+		t.n, t.w = map[core.NodeID]int{}, map[*writeHold]struct{}{}
 	}
-	t.n[l.Node.ID()]++
-	if _, ok := l.FS.(core.Samer); ok {
-		if t.w == nil {
-			t.w = map[*vnUse]namespace.Loc{}
-		}
-		t.w[u] = l
-	}
+	t.n[w.loc.Node.ID()]++
+	t.w[w] = struct{}{}
 }
 
-func (t *textBusy) done(u *vnUse, id core.NodeID) {
+func (t *textBusy) done(w *writeHold) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	id := w.loc.Node.ID()
 	if t.n[id]--; t.n[id] <= 0 {
 		delete(t.n, id)
 	}
-	delete(t.w, u)
+	delete(t.w, w)
 }
 
 // busy is whether a file open for writing has l's object open.
@@ -197,8 +229,19 @@ func (t *textBusy) busy(l namespace.Loc) bool {
 	if t.n[l.Node.ID()] > 0 {
 		return true
 	}
-	for _, w := range t.w {
-		if namespace.SameObject(l, w) {
+	for w := range t.w {
+		if _, ok := w.loc.FS.(core.Samer); ok && namespace.SameObject(l, w.loc) {
+			return true
+		}
+	}
+	return false
+}
+
+// writingLocked is whether a writer is open through the mount mnt, or with
+// mnt 0, through any mount of the superblock sb. t.mu held.
+func (t *textBusy) writingLocked(mnt, sb int) bool {
+	for w := range t.w {
+		if mnt != 0 && w.mnt == mnt || mnt == 0 && w.sb == sb {
 			return true
 		}
 	}

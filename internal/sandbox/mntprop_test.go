@@ -62,6 +62,13 @@ func TestMountReadOnly(t *testing.T) { runC(t, "mntro.c", "ALL OK") }
 // refuses writes while it is read-only, and a mount's own flag stays its own.
 func TestSuperblockReadOnly(t *testing.T) { runC(t, "mntsb.c", "ALL OK") }
 
+// A remount read-only fails EBUSY while a file is open for writing through
+// the mount (MS_BIND), or through any mount of the superblock or unlinked
+// from it while open (without): a dup, a fork child's copy, a description
+// in flight over SCM_RIGHTS, a mapping and an O_TMPFILE hold it, a read-only
+// or O_PATH description does not.
+func TestRemountReadOnlyBusy(t *testing.T) { runC(t, "remountro.c", "ALL OK") }
+
 // noexec refuses execveat of a descriptor, execve of its /proc/self/fd link
 // and an executable mapping of a file on the mount.
 func TestNoexecDescriptor(t *testing.T) { runC(t, "noexecfd.c", "ALL OK") }

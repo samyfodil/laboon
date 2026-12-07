@@ -835,7 +835,11 @@ func (g *dguest) installD(d *dfile, flags int64) int64 {
 		d.fx.hasFlags = true
 	}
 	d.nonblock.Store(flags&lxONonblock != 0)
-	d.useVn(&g.dfs.busy)
+	if e := g.useVn(d); e != 0 {
+		d.refs.Add(1)
+		d.unref()
+		return sErr(e)
+	}
 	if !d.fx.unnamed && strings.HasPrefix(d.gp, "/") {
 		g.ov.trackFile(d)
 	}
