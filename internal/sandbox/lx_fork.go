@@ -189,7 +189,7 @@ func (g *dguest) clone(r cloneReq, cfg Config) int {
 func (g *dguest) newNamespaces(child *dguest, flags uint64, ps *pstate) {
 	fs := g.dfs
 	from := g.namespaces()
-	if flags&(lxCloneNewNet|lxCloneNewUts|lxCloneNewNs|lxCloneNewCgroup) == 0 && from.pidChild == nil {
+	if flags&(lxCloneNewNet|lxCloneNewUts|lxCloneNewIpc|lxCloneNewNs|lxCloneNewCgroup) == 0 && from.pidChild == nil {
 		return
 	}
 	n := from.copied()
@@ -200,6 +200,9 @@ func (g *dguest) newNamespaces(child *dguest, flags uint64, ps *pstate) {
 	if flags&lxCloneNewUts != 0 {
 		n.uts = n.uts.clone(fs.nextNsID)
 		fs.nextNsID++
+	}
+	if flags&lxCloneNewIpc != 0 {
+		n.ipc = fs.newChildIPC(ps.cred.userns)
 	}
 	if flags&lxCloneNewNs != 0 {
 		fs.ensureBinds(g.cfg.Mounts)

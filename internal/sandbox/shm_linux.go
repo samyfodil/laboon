@@ -26,8 +26,8 @@ func (g *dguest) shmat(id int, addr uint64, flg int64) int64 {
 	} else if addr%pageSize != 0 {
 		return sErr(lxEINVAL)
 	}
-	c := g.ipcCaller()
 	ns := g.ipc()
+	c := g.ipcCaller(ns)
 	ns.mu.Lock()
 	s := ns.shm[id]
 	if s == nil {
@@ -38,9 +38,21 @@ func (g *dguest) shmat(id int, addr uint64, flg int64) int64 {
 		ns.mu.Unlock()
 		return sErr(lxEACCES)
 	}
-	s.d.refs.Add(1) // held while mapping, against a concurrent IPC_RMID
+	// Attached before it is mapped, as do_shmat counts it, so a concurrent
+	// IPC_RMID leaves it; and before g.mp.mu is taken, which IPC_RMID's and
+	// SETVAL's undo bookkeeping take under ns.mu.
+	at := ns.attach(id, s, g.tgid)
 	ns.mu.Unlock()
-	defer s.d.unref()
+	r := g.shmMap(at, addr, flg)
+	if r < 0 {
+		at.detach(g.tgid)
+	}
+	return r
+}
+
+// shmMap maps the segment at attaches at addr, recording the attachment.
+func (g *dguest) shmMap(at *shmAttach, addr uint64, flg int64) int64 {
+	s := at.seg
 	prot := uint64(unix.PROT_READ | unix.PROT_WRITE)
 	if flg&shmRdonly != 0 {
 		prot = unix.PROT_READ
@@ -73,12 +85,7 @@ func (g *dguest) shmat(id int, addr uint64, flg int64) int64 {
 	if r < 0 {
 		return r
 	}
-	ns.mu.Lock()
-	s.nattch++
-	s.atime = now()
-	s.lpid = g.tgid
-	ns.mu.Unlock()
-	g.mp.shm[uint64(r)] = &shmAttach{id: id, seg: s}
+	g.mp.shm[uint64(r)] = at
 	return r
 }
 
@@ -95,6 +102,6 @@ func (g *dguest) shmdt(addr uint64) int64 {
 	g.untrack(addr, alignUp(at.seg.size))
 	g.host(unix.SYS_MUNMAP, addr, alignUp(at.seg.size))
 	g.mp.mu.Unlock()
-	g.ipc().detach(g.tgid, at)
+	at.detach(g.tgid)
 	return 0
 }

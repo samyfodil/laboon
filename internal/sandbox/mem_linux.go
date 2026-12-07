@@ -73,15 +73,15 @@ type memProc struct {
 	obsBuf   []run          // obstacles' scratch for the few it gathers per call
 	ownMem   map[int]int64  // by thread: what its ownStack still counts against the memory cap
 
-	names  map[uint64]fileName    // what /proc/<pid>/maps shows for a mapped file, by mapWhat.id
-	nameID map[fileName]uint64    // names' keys, by name
-	shm    map[uint64]*shmAttach  // SysV segments attached, by address
-	semadj map[int]map[uint16]int // SEM_UNDO adjustments, by set and semaphore
+	names  map[uint64]fileName       // what /proc/<pid>/maps shows for a mapped file, by mapWhat.id
+	nameID map[fileName]uint64       // names' keys, by name
+	shm    map[uint64]*shmAttach     // SysV segments attached, by address
+	semadj map[semKey]map[uint16]int // SEM_UNDO adjustments, by set and semaphore
 }
 
 func newMemProc(pid int) *memProc {
 	m := &memProc{refs: 1, clearTid: map[int]uint64{}, ownStack: map[int]run{}, ownMem: map[int]int64{}, names: map[uint64]fileName{},
-		nameID: map[fileName]uint64{}, shm: map[uint64]*shmAttach{}, semadj: map[int]map[uint16]int{}}
+		nameID: map[fileName]uint64{}, shm: map[uint64]*shmAttach{}, semadj: map[semKey]map[uint16]int{}}
 	m.setStub(pid)
 	return m
 }

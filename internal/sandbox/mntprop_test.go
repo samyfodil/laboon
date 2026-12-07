@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/samyfodil/laboon/internal/namespace"
 )
 
 // Mount propagation as Linux has it: shared peers (bind mounts and a new
@@ -108,6 +111,76 @@ func TestUserNamespaceIDs(t *testing.T) {
 		if err != nil || code != 0 || !strings.Contains(out.String(), "ALL OK") {
 			t.Errorf("user %v: code=%d err=%v out=%q", u, code, err, out.String())
 		}
+	}
+}
+
+// IPC namespaces: keys, ids and the namespace file are a namespace's own,
+// across unshare, clone and setns; a namespace lives while a task, an open or
+// bound namespace file or an attached segment holds it, and is freed with
+// its objects when the last goes; its capability checks are against the user
+// namespace it was made in.
+func TestIPCNamespaces(t *testing.T) {
+	var mu sync.Mutex
+	var bound, att *ipcNS
+	var bad []string
+	seen := 0
+	child := func(fs *dfs, shm, sem, msg int) *ipcNS {
+		fs.ipcMu.Lock()
+		defer fs.ipcMu.Unlock()
+		for ns := range fs.ipcAll {
+			ns.mu.Lock()
+			ok := ns.id != 0 && len(ns.shm) == shm && len(ns.sem) == sem && len(ns.msg) == msg
+			ns.mu.Unlock()
+			if ok {
+				return ns
+			}
+		}
+		return nil
+	}
+	live := func(ns *ipcNS) bool {
+		if ns == nil {
+			return false
+		}
+		ns.mu.Lock()
+		defer ns.mu.Unlock()
+		return !ns.dead
+	}
+	walkedHook = func(g *dguest, op string, loc namespace.Loc) {
+		_, probe, ok := strings.Cut(loc.Path, "/tmp/probe.")
+		if op != "open" || !ok {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		seen++
+		fail := func(why string) { bad = append(bad, probe+": "+why) }
+		switch probe {
+		case "held":
+			if bound = child(g.dfs, 1, 1, 1); bound == nil {
+				fail("the bound namespace is gone")
+			}
+		case "fd":
+			if !live(bound) {
+				fail("an open namespace file does not hold it")
+			}
+		case "gone":
+			if bound == nil || live(bound) {
+				fail("not freed with its last holder")
+			}
+		case "attached":
+			if att = child(g.dfs, 1, 0, 0); att == nil {
+				fail("an attachment does not hold its namespace")
+			}
+		case "detached":
+			if att == nil || live(att) {
+				fail("not freed with its last attachment")
+			}
+		}
+	}
+	t.Cleanup(func() { walkedHook = nil })
+	runC(t, "ipcns.c", "ALL OK")
+	if len(bad) != 0 || seen != 5 {
+		t.Fatal(seen, bad)
 	}
 }
 

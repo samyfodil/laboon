@@ -37,13 +37,14 @@ func init() {
 }
 
 // nsRef is the namespaces of the task a namespace file was taken from, but
-// its network namespace (pnode.netns): its mount, UTS and cgroup namespaces,
-// the pid namespace the file names (the task's own, or its children's for
-// pid_for_children) and its user namespace (nil is the initial one). The ipc
-// and time namespaces are the run's only ones.
+// its network namespace (pnode.netns): its mount, UTS, IPC and cgroup
+// namespaces, the pid namespace the file names (the task's own, or its
+// children's for pid_for_children) and its user namespace (nil is the
+// initial one). The time namespace is the run's only one.
 type nsRef struct {
 	mnt  int
 	uts  *utsState
+	ipc  *ipcNS
 	pid  *pidns
 	cg   *cgGroup
 	user *userNs
@@ -101,7 +102,7 @@ func (g *dguest) joinNs(kinds int64, ref nsRef, net int32, pid int) lxErrno {
 			return lxESRCH
 		}
 		pn := p.g.namespaces()
-		ref = nsRef{mnt: pn.mnt, uts: pn.uts, pid: p.ps.ns, cg: pn.cgns, user: p.ps.cred.userns}
+		ref = nsRef{mnt: pn.mnt, uts: pn.uts, ipc: pn.ipc, pid: p.ps.ns, cg: pn.cgns, user: p.ps.cred.userns}
 		net = pn.net
 		if kinds&setnsNewNet != 0 && !g.mayEnterNetns(net) {
 			fs.mu.Unlock()
@@ -124,6 +125,9 @@ func (g *dguest) joinNs(kinds int64, ref nsRef, net int32, pid int) lxErrno {
 	if kinds&setnsNewUts != 0 {
 		n.uts = ref.uts
 	}
+	if kinds&setnsNewIpc != 0 {
+		n.ipc = ref.ipc
+	}
 	if kinds&setnsNewCgroup != 0 {
 		n.cgns = ref.cg
 	}
@@ -139,6 +143,9 @@ func (g *dguest) joinNs(kinds int64, ref nsRef, net int32, pid int) lxErrno {
 	g.setNsproxy(n, &left)
 	fs.mu.Unlock()
 	fs.nsRelease(left)
+	if kinds&setnsNewIpc != 0 {
+		g.leaveUndo()
+	}
 	if kinds&setnsNewNs != 0 {
 		fs.dynGen.Add(1)
 		g.toMntnsRoot()
@@ -182,6 +189,9 @@ func (g *dguest) mayJoin(kinds int64, ref nsRef) lxErrno {
 		if !c.nsCapable(owner, capSysAdmin) {
 			return lxEPERM
 		}
+	}
+	if kinds&setnsNewIpc != 0 && !c.nsCapable(ref.ipc.owner, capSysAdmin) {
+		return lxEPERM // ipcns_install: CAP_SYS_ADMIN over the user namespace it was made in too
 	}
 	if kinds == setnsNewNs && !own {
 		return lxEINVAL

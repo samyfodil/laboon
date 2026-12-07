@@ -12,11 +12,11 @@ import (
 	"time"
 )
 
-// System V IPC for the macOS backend: shared memory, semaphores and message
-// queues, one namespace per Run (like a Linux IPC namespace), shared by every
-// guest process in it. A shared memory segment is an unlinked host file that
-// each attaching process maps MAP_SHARED from a host fd passed to its stub, so
-// forked guests see each other's stores. Semaphores and queues live here and
+// System V IPC: shared memory, semaphores and message queues, in IPC
+// namespaces as Linux has them: the run's, shared by every guest process in
+// it, and the ones CLONE_NEWIPC makes. A shared memory segment is an
+// unlinked host file that each attaching process maps MAP_SHARED from a host
+// fd passed to its stub, so forked guests see each other's stores. Semaphores and queues live here and
 // block the calling guest thread's serve goroutine.
 
 const (
@@ -92,10 +92,11 @@ const (
 	capSysResource = 24
 )
 
-// Where Linux's default is effectively unlimited the namespace holds these
-// instead, so the supervisor's own resources stay bounded: shmDefault bytes of
-// segment backing (SHMMAX and SHMALL; Linux's defaults before 3.16 allowed
-// 8 GiB of segments), semMns semaphores in all (32 MiB of supervisor heap,
+// Where Linux's default is effectively unlimited, a namespace, and all the
+// run's together (ipcPool), hold these instead, so the supervisor's own
+// resources stay bounded: shmDefault bytes of segment backing (SHMMAX and
+// SHMALL; Linux's defaults before 3.16 allowed 8 GiB of segments), semMns
+// semaphores in all (32 MiB of supervisor heap,
 // where Linux's SEMMNI*SEMMSL would be 32 GiB) and msgPool bytes of queued
 // messages, each charged msgHdr more than its text. A send the pool cannot
 // hold fails with ENOMEM, as Linux's does when its allocation is refused.
@@ -125,11 +126,57 @@ func (g *dguest) ipcLimits() ipcLimits {
 
 func (l ipcLimits) pages(size uint64) uint64 { return (size + l.page - 1) / l.page }
 
+// ipcUse is what IPC objects take of the supervisor: segment bytes and
+// segments (each a host file), semaphores and sets, queues, and queued
+// message bytes.
+type ipcUse struct {
+	shm                     uint64
+	segs, sems, sets, queue int
+	msg                     uint64
+}
+
+// ipcPool is what every IPC namespace of a run takes from together, up to
+// the limits one namespace has: however many namespaces a guest makes, the
+// supervisor's memory, files and descriptors their objects hold stay bounded.
+type ipcPool struct {
+	mu   sync.Mutex
+	used ipcUse
+}
+
+func (l ipcLimits) pool() ipcUse {
+	return ipcUse{shm: l.shmAll * l.page, segs: shmMni, sems: semMns, sets: semMni, queue: msgMni, msg: msgPool}
+}
+
+// take charges u to the pool if it fits under max.
+func (p *ipcPool) take(u, max ipcUse) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := p.used
+	n.shm, n.segs, n.sems, n.sets, n.queue, n.msg = n.shm+u.shm, n.segs+u.segs, n.sems+u.sems, n.sets+u.sets, n.queue+u.queue, n.msg+u.msg
+	if u.shm > 0 && n.shm > max.shm || u.segs > 0 && n.segs > max.segs || u.sems > 0 && n.sems > max.sems ||
+		u.sets > 0 && n.sets > max.sets || u.queue > 0 && n.queue > max.queue || u.msg > 0 && n.msg > max.msg {
+		return false
+	}
+	p.used = n
+	return true
+}
+
+func (p *ipcPool) give(u ipcUse) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.used.shm -= u.shm
+	p.used.segs -= u.segs
+	p.used.sems -= u.sems
+	p.used.sets -= u.sets
+	p.used.queue -= u.queue
+	p.used.msg -= u.msg
+}
+
 func init() {
 	syscalls[lxShmget] = func(g *dguest, a [6]uint64) int64 { return g.ipc().shmget(g, int32(a[0]), a[1], int64(a[2])) }
 	syscalls[lcShmat] = func(g *dguest, a [6]uint64) int64 { return g.ipc().shmat(g, int(int32(a[0])), int64(a[1])) }
 	syscalls[lcShmAttached] = func(g *dguest, a [6]uint64) int64 { return g.ipc().attached(g, int(int32(a[0]))) }
-	syscalls[lcShmGone] = func(g *dguest, a [6]uint64) int64 { return g.ipc().gone(g, a[0]) }
+	syscalls[lcShmGone] = func(g *dguest, a [6]uint64) int64 { return shmGone(g, a[0]) }
 	syscalls[lxShmctl] = func(g *dguest, a [6]uint64) int64 { return g.ipc().shmctl(g, int(int32(a[0])), int64(a[1]), a[2]) }
 	syscalls[lxSemget] = func(g *dguest, a [6]uint64) int64 {
 		return g.ipc().semget(g, int32(a[0]), int64(int32(a[1])), int64(a[2]))
@@ -168,50 +215,174 @@ type ipcNS struct {
 	keys [3]map[int32]int
 	next [3]int
 	// shmTot counts the bytes of every segment's pages, semUsed every
-	// semaphore and msgBytes every queued message's charge.
+	// semaphore and msgBytes every queued message's charge, here; the run's
+	// pool counts them in all namespaces.
 	shmTot   uint64
 	semUsed  int
 	msgBytes uint64
-	// undo holds every process with SEM_UNDO adjustments, which SETVAL and
-	// SETALL clear.
+	// undo holds every process with SEM_UNDO adjustments here, which SETVAL
+	// and SETALL clear.
 	undo map[*memProc]bool
+	dead bool // freed: its last holder let go, or the run ended
+
+	fs    *dfs
+	id    int     // 0 is the run's; a CLONE_NEWIPC one's namespace id
+	owner *userNs // the user namespace it was made in, whose capabilities its checks need; nil is the initial one
+	refs  atomic.Int64
 }
 
-var ipcSpaces = struct {
-	sync.Mutex
-	m map[*dfs]*ipcNS
-}{m: map[*dfs]*ipcNS{}}
+// An IPC namespace lives while something holds it, as Linux's ipc_namespace
+// count: an nsproxy in it, an open or bound namespace file of it, or a
+// segment attached there. With its last holder it frees every segment, set
+// and queue it has (free_ipc_ns). The run's own lives until the run ends.
 
-func (g *dguest) ipc() *ipcNS {
-	ipcSpaces.Lock()
-	defer ipcSpaces.Unlock()
-	ns := ipcSpaces.m[g.dfs]
-	if ns == nil {
-		ns = &ipcNS{shm: map[int]*shmSeg{}, sem: map[int]*semSet{}, msg: map[int]*msgQueue{}, undo: map[*memProc]bool{}}
-		for i := range ns.keys {
-			ns.keys[i] = map[int32]int{}
-		}
-		ns.cond = sync.NewCond(&ns.mu)
-		ipcSpaces.m[g.dfs] = ns
+func (fs *dfs) newIPCNS(id int, owner *userNs) *ipcNS {
+	ns := &ipcNS{shm: map[int]*shmSeg{}, sem: map[int]*semSet{}, msg: map[int]*msgQueue{}, undo: map[*memProc]bool{},
+		fs: fs, id: id, owner: owner}
+	for i := range ns.keys {
+		ns.keys[i] = map[int32]int{}
 	}
+	ns.cond = sync.NewCond(&ns.mu)
+	fs.ipcMu.Lock()
+	if fs.ipcAll == nil {
+		fs.ipcAll = map[*ipcNS]bool{}
+	}
+	fs.ipcAll[ns] = true
+	fs.ipcMu.Unlock()
 	return ns
 }
 
-// dropIPC releases a finished Run's segments.
-func dropIPC(fs *dfs) {
-	ipcSpaces.Lock()
-	ns := ipcSpaces.m[fs]
-	delete(ipcSpaces.m, fs)
-	ipcSpaces.Unlock()
-	if ns == nil {
+// rootIPC is the run's IPC namespace, the initial user namespace's.
+func (fs *dfs) rootIPC() *ipcNS {
+	fs.ipcOnce.Do(func() { fs.ipcRoot = fs.newIPCNS(0, nil) })
+	return fs.ipcRoot
+}
+
+// newChildIPC is a fresh IPC namespace made in user namespace owner, for
+// clone or unshare CLONE_NEWIPC; the caller holds fs.mu.
+func (fs *dfs) newChildIPC(owner *userNs) *ipcNS {
+	ns := fs.newIPCNS(fs.nextNsID, owner)
+	fs.nextNsID++
+	return ns
+}
+
+func (ns *ipcNS) get() {
+	if ns.id != 0 {
+		ns.refs.Add(1)
+	}
+}
+
+// getLive takes a hold on ns if something still holds it: a namespace a walk
+// found may have ended since.
+func (ns *ipcNS) getLive() bool {
+	if ns.id == 0 {
+		return true
+	}
+	for {
+		n := ns.refs.Load()
+		if n <= 0 {
+			return false
+		}
+		if ns.refs.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
+// drop lets go of a hold, reporting whether it was the last, after which
+// the caller frees ns.
+func (ns *ipcNS) drop() bool {
+	return ns.id != 0 && ns.refs.Add(-1) == 0
+}
+
+func (ns *ipcNS) put() {
+	if ns.drop() {
+		ns.free()
+	}
+}
+
+// free destroys every object in ns, as its last holder goes or the run ends.
+// A segment is no longer attached anywhere: an attachment holds ns.
+func (ns *ipcNS) free() {
+	ns.fs.ipcMu.Lock()
+	delete(ns.fs.ipcAll, ns)
+	ns.fs.ipcMu.Unlock()
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	if ns.dead {
 		return
 	}
-	ns.mu.Lock()
+	ns.dead = true
+	ns.fs.ipcPool.give(ipcUse{shm: ns.shmTot, segs: len(ns.shm), sems: ns.semUsed, sets: len(ns.sem), queue: len(ns.msg), msg: ns.msgBytes})
 	for id, s := range ns.shm {
 		delete(ns.shm, id)
 		s.d.unref()
 	}
-	ns.mu.Unlock()
+	for _, s := range ns.sem {
+		s.removed = true
+	}
+	for _, q := range ns.msg {
+		q.removed = true
+	}
+	clear(ns.sem)
+	clear(ns.msg)
+	for k := range ns.keys {
+		clear(ns.keys[k])
+	}
+	ns.shmTot, ns.semUsed, ns.msgBytes = 0, 0, 0
+	for m := range ns.undo {
+		m.mu.Lock()
+		for k := range m.semadj {
+			if k.ns == ns {
+				delete(m.semadj, k)
+			}
+		}
+		m.mu.Unlock()
+	}
+	clear(ns.undo)
+	ns.cond.Broadcast()
+}
+
+// ipc is the IPC namespace g is in.
+func (g *dguest) ipc() *ipcNS {
+	if n := g.nsp.Load(); n != nil {
+		return n.ipc
+	}
+	return g.dfs.rootIPC()
+}
+
+// ipcNsHold is an open or bound namespace file's hold on the IPC namespace
+// it names.
+type ipcNsHold struct{ ns *ipcNS }
+
+// hold makes h a hold on ns, if ns is still live.
+func (h *ipcNsHold) hold(ns *ipcNS) bool {
+	if !ns.getLive() {
+		return false
+	}
+	h.release()
+	h.ns = ns
+	return true
+}
+
+func (h *ipcNsHold) release() {
+	if ns := h.ns; ns != nil {
+		h.ns = nil
+		ns.put()
+	}
+}
+
+// dropIPC releases a finished Run's namespaces and their segments.
+func dropIPC(fs *dfs) {
+	fs.ipcMu.Lock()
+	all := make([]*ipcNS, 0, len(fs.ipcAll))
+	for ns := range fs.ipcAll {
+		all = append(all, ns)
+	}
+	fs.ipcMu.Unlock()
+	for _, ns := range all {
+		ns.free()
+	}
 }
 
 // lookupKey finds key's object of kind k for a get call: its id, -1 to create
@@ -263,9 +434,10 @@ type ipcPerm struct {
 }
 
 // ipcCaller is what System V IPC checks and shows of the calling process:
-// its kernel ids, the capabilities it holds over the IPC namespace's user
-// namespace (the initial one), and a copy of its own user namespace, whose
-// maps are written once.
+// its kernel ids, the capabilities it holds over the IPC namespace's owning
+// user namespace (CAP_SYS_RESOURCE over the initial one, as msgctl's
+// capable()), and a copy of its own user namespace, whose maps are written
+// once.
 type ipcCaller struct {
 	euid, egid, fsgid            uint32
 	groups                       []uint32
@@ -273,13 +445,13 @@ type ipcCaller struct {
 	owner, admin, lock, resource bool
 }
 
-func (g *dguest) ipcCaller() *ipcCaller {
+func (g *dguest) ipcCaller(ns *ipcNS) *ipcCaller {
 	g.dfs.mu.Lock()
 	defer g.dfs.mu.Unlock()
 	c := &g.ps.cred
 	r := &ipcCaller{euid: c.euid, egid: c.egid, fsgid: c.fsgid, groups: slices.Clone(c.groups),
-		owner: c.nsCapable(nil, capIpcOwner), admin: c.nsCapable(nil, capSysAdmin),
-		lock: c.nsCapable(nil, capIpcLock), resource: c.capable(capSysResource)}
+		owner: c.nsCapable(ns.owner, capIpcOwner), admin: c.nsCapable(ns.owner, capSysAdmin),
+		lock: c.nsCapable(ns.owner, capIpcLock), resource: c.nsCapable(nil, capSysResource)}
 	if c.userns != nil {
 		u := *c.userns
 		r.ns = &u
@@ -375,13 +547,25 @@ type shmSeg struct {
 }
 
 // shmAttach is one process's attachment, for shmdt and fork/exit accounting.
+// It holds the namespace the segment is in, as Linux's shm_file_data does,
+// so the segment stays though the process leaves that namespace.
 type shmAttach struct {
 	id  int
 	seg *shmSeg
+	ns  *ipcNS
+}
+
+// attach records one more attachment of segment id; ns.mu is held.
+func (ns *ipcNS) attach(id int, s *shmSeg, pid int) *shmAttach {
+	s.nattch++
+	s.atime = now()
+	s.lpid = pid
+	ns.get()
+	return &shmAttach{id: id, seg: s, ns: ns}
 }
 
 func (ns *ipcNS) shmget(g *dguest, key int32, size uint64, flg int64) int64 {
-	c := g.ipcCaller()
+	c := g.ipcCaller(ns)
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	id, e := ns.lookupKey(kShm, key, flg)
@@ -402,16 +586,19 @@ func (ns *ipcNS) shmget(g *dguest, key int32, size uint64, flg int64) int64 {
 		return sErr(lxEINVAL)
 	}
 	charge := l.pages(size) * l.page
-	if ns.shmTot+charge > l.shmAll*l.page || len(ns.shm) >= shmMni {
+	use := ipcUse{shm: charge, segs: 1}
+	if ns.dead || !g.dfs.ipcPool.take(use, l.pool()) {
 		return sErr(lxENOSPC)
 	}
 	f, err := os.CreateTemp(g.dfs.tmpDir, "lc-shm-")
 	if err != nil {
+		g.dfs.ipcPool.give(use)
 		return sErr(lxENOSPC)
 	}
 	os.Remove(f.Name())
 	if err := f.Truncate(int64(pageUp(size))); err != nil {
 		f.Close()
+		g.dfs.ipcPool.give(use)
 		return sErr(lxENOSPC)
 	}
 	d := &dfile{f: f, gp: "SYSV", stub: -1, ops: shmOps{}}
@@ -440,7 +627,7 @@ func pageUp(n uint64) uint64 { return (n + darwinPage - 1) &^ (darwinPage - 1) }
 
 // shmat returns the stub's fd for segment id's file and its size in pages.
 func (ns *ipcNS) shmat(g *dguest, id int, flg int64) int64 {
-	c := g.ipcCaller()
+	c := g.ipcCaller(ns)
 	ns.mu.Lock()
 	s := ns.shm[id]
 	if s == nil {
@@ -487,53 +674,53 @@ func (ns *ipcNS) attached(g *dguest, id int) int64 {
 		ns.mu.Unlock()
 		return sErr(lxEINVAL)
 	}
-	s.nattch++
-	s.atime = now()
-	s.lpid = g.tgid
+	at := ns.attach(id, s, g.tgid)
 	ns.mu.Unlock()
 	c := shmCookies.Add(1)
 	g.mp.mu.Lock()
-	g.mp.shm[c] = &shmAttach{id: id, seg: s}
+	g.mp.shm[c] = at
 	g.mp.mu.Unlock()
 	return int64(c)
 }
 
-func (ns *ipcNS) gone(g *dguest, c uint64) int64 {
+func shmGone(g *dguest, c uint64) int64 {
 	g.mp.mu.Lock()
 	at := g.mp.shm[c]
 	delete(g.mp.shm, c)
 	g.mp.mu.Unlock()
 	if at != nil {
-		ns.detach(g.tgid, at)
+		at.detach(g.tgid)
 	}
 	return 0
 }
 
-// detach drops one attachment of a segment, destroying it if it was removed
-// and this was the last.
-func (ns *ipcNS) detach(pid int, at *shmAttach) {
+// detach drops the attachment, destroying its segment if it was removed and
+// this was the last, and lets go of its namespace.
+func (at *shmAttach) detach(pid int) {
+	ns, s := at.ns, at.seg
 	ns.mu.Lock()
-	defer ns.mu.Unlock()
-	s := at.seg
 	s.nattch--
 	s.dtime = now()
 	s.lpid = pid
 	if s.removed && s.nattch == 0 {
 		ns.destroyShm(at.id, s)
 	}
+	ns.mu.Unlock()
+	ns.put()
 }
 
 func (ns *ipcNS) destroyShm(id int, s *shmSeg) {
 	if ns.shm[id] == s {
 		delete(ns.shm, id)
 		ns.shmTot -= s.charge
+		ns.fs.ipcPool.give(ipcUse{shm: s.charge, segs: 1})
 		s.d.unref()
 	}
 }
 
 func (ns *ipcNS) shmctl(g *dguest, id int, cmd int64, buf uint64) int64 {
 	cmd &^= ipc64
-	c := g.ipcCaller()
+	c := g.ipcCaller(ns)
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	l := g.ipcLimits()
@@ -649,18 +836,18 @@ func (m *memProc) forkShm(c *memProc, g *dguest) {
 	m.mu.Lock()
 	ats := make(map[uint64]*shmAttach, len(m.shm))
 	for a, at := range m.shm {
-		ats[a] = &shmAttach{id: at.id, seg: at.seg}
+		ats[a] = &shmAttach{id: at.id, seg: at.seg, ns: at.ns}
 	}
 	m.mu.Unlock()
 	if len(ats) == 0 {
 		return
 	}
-	ns := g.ipc()
-	ns.mu.Lock()
 	for _, at := range ats {
+		at.ns.mu.Lock()
 		at.seg.nattch++
+		at.ns.mu.Unlock()
+		at.ns.get()
 	}
-	ns.mu.Unlock()
 	c.mu.Lock()
 	c.shm = ats
 	c.mu.Unlock()
@@ -673,12 +860,8 @@ func (m *memProc) detachAll(g *dguest) {
 	ats := m.shm
 	m.shm = map[uint64]*shmAttach{}
 	m.mu.Unlock()
-	if len(ats) == 0 {
-		return
-	}
-	ns := g.ipc()
 	for _, at := range ats {
-		ns.detach(g.tgid, at)
+		at.detach(g.tgid)
 	}
 }
 
@@ -703,7 +886,7 @@ func (ns *ipcNS) semget(g *dguest, key int32, nsems, flg int64) int64 {
 	if nsems < 0 || nsems > semMsl {
 		return sErr(lxEINVAL)
 	}
-	c := g.ipcCaller()
+	c := g.ipcCaller(ns)
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	id, e := ns.lookupKey(kSem, key, flg)
@@ -722,7 +905,7 @@ func (ns *ipcNS) semget(g *dguest, key int32, nsems, flg int64) int64 {
 	if nsems == 0 {
 		return sErr(lxEINVAL)
 	}
-	if ns.semUsed+int(nsems) > semMns || len(ns.sem) >= semMni {
+	if ns.dead || !g.dfs.ipcPool.take(ipcUse{sems: int(nsems), sets: 1}, g.ipcLimits().pool()) {
 		return sErr(lxENOSPC)
 	}
 	ns.semUsed += int(nsems)
@@ -765,7 +948,7 @@ func (ns *ipcNS) semop(g *dguest, id int, sopsAddr, nsops, tsAddr uint64) int64 
 		}
 		deadline = time.Now().Add(time.Duration(sec)*time.Second + time.Duration(nsec))
 	}
-	c := g.ipcCaller()
+	c := g.ipcCaller(ns)
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	s := ns.sem[id]
@@ -796,7 +979,7 @@ func (ns *ipcNS) semop(g *dguest, id int, sopsAddr, nsops, tsAddr uint64) int64 
 			for _, o := range ops {
 				s.vals[o.num].pid = g.tgid
 				if o.flg&semUndo != 0 && o.op != 0 {
-					g.mp.semAdjust(id, o.num, -int(o.op))
+					g.mp.semAdjust(semKey{ns, id}, o.num, -int(o.op))
 					ns.undo[g.mp] = true
 				}
 			}
@@ -858,7 +1041,7 @@ func (s *semSet) try(ops []sembuf) (int, bool, lxErrno) {
 
 func (ns *ipcNS) semctl(g *dguest, id, num int, cmd int64, arg uint64) int64 {
 	cmd &^= ipc64
-	c := g.ipcCaller()
+	c := g.ipcCaller(ns)
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	if cmd == ipcInfo || cmd == semInfo {
@@ -919,6 +1102,7 @@ func (ns *ipcNS) semctl(g *dguest, id, num int, cmd int64, arg uint64) int64 {
 		s.removed = true
 		delete(ns.sem, id)
 		ns.semUsed -= len(s.vals)
+		g.dfs.ipcPool.give(ipcUse{sems: len(s.vals), sets: 1})
 		ns.clearUndo(id, -1)
 		if ns.keys[kSem][s.perm.key] == id {
 			delete(ns.keys[kSem], s.perm.key)
@@ -985,59 +1169,129 @@ func (ns *ipcNS) semctl(g *dguest, id, num int, cmd int64, arg uint64) int64 {
 	return sErr(lxEINVAL)
 }
 
+// semKey names a set for SEM_UNDO: a process's adjustments are applied in
+// the namespace they were made in.
+type semKey struct {
+	ns *ipcNS
+	id int
+}
+
 // clearUndo forgets SEM_UNDO adjustments for one semaphore (num) or the whole
 // set (-1), as SETVAL, SETALL and IPC_RMID do on Linux. A process left with
-// none leaves ns.undo, since only a process with adjustments undoes them at
-// exit. ns.mu is held.
+// none here leaves ns.undo, since only a process with adjustments undoes them
+// at exit. ns.mu is held.
 func (ns *ipcNS) clearUndo(id, num int) {
+	k := semKey{ns, id}
 	for m := range ns.undo {
 		m.mu.Lock()
-		if adj := m.semadj[id]; adj != nil {
+		if adj := m.semadj[k]; adj != nil {
 			if num >= 0 {
 				delete(adj, uint16(num))
 			}
 			if num < 0 || len(adj) == 0 {
-				delete(m.semadj, id)
+				delete(m.semadj, k)
 			}
 		}
-		if len(m.semadj) == 0 {
+		if !m.undoIn(ns) {
 			delete(ns.undo, m)
 		}
 		m.mu.Unlock()
 	}
 }
 
-func (m *memProc) semAdjust(id int, num uint16, by int) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.semadj[id] == nil {
-		m.semadj[id] = map[uint16]int{}
+// undoIn is whether m has adjustments in ns; m.mu is held.
+func (m *memProc) undoIn(ns *ipcNS) bool {
+	for k := range m.semadj {
+		if k.ns == ns {
+			return true
+		}
 	}
-	m.semadj[id][num] += by
+	return false
 }
 
-// undoSems applies a process's SEM_UNDO adjustments as it exits.
+func (m *memProc) semAdjust(k semKey, num uint16, by int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.semadj[k] == nil {
+		m.semadj[k] = map[uint16]int{}
+	}
+	m.semadj[k][num] += by
+}
+
+// undoSems applies a process's SEM_UNDO adjustments, each in its set's
+// namespace, as it exits (exit_sem), or as it leaves its undo list behind
+// by unsharing it or its IPC namespace.
 func (m *memProc) undoSems(g *dguest) {
 	m.mu.Lock()
 	adj := m.semadj
-	m.semadj = map[int]map[uint16]int{}
+	m.semadj = map[semKey]map[uint16]int{}
 	m.mu.Unlock()
-	ns := g.ipc()
-	ns.mu.Lock()
-	defer ns.mu.Unlock()
-	delete(ns.undo, m)
-	for id, nums := range adj {
-		s := ns.sem[id]
-		if s == nil {
-			continue
+	byNs := map[*ipcNS]map[int]map[uint16]int{}
+	for k, nums := range adj {
+		if byNs[k.ns] == nil {
+			byNs[k.ns] = map[int]map[uint16]int{}
 		}
-		for num, by := range nums {
-			v := &s.vals[num]
-			v.val = min(max(v.val+by, 0), semVmx)
-			v.pid = g.tgid
-		}
+		byNs[k.ns][k.id] = nums
 	}
-	ns.cond.Broadcast()
+	for ns, sets := range byNs {
+		ns.mu.Lock()
+		delete(ns.undo, m)
+		for id, nums := range sets {
+			s := ns.sem[id]
+			if s == nil {
+				continue
+			}
+			for num, by := range nums {
+				v := &s.vals[num]
+				v.val = min(max(v.val+by, 0), semVmx)
+				v.pid = g.tgid
+			}
+		}
+		ns.cond.Broadcast()
+		ns.mu.Unlock()
+	}
+}
+
+// leaveUndo is unshare or setns letting go of the calling task's undo list,
+// as Linux's exit_sem: the list's last user applies it. Its process's
+// threads share it, and so does a CLONE_VM child running in its parent's
+// stub, so a task among others leaves it to them.
+func (g *dguest) leaveUndo() {
+	g.dfs.mu.Lock()
+	alone := g.ps.threads <= 1 && !g.ps.leaderGone && !g.ps.shared
+	g.dfs.mu.Unlock()
+	if alone {
+		g.mp.undoSems(g)
+	}
+}
+
+// moveUndo hands m's SEM_UNDO adjustments to nm, under each namespace's
+// lock in turn, so a SETVAL there clears them in one or the other.
+func (m *memProc) moveUndo(nm *memProc) {
+	m.mu.Lock()
+	in := map[*ipcNS]bool{}
+	for k := range m.semadj {
+		in[k.ns] = true
+	}
+	m.mu.Unlock()
+	for ns := range in {
+		ns.mu.Lock()
+		m.mu.Lock()
+		nm.mu.Lock()
+		for k, nums := range m.semadj {
+			if k.ns == ns {
+				nm.semadj[k] = nums
+				delete(m.semadj, k)
+			}
+		}
+		if nm.undoIn(ns) {
+			ns.undo[nm] = true
+		}
+		nm.mu.Unlock()
+		m.mu.Unlock()
+		delete(ns.undo, m)
+		ns.mu.Unlock()
+	}
 }
 
 // ---- message queues ---------------------------------------------------------------------
@@ -1061,7 +1315,7 @@ type ipcMsg struct {
 }
 
 func (ns *ipcNS) msgget(g *dguest, key int32, flg int64) int64 {
-	c := g.ipcCaller()
+	c := g.ipcCaller(ns)
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	id, e := ns.lookupKey(kMsg, key, flg)
@@ -1074,7 +1328,7 @@ func (ns *ipcNS) msgget(g *dguest, key int32, flg int64) int64 {
 		}
 		return int64(id)
 	}
-	if len(ns.msg) >= msgMni {
+	if ns.dead || !g.dfs.ipcPool.take(ipcUse{queue: 1}, g.ipcLimits().pool()) {
 		return sErr(lxENOSPC)
 	}
 	id = ns.newID(kMsg, key)
@@ -1094,7 +1348,7 @@ func (ns *ipcNS) msgsnd(g *dguest, id int, addr uint64, size, flg int64) int64 {
 	if m.typ < 1 {
 		return sErr(lxEINVAL)
 	}
-	c := g.ipcCaller()
+	c := g.ipcCaller(ns)
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	q := ns.msg[id]
@@ -1109,7 +1363,7 @@ func (ns *ipcNS) msgsnd(g *dguest, id int, addr uint64, size, flg int64) int64 {
 			return sErr(lxEIDRM)
 		}
 		if q.cbytes+uint64(size) <= q.qbytes && uint64(len(q.msgs)) < q.qbytes {
-			if ns.msgBytes+uint64(size)+msgHdr > msgPool {
+			if !g.dfs.ipcPool.take(ipcUse{msg: uint64(size) + msgHdr}, g.ipcLimits().pool()) {
 				return sErr(lxENOMEM)
 			}
 			q.msgs = append(q.msgs, m)
@@ -1136,7 +1390,7 @@ func (ns *ipcNS) msgrcv(g *dguest, id int, addr uint64, size, typ, flg int64) in
 	if flg&msgCopy != 0 {
 		return sErr(lxENOSYS)
 	}
-	c := g.ipcCaller()
+	c := g.ipcCaller(ns)
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	q := ns.msg[id]
@@ -1168,6 +1422,7 @@ func (ns *ipcNS) msgrcv(g *dguest, id int, addr uint64, size, typ, flg int64) in
 			q.msgs = append(q.msgs[:i], q.msgs[i+1:]...)
 			q.cbytes -= uint64(len(m.text))
 			ns.msgBytes -= uint64(len(m.text)) + msgHdr
+			g.dfs.ipcPool.give(ipcUse{msg: uint64(len(m.text)) + msgHdr})
 			q.rtime = now()
 			q.lrpid = g.tgid
 			ns.cond.Broadcast()
@@ -1200,7 +1455,7 @@ func (q *msgQueue) pick(typ int64, except bool) int {
 
 func (ns *ipcNS) msgctl(g *dguest, id int, cmd int64, buf uint64) int64 {
 	cmd &^= ipc64
-	c := g.ipcCaller()
+	c := g.ipcCaller(ns)
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	if cmd == ipcInfo || cmd == msgInfo {
@@ -1265,6 +1520,7 @@ func (ns *ipcNS) msgctl(g *dguest, id int, cmd int64, buf uint64) int64 {
 		q.removed = true
 		delete(ns.msg, id)
 		ns.msgBytes -= q.cbytes + uint64(len(q.msgs))*msgHdr
+		g.dfs.ipcPool.give(ipcUse{queue: 1, msg: q.cbytes + uint64(len(q.msgs))*msgHdr})
 		if ns.keys[kMsg][q.perm.key] == id {
 			delete(ns.keys[kMsg], q.perm.key)
 		}

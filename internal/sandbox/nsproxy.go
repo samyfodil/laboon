@@ -11,6 +11,7 @@ type nsproxy struct {
 	mnt      int       // mount namespace id; 0 is the root, nonzero a CLONE_NEWNS one whose mounts drop when it empties
 	net      int32     // network namespace id; 0 is the host network, nonzero an isolated one
 	uts      *utsState // node and domain names
+	ipc      *ipcNS    // System V IPC objects
 	pidChild *pidns    // where the task's children are created; nil is its own pid namespace
 	cgns     *cgGroup  // the root of its cgroup namespace; nil is the hierarchy's
 	users    int       // tasks holding it; under dfs.mu
@@ -18,18 +19,20 @@ type nsproxy struct {
 
 // copied is a private copy of n for a task to change before taking it.
 func (n *nsproxy) copied() *nsproxy {
-	return &nsproxy{mnt: n.mnt, net: n.net, uts: n.uts, pidChild: n.pidChild, cgns: n.cgns}
+	return &nsproxy{mnt: n.mnt, net: n.net, uts: n.uts, ipc: n.ipc, pidChild: n.pidChild, cgns: n.cgns}
 }
 
 // nsLeft is what dropping nsproxies leaves to do once dfs.mu is released:
-// the network namespaces they held and the mount namespaces they emptied.
+// the network namespaces they held, the mount namespaces they emptied and
+// the IPC namespaces they held last.
 type nsLeft struct {
 	nets []int32
 	mnts []int
+	ipcs []*ipcNS
 }
 
-// nsGet adds a task to n's users; the first makes n hold its network and
-// mount namespaces. The caller holds fs.mu.
+// nsGet adds a task to n's users; the first makes n hold its network, mount
+// and IPC namespaces. The caller holds fs.mu.
 func (fs *dfs) nsGet(n *nsproxy) {
 	n.users++
 	if n.users > 1 {
@@ -37,6 +40,7 @@ func (fs *dfs) nsGet(n *nsproxy) {
 	}
 	fs.netHold(n.net)
 	fs.mntHold(n.mnt)
+	n.ipc.get()
 }
 
 // nsPut removes a task from n's users; the last lets go of what n held,
@@ -49,6 +53,9 @@ func (fs *dfs) nsPut(n *nsproxy, left *nsLeft) {
 	left.nets = append(left.nets, n.net)
 	if fs.mntPut(n.mnt) {
 		left.mnts = append(left.mnts, n.mnt)
+	}
+	if n.ipc.drop() {
+		left.ipcs = append(left.ipcs, n.ipc)
 	}
 }
 
@@ -82,9 +89,12 @@ func (fs *dfs) mntPut(id int) bool {
 }
 
 // nsRelease finishes what dropping nsproxies left: a network namespace's last
-// holder lets it go, and an emptied mount namespace's mounts are torn down.
-// The caller does not hold fs.mu.
+// holder lets it go, an emptied mount namespace's mounts are torn down, and
+// an IPC namespace let go is freed. The caller does not hold fs.mu.
 func (fs *dfs) nsRelease(left nsLeft) {
+	for _, ns := range left.ipcs {
+		ns.free()
+	}
 	for _, ns := range left.mnts {
 		fs.dropMntnsMounts(ns)
 	}

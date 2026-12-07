@@ -542,7 +542,8 @@ func (g *dguest) nsDir(p *dguest) *pnode {
 		mntns := uint64(initNs+6) + uint64(n.mnt)*0x10000
 		netns := uint64(initNs+5) + uint64(n.net)*0x10000
 		uts := uint64(initNs+3) + uint64(n.uts.id)*0x10000
-		ref := &nsRef{mnt: n.mnt, uts: n.uts, pid: pns, cg: n.cgns, user: uns}
+		ipc := uint64(initNs+4) + uint64(n.ipc.id)*0x10000
+		ref := &nsRef{mnt: n.mnt, uts: n.uts, ipc: n.ipc, pid: pns, cg: n.cgns, user: uns}
 		child := *ref
 		if n.pidChild != nil {
 			child.pid = n.pidChild
@@ -552,7 +553,7 @@ func (g *dguest) nsDir(p *dguest) *pnode {
 		}
 		return []pchild{
 			{"cgroup", &pnode{kind: pLink, perm: 0o777, target: fmt.Sprintf("cgroup:[%d]", cgns), ns: ref}},
-			link("ipc", initNs+4, ref),
+			link("ipc", ipc, ref),
 			link("mnt", mntns, ref),
 			{"net", &pnode{kind: pLink, perm: 0o777, target: fmt.Sprintf("net:[%d]", netns), netns: n.net, ns: ref}},
 			link("pid", pidns, ref),
