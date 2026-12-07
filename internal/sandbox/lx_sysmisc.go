@@ -42,7 +42,8 @@ const (
 type utsState struct {
 	mu           sync.Mutex
 	node, domain string
-	id           int // 0 is the run's; a CLONE_NEWUTS copy's namespace id
+	id           int     // 0 is the run's; a CLONE_NEWUTS copy's namespace id
+	owner        *userNs // the user namespace it was made in, whose CAP_SYS_ADMIN changing it needs
 }
 
 func (u *utsState) get() (node, domain string) {
@@ -68,12 +69,20 @@ func (u *utsState) set(domain bool, name string) {
 	}
 }
 
-// clone copies the names into a private UTS namespace numbered id, for
-// unshare/clone CLONE_NEWUTS.
-func (u *utsState) clone(id int) *utsState {
+// userns is the user namespace u was made in.
+func (u *utsState) userns() *userNs {
+	if u == nil {
+		return nil
+	}
+	return u.owner
+}
+
+// clone copies the names into a private UTS namespace numbered id, made in
+// user namespace owner, for unshare/clone CLONE_NEWUTS.
+func (u *utsState) clone(id int, owner *userNs) *utsState {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	return &utsState{node: u.node, domain: u.domain, id: id}
+	return &utsState{node: u.node, domain: u.domain, id: id, owner: owner}
 }
 
 // utsNS is the task's UTS namespace, the run's shared one until it entered a
@@ -99,7 +108,7 @@ func (g *dguest) ioprioSet(which, who, prio int) int64 {
 	class, level := prio>>13, prio&0x1fff
 	switch class {
 	case ioprioClassRT:
-		if !g.ps.cred.capable(capSysNice) && !g.ps.cred.capable(capSysAdmin) {
+		if !g.ps.cred.nsCapable(nil, capSysNice) && !g.ps.cred.nsCapable(nil, capSysAdmin) {
 			return sErr(lxEPERM)
 		}
 		fallthrough
@@ -124,7 +133,8 @@ func (g *dguest) ioprioSet(which, who, prio int) int64 {
 	}
 	me := &g.ps.cred
 	for _, p := range ps {
-		if me.euid != 0 && me.euid != p.cred.ruid && me.euid != p.cred.euid && !me.capable(capSysNice) {
+		// As Linux's set_task_ioprio.
+		if !is(p.cred.ruid, me.euid, me.ruid) && !me.nsCapable(nil, capSysNice) {
 			return sErr(lxEPERM)
 		}
 	}
@@ -179,7 +189,11 @@ func (g *dguest) syslog(typ int, buf uint64, n int64) int64 {
 }
 
 func (g *dguest) setUTS(domain bool, addr uint64, n int64) int64 {
-	if !g.ps.cred.capable(capSysAdmin) {
+	uts := g.utsNS()
+	g.dfs.mu.Lock()
+	ok := g.ps.cred.nsCapable(uts.userns(), capSysAdmin)
+	g.dfs.mu.Unlock()
+	if !ok {
 		return sErr(lxEPERM)
 	}
 	if n < 0 || n > utsLen {

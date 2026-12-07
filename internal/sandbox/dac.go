@@ -23,9 +23,21 @@ type dacCred struct {
 	uid, gid uint32
 	groups   []uint32
 	caps     uint64
+	ns       *userNs // the user namespace caps are held in; nil is the initial one
 }
 
 func (c *dacCred) has(cp uint) bool { return c.caps&(1<<cp) != 0 }
+
+// wrt is c for an inode of owner and group: without its capabilities unless
+// its user namespace maps both, as Linux's capable_wrt_inode_uidgid.
+func (c *dacCred) wrt(owner, group uint32) *dacCred {
+	if c.caps == 0 || c.ns.view(owner, false) != noID && c.ns.view(group, true) != noID {
+		return c
+	}
+	d := *c
+	d.caps = 0
+	return &d
+}
 
 func (c *dacCred) inGroup(gid uint32) bool { return c.gid == gid || slices.Contains(c.groups, gid) }
 
@@ -42,6 +54,7 @@ func dacPermits(c *dacCred, owner, group, mode uint32, isDir bool, want int) boo
 	if uint32(want)&^(bits&7) == 0 {
 		return true
 	}
+	c = c.wrt(owner, group)
 	if isDir {
 		return c.has(capDacOverride) || want&mayWrite == 0 && c.has(capDacReadSearch)
 	}
@@ -54,7 +67,7 @@ func dacPermits(c *dacCred, owner, group, mode uint32, isDir bool, want int) boo
 // dacChownOK is chown_ok and chgrp_ok: an inode's owner may give it a group
 // it is in, CAP_CHOWN either id; noChange leaves an id alone.
 func dacChownOK(c *dacCred, owner, group, uid, gid uint32) bool {
-	if c.has(capChown) {
+	if c.wrt(owner, group).has(capChown) {
 		return true
 	}
 	if uid != noChange && (c.uid != owner || uid != owner) {

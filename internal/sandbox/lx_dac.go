@@ -30,8 +30,8 @@ func (g *dguest) fsCred() (dacCred, bool) {
 // dacCredOf is fsCred of c. The caller holds dfs.mu.
 func dacCredOf(c *creds) (dacCred, bool) {
 	const all = 1<<capDacOverride | 1<<capDacReadSearch | 1<<capFowner
-	d := dacCred{uid: c.fsuid, gid: c.fsgid, groups: slices.Clone(c.groups), caps: c.capEff}
-	return d, c.fsuid != 0 || c.capEff&all != all
+	d := dacCred{uid: c.fsuid, gid: c.fsgid, groups: slices.Clone(c.groups), caps: c.capEff, ns: c.userns}
+	return d, c.fsuid != 0 || c.capEff&all != all || c.userns != nil
 }
 
 // mayChown is whether the caller may give an inode whose ids cur holds the
@@ -175,8 +175,8 @@ func (g *dguest) dacUnlinkIn(dir, loc namespace.Loc) lxErrno {
 		return 0
 	}
 	duid, _, dmode := g.ownerOf(dfi)
-	fuid, _, _ := g.ownerOf(fi)
-	if !dacStickyOK(&c, duid, dmode, fuid) {
+	fuid, fgid, _ := g.ownerOf(fi)
+	if !dacStickyOK(c.wrt(fuid, fgid), duid, dmode, fuid) {
 		return lxEPERM
 	}
 	return 0
@@ -284,9 +284,9 @@ func (g *dguest) dacAccessInfo(fi os.FileInfo, mode, flags int64) lxErrno {
 	fs.mu.Lock()
 	cr := &g.ps.cred
 	if flags&atEaccess != 0 {
-		c = dacCred{uid: cr.fsuid, gid: cr.fsgid, groups: slices.Clone(cr.groups), caps: cr.capEff}
+		c = dacCred{uid: cr.fsuid, gid: cr.fsgid, groups: slices.Clone(cr.groups), caps: cr.capEff, ns: cr.userns}
 	} else {
-		c = dacCred{uid: cr.ruid, gid: cr.rgid, groups: slices.Clone(cr.groups)}
+		c = dacCred{uid: cr.ruid, gid: cr.rgid, groups: slices.Clone(cr.groups), ns: cr.userns}
 		if cr.ruid == cr.root() {
 			c.caps = cr.capPrm
 		}

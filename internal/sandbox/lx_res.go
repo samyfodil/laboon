@@ -295,7 +295,7 @@ func (g *dguest) schedSetscheduler(pid int, policy int64, paramAddr uint64, keep
 	if !ok || prio < lo || prio > hi {
 		return sErr(lxEINVAL)
 	}
-	if hi > 0 && !g.ps.cred.capable(capSysNice) {
+	if hi > 0 && !g.ps.cred.nsCapable(nil, capSysNice) {
 		return sErr(lxEPERM)
 	}
 	p.sched.policy, p.sched.prio, p.sched.resetFork = int(policy), prio, reset
@@ -455,10 +455,11 @@ func (g *dguest) setpriority(which, who, nice int) int64 {
 	}
 	me := &g.ps.cred
 	for _, p := range ps {
-		if me.euid != 0 && me.euid != p.cred.ruid && me.euid != p.cred.euid && !me.capable(capSysNice) {
+		// As Linux's set_one_prio_perm and can_nice.
+		if me.euid != p.cred.ruid && me.euid != p.cred.euid && !me.nsCapable(p.cred.userns, capSysNice) {
 			return sErr(lxEPERM)
 		}
-		if nice < p.sched.nice && !me.capable(capSysNice) {
+		if nice < p.sched.nice && !me.nsCapable(nil, capSysNice) {
 			return sErr(lxEACCES)
 		}
 	}

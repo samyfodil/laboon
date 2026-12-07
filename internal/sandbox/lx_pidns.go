@@ -20,6 +20,7 @@ import "strconv"
 type pidns struct {
 	id       int
 	parent   *pidns
+	owner    *userNs     // the user namespace it was made in
 	next     int         // next namespace-local pid to hand out
 	toLocal  map[int]int // global pid -> this namespace's pid
 	toGlobal map[int]int // this namespace's pid -> global pid
@@ -28,9 +29,17 @@ type pidns struct {
 // newInitNs is the host pid namespace: identity, so it needs no maps.
 func newInitNs() *pidns { return &pidns{id: 0} }
 
+// userns is the user namespace ns was made in.
+func (ns *pidns) userns() *userNs {
+	if ns == nil {
+		return nil
+	}
+	return ns.owner
+}
+
 // child makes a new namespace nested in ns, its pids starting at 1.
-func (ns *pidns) child(id int) *pidns {
-	return &pidns{id: id, parent: ns, next: 1, toLocal: map[int]int{}, toGlobal: map[int]int{}}
+func (ns *pidns) child(id int, owner *userNs) *pidns {
+	return &pidns{id: id, parent: ns, owner: owner, next: 1, toLocal: map[int]int{}, toGlobal: map[int]int{}}
 }
 
 // localOf is the namespace pid of a global pid, 0 if it is not a member.
