@@ -144,7 +144,7 @@ func (g *dguest) pivotRoot(newAddr, oldAddr uint64) int64 {
 	}
 	ns := g.mntns()
 	fs.dynMu.Lock()
-	ms, e := pivotMounts(fs.dynMounts, ns, root, nl, ol)
+	ms, e := pivotMounts(fs.dynMounts, g.rootSpot(fs.dynMounts), root, nl, ol)
 	if e == 0 {
 		fs.dynMounts = ms
 	}
@@ -185,13 +185,10 @@ func (g *dguest) moveMount(srcAddr, tgtAddr uint64) int64 {
 	if !ok {
 		return sErr(lxENOENT)
 	}
-	if v.IsMount(pt.Path) {
-		pt = namespace.Loc{Path: pt.Path}
-	}
 	ns := g.mntns()
 	fs.dynMu.Lock()
 	oi := rootOf(fs.dynMounts, ns, old)
-	ms, e := fs.moveTree(fs.dynMounts, ns, oi, pt)
+	ms, e := fs.moveTree(fs.dynMounts, g.rootSpot(fs.dynMounts), oi, pt)
 	var unpin func()
 	if e == 0 {
 		unpin = fs.dynMounts[oi].unpin
@@ -581,7 +578,7 @@ func (g *dguest) mountFlagsOf(loc namespace.Loc) uint64 {
 		best = mountByFS(ms, -1, loc.FS, p)
 	}
 	if best < 0 {
-		if best = mtop(ms, ns, p); best >= 0 && ms[best].mfs != nil {
+		if best = mtop(ms, g.rootSpot(ms), p); best >= 0 && ms[best].mfs != nil {
 			return 0
 		}
 	}
@@ -733,13 +730,6 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 	if !ok {
 		return fail(lxENOENT)
 	}
-	if v.IsMount(pt.Path) {
-		// On another mount's root: each view places that mount at its point
-		// (a guest's own /proc is a filesystem of that view), so this one
-		// stacks on it there. A mount point cannot be renamed, and a rename
-		// above it waits for this mount and then carries it (moveMounts).
-		pt = namespace.Loc{Path: pt.Path}
-	}
 	if held == nil {
 		held = func() {}
 	}
@@ -756,7 +746,8 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 		// ignores MS_RDONLY and keeps its source's, as Linux's do_loopback does.
 		n.ro, n.sbRO, n.desc.super = true, true, "ro"
 	}
-	s := bindSource(ms, ns, src.bind)
+	r := g.rootSpot(ms)
+	s := bindSource(ms, r, src.bind)
 	if s >= 0 {
 		from := ms[s]
 		if from.unbindable {
@@ -778,8 +769,16 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 	if src.root != "" {
 		n.root = src.root
 	}
-	d := mtop(ms, ns, n.at)
+	d := target(ms, r, n.at)
 	if d >= 0 {
+		if ms[d].at == n.at {
+			// On another mount's root: each view places that mount at its
+			// point (a guest's own /proc is a filesystem of that view), so
+			// this one stacks on it there. A mount point cannot be renamed,
+			// and a rename above it waits for this mount and then carries it
+			// (moveMounts).
+			n.pt = namespace.Loc{Path: n.at}
+		}
 		n.parent = ms[d].id
 		if ms[d].group != 0 && n.group == 0 {
 			n.group = fs.newGroup()
@@ -802,7 +801,9 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 	}
 	fs.dynMounts = ms
 	fs.dynMu.Unlock()
-	v.MountOn(pt, n.mfs)
+	if _, onRoot := below(r.at, n.at); !onRoot {
+		v.MountOn(n.pt, n.mfs)
+	}
 	fs.dynGen.Add(1)
 	return 0
 }
@@ -860,13 +861,13 @@ func (g *dguest) mountMntNs(at namespace.Loc, b *pnode) int64 {
 	return g.mountOn(at, newPnodeFS(b, devProc, nsfsMagic, at.Path), nsSrc(b), h.drop, keep)
 }
 
-// bindSource is the index of the mount of namespace ns a bind of p shows
-// part of, -1 for a mount that is not a bind.
-func bindSource(ms []dynMount, ns int, p string) int {
+// bindSource is the index of the mount a bind of p, walked from r, shows part
+// of, -1 for a mount that is not a bind.
+func bindSource(ms []dynMount, r rootSpot, p string) int {
 	if p == "" {
 		return -1
 	}
-	return mtop(ms, ns, p)
+	return mtop(ms, r, p)
 }
 
 // nsSrc is how mountinfo shows a bind of the namespace file b.
@@ -1051,7 +1052,9 @@ func (fs *dfs) dropMntnsMounts(ns int) {
 // with mounts on it is busy unless MNT_DETACH takes them with it. A container
 // runtime unmounts the old root in a loop until umount fails, so a target
 // that is not a tracked mount point must report EINVAL (as the kernel does
-// for a non-mount); always reporting success spins that loop forever.
+// for a non-mount); always reporting success spins that loop forever. As
+// Linux's LOOKUP_MOUNTPOINT, the target is the topmost mount stacked where
+// the walk ended, one on the caller's root included.
 func (g *dguest) umount2(tgtAddr, flags uint64) int64 {
 	root, e := g.lookupLoc(lxAtFdcwd, tgtAddr, true)
 	if e != 0 {
@@ -1062,7 +1065,9 @@ func (g *dguest) umount2(tgtAddr, flags uint64) int64 {
 	fs.dynMu.Lock()
 	idx := -1
 	if root.Node != nil {
-		idx = rootOf(fs.dynMounts, g.mntns(), root)
+		if idx = rootOf(fs.dynMounts, g.mntns(), root); idx >= 0 {
+			idx = stackTop(fs.dynMounts, idx)
+		}
 	}
 	if idx >= 0 && fs.dynMounts[idx].base && fs.dynMounts[idx].at == fs.dynMounts[idx].home {
 		idx = -1 // a view's own mount where it puts it stays
