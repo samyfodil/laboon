@@ -4,6 +4,7 @@ package sandbox
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -27,6 +28,9 @@ type userNs struct {
 	// noSetgroups is setgroups "deny": setgroups(2) is refused in it, as it
 	// is in the namespaces made below it.
 	noSetgroups bool
+	// couldSetfcap is whether its creator held CAP_SETFCAP, which a map of
+	// its parent's root written from inside it needs.
+	couldSetfcap bool
 }
 
 // idExtent is one line of a uid or gid map: count ids from first inside
@@ -37,6 +41,7 @@ const (
 	initUserIno    = 4026531837 // the initial user namespace's inode
 	maxUserNsLevel = 32         // Linux's nesting limit
 	maxIDExtents   = 340
+	capSetfcap     = 31
 	overflowID     = 65534 // what an id a namespace does not map shows as there
 	noID           = ^uint32(0)
 )
@@ -45,7 +50,7 @@ const (
 // credentials c, as CLONE_NEWUSER does: its creator's ids must be mapped in
 // parent. The caller holds dfs.mu.
 func (fs *dfs) newUserNs(parent *userNs, c *creds) (*userNs, lxErrno) {
-	u := &userNs{id: fs.nextNsID, parent: parent, level: 1, owner: c.euid, group: c.egid}
+	u := &userNs{id: fs.nextNsID, parent: parent, level: 1, owner: c.euid, group: c.egid, couldSetfcap: c.capable(capSetfcap)}
 	if parent != nil {
 		u.level = parent.level + 1
 		u.noSetgroups = parent.noSetgroups
@@ -245,34 +250,36 @@ func (u *userNs) down(m []idExtent, gid bool) ([]idExtent, bool) {
 }
 
 // idMapPut serves a write to /proc/<pid>/uid_map or gid_map of p: it sets
-// the map of p's user namespace, once, as Linux's map_write: from a writer
-// in that namespace or its parent holding CAP_SYS_ADMIN over it, each lower
-// id mapped in the parent, and either the writer's own euid (egid, after
-// setgroups "deny") as the one id when it owns the namespace, or with
-// CAP_SETUID (CAP_SETGID) over the parent. The ids the namespace's
-// processes hold are kernel ids, which it now shows.
+// the map of p's user namespace, once, as Linux's map_write, checked against
+// the credentials the file was opened with (f_cred): an opener in that
+// namespace or its parent holding CAP_SYS_ADMIN over it, each lower id mapped
+// in the parent, and the map permitted (idMapPermitted). The ids the
+// namespace's processes hold are kernel ids, which it now shows.
 func idMapPut(p *dguest, gid bool) func(w *dguest, by *opener, b []byte) lxErrno {
-	return func(w *dguest, _ *opener, b []byte) lxErrno {
-		m, e := parseIDMap(b)
-		if e != 0 {
-			return e
-		}
+	return func(w *dguest, by *opener, b []byte) lxErrno {
 		fs := w.dfs
 		fs.mu.Lock()
 		defer fs.mu.Unlock()
-		u, c := p.ps.cred.userns, &w.ps.cred
-		if u == nil || c.userns != u && c.userns != u.parent {
+		u, f := p.ps.cred.userns, &by.ucred
+		if u == nil || f.userns != u && f.userns != u.parent {
 			return lxEPERM
 		}
 		cur := &u.uidMap
 		if gid {
 			cur = &u.gidMap
 		}
-		if *cur != nil || !c.nsCapable(u, capSysAdmin) {
+		if *cur != nil || !f.nsCapable(u, capSysAdmin) {
+			return lxEPERM
+		}
+		m, e := parseIDMap(b)
+		if e != 0 {
+			return e
+		}
+		if !idMapPermitted(&w.ps.cred, f, u, m, gid) {
 			return lxEPERM
 		}
 		k, ok := u.down(m, gid)
-		if !ok || !idMapPermitted(c, u, k, gid) {
+		if !ok {
 			return lxEPERM
 		}
 		*cur = k
@@ -280,12 +287,21 @@ func idMapPut(p *dguest, gid bool) func(w *dguest, by *opener, b []byte) lxErrno
 	}
 }
 
-// idMapPermitted is Linux's new_idmap_permitted: a writer that owns u may
-// map its own euid (egid, once setgroups is denied) alone; any other map
-// needs CAP_SETUID (CAP_SETGID) over u's parent.
-func idMapPermitted(c *creds, u *userNs, k []idExtent, gid bool) bool {
-	if len(k) == 1 && k[0].count == 1 && u.owner == c.euid {
-		if !gid && k[0].lower == c.euid || gid && u.noSetgroups && k[0].lower == c.egid {
+// idMapPermitted is Linux's new_idmap_permitted of the map m, whose lower
+// ids are ids of u's parent, written by w through a file opened with
+// credentials f: a uid map of the parent's root needs CAP_SETFCAP, which u's
+// creator had for an opener in u, else the opener holds over u's parent
+// (verify_root_map); an opener that owns u may map its own euid (egid, once
+// setgroups is denied) alone; any other map needs CAP_SETUID (CAP_SETGID)
+// over u's parent, of both the writer and the opener.
+func idMapPermitted(w, f *creds, u *userNs, m []idExtent, gid bool) bool {
+	if !gid && slices.ContainsFunc(m, func(e idExtent) bool { return e.lower == 0 }) {
+		if f.userns == u && !u.couldSetfcap || f.userns != u && !f.nsCapable(u.parent, capSetfcap) {
+			return false
+		}
+	}
+	if len(m) == 1 && m[0].count == 1 && u.owner == f.euid {
+		if k, ok := u.parent.kid(m[0].lower, gid); ok && (!gid && k == f.euid || gid && u.noSetgroups && k == f.egid) {
 			return true
 		}
 	}
@@ -293,7 +309,7 @@ func idMapPermitted(c *creds, u *userNs, k []idExtent, gid bool) bool {
 	if gid {
 		cp = capSetgid
 	}
-	return c.nsCapable(u.parent, cp)
+	return w.nsCapable(u.parent, cp) && f.nsCapable(u.parent, cp)
 }
 
 // setgroupsNode is /proc/<pid>/setgroups of p: "allow" or "deny" for its
@@ -314,8 +330,6 @@ func (g *dguest) setgroupsNode(p *dguest) *pnode {
 		defer fs.mu.Unlock()
 		u := p.ps.cred.userns
 		switch {
-		case !w.ps.cred.nsCapable(u, capSysAdmin):
-			return lxEPERM
 		case u == nil:
 			if deny {
 				return lxEPERM
@@ -327,7 +341,17 @@ func (g *dguest) setgroupsNode(p *dguest) *pnode {
 		}
 		return 0
 	}
-	return &pnode{kind: pFile, perm: 0o644, write: true, put: put, gen: func(*dguest) []byte {
+	// A write open needs CAP_SYS_ADMIN over the namespace, as Linux's
+	// proc_setgroups_open.
+	mayOpen := func(o *dguest, wr bool) lxErrno {
+		o.dfs.mu.Lock()
+		defer o.dfs.mu.Unlock()
+		if wr && !o.ps.cred.nsCapable(p.ps.cred.userns, capSysAdmin) {
+			return lxEACCES
+		}
+		return 0
+	}
+	return &pnode{kind: pFile, perm: 0o644, write: true, put: put, mayOpen: mayOpen, gen: func(*dguest) []byte {
 		g.dfs.mu.Lock()
 		defer g.dfs.mu.Unlock()
 		if u := p.ps.cred.userns; u != nil && u.noSetgroups {
