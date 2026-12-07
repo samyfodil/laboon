@@ -627,6 +627,10 @@ func serve(ch *channel, fs *dfs, mp *memProc, cfg Config) (code int, own bool, e
 	return code, true, err
 }
 
+// serveStartHook, when set, sees a serve loop start, before it publishes its
+// slot's stdio word.
+var serveStartHook func(g *dguest)
+
 // serveLoop drives one guest process's syscalls until it exits, returning its
 // exit code. The main process and every forked child run the same loop; a
 // child's caller (serveChild) has already completed the fork handshake, so the
@@ -634,6 +638,9 @@ func serve(ch *channel, fs *dfs, mp *memProc, cfg Config) (code int, own bool, e
 func serveLoop(g *dguest, cfg Config) (code int, err error) {
 	defer g.dfs.contain(&err, cfg.Trace)
 	ch := g.ch
+	if serveStartHook != nil {
+		serveStartHook(g)
+	}
 	g.attachStdio()
 	defer g.detachStdio()
 	if err := ch.wait(); err != nil {
