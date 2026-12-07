@@ -63,7 +63,7 @@ func (g *dguest) xattr(op, kind uint64, a [6]uint64) int64 {
 			}
 			return g.noXattr(x, op, name, a[2], int64(a[3]))
 		}
-		at, d = dd.ownLoc(), dd
+		at, d = g.heldLoc(dd.ownLoc()), dd
 	} else {
 		loc, e := g.lookupLoc(lxAtFdcwd, a[0], kind == 0)
 		if e != 0 {
@@ -245,6 +245,9 @@ func (g *dguest) setxattr(at namespace.Loc, d *dfile, name string, valAddr uint6
 	}
 	user := strings.HasPrefix(name, "user.")
 	if x, ok := g.inPlaceXattr(d); ok {
+		if g.descRO(d) {
+			return sErr(lxEROFS)
+		}
 		st, se := d.ops.stat(g, d)
 		if se != 0 {
 			return sErr(se)
@@ -283,6 +286,9 @@ func (g *dguest) removexattr(at namespace.Loc, d *dfile, name string) int64 {
 	}
 	var err error
 	if x, ok := g.inPlaceXattr(d); ok {
+		if g.descRO(d) {
+			return sErr(lxEROFS)
+		}
 		err = x.Removexattr(name)
 	} else {
 		loc, e := g.nodeAt(at, d)
