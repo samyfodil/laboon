@@ -812,7 +812,12 @@ pub fn serveRequest(ch: *chan.Chan) bool {
             // A supervisor-written code page (a shared library's text)
             // turning executable must not run stale instructions.
             if (ch.nr == DW_MPROTECT and ch.args[2] & PROT_EXEC != 0) syncCode(ch.args[0], ch.args[1]);
-            ch.ret = svc6(ch.nr, ch.args[0], ch.args[1], ch.args[2], ch.args[3], ch.args[4], ch.args[5]);
+            ch.ret = switch (ch.nr) {
+                // A read or write of the stub's stdio may block (a pipe): a
+                // kick taken while the supervisor readied it must still end it.
+                DW_READ, DW_WRITE, DW_READV, DW_WRITEV => @bitCast(sig.cpSys(ch.nr, ch.args)),
+                else => svc6(ch.nr, ch.args[0], ch.args[1], ch.args[2], ch.args[3], ch.args[4], ch.args[5]),
+            };
             mem.wroteMaps();
             ch.kind = chan.MSG_HOSTRET;
         },
@@ -1719,6 +1724,10 @@ fn syncCode(addr: u64, len: u64) void {
 }
 
 const DW_MPROTECT: u64 = 74;
+const DW_READ: u64 = 3;
+const DW_WRITE: u64 = 4;
+const DW_READV: u64 = 120;
+const DW_WRITEV: u64 = 121;
 
 fn encB(from: u64, to: u64) u32 {
     const off: i64 = @as(i64, @bitCast(to)) - @as(i64, @bitCast(from));
