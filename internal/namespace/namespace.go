@@ -1360,21 +1360,27 @@ func (ns *Namespace) walkIn(cur Loc, p string, followLast bool, hops int, st *wa
 			}
 			// A magic link names an object (an absolute target, or a token); a
 			// relative target on a MagicLinker is an ordinary symlink (/proc/self).
-			if m, ok := child.(MagicLinker); ok && o != nil {
-				if tgt, isPath := m.MagicLink(); !isPath || path.IsAbs(tgt) {
+			// One that is no path resolves to itself in every walk, whatever its
+			// text reads as.
+			if m, ok := child.(MagicLinker); ok {
+				tgt, isPath := m.MagicLink()
+				if o != nil && (!isPath || path.IsAbs(tgt)) {
 					switch {
 					case o.noMagic:
 						return Loc{}, &fs.PathError{Op: "resolve", Path: p, Err: ErrLoop}
 					case o.scoped:
 						return Loc{}, &fs.PathError{Op: "resolve", Path: p, Err: ErrCrossDevice}
-					case !isPath:
-						if !isLast {
-							return Loc{}, &fs.PathError{Op: "resolve", Path: p, Err: ErrNotDir}
-						}
-						st.lastLink = true
-						cur = Loc{FS: cur.FS, Node: child, Path: childPath, Mnt: cur.Mnt}
-						continue
 					}
+				}
+				if !isPath {
+					if !isLast {
+						return Loc{}, &fs.PathError{Op: "resolve", Path: p, Err: ErrNotDir}
+					}
+					st.lastLink = true
+					cur = Loc{FS: cur.FS, Node: child, Path: childPath, Mnt: cur.Mnt}
+					continue
+				}
+				if o != nil && path.IsAbs(tgt) {
 					next, err := ns.walk(tgt, true, hops, st, "", o.forLink(isLast))
 					st.lastLink = isLast
 					if err != nil {

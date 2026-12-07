@@ -119,3 +119,9 @@ func TestCoveredMountWalk(t *testing.T) { runC(t, "mntcover.c", "ALL OK") }
 // its pids, its self and thread-self (nothing for a reader outside it), and
 // the ids in its status files.
 func TestProcMountPidNamespace(t *testing.T) { runC(t, "procpidns.c", "ALL OK") }
+
+// /proc/self/exe, and the maps of the program's code, read as Linux's d_path
+// of the exec'd file once its mount has moved or gone: within a mount
+// umount2(MNT_DETACH) detached (its own or a parent's), at a moved mount's new
+// place, marked deleted once unlinked; following the link opens the file.
+func TestExeLinkDetached(t *testing.T) { runC(t, "exelink.c", "ALL OK") }
