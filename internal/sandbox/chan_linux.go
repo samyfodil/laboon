@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"sync/atomic"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -80,5 +81,6 @@ func (g *dguest) getBuf(addr uint64, b []byte) error {
 	return err
 }
 
-// ended is false: a Linux stub's end closes the channel's stop (dead).
-func (c *channel) ended() bool { return false }
+// ended reports the channel ended (end): a thread retired by an exec, or of
+// pid 1, whose channel has no stop of its own, gives up its waits on it.
+func (c *channel) ended() bool { return atomic.LoadUint32(&c.page.state) == stDead }
