@@ -138,7 +138,7 @@ const LC_CODEFILE: u64 = 0x4c430033;
 const LC_SYNCBACKING: u64 = 0x4c430036; // (key): msync of a non-host file's MAP_SHARED mapping; write its backing back to the file
 const LC_DROPBACKING: u64 = 0x4c430037; // (key): a MAP_SHARED mapping of a non-host file is unmapped; release its backing
 const LC_DROPNAME: u64 = 0x4c43003a; // (name): no mapping of that file is left; let go of the file its mappings held
-// SysV shmat: (shmid) -> duplicated section handle | pages << 32; args[0] the
+// SysV shmat: (shmid, shmflg) -> duplicated section handle | pages << 32; args[0] the
 // futex key. LC_SHMATTACHED (shmid) -> attachment cookie; LC_SHMGONE (cookie)
 // when a segment's last mapping is dropped.
 const LC_SHMAT: u64 = 0x4c430003;
@@ -3810,7 +3810,7 @@ fn shmat(shmid: u64, addr_in: u64, flg: u64) u64 {
             addr &= ~(PAGE - 1);
         } else if (addr & (PAGE - 1) != 0) return neg(EINVAL);
     }
-    const k = root.request(LC_SHMAT, .{ shmid, 0, 0, 0, 0, 0 });
+    const k = root.request(LC_SHMAT, .{ shmid, flg, 0, 0, 0, 0 });
     if (@as(i64, @bitCast(k)) < 0) return k;
     const sec: HANDLE = @intCast(k & 0xffffffff);
     const key = root.slot().args[0];

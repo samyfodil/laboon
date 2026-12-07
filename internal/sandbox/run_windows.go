@@ -388,10 +388,10 @@ func (r *procRun) boot(dg *dguest, src imageSrc, argv, env []string, ready func(
 		6, pageSize, // AT_PAGESZ
 		7, base, // AT_BASE
 		9, img.entry, // AT_ENTRY
-		11, 0, 12, 0, 13, 0, 14, 0, // AT_UID, AT_EUID, AT_GID, AT_EGID
 		17, lxUserHZ, // AT_CLKTCK
 		23, 0, // AT_SECURE
 	}
+	auxv = append(auxv, dg.auxIDs()...)
 	if guestArch == "aarch64" {
 		hwcap, hwcap2 := hostHwcap()
 		auxv = append(auxv, 16, hwcap, 26, hwcap2) // AT_HWCAP, AT_HWCAP2

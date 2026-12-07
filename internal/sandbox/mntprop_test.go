@@ -1,6 +1,12 @@
 package sandbox
 
-import "testing"
+import (
+	"bytes"
+	"context"
+	"strings"
+	"testing"
+	"time"
+)
 
 // Mount propagation as Linux has it: shared peers (bind mounts and a new
 // mount namespace's copies) send and receive mounts and umounts, a slave only
@@ -86,6 +92,24 @@ func TestSetnsTimeThreads(t *testing.T) { runC(t, "timens.c", "ALL OK") }
 // caller's own and an ancestor, and its uid and gid maps are written once
 // and apply to every process in it.
 func TestUserNamespace(t *testing.T) { runC(t, "userns.c", "ALL OK") }
+
+// An exec'd program's AT_UID, AT_EUID, AT_GID and AT_EGID, and a System V IPC
+// object's owner and creator, show as the caller's user namespace has them
+// (65534 for an id it does not map); IPC_SET takes ids in it, and access
+// and ownership are checked on the kernel ids. Root runs it, and a non-root
+// first process as an image's USER does.
+func TestUserNamespaceIDs(t *testing.T) {
+	for _, u := range []*UserID{nil, {Uid: 1000, Gid: 1000}} {
+		root, exe := guestRoot(t, "usernsids")
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+		var out bytes.Buffer
+		code, err := Run(ctx, exe, Config{Args: []string{exe}, RootFS: HostRoot(root), User: u, Stdout: &out, Stderr: &out})
+		cancel()
+		if err != nil || code != 0 || !strings.Contains(out.String(), "ALL OK") {
+			t.Errorf("user %v: code=%d err=%v out=%q", u, code, err, out.String())
+		}
+	}
+}
 
 // setns into a mount namespace needs CAP_SYS_ADMIN over the user namespace
 // it was made in: every capability in another user namespace is not enough.

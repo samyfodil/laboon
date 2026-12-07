@@ -127,6 +127,18 @@ func (g *dguest) shownIDs(gid bool, ids ...*uint32) {
 	}
 }
 
+// auxIDs is the AT_UID, AT_EUID, AT_GID and AT_EGID entries of g's next
+// image: its ids as its user namespace shows them (Linux's create_elf_tables).
+func (g *dguest) auxIDs() []uint64 {
+	g.dfs.mu.Lock()
+	defer g.dfs.mu.Unlock()
+	c := &g.ps.cred
+	return []uint64{
+		11, uint64(c.shown(c.ruid, false)), 12, uint64(c.shown(c.euid, false)),
+		13, uint64(c.shown(c.rgid, true)), 14, uint64(c.shown(c.egid, true)),
+	}
+}
+
 // fixCaps applies Linux's capability rules for a uid change from (r, e, s)
 // (cap_emulate_setxuid): leaving root for all three ids drops the permitted
 // and effective sets unless keepcaps; leaving euid 0 drops the effective set;

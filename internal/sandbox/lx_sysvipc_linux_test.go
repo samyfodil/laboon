@@ -11,7 +11,7 @@ import (
 // process that keeps creating, adjusting and removing sets holds no state for
 // the removed ones.
 func TestSemRmidClearsUndo(t *testing.T) {
-	g := &dguest{mp: newMemProc(os.Getpid()), dfs: &dfs{}}
+	g := &dguest{mp: newMemProc(os.Getpid()), dfs: &dfs{}, ps: &pstate{cred: rootCreds()}}
 	defer dropIPC(g.dfs)
 	ns := g.ipc()
 	var op [6]byte

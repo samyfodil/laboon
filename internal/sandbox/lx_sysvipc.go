@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"io"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,6 +49,8 @@ const (
 	shmInfo    = 14
 	shmStatAny = 15
 	shmDest    = 0o1000
+	shmRdonly  = 0o10000
+	shmExec    = 0o100000
 	shmLocked  = 0o2000
 	shmMni     = 4096
 
@@ -79,6 +82,14 @@ const (
 	msgMni     = 32000
 	msgSsz     = 16
 	msgHdr     = 48 // a message's charge on top of its text, Linux's struct msg_msg
+
+	ipcRead  = 0o444
+	ipcWrite = 0o222
+	ipcExec  = 0o111
+
+	capIpcLock     = 14
+	capIpcOwner    = 15
+	capSysResource = 24
 )
 
 // Where Linux's default is effectively unlimited the namespace holds these
@@ -116,7 +127,7 @@ func (l ipcLimits) pages(size uint64) uint64 { return (size + l.page - 1) / l.pa
 
 func init() {
 	syscalls[lxShmget] = func(g *dguest, a [6]uint64) int64 { return g.ipc().shmget(g, int32(a[0]), a[1], int64(a[2])) }
-	syscalls[lcShmat] = func(g *dguest, a [6]uint64) int64 { return g.ipc().shmat(g, int(int32(a[0]))) }
+	syscalls[lcShmat] = func(g *dguest, a [6]uint64) int64 { return g.ipc().shmat(g, int(int32(a[0])), int64(a[1])) }
 	syscalls[lcShmAttached] = func(g *dguest, a [6]uint64) int64 { return g.ipc().attached(g, int(int32(a[0]))) }
 	syscalls[lcShmGone] = func(g *dguest, a [6]uint64) int64 { return g.ipc().gone(g, a[0]) }
 	syscalls[lxShmctl] = func(g *dguest, a [6]uint64) int64 { return g.ipc().shmctl(g, int(int32(a[0])), int64(a[1]), a[2]) }
@@ -242,28 +253,107 @@ func (ns *ipcNS) wait(g *dguest, deadline time.Time) bool {
 	return g.condWaitIntr(ns.cond)
 }
 
-// ipcPerm is struct ipc64_perm: key, uid, gid, cuid, cgid, mode, seq, then
-// padding to 48 bytes.
+// ipcPerm is an object's struct kern_ipc_perm: its owner's and creator's
+// ids are kernel ids.
 type ipcPerm struct {
-	key  int32
-	mode uint32
-	seq  uint16
+	key                  int32
+	uid, gid, cuid, cgid uint32
+	mode                 uint32
+	seq                  uint16
 }
 
-func (p ipcPerm) put(b []byte) {
+// ipcCaller is what System V IPC checks and shows of the calling process:
+// its kernel ids, the capabilities it holds over the IPC namespace's user
+// namespace (the initial one), and a copy of its own user namespace, whose
+// maps are written once.
+type ipcCaller struct {
+	euid, egid, fsgid            uint32
+	groups                       []uint32
+	ns                           *userNs
+	owner, admin, lock, resource bool
+}
+
+func (g *dguest) ipcCaller() *ipcCaller {
+	g.dfs.mu.Lock()
+	defer g.dfs.mu.Unlock()
+	c := &g.ps.cred
+	r := &ipcCaller{euid: c.euid, egid: c.egid, fsgid: c.fsgid, groups: slices.Clone(c.groups),
+		owner: c.nsCapable(nil, capIpcOwner), admin: c.nsCapable(nil, capSysAdmin),
+		lock: c.nsCapable(nil, capIpcLock), resource: c.capable(capSysResource)}
+	if c.userns != nil {
+		u := *c.userns
+		r.ns = &u
+	}
+	return r
+}
+
+// newPerm is a new object's permissions, owned and created by c (ipc_addid).
+func (c *ipcCaller) newPerm(key int32, flg int64) ipcPerm {
+	return ipcPerm{key: key, uid: c.euid, gid: c.egid, cuid: c.euid, cgid: c.egid, mode: uint32(flg & 0o777)}
+}
+
+// may is whether c may access p for the access bits of flg, in any of its
+// three classes (Linux's ipcperms; EACCES if not).
+func (c *ipcCaller) may(p *ipcPerm, flg int64) bool {
+	want := uint32(flg>>6|flg>>3|flg) & 7
+	bits := p.mode
+	switch {
+	case c.euid == p.cuid || c.euid == p.uid:
+		bits >>= 6
+	case c.inGroup(p.cgid) || c.inGroup(p.gid):
+		bits >>= 3
+	}
+	return want&^bits == 0 || c.owner
+}
+
+func (c *ipcCaller) inGroup(gid uint32) bool { return gid == c.fsgid || slices.Contains(c.groups, gid) }
+
+// owns is whether c may change or remove p: its owner, its creator, or
+// CAP_SYS_ADMIN (ipcctl_obtain_check; EPERM if not).
+func (c *ipcCaller) owns(p *ipcPerm) bool { return c.euid == p.cuid || c.euid == p.uid || c.admin }
+
+// put writes p as struct ipc64_perm (key, uid, gid, cuid, cgid, mode, seq,
+// then padding to 48 bytes), its ids as c's user namespace shows them.
+func (p ipcPerm) put(b []byte, c *ipcCaller) {
 	put32(b[0:], uint32(p.key))
+	put32(b[4:], c.ns.shown(p.uid, false))
+	put32(b[8:], c.ns.shown(p.gid, true))
+	put32(b[12:], c.ns.shown(p.cuid, false))
+	put32(b[16:], c.ns.shown(p.cgid, true))
 	put32(b[20:], p.mode)
 	binary.LittleEndian.PutUint16(b[24:], p.seq)
 }
 
-// setPerm applies IPC_SET's uid/gid/mode from a guest *_ds at addr.
-func (g *dguest) setPerm(p *ipcPerm, addr uint64) lxErrno {
-	b, err := g.readMem(addr, 48)
-	if err != nil {
-		return lxEFAULT
+// setPerm applies IPC_SET's uid, gid and mode from the struct ipc64_perm at
+// the start of b, its ids named in c's user namespace (ipc_update_perm).
+func (c *ipcCaller) setPerm(p *ipcPerm, b []byte) lxErrno {
+	uid, ok := c.ns.kid(le32(b[4:]), false)
+	gid, gok := c.ns.kid(le32(b[8:]), true)
+	if !ok || !gok || uid == noID || gid == noID {
+		return lxEINVAL
 	}
+	p.uid, p.gid = uid, gid
 	p.mode = p.mode&^0o777 | le32(b[20:])&0o777
 	return 0
+}
+
+// ctlSet is IPC_SET of p from the guest *_ds at addr, n bytes of it read
+// into the returned buffer: its caller must own p, and pass check, which
+// sees the buffer.
+func (g *dguest) ctlSet(c *ipcCaller, p *ipcPerm, addr uint64, n int, check func([]byte) lxErrno) ([]byte, lxErrno) {
+	b, err := g.readMem(addr, n)
+	if err != nil {
+		return nil, lxEFAULT
+	}
+	if !c.owns(p) {
+		return nil, lxEPERM
+	}
+	if check != nil {
+		if e := check(b); e != 0 {
+			return nil, e
+		}
+	}
+	return b, c.setPerm(p, b)
 }
 
 func now() int64 { return time.Now().Unix() }
@@ -291,6 +381,7 @@ type shmAttach struct {
 }
 
 func (ns *ipcNS) shmget(g *dguest, key int32, size uint64, flg int64) int64 {
+	c := g.ipcCaller()
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	id, e := ns.lookupKey(kShm, key, flg)
@@ -300,6 +391,9 @@ func (ns *ipcNS) shmget(g *dguest, key int32, size uint64, flg int64) int64 {
 	if id >= 0 {
 		if size > ns.shm[id].size {
 			return sErr(lxEINVAL)
+		}
+		if !c.may(&ns.shm[id].perm, flg) {
+			return sErr(lxEACCES)
 		}
 		return int64(id)
 	}
@@ -324,7 +418,7 @@ func (ns *ipcNS) shmget(g *dguest, key int32, size uint64, flg int64) int64 {
 	d.refs.Add(1)
 	id = ns.newID(kShm, key)
 	ns.shmTot += charge
-	ns.shm[id] = &shmSeg{perm: ipcPerm{key: key, mode: uint32(flg & 0o777)}, size: size, charge: charge, d: d, ctime: now(), cpid: g.tgid}
+	ns.shm[id] = &shmSeg{perm: c.newPerm(key, flg), size: size, charge: charge, d: d, ctime: now(), cpid: g.tgid}
 	return int64(id)
 }
 
@@ -345,12 +439,17 @@ func pageUp(n uint64) uint64 { return (n + darwinPage - 1) &^ (darwinPage - 1) }
 // shmdt, munmap or a mapping over it.
 
 // shmat returns the stub's fd for segment id's file and its size in pages.
-func (ns *ipcNS) shmat(g *dguest, id int) int64 {
+func (ns *ipcNS) shmat(g *dguest, id int, flg int64) int64 {
+	c := g.ipcCaller()
 	ns.mu.Lock()
 	s := ns.shm[id]
 	if s == nil {
 		ns.mu.Unlock()
 		return sErr(lxEINVAL)
+	}
+	if !c.may(&s.perm, shmatAccess(flg)) {
+		ns.mu.Unlock()
+		return sErr(lxEACCES)
 	}
 	s.d.refs.Add(1) // held while sending, against a concurrent IPC_RMID
 	ns.mu.Unlock()
@@ -363,6 +462,18 @@ func (ns *ipcNS) shmat(g *dguest, id int) int64 {
 		return sErr(e)
 	}
 	return tok | int64(pages)<<32
+}
+
+// shmatAccess is the access shmat with flags flg asks of a segment.
+func shmatAccess(flg int64) int64 {
+	m := int64(ipcRead)
+	if flg&shmRdonly == 0 {
+		m |= ipcWrite
+	}
+	if flg&shmExec != 0 {
+		m |= ipcExec
+	}
+	return m
 }
 
 // shmCookies names attachments, unique across processes so a forked child's
@@ -422,6 +533,7 @@ func (ns *ipcNS) destroyShm(id int, s *shmSeg) {
 
 func (ns *ipcNS) shmctl(g *dguest, id int, cmd int64, buf uint64) int64 {
 	cmd &^= ipc64
+	c := g.ipcCaller()
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	l := g.ipcLimits()
@@ -447,8 +559,11 @@ func (ns *ipcNS) shmctl(g *dguest, id int, cmd int64, buf uint64) int64 {
 	}
 	switch cmd {
 	case ipcStat, shmStat, shmStatAny:
+		if cmd != shmStatAny && !c.may(&s.perm, ipcRead) {
+			return sErr(lxEACCES)
+		}
 		var b [112]byte // struct shmid64_ds
-		s.perm.put(b[:])
+		s.perm.put(b[:], c)
 		put64(b[48:], s.size)
 		put64(b[56:], uint64(s.atime))
 		put64(b[64:], uint64(s.dtime))
@@ -462,12 +577,15 @@ func (ns *ipcNS) shmctl(g *dguest, id int, cmd int64, buf uint64) int64 {
 		}
 		return ns.out(g, buf, b[:], ret)
 	case ipcSet:
-		if e := g.setPerm(&s.perm, buf); e != 0 {
+		if _, e := g.ctlSet(c, &s.perm, buf, 48, nil); e != 0 {
 			return sErr(e)
 		}
 		s.ctime = now()
 		return 0
 	case ipcRmid:
+		if !c.owns(&s.perm) {
+			return sErr(lxEPERM)
+		}
 		if !s.removed {
 			s.removed = true
 			s.perm.mode |= shmDest
@@ -480,11 +598,15 @@ func (ns *ipcNS) shmctl(g *dguest, id int, cmd int64, buf uint64) int64 {
 			}
 		}
 		return 0
-	case shmLock:
-		s.perm.mode |= shmLocked
-		return 0
-	case shmUnlock:
-		s.perm.mode &^= shmLocked
+	case shmLock, shmUnlock:
+		if !c.lock && c.euid != s.perm.uid && c.euid != s.perm.cuid {
+			return sErr(lxEPERM)
+		}
+		if cmd == shmLock {
+			s.perm.mode |= shmLocked
+		} else {
+			s.perm.mode &^= shmLocked
+		}
 		return 0
 	}
 	return sErr(lxEINVAL)
@@ -581,6 +703,7 @@ func (ns *ipcNS) semget(g *dguest, key int32, nsems, flg int64) int64 {
 	if nsems < 0 || nsems > semMsl {
 		return sErr(lxEINVAL)
 	}
+	c := g.ipcCaller()
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	id, e := ns.lookupKey(kSem, key, flg)
@@ -590,6 +713,9 @@ func (ns *ipcNS) semget(g *dguest, key int32, nsems, flg int64) int64 {
 	if id >= 0 {
 		if nsems > int64(len(ns.sem[id].vals)) {
 			return sErr(lxEINVAL)
+		}
+		if !c.may(&ns.sem[id].perm, flg) {
+			return sErr(lxEACCES)
 		}
 		return int64(id)
 	}
@@ -601,7 +727,7 @@ func (ns *ipcNS) semget(g *dguest, key int32, nsems, flg int64) int64 {
 	}
 	ns.semUsed += int(nsems)
 	id = ns.newID(kSem, key)
-	ns.sem[id] = &semSet{perm: ipcPerm{key: key, mode: uint32(flg & 0o777)}, vals: make([]semVal, nsems), ctime: now()}
+	ns.sem[id] = &semSet{perm: c.newPerm(key, flg), vals: make([]semVal, nsems), ctime: now()}
 	return int64(id)
 }
 
@@ -639,16 +765,24 @@ func (ns *ipcNS) semop(g *dguest, id int, sopsAddr, nsops, tsAddr uint64) int64 
 		}
 		deadline = time.Now().Add(time.Duration(sec)*time.Second + time.Duration(nsec))
 	}
+	c := g.ipcCaller()
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	s := ns.sem[id]
 	if s == nil {
 		return sErr(lxEINVAL)
 	}
+	access := int64(ipcRead)
 	for _, o := range ops {
 		if int(o.num) >= len(s.vals) {
 			return sErr(lxEFBIG)
 		}
+		if o.op != 0 {
+			access = ipcWrite
+		}
+	}
+	if !c.may(&s.perm, access) {
+		return sErr(lxEACCES)
 	}
 	for {
 		if s.removed {
@@ -724,6 +858,7 @@ func (s *semSet) try(ops []sembuf) (int, bool, lxErrno) {
 
 func (ns *ipcNS) semctl(g *dguest, id, num int, cmd int64, arg uint64) int64 {
 	cmd &^= ipc64
+	c := g.ipcCaller()
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	if cmd == ipcInfo || cmd == semInfo {
@@ -748,10 +883,24 @@ func (ns *ipcNS) semctl(g *dguest, id, num int, cmd int64, arg uint64) int64 {
 		return &s.vals[num], 0
 	}
 	switch cmd {
+	case ipcStat, semStat, semGetval, semGetpid, semGetncnt, semGetzcnt, semGetall:
+		if !c.may(&s.perm, ipcRead) {
+			return sErr(lxEACCES)
+		}
+	case semSetall:
+		if !c.may(&s.perm, ipcWrite) {
+			return sErr(lxEACCES)
+		}
+	case ipcRmid:
+		if !c.owns(&s.perm) {
+			return sErr(lxEPERM)
+		}
+	}
+	switch cmd {
 	case ipcStat, semStat, semStatAny:
 		abi := g.abi()
 		b := make([]byte, abi.semdsLen) // struct semid64_ds, its layout per architecture
-		s.perm.put(b)
+		s.perm.put(b, c)
 		put64(b[48:], uint64(s.otime))
 		put64(b[abi.semdsCtime:], uint64(s.ctime))
 		put64(b[abi.semdsNsems:], uint64(len(s.vals)))
@@ -761,7 +910,7 @@ func (ns *ipcNS) semctl(g *dguest, id, num int, cmd int64, arg uint64) int64 {
 		}
 		return ns.out(g, arg, b[:], ret)
 	case ipcSet:
-		if e := g.setPerm(&s.perm, arg); e != 0 {
+		if _, e := g.ctlSet(c, &s.perm, arg, 48, nil); e != 0 {
 			return sErr(e)
 		}
 		s.ctime = now()
@@ -798,6 +947,9 @@ func (ns *ipcNS) semctl(g *dguest, id, num int, cmd int64, arg uint64) int64 {
 		x := int(int32(arg))
 		if x < 0 || x > semVmx {
 			return sErr(lxERANGE)
+		}
+		if !c.may(&s.perm, ipcWrite) {
+			return sErr(lxEACCES)
 		}
 		v.val = x
 		v.pid = g.tgid
@@ -909,6 +1061,7 @@ type ipcMsg struct {
 }
 
 func (ns *ipcNS) msgget(g *dguest, key int32, flg int64) int64 {
+	c := g.ipcCaller()
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	id, e := ns.lookupKey(kMsg, key, flg)
@@ -916,13 +1069,16 @@ func (ns *ipcNS) msgget(g *dguest, key int32, flg int64) int64 {
 		return sErr(e)
 	}
 	if id >= 0 {
+		if !c.may(&ns.msg[id].perm, flg) {
+			return sErr(lxEACCES)
+		}
 		return int64(id)
 	}
 	if len(ns.msg) >= msgMni {
 		return sErr(lxENOSPC)
 	}
 	id = ns.newID(kMsg, key)
-	ns.msg[id] = &msgQueue{perm: ipcPerm{key: key, mode: uint32(flg & 0o777)}, qbytes: msgMnb, ctime: now()}
+	ns.msg[id] = &msgQueue{perm: c.newPerm(key, flg), qbytes: msgMnb, ctime: now()}
 	return int64(id)
 }
 
@@ -938,6 +1094,7 @@ func (ns *ipcNS) msgsnd(g *dguest, id int, addr uint64, size, flg int64) int64 {
 	if m.typ < 1 {
 		return sErr(lxEINVAL)
 	}
+	c := g.ipcCaller()
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	q := ns.msg[id]
@@ -945,6 +1102,9 @@ func (ns *ipcNS) msgsnd(g *dguest, id int, addr uint64, size, flg int64) int64 {
 		return sErr(lxEINVAL)
 	}
 	for {
+		if !c.may(&q.perm, ipcWrite) {
+			return sErr(lxEACCES)
+		}
 		if q.removed {
 			return sErr(lxEIDRM)
 		}
@@ -976,6 +1136,7 @@ func (ns *ipcNS) msgrcv(g *dguest, id int, addr uint64, size, typ, flg int64) in
 	if flg&msgCopy != 0 {
 		return sErr(lxENOSYS)
 	}
+	c := g.ipcCaller()
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	q := ns.msg[id]
@@ -983,6 +1144,9 @@ func (ns *ipcNS) msgrcv(g *dguest, id int, addr uint64, size, typ, flg int64) in
 		return sErr(lxEINVAL)
 	}
 	for {
+		if !c.may(&q.perm, ipcRead) {
+			return sErr(lxEACCES)
+		}
 		if q.removed {
 			return sErr(lxEIDRM)
 		}
@@ -1036,6 +1200,7 @@ func (q *msgQueue) pick(typ int64, except bool) int {
 
 func (ns *ipcNS) msgctl(g *dguest, id int, cmd int64, buf uint64) int64 {
 	cmd &^= ipc64
+	c := g.ipcCaller()
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	if cmd == ipcInfo || cmd == msgInfo {
@@ -1061,8 +1226,11 @@ func (ns *ipcNS) msgctl(g *dguest, id int, cmd int64, buf uint64) int64 {
 	}
 	switch cmd {
 	case ipcStat, msgStat, msgStatAny:
+		if cmd != msgStatAny && !c.may(&q.perm, ipcRead) {
+			return sErr(lxEACCES)
+		}
 		var b [120]byte // struct msqid64_ds
-		q.perm.put(b[:])
+		q.perm.put(b[:], c)
 		put64(b[48:], uint64(q.stime))
 		put64(b[56:], uint64(q.rtime))
 		put64(b[64:], uint64(q.ctime))
@@ -1077,16 +1245,23 @@ func (ns *ipcNS) msgctl(g *dguest, id int, cmd int64, buf uint64) int64 {
 		}
 		return ns.out(g, buf, b[:], ret)
 	case ipcSet:
-		b, err := g.readMem(buf, 96)
-		if err != nil {
-			return sErr(lxEFAULT)
+		b, e := g.ctlSet(c, &q.perm, buf, 96, func(b []byte) lxErrno {
+			if le64(b[88:]) > msgMnb && !c.resource {
+				return lxEPERM
+			}
+			return 0
+		})
+		if e != 0 {
+			return sErr(e)
 		}
-		q.perm.mode = q.perm.mode&^0o777 | le32(b[20:])&0o777
 		q.qbytes = le64(b[88:])
 		q.ctime = now()
 		ns.cond.Broadcast()
 		return 0
 	case ipcRmid:
+		if !c.owns(&q.perm) {
+			return sErr(lxEPERM)
+		}
 		q.removed = true
 		delete(ns.msg, id)
 		ns.msgBytes -= q.cbytes + uint64(len(q.msgs))*msgHdr

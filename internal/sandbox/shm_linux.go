@@ -11,10 +11,8 @@ const (
 	lxShmat = 196
 	lxShmdt = 197
 
-	shmRdonly = 0o10000
-	shmRnd    = 0o20000
-	shmRemap  = 0o40000
-	shmExec   = 0o100000
+	shmRnd   = 0o20000
+	shmRemap = 0o40000
 )
 
 func init() {
@@ -28,12 +26,17 @@ func (g *dguest) shmat(id int, addr uint64, flg int64) int64 {
 	} else if addr%pageSize != 0 {
 		return sErr(lxEINVAL)
 	}
+	c := g.ipcCaller()
 	ns := g.ipc()
 	ns.mu.Lock()
 	s := ns.shm[id]
 	if s == nil {
 		ns.mu.Unlock()
 		return sErr(lxEINVAL)
+	}
+	if !c.may(&s.perm, shmatAccess(flg)) {
+		ns.mu.Unlock()
+		return sErr(lxEACCES)
 	}
 	s.d.refs.Add(1) // held while mapping, against a concurrent IPC_RMID
 	ns.mu.Unlock()
