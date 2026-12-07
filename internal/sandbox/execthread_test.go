@@ -1,8 +1,10 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -161,5 +163,46 @@ func TestTeardownRefusesCloneInFlight(t *testing.T) {
 	defer mu.Unlock()
 	if !refused {
 		t.Fatal("a clone registered its thread after the teardown's snapshot")
+	}
+}
+
+// TestExecClosesAfterThreads: an exec closes its close-on-exec descriptors
+// only once its other threads are gone, as Linux's de_thread runs before
+// do_close_on_exec, so a thread waiting on one (an epoll instance, a pipe)
+// ends inside its wait and never sees the descriptor closed under it.
+func TestExecClosesAfterThreads(t *testing.T) {
+	var mu sync.Mutex
+	var left []int
+	closeExecHook = func(g *dguest) {
+		g.dfs.mu.Lock()
+		n := 0
+		for tid, p := range g.dfs.procs {
+			if p.ps == g.ps && tid != g.pid && p.ch != nil && !p.ch.dead() {
+				n++
+			}
+		}
+		g.dfs.mu.Unlock()
+		mu.Lock()
+		left = append(left, n)
+		mu.Unlock()
+	}
+	t.Cleanup(func() { closeExecHook = nil })
+	root, exe := guestRoot(t, "execwait")
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	code, err := Run(ctx, exe, Config{Args: []string{exe}, RootFS: HostRoot(root), Stdout: &out, Stderr: &out})
+	if err != nil || code != 0 || !strings.Contains(out.String(), "ALL OK") || strings.Contains(out.String(), "WOKE") {
+		t.Fatalf("code=%d err=%v out=%q", code, err, out.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, n := range left {
+		if n != 0 {
+			t.Fatalf("close-on-exec descriptors closed with %d other threads still live (%v)", n, left)
+		}
+	}
+	if len(left) == 0 {
+		t.Fatal("no exec closed its close-on-exec descriptors")
 	}
 }

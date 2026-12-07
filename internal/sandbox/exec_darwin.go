@@ -287,7 +287,6 @@ func (g *dguest) execRespawn(t *execTarget, main, interp *execSrc, mainSites, in
 	}
 
 	// Past the point of no return.
-	g.closeExec()
 	fs := g.dfs
 	shared := g.sharedStub()
 	if !shared {
@@ -322,6 +321,7 @@ func (g *dguest) execRespawn(t *execTarget, main, interp *execSrc, mainSites, in
 		execStubGoneHook(g)
 	}
 	g.takeOverGroup()
+	g.closeExec() // once the other threads have gone, as Linux after de_thread
 	fs.mu.Lock()
 	g.ps.execing = false
 	fs.mu.Unlock()

@@ -1204,8 +1204,15 @@ func (g *dguest) dropFtable() {
 	}
 }
 
+// closeExecHook, set only by tests, runs as an exec starts closing its
+// close-on-exec fds.
+var closeExecHook func(g *dguest)
+
 // closeExec drops the close-on-exec fds at execve.
 func (g *dguest) closeExec() {
+	if closeExecHook != nil {
+		closeExecHook(g)
+	}
 	g.ft.mu.Lock()
 	var toDrop []int
 	for fd, on := range g.ft.cloexec {
