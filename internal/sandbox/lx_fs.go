@@ -361,7 +361,9 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 	view := func(home, at string) core.FileSystem {
 		switch home {
 		case "/proc":
-			return newPnodeFS(g.procRoot(nil), devProc, procMagic, at)
+			f := newPnodeFS(g.procRoot(fs.initNs), devProc, procMagic, at)
+			f.pidns = fs.initNs
+			return f
 		case "/sys":
 			return newPnodeFS(sysRoot(fs.cgStore()), devSys, sysfsMagic, at)
 		case cgRoot:

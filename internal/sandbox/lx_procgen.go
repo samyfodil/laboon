@@ -46,8 +46,8 @@ func ticks(d time.Duration) uint64 { return uint64(d / (time.Second / lxUserHZ))
 // ---- /proc -------------------------------------------------------------------
 
 // procRoot is a proc instance's root as g reads it. ns is the pid namespace
-// the instance was mounted in, as Linux binds it at mount time; nil, for a base
-// mount, is the reader's own.
+// the instance was mounted in, as Linux binds it at mount time: the run's
+// first one for a base mount; nil is the reader's own.
 func (g *dguest) procRoot(ns *pidns) *pnode {
 	n := pdir(func() []pchild {
 		in := g.procNs(ns)
