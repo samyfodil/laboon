@@ -45,20 +45,24 @@ func ticks(d time.Duration) uint64 { return uint64(d / (time.Second / lxUserHZ))
 
 // ---- /proc -------------------------------------------------------------------
 
-func (g *dguest) procRoot() *pnode {
+// procRoot is a proc instance's root as g reads it. ns is the pid namespace
+// the instance was mounted in, as Linux binds it at mount time; nil, for a base
+// mount, is the reader's own.
+func (g *dguest) procRoot(ns *pidns) *pnode {
 	n := pdir(func() []pchild {
-		kids := g.procGlobals()
+		in := g.procNs(ns)
+		kids := g.procGlobals(in)
 		for _, t := range g.guests() {
 			if t.pid != t.tgid {
 				continue
 			}
-			// A process is listed by the pid the reader's namespace sees, and
+			// A process is listed by its pid in the instance's namespace, and
 			// only when it is visible there at all.
-			local := g.nsPid(t.tgid)
+			local := g.pidIn(in, t.tgid)
 			if local == 0 {
 				continue
 			}
-			kids = append(kids, pchild{strconv.Itoa(local), g.pidDir(t, false)})
+			kids = append(kids, pchild{strconv.Itoa(local), g.pidDir(ns, t, false)})
 		}
 		return kids
 	})
@@ -67,22 +71,37 @@ func (g *dguest) procRoot() *pnode {
 		if err != nil || pid <= 0 || strconv.Itoa(pid) != name {
 			return nil
 		}
-		gp, ok := g.nsToGlobal(pid) // the name is a pid in the reader's namespace
+		gp, ok := g.globalIn(g.procNs(ns), pid)
 		if !ok {
 			return nil
 		}
 		if t := g.guest(gp); t != nil {
-			return g.pidDir(t, false)
+			return g.pidDir(ns, t, false)
 		}
 		return nil
 	}
 	return n
 }
 
-func (g *dguest) procGlobals() []pchild {
+// procNs is the pid namespace a proc instance shows g: its own, or g's.
+func (g *dguest) procNs(ns *pidns) *pidns {
+	if ns != nil {
+		return ns
+	}
+	return g.ps.ns
+}
+
+// procGlobals is a proc instance's fixed entries as g reads them through ns:
+// self and thread-self name g as ns sees it, and nothing when g is not there.
+func (g *dguest) procGlobals(ns *pidns) []pchild {
+	self, thread := pnone(), pnone()
+	if pid := g.pidIn(ns, g.tgid); pid != 0 {
+		self = plink(strconv.Itoa(pid))
+		thread = plink(strconv.Itoa(pid) + "/task/" + strconv.Itoa(g.pidIn(ns, g.pid)))
+	}
 	return []pchild{
-		{"self", plink(strconv.Itoa(g.nsPid(g.tgid)))},
-		{"thread-self", plink(strconv.Itoa(g.nsPid(g.tgid)) + "/task/" + strconv.Itoa(g.nsPid(g.pid)))},
+		{"self", self},
+		{"thread-self", thread},
 		{"cpuinfo", pfile(procCpuinfo)},
 		{"meminfo", pfile(procMeminfo)},
 		{"stat", pfile(g.procStat)},
@@ -393,7 +412,7 @@ func (g *dguest) usage(p *dguest) procUsage {
 	return u
 }
 
-func (g *dguest) pidDir(t *dguest, task bool) *pnode {
+func (g *dguest) pidDir(ns *pidns, t *dguest, task bool) *pnode {
 	p := t
 	if t.tgid != t.pid {
 		if l := g.guest(t.tgid); l != nil {
@@ -423,9 +442,9 @@ func (g *dguest) pidDir(t *dguest, task bool) *pnode {
 			{"cmdline", pstr(nulJoin(argv))},
 			{"environ", pstr(nulJoin(env))},
 			{"comm", pwfile(g.commOf(p) + "\n")},
-			{"stat", pfileR(func(r *dguest) []byte { return r.pidStat(t, p) })},
+			{"stat", pfileR(func(r *dguest) []byte { return r.pidStat(ns, t, p) })},
 			{"statm", pfileR(func(r *dguest) []byte { return r.pidStatm(p) })},
-			{"status", pfileR(func(r *dguest) []byte { return r.pidStatus(t, p) })},
+			{"status", pfileR(func(r *dguest) []byte { return r.pidStatus(ns, t, p) })},
 			{"maps", pfileR(func(r *dguest) []byte { return r.pidMaps(p) })},
 			{"smaps", pfileR(func(r *dguest) []byte { return r.pidSmaps(p, false) })},
 			{"smaps_rollup", pfileR(func(r *dguest) []byte { return r.pidSmaps(p, true) })},
@@ -456,7 +475,7 @@ func (g *dguest) pidDir(t *dguest, task bool) *pnode {
 			kids = append(kids, pchild{"mem", &pnode{kind: pFile, perm: 0o600, write: true, mem: t}})
 		}
 		if !task {
-			kids = append(kids, pchild{"task", g.taskDir(p)})
+			kids = append(kids, pchild{"task", g.taskDir(ns, p)})
 		}
 		return kids
 	})
@@ -546,12 +565,13 @@ func (g *dguest) nsDir(p *dguest) *pnode {
 	})
 }
 
-func (g *dguest) taskDir(p *dguest) *pnode {
+func (g *dguest) taskDir(ns *pidns, p *dguest) *pnode {
 	n := pdir(func() []pchild {
 		var kids []pchild
+		in := g.procNs(ns)
 		for _, t := range g.threadsIn(p) {
-			// Threads are listed by their tid in the reading process's namespace.
-			kids = append(kids, pchild{strconv.Itoa(g.nsPid(t.pid)), g.pidDir(t, true)})
+			// Threads are listed by their tid in the instance's namespace.
+			kids = append(kids, pchild{strconv.Itoa(g.pidIn(in, t.pid)), g.pidDir(ns, t, true)})
 		}
 		return kids
 	})
@@ -619,7 +639,7 @@ func (g *dguest) view(p *dguest) procView {
 	return v
 }
 
-func (g *dguest) pidStat(t, p *dguest) []byte {
+func (g *dguest) pidStat(ns *pidns, t, p *dguest) []byte {
 	u := g.usage(p)
 	v := g.view(p)
 	st, _ := g.state(t)
@@ -635,9 +655,10 @@ func (g *dguest) pidStat(t, p *dguest) []byte {
 	if u.img != nil {
 		code0, code1, stk = u.img.mainLo, u.img.mainHi, u.img.sp
 	}
-	// The ids are shown in the reading process's namespace.
-	pid, ppid := g.nsPid(t.pid), g.nsPid(v.PPid)
-	pgid, sid := g.nsPid(v.Pgid), g.nsPid(v.Sid)
+	// The ids are shown in the instance's namespace.
+	ns = g.procNs(ns)
+	pid, ppid := g.pidIn(ns, t.pid), g.pidIn(ns, v.PPid)
+	pgid, sid := g.pidIn(ns, v.Pgid), g.pidIn(ns, v.Sid)
 	return []byte(fmt.Sprintf("%d (%s) %c %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
 		pid, g.commOf(t), st, ppid, pgid, sid, g.ttyNr(v.Sid), -1, 4194560,
 		u.ti.faults, 0, u.ti.pageins, 0, utime, stime, 0, 0, 20+v.Nice, v.Nice, u.threads, 0, startTicks,
@@ -656,7 +677,7 @@ func (g *dguest) pidStatm(p *dguest) []byte {
 	return []byte(fmt.Sprintf("%d %d %d %d 0 %d 0\n", u.vsz/pg, u.ti.rss/pg, 0, text/pg, (u.data+u.stack)/pg))
 }
 
-func (g *dguest) pidStatus(t, p *dguest) []byte {
+func (g *dguest) pidStatus(ns *pidns, t, p *dguest) []byte {
 	u := g.usage(p)
 	_, st := g.state(t)
 	n := hostCPUInfo().n
@@ -677,11 +698,15 @@ func (g *dguest) pidStatus(t, p *dguest) []byte {
 	mask := fmt.Sprintf("%x", uint64(1)<<n-1)
 	var b bytes.Buffer
 	v := g.view(p)
-	// The ids are shown in the reading process's namespace.
-	tgid, pid, ppid := g.nsPid(p.tgid), g.nsPid(t.pid), g.nsPid(v.PPid)
-	pgid, sid := g.nsPid(v.Pgid), g.nsPid(v.Sid)
+	// The ids are shown in the instance's namespace, and the NS lines run from
+	// it down to the process's own.
+	ns = g.procNs(ns)
+	g.dfs.mu.Lock()
+	own := p.ps.ns
+	g.dfs.mu.Unlock()
+	tgid, pid, ppid := g.pidIn(ns, p.tgid), g.pidIn(ns, t.pid), g.pidIn(ns, v.PPid)
 	fmt.Fprintf(&b, "Name:\t%s\nUmask:\t0022\nState:\t%s\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t%d\n",
-		g.commOf(t), st, tgid, pid, ppid, g.tracerPid(t.pid))
+		g.commOf(t), st, tgid, pid, ppid, g.tracerPid(ns, t.pid))
 	g.shownIDs(false, &v.Uid, &v.Euid, &v.Suid)
 	g.shownIDs(true, &v.Gid, &v.Egid, &v.Sgid)
 	var groups strings.Builder
@@ -689,8 +714,9 @@ func (g *dguest) pidStatus(t, p *dguest) []byte {
 		g.shownIDs(true, &gid)
 		fmt.Fprintf(&groups, "%d ", gid)
 	}
-	fmt.Fprintf(&b, "Uid:\t%d\t%d\t%d\t%d\nGid:\t%d\t%d\t%d\t%d\nFDSize:\t%d\nGroups:\t%s\nNStgid:\t%d\nNSpid:\t%d\nNSpgid:\t%d\nNSsid:\t%d\n",
-		v.Uid, v.Euid, v.Suid, v.Euid, v.Gid, v.Egid, v.Sgid, v.Egid, fdsize, groups.String(), tgid, pid, pgid, sid)
+	fmt.Fprintf(&b, "Uid:\t%d\t%d\t%d\t%d\nGid:\t%d\t%d\t%d\t%d\nFDSize:\t%d\nGroups:\t%s\nNStgid:\t%s\nNSpid:\t%s\nNSpgid:\t%s\nNSsid:\t%s\n",
+		v.Uid, v.Euid, v.Suid, v.Euid, v.Gid, v.Egid, v.Sgid, v.Egid, fdsize, groups.String(),
+		g.pidsIn(ns, own, p.tgid), g.pidsIn(ns, own, t.pid), g.pidsIn(ns, own, v.Pgid), g.pidsIn(ns, own, v.Sid))
 	fmt.Fprintf(&b, "Kthread:\t0\nVmPeak:\t%s\nVmSize:\t%s\nVmLck:\t%s\nVmPin:\t%s\nVmHWM:\t%s\nVmRSS:\t%s\n",
 		kb(u.vsz), kb(u.vsz), kb(0), kb(0), kb(u.ti.rss), kb(u.ti.rss))
 	fmt.Fprintf(&b, "RssAnon:\t%s\nRssFile:\t%s\nRssShmem:\t%s\nVmData:\t%s\nVmStk:\t%s\nVmExe:\t%s\nVmLib:\t%s\nVmPTE:\t%s\nVmSwap:\t%s\nHugetlbPages:\t%s\n",

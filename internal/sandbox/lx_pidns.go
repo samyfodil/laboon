@@ -2,6 +2,8 @@
 
 package sandbox
 
+import "strconv"
+
 // PID namespaces. Every process belongs to a pid namespace; the first one
 // (initNs, id 0) is the host view, where a process's namespace pid is just its
 // global pid, so nothing translates there and the common single-namespace case
@@ -128,11 +130,57 @@ func (g *dguest) nsPid(globalPid int) int {
 // nsPidLocked is pid's value as seen from g's namespace. The caller holds
 // dfs.mu.
 func (g *dguest) nsPidLocked(globalPid int) int {
-	ns := g.ps.ns
-	if ps := g.dfs.pt[globalPid]; ps != nil {
+	return g.dfs.pidInLocked(g.ps.ns, globalPid)
+}
+
+// pidInLocked is a global pid's value as seen from ns, 0 when it is not
+// there. The caller holds dfs.mu.
+func (fs *dfs) pidInLocked(ns *pidns, globalPid int) int {
+	if ps := fs.pt[globalPid]; ps != nil {
 		return ns.seen(ps)
 	}
 	return ns.localOf(globalPid) // a bare thread id, not a thread-group leader
+}
+
+// pidIn is a global pid's value as seen from ns, 0 when it is not there.
+func (g *dguest) pidIn(ns *pidns, globalPid int) int {
+	if ns.id == 0 {
+		return globalPid
+	}
+	g.dfs.mu.Lock()
+	defer g.dfs.mu.Unlock()
+	return g.dfs.pidInLocked(ns, globalPid)
+}
+
+// globalIn maps a pid of ns to its global pid; ok is false when ns has none.
+func (g *dguest) globalIn(ns *pidns, nsPid int) (int, bool) {
+	if ns.id == 0 {
+		return nsPid, true
+	}
+	g.dfs.mu.Lock()
+	defer g.dfs.mu.Unlock()
+	gp := ns.globalOf(nsPid)
+	return gp, gp != 0
+}
+
+// pidsIn is a global pid as each namespace from ns down to own sees it,
+// tab-separated, as a status file's NSpid lists it: just ns's when own is not
+// at or below ns.
+func (g *dguest) pidsIn(ns, own *pidns, globalPid int) string {
+	g.dfs.mu.Lock()
+	defer g.dfs.mu.Unlock()
+	var lv []*pidns
+	for n := own; n != nil && n != ns; n = n.parent {
+		lv = append(lv, n)
+	}
+	if !ns.ancestorOf(own) {
+		lv = nil
+	}
+	s := strconv.Itoa(g.dfs.pidInLocked(ns, globalPid))
+	for i := len(lv) - 1; i >= 0; i-- {
+		s += "\t" + strconv.Itoa(g.dfs.pidInLocked(lv[i], globalPid))
+	}
+	return s
 }
 
 // toGlobalPid resolves a pid the guest named, in g's namespace, to a global

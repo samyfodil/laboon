@@ -98,6 +98,10 @@ func pwfile(s string) *pnode {
 
 func plink(t string) *pnode { return &pnode{kind: pLink, perm: 0o777, target: t} }
 
+// pnone is a link that names nothing: reading or following it fails ENOENT,
+// as /proc/self does for a reader its proc instance's pid namespace cannot see.
+func pnone() *pnode { return plink("") }
+
 // jlink is a magic link reading as t that a walk follows to the held object at
 // l, not to the path t.
 func jlink(t string, l namespace.Loc) *pnode {
@@ -497,7 +501,10 @@ func (g *dguest) pseudoReadlink(gp string) (string, lxErrno, bool) {
 	if !handled || e != 0 {
 		return "", e, handled
 	}
-	if n.kind == pLink || n.kind == pFdObj {
+	switch {
+	case n.kind == pLink && n.target == "":
+		return "", lxENOENT, true
+	case n.kind == pLink || n.kind == pFdObj:
 		return n.target, 0, true
 	}
 	return "", lxEINVAL, true
