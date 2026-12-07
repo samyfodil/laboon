@@ -200,6 +200,11 @@ func TestSetnsMountOwner(t *testing.T) { runC(t, "mntowner.c", "ALL OK") }
 // "deny".
 func TestUserNamespaceMaps(t *testing.T) { runC(t, "usermap.c", "ALL OK") }
 
+// A uid_map or gid_map write is checked against the credentials the file was
+// opened with, a map of the parent's root needs CAP_SETFCAP, and a write
+// open of setgroups needs CAP_SYS_ADMIN over the namespace.
+func TestUserNamespaceMapOpener(t *testing.T) { runC(t, "idmapopen.c", "ALL OK") }
+
 // A mount covers the mounts below its mount point until it goes, and a root
 // moved onto / hides the old root's mounts from a chroot into it, its
 // mountinfo and a setns into its namespace.
