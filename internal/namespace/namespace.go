@@ -16,37 +16,63 @@ import (
 // component at a time, follows symlinks, crosses mount points and stays confined
 // to its root, so no FileSystem implementation has to. This mirrors the Linux
 // split between the mount namespace and the individual filesystems.
+//
+// Each mount is on a directory of its parent mount, and a location names the
+// mount it is in, as Linux's path walk carries (vfsmount, dentry): a walk
+// enters at a name the topmost mount on that directory of the mount it is in,
+// and ".." at a mount's root climbs to where that mount is mounted. Two mounts
+// may share a path (a root moved onto /, a mount covered by another) and stay
+// apart.
 type Namespace struct {
 	root   FileSystem
-	mounts map[string]FileSystem // clean absolute mount point ("/x/y") -> filesystem
+	rootM  *Mount              // the view's root mount
+	topM   *Mount              // the mount whose root a path from the namespace root starts at
+	mounts map[string][]*Mount // every mount but the root, by its mount point's clean absolute path
+	byID   map[int]*Mount
+	view   *view
 	policy Policy
 
 	// Path resolution is a hot path (every stat/open walks every component
 	// through both overlay layers). When the root reports a mutation generation
 	// (generational), cache the walked location per path and reuse it while the
 	// generation is unchanged. A change to the root's name space bumps the
-	// generation and so invalidates every entry; Mount clears the cache since
-	// mounts are not part of the overlay's generation. A root that versions
-	// each directory (DirGenerational) narrows this: genOf is then its epoch,
-	// and an entry also holds the version of every directory its walk looked
-	// in. A walk may cross into a mounted filesystem that owns its names
+	// generation and so invalidates every entry; a mount change clears the
+	// cache since mounts are not part of the overlay's generation. A root that
+	// versions each directory (DirGenerational) narrows this: genOf is then its
+	// epoch, and an entry also holds the version of every directory its walk
+	// looked in. A walk may cross into a mounted filesystem that owns its names
 	// (OwnedNames) and stay cacheable, holding that filesystem's versions too.
 	genOf   func() uint64 // nil if the root does not report a generation
 	touch   func()        // bumps the root's generation, for Invalidate
 	rootSrc *genSrc
-	srcs    map[string]*genSrc // mount point -> its versions, for a mount that owns its names
 	cacheMu sync.Mutex
 	cache   resolveCache
 
-	// held is the directory each mount on a filesystem that changes beside
-	// the namespace (a host bind) is on, by mount point, and heldFS those
-	// mount points by that filesystem. A walk finds such a mount on its
-	// directory wherever that is now, and calls moved when it is no longer
-	// at its mount point.
-	held   map[string]Loc
-	heldFS map[FileSystem][]string
+	// heldFS is the mounts on directories of each filesystem that changes
+	// beside the namespace (a host bind). A walk finds such a mount on its
+	// directory wherever that is now, and calls moved when it is no longer at
+	// its mount point.
+	heldFS map[FileSystem][]*Mount
 	moved  func()
 }
+
+// view tells the mounts of one Namespace from those of another.
+type view struct{ _ byte }
+
+// A Mount is a filesystem attached in a Namespace: on the directory Path names
+// in its parent mount, or the root of the view.
+type Mount struct {
+	FS     FileSystem
+	ID     int    // the embedder's name for it, by which a location held from another view finds it; 0 for none
+	Parent *Mount // nil for the root
+	Path   string // the clean absolute path of its mount point, "/" for the root
+	view   *view
+	src    *genSrc
+	pt     Loc // with held, the directory it is on, in a filesystem that changes beside the namespace
+	held   bool
+}
+
+func (m *Mount) mp() string { return strings.TrimSuffix(m.Path, "/") }
 
 // genSrc is a filesystem whose versions a cached walk can depend on: the root,
 // or a filesystem that owns its names mounted at mp.
@@ -185,7 +211,7 @@ func (ns *Namespace) Whiteouted(gp string) bool {
 
 // NewNamespace starts a namespace whose root ("/") is root.
 func NewNamespace(root FileSystem) *Namespace {
-	ns := &Namespace{root: root, mounts: map[string]FileSystem{}, srcs: map[string]*genSrc{}}
+	ns := &Namespace{root: root, mounts: map[string][]*Mount{}, byID: map[int]*Mount{}, view: &view{}}
 	if g, ok := root.(Generational); ok {
 		ns.genOf = g.Gen
 		ns.touch = g.Touch
@@ -195,44 +221,67 @@ func NewNamespace(root FileSystem) *Namespace {
 		ns.genOf = g.Epoch
 		ns.rootSrc.dirGen = g.DirGen
 	}
+	ns.rootM = &Mount{FS: root, Path: "/", view: ns.view, src: ns.rootSrc}
+	ns.topM = ns.rootM
 	return ns
 }
 
-// setMount attaches mfs at the clean absolute point at, or detaches what is
-// there when mfs is nil, and drops every cached walk.
-func (ns *Namespace) setMount(at string, mfs FileSystem) {
-	delete(ns.srcs, at)
-	if pt, ok := ns.held[at]; ok {
-		delete(ns.held, at)
-		ns.heldFS[pt.FS] = slices.DeleteFunc(ns.heldFS[pt.FS], func(mp string) bool { return mp == at })
-		if len(ns.heldFS[pt.FS]) == 0 {
-			delete(ns.heldFS, pt.FS)
+// RootMount is the view's root mount.
+func (ns *Namespace) RootMount() *Mount { return ns.rootM }
+
+// SetRootID names the root mount id, for locations held from other views.
+func (ns *Namespace) SetRootID(id int) {
+	delete(ns.byID, ns.rootM.ID)
+	ns.rootM.ID = id
+	if id != 0 {
+		ns.byID[id] = ns.rootM
+	}
+}
+
+// SetTop makes m, a mount of this view on "/", where a path from the
+// namespace root starts: a process root that is that mount's root resolves
+// as Resolve does, and the mounts below it on "/" are out of its reach.
+func (ns *Namespace) SetTop(m *Mount) {
+	ns.topM = m
+	ns.dropCache()
+}
+
+// Attach mounts fsys as the mount named id on the point pt of parent, a mount
+// of this view (the root for nil): on the directory at pt.Path, and, when pt
+// has a node in a filesystem that changes beside the namespace, on that
+// directory wherever a walk meets it (see MountOn).
+func (ns *Namespace) Attach(parent *Mount, pt Loc, fsys FileSystem, id int) *Mount {
+	if parent == nil {
+		parent = ns.rootM
+	}
+	at := "/" + clean(pt.Path)
+	m := &Mount{FS: fsys, ID: id, Parent: parent, Path: at, view: ns.view}
+	if o, ok := fsys.(OwnedNames); ok {
+		m.src = &genSrc{mp: m.mp(), whole: o.Gen}
+		if d, ok := fsys.(DirGenerational); ok {
+			m.src.whole, m.src.dirGen = d.Epoch, d.DirGen
 		}
 	}
-	if mfs == nil {
-		delete(ns.mounts, at)
-	} else {
-		ns.mounts[at] = mfs
-		if o, ok := mfs.(OwnedNames); ok {
-			src := &genSrc{mp: strings.TrimSuffix(at, "/"), whole: o.Gen}
-			if d, ok := mfs.(DirGenerational); ok {
-				src.whole, src.dirGen = d.Epoch, d.DirGen
-			}
-			ns.srcs[at] = src
+	if pt.Node != nil && !ns.owned(pt.FS) {
+		pt.Path, pt.Mnt = at, parent
+		m.pt, m.held = pt, true
+		if ns.heldFS == nil {
+			ns.heldFS = map[FileSystem][]*Mount{}
 		}
+		ns.heldFS[pt.FS] = append(ns.heldFS[pt.FS], m)
 	}
+	ns.mounts[at] = append(ns.mounts[at], m)
+	if id != 0 {
+		ns.byID[id] = m
+	}
+	ns.dropCache()
+	return m
+}
+
+func (ns *Namespace) dropCache() {
 	ns.cacheMu.Lock()
 	ns.cache = resolveCache{}
 	ns.cacheMu.Unlock()
-}
-
-// srcOf is the versions of the filesystem mounted at mp, as MountOf names it,
-// or nil when that filesystem keeps none a walk can rely on.
-func (ns *Namespace) srcOf(mp string) *genSrc {
-	if _, ok := ns.mounts["/"]; mp == "/" && !ok {
-		return ns.rootSrc
-	}
-	return ns.srcs[mp]
 }
 
 // Invalidate marks the resolve cache stale, for a mutation made to the
@@ -259,31 +308,21 @@ func cloneNode(n Node) Node {
 // Mount attaches fs at the absolute directory at, which must already resolve to
 // a directory. A later resolution that reaches at enters fs at its root.
 func (ns *Namespace) Mount(at string, mfs FileSystem) error {
-	at = "/" + clean(at)
-	if _, err := ns.Resolve(at, true); err != nil {
+	if _, err := ns.Resolve("/"+clean(at), true); err != nil {
 		return err
 	}
-	ns.setMount(at, mfs)
+	ns.MountShadow(at, mfs)
 	return nil
 }
 
 // MountOn attaches mfs on the directory pt, a location this namespace
-// resolved. The mount stays on that directory: when pt's filesystem can
-// change beside the namespace, a walk that meets the directory under another
-// name enters the mount there, a walk of the old point no longer does, and
-// either calls the function OnMountMoved set.
+// resolved, over what is mounted there. The mount stays on that directory:
+// when pt's filesystem can change beside the namespace, a walk that meets the
+// directory under another name enters the mount there, a walk of the old
+// point no longer does, and either calls the function OnMountMoved set.
 func (ns *Namespace) MountOn(pt Loc, mfs FileSystem) {
 	at := "/" + clean(pt.Path)
-	ns.setMount(at, mfs)
-	if pt.Node == nil || ns.owned(pt.FS) {
-		return
-	}
-	if ns.held == nil {
-		ns.held, ns.heldFS = map[string]Loc{}, map[FileSystem][]string{}
-	}
-	pt.Path = at
-	ns.held[at] = pt
-	ns.heldFS[pt.FS] = append(ns.heldFS[pt.FS], at)
+	ns.Attach(ns.stackTop(ns.mountFor(pt), at), pt, mfs, 0)
 }
 
 // OnMountMoved sets what a walk calls when it finds a mount made with
@@ -316,34 +355,146 @@ func (ns *Namespace) stillOn(cur Loc, name string, pt Loc) bool {
 	return err == nil && sameLoc(Loc{FS: cur.FS, Node: c}, pt)
 }
 
-// heldOn is the mount point of a MountOn mount on the directory child of
+// heldOn is the mount of parent made with MountOn on the directory child of
 // fsys, when it has one.
-func (ns *Namespace) heldOn(fsys FileSystem, child Node) (string, bool) {
-	for _, mp := range ns.heldFS[fsys] {
-		if sameLoc(Loc{FS: fsys, Node: child}, ns.held[mp]) {
-			return mp, true
+func (ns *Namespace) heldOn(parent *Mount, fsys FileSystem, child Node) *Mount {
+	for _, m := range ns.heldFS[fsys] {
+		if m.Parent == parent && sameLoc(Loc{FS: fsys, Node: child}, m.pt) {
+			return m
 		}
 	}
-	return "", false
+	return nil
 }
 
-// MountShadow attaches fs at the absolute directory at without requiring at to
-// already resolve: the mount shadows whatever is (or is not) at that path, so a
-// bind the embedder declares works even where the backing filesystem has no
-// such directory. walk enters the mount by path, so no mount point is needed.
+// MountShadow attaches fs at the absolute directory at, over what is mounted
+// there, without requiring at to already resolve: the mount shadows whatever
+// is (or is not) at that path, so a bind the embedder declares works even
+// where the backing filesystem has no such directory.
 func (ns *Namespace) MountShadow(at string, mfs FileSystem) {
-	ns.setMount("/"+clean(at), mfs)
+	at = "/" + clean(at)
+	ns.Attach(ns.stackTop(ns.mountAt(at), at), Loc{Path: at}, mfs, 0)
 }
 
-// Unmount removes the mount at the given point and reports whether one was
-// there. A path that is not a mount point is left untouched.
+// Unmount removes the topmost mount at the given point and reports whether one
+// was there; the mounts on it go onto its parent. A path that is not a mount
+// point is left untouched.
 func (ns *Namespace) Unmount(at string) bool {
 	at = "/" + clean(at)
-	if _, ok := ns.mounts[at]; !ok {
+	m := ns.mountAt(at)
+	if m == ns.topM || m.Path != at {
 		return false
 	}
-	ns.setMount(at, nil)
+	ns.mounts[at] = slices.DeleteFunc(ns.mounts[at], func(c *Mount) bool { return c == m })
+	if len(ns.mounts[at]) == 0 {
+		delete(ns.mounts, at)
+	}
+	if m.ID != 0 && ns.byID[m.ID] == m {
+		delete(ns.byID, m.ID)
+	}
+	if m.held {
+		ns.heldFS[m.pt.FS] = slices.DeleteFunc(ns.heldFS[m.pt.FS], func(c *Mount) bool { return c == m })
+		if len(ns.heldFS[m.pt.FS]) == 0 {
+			delete(ns.heldFS, m.pt.FS)
+		}
+	}
+	for _, list := range ns.mounts {
+		for _, c := range list {
+			if c.Parent == m {
+				c.Parent = m.Parent
+			}
+		}
+	}
+	ns.dropCache()
 	return true
+}
+
+// over is the mount on the place at of m, the last made when several are.
+func over(list []*Mount, m *Mount) *Mount {
+	var top *Mount
+	for _, c := range list {
+		if c.Parent == m {
+			top = c
+		}
+	}
+	return top
+}
+
+// stackTop is the topmost mount stacked on the place at of m, m itself when
+// none is.
+func (ns *Namespace) stackTop(m *Mount, at string) *Mount {
+	list := ns.mounts[at]
+	for len(list) > 0 {
+		c := over(list, m)
+		if c == nil {
+			break
+		}
+		m = c
+	}
+	return m
+}
+
+// mountAt is the mount a walk from the namespace root is in at the clean
+// absolute path p, reached a name at a time without symlinks: at each name
+// it enters the mounts there, and at the root none.
+func (ns *Namespace) mountAt(p string) *Mount {
+	m := ns.topM
+	if len(ns.mounts) == 0 {
+		return m
+	}
+	for i := 2; i <= len(p); i++ {
+		if i == len(p) || p[i] == '/' {
+			m = ns.stackTop(m, p[:i])
+		}
+	}
+	return m
+}
+
+// mountFor is the mount of this view the location l is in: its own, the one
+// with its mount's id for a location held from another view, else the mount
+// with l's filesystem nearest above its path, else the one a walk is in there.
+func (ns *Namespace) mountFor(l Loc) *Mount {
+	if m := l.Mnt; m != nil {
+		if m.view == ns.view {
+			return m
+		}
+		if c := ns.byID[m.ID]; m.ID != 0 && c != nil {
+			return c
+		}
+	}
+	p := "/" + clean(l.Path)
+	m := ns.mountAt(p)
+	if l.FS == nil || m.FS == l.FS {
+		return m
+	}
+	var best *Mount
+	if ns.rootM.FS == l.FS {
+		best = ns.rootM
+	}
+	for _, list := range ns.mounts {
+		for _, c := range list {
+			if _, ok := under(p, c.Path); ok && c.FS == l.FS && (best == nil || len(c.Path) > len(best.Path)) {
+				best = c
+			}
+		}
+	}
+	if best != nil {
+		return best
+	}
+	return m
+}
+
+// under is the path of p below the mount point at, "" for at itself, false
+// when p is not at or below it. Both are clean absolute.
+func under(p, at string) (string, bool) {
+	switch {
+	case p == at:
+		return "", true
+	case at == "/":
+		return p, true
+	case len(p) > len(at) && p[len(at)] == '/' && p[:len(at)] == at:
+		return p[len(at):], true
+	}
+	return "", false
 }
 
 // Loc is a resolved location: the filesystem reached and the node within it,
@@ -356,6 +507,9 @@ type Loc struct {
 	// for a missing name the walk reached a name at a time, and for any
 	// plain final name of a Parent walk that is not a mount point.
 	Dir Node
+	// Mnt is the mount it is in; without one, the mount a walk from the
+	// namespace root is in at Path.
+	Mnt *Mount
 }
 
 const maxSymlinkHops = 40
@@ -486,17 +640,19 @@ func (st *walkState) lookIn(dir string) {
 	}
 }
 
-// enter moves the walk into the filesystem whose versions are src (nil for one
-// that keeps none) mounted at mp, as srcOf found them.
-func (ns *Namespace) enter(st *walkState, mp string, src *genSrc) {
-	st.src = src
+// enter moves the walk into the mount m.
+func (ns *Namespace) enter(st *walkState, m *Mount) {
+	if st == nil {
+		return
+	}
+	st.src = m.src
 	switch {
-	case src == nil:
-		if _, on := ns.mounts["/"]; mp != "/" || on {
+	case m.src == nil:
+		if m != ns.rootM {
 			st.crossed = true
 		}
-	case st.track && src != ns.rootSrc:
-		st.stamps = append(st.stamps, dirStamp{src: src, gen: src.whole(), whole: true})
+	case st.track && m.src != ns.rootSrc:
+		st.stamps = append(st.stamps, dirStamp{src: m.src, gen: m.src.whole(), whole: true})
 	}
 }
 
@@ -518,18 +674,51 @@ func (ns *Namespace) walkMiss(p string, followLast bool) (Loc, error, bool) {
 	if e.err != nil {
 		return Loc{}, e.err, true
 	}
-	return Loc{FS: e.loc.FS, Path: e.path, Dir: cloneNode(e.loc.Dir)}, nil, true
+	return Loc{FS: e.loc.FS, Path: e.path, Dir: cloneNode(e.loc.Dir), Mnt: e.loc.Mnt}, nil, true
 }
 
 // Locate is where the held location l is now: l while its path still reaches
-// its node, else where its filesystem (a Locator) finds the node now, below a
-// point that filesystem is mounted at. false when no path reaches the node.
+// its node in its mount, else where its filesystem (a Locator) finds the node
+// now, in that mount or another of the same filesystem. false when no path
+// reaches the node.
 func (ns *Namespace) Locate(l Loc) (Loc, bool) {
 	if l.Node == nil {
 		return l, true
 	}
-	if r, err := ns.Resolve(l.Path, false); err == nil && SameObject(r, l) {
+	l = ns.rebase(l)
+	m := l.Mnt
+	if r, err := ns.Resolve(l.Path, false); err == nil && r.Mnt == m && SameObject(r, l) {
 		r.Path = absPath(r.Path)
+		return r, true
+	}
+	if r, ok := ns.LocateIn(m, l); ok {
+		return r, true
+	}
+	if _, ok := l.FS.(Locator); !ok {
+		return Loc{}, false
+	}
+	others := []*Mount{ns.rootM}
+	for _, list := range ns.mounts {
+		others = append(others, list...)
+	}
+	for _, c := range others {
+		if c != m && c.FS == l.FS {
+			if r, ok := ns.LocateIn(c, l); ok {
+				return r, true
+			}
+		}
+	}
+	return Loc{}, false
+}
+
+// LocateIn is where the held location l, an object of m's filesystem, is now
+// in the mount m: at its path while that still reaches it there, else where
+// its filesystem (a Locator) finds it.
+func (ns *Namespace) LocateIn(m *Mount, l Loc) (Loc, bool) {
+	if l.Node == nil || m == nil {
+		return Loc{}, false
+	}
+	if r, ok := ns.within(m, "/"+clean(l.Path)); ok && SameObject(r, l) {
 		return r, true
 	}
 	lc, ok := l.FS.(Locator)
@@ -540,23 +729,35 @@ func (ns *Namespace) Locate(l Loc) (Loc, bool) {
 	if !ok {
 		return Loc{}, false
 	}
-	var at []string
-	if ns.root == l.FS {
-		at = append(at, "")
-	}
-	for mp, m := range ns.mounts {
-		if m == l.FS {
-			at = append(at, strings.TrimSuffix(mp, "/"))
-		}
-	}
-	for _, mp := range at {
-		p := mp + "/" + rel
-		if r, err := ns.Resolve(p, false); err == nil && SameObject(r, l) {
-			r.Path = absPath(strings.TrimSuffix(r.Path, "/"))
-			return r, true
-		}
+	if r, ok := ns.within(m, "/"+clean(m.mp()+"/"+rel)); ok && SameObject(r, l) {
+		return r, true
 	}
 	return Loc{}, false
+}
+
+// within is the object at the clean absolute path p in m, looked up a name at
+// a time from m's root without crossing a mount or following a symlink.
+func (ns *Namespace) within(m *Mount, p string) (Loc, bool) {
+	rel, ok := under(p, m.Path)
+	if !ok {
+		return Loc{}, false
+	}
+	cur := Loc{FS: m.FS, Node: m.FS.Root(), Path: m.mp(), Mnt: m}
+	for _, name := range strings.Split(rel, "/") {
+		if name == "" {
+			continue
+		}
+		if cur.Node.Kind() != Dir {
+			return Loc{}, false
+		}
+		child, err := cur.FS.Lookup(cur.Node, name)
+		if err != nil {
+			return Loc{}, false
+		}
+		cur = Loc{FS: m.FS, Node: child, Path: fastJoin(cur.Path, name), Mnt: m}
+	}
+	cur.Path = absPath(cur.Path)
+	return cur, true
 }
 
 // up is where ".." goes from the held directory cur that no path reaches (it
@@ -575,7 +776,7 @@ func (ns *Namespace) up(cur Loc) (Loc, bool) {
 	if !ok {
 		return Loc{}, false
 	}
-	pl := Loc{FS: cur.FS, Node: pn, Path: "/" + clean(parent(cur.Path))}
+	pl := Loc{FS: cur.FS, Node: pn, Path: "/" + clean(parent(cur.Path)), Mnt: cur.Mnt}
 	if at, ok := ns.Locate(pl); ok {
 		at.Path = strings.TrimSuffix(at.Path, "/")
 		return at, true
@@ -641,18 +842,26 @@ type walkOpts struct {
 // no openat2 limit, so the cached resolution answers for it.
 func (o *walkOpts) plain() bool { return o.top && !o.scoped && !o.noSymlinks && !o.noMagic }
 
-// atRoot is whether cur is the walk's root, which ".." does not leave.
-func (o *walkOpts) atRoot(cur Loc) bool {
-	if o.top && !o.scoped {
-		return cur.Path == ""
+// isRoot is whether l is the root of the walk o (the namespace root for a
+// plain walk), which ".." does not leave.
+func (ns *Namespace) isRoot(o *walkOpts, l Loc) bool {
+	if o == nil || o.top && !o.scoped {
+		return l.Path == "" && l.Mnt == ns.topM
 	}
-	return sameLoc(cur, o.root)
+	return l.Mnt == o.root.Mnt && sameLoc(l, o.root)
+}
+
+// isRootAt is isRoot for the directory at the path p of m.
+func (ns *Namespace) isRootAt(o *walkOpts, m *Mount, p string) bool {
+	if o == nil || o.top && !o.scoped {
+		return p == "" && m == ns.topM
+	}
+	return m == o.root.Mnt && p == o.root.Path
 }
 
 // top is the namespace root's location.
 func (ns *Namespace) top() Loc {
-	best, bestFS := ns.MountOf("/")
-	return ns.atFrom("/", best, bestFS)
+	return Loc{FS: ns.topM.FS, Node: ns.topM.FS.Root(), Mnt: ns.topM}
 }
 
 // RootLoc is the namespace root's location, a Walk's Start for a path from
@@ -669,7 +878,24 @@ func (ns *Namespace) begin(l Loc) Loc {
 	if l.Node == nil {
 		return ns.top()
 	}
-	l.Path = strings.TrimSuffix("/"+clean(l.Path), "/")
+	l = ns.rebase(l)
+	l.Path = strings.TrimSuffix(l.Path, "/")
+	return l
+}
+
+// rebase is the held location l in its mount of this view, at its path there:
+// a location taken in another view where its mount was elsewhere keeps its
+// place in the mount, as a mount moved with MS_MOVE takes the directories
+// held in it along.
+func (ns *Namespace) rebase(l Loc) Loc {
+	l.Path = "/" + clean(l.Path)
+	m := ns.mountFor(l)
+	if l.Mnt != nil && l.Mnt != m && l.Mnt.Path != m.Path {
+		if rel, ok := under(l.Path, l.Mnt.Path); ok {
+			l.Path = "/" + clean(m.Path+rel)
+		}
+	}
+	l.Mnt = m
 	return l
 }
 
@@ -694,7 +920,7 @@ func (w Walk) Loc(ns *Namespace, p string) (Loc, error) {
 	if w.Start.Node != nil {
 		start = ns.begin(w.Start)
 	}
-	o := &walkOpts{root: root, top: w.Root.Node == nil || root.Path == "" && sameLoc(root, ns.top()), noSymlinks: w.NoSymlinks, noMagic: w.NoMagic, missingOK: true}
+	o := &walkOpts{root: root, top: w.Root.Node == nil || root.Path == "" && root.Mnt == ns.topM && sameLoc(root, ns.top()), noSymlinks: w.NoSymlinks, noMagic: w.NoMagic, missingOK: true}
 	if w.InRoot || w.Beneath {
 		o.root, o.top, o.scoped, o.beneath = start, false, true, w.Beneath
 	}
@@ -716,7 +942,7 @@ func (w Walk) Loc(ns *Namespace, p string) (Loc, error) {
 			return ns.walkFrom(o, o.root, strings.TrimLeft(p, "/"), w.FollowLast)
 		}
 	} else {
-		if !o.plain() || start.Path != "" || !sameLoc(start, root) {
+		if !o.plain() || start.Path != "" || start.Mnt != root.Mnt || !sameLoc(start, root) {
 			return ns.walkFrom(o, start, p, w.FollowLast)
 		}
 		// From the namespace root a relative walk is the walk of the
@@ -752,7 +978,7 @@ func (w Walk) Loc(ns *Namespace, p string) (Loc, error) {
 	if keep && !st.crossed && ns.genOf() == g && (err == nil && loc.Node == nil || DefinitelyNotExist(err)) {
 		e := &resolveEnt{key: resolveKey{p: p, followLast: w.FollowLast, walk: true}, gen: g, stamps: st.kept(), path: loc.Path, err: err}
 		if err == nil {
-			e.loc = Loc{FS: loc.FS, Dir: cloneNode(loc.Dir)}
+			e.loc = Loc{FS: loc.FS, Dir: cloneNode(loc.Dir), Mnt: loc.Mnt}
 		}
 		if err != nil || e.loc.Dir != nil {
 			ns.store(e)
@@ -789,8 +1015,8 @@ func (w Walk) parentLoc(ns *Namespace, o *walkOpts, start Loc, p string) (Loc, e
 		return Loc{}, &fs.PathError{Op: "resolve", Path: p, Err: fs.ErrNotExist}, true
 	}
 	childPath := strings.TrimSuffix(dl.Path, "/") + "/" + name
-	if mfs, ok := ns.mounts[childPath]; ok {
-		return Loc{FS: mfs, Node: mfs.Root(), Path: childPath}, nil, true
+	if over(ns.mounts[childPath], dl.Mnt) != nil {
+		return ns.crossAt(nil, Loc{Path: childPath, Mnt: dl.Mnt}), nil, true
 	}
 	if dl.Node.Kind() != Dir {
 		return Loc{}, &fs.PathError{Op: "resolve", Path: p, Err: ErrNotDir}, true
@@ -801,13 +1027,13 @@ func (w Walk) parentLoc(ns *Namespace, o *walkOpts, start Loc, p string) (Loc, e
 	child, err := dl.FS.Lookup(dl.Node, name)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return Loc{FS: dl.FS, Path: childPath, Dir: dl.Node}, nil, true
+		return Loc{FS: dl.FS, Path: childPath, Dir: dl.Node, Mnt: dl.Mnt}, nil, true
 	case err != nil:
 		return Loc{}, err, true
 	case w.FollowLast && child.Kind() == Symlink:
 		return Loc{}, nil, false
 	}
-	return Loc{FS: dl.FS, Node: child, Path: childPath, Dir: dl.Node}, nil, true
+	return Loc{FS: dl.FS, Node: child, Path: childPath, Dir: dl.Node, Mnt: dl.Mnt}, nil, true
 }
 
 func absPath(p string) string {
@@ -849,7 +1075,7 @@ func (ns *Namespace) walkFrom(o *walkOpts, from Loc, p string, followLast bool) 
 			switch {
 			case first == "" || first == ".":
 				continue
-			case first == ".." && o.atRoot(from):
+			case first == ".." && ns.isRoot(o, from):
 				if o.beneath {
 					return Loc{}, &fs.PathError{Op: "resolve", Path: p, Err: ErrCrossDevice}
 				}
@@ -857,9 +1083,7 @@ func (ns *Namespace) walkFrom(o *walkOpts, from Loc, p string, followLast bool) 
 			case first == "..":
 				to, ok := ns.up(from)
 				if !ok {
-					par := "/" + clean(parent(from.Path))
-					best, bestFS := ns.MountOf(par)
-					to = ns.atFrom(par, best, bestFS)
+					to = ns.dotdot(nil, o, from, "", nil)
 				}
 				if rest == "" {
 					rest = "."
@@ -909,7 +1133,7 @@ func (ns *Namespace) heldHit(from Loc, start, joined string, followLast bool) (L
 	// start's entry need not be fresh: the joined entry is, and holds its
 	// versions.
 	se := ns.cache.m[resolveKey{p: start}]
-	if se == nil || se.gen != g || se.err != nil || !sameLoc(se.loc, from) {
+	if se == nil || se.gen != g || se.err != nil || se.loc.Mnt != from.Mnt || !sameLoc(se.loc, from) {
 		return Loc{}, false
 	}
 	je := ns.cache.get(resolveKey{p: joined}, g)
@@ -941,20 +1165,91 @@ func covers(all, sub []dirStamp) bool {
 }
 
 func (ns *Namespace) walk(p string, followLast bool, hops int, st *walkState, floor string, o *walkOpts) (Loc, error) {
-	best, bestFS := ns.MountOf("/")
-	ns.enter(st, best, ns.srcOf(best))
-	return ns.walkIn(ns.atFrom("/", best, bestFS), p, followLast, hops, st, floor, o)
+	return ns.walkIn(ns.top(), p, followLast, hops, st, floor, o)
+}
+
+// crossAt is l entered into what is mounted on its place in its mount,
+// the topmost of the mounts stacked there, l itself when none is.
+func (ns *Namespace) crossAt(st *walkState, l Loc) Loc {
+	at := l.Path
+	if at == "" {
+		at = "/"
+	}
+	list := ns.mounts[at]
+	for len(list) > 0 {
+		m := over(list, l.Mnt)
+		if m == nil {
+			break
+		}
+		ns.enter(st, m)
+		l = Loc{FS: m.FS, Node: m.FS.Root(), Path: l.Path, Mnt: m}
+	}
+	return l
+}
+
+// climb is where ".." from cur goes up from, as Linux's follow_dotdot: the
+// place cur is in its mount, or at a mount's root the point it is mounted on,
+// past mounts stacked on a mount's root, as m and the path p there. stay is
+// set where ".." stays at cur: the walk's root, a root no mount is under, or
+// a mount on the walk's root.
+func (ns *Namespace) climb(o *walkOpts, cur Loc) (m *Mount, p string, stay bool) {
+	m = cur.Mnt
+	if ns.isRoot(o, cur) {
+		return m, cur.Path, true
+	}
+	mp := m.mp()
+	if _, ok := under(absPath(cur.Path), m.Path); cur.Path != mp && (ok || !sameLoc(cur, Loc{FS: m.FS, Node: m.FS.Root()})) {
+		return m, cur.Path, false
+	}
+	for {
+		if m.Parent == nil {
+			return cur.Mnt, cur.Path, true
+		}
+		pt := m.mp()
+		m = m.Parent
+		if ns.isRootAt(o, m, pt) {
+			return cur.Mnt, cur.Path, true
+		}
+		if pt != m.mp() {
+			return m, pt, false
+		}
+	}
+}
+
+// dotdot is where ".." from cur goes: the directory above the place climb
+// finds, entered into what is mounted there; at the walk's root, cur entered
+// into what is mounted on it. Within a confined filesystem whose mount point
+// is floor it stays at floor.
+func (ns *Namespace) dotdot(st *walkState, o *walkOpts, cur Loc, floor string, trail *[]Loc) Loc {
+	m, p, stay := ns.climb(o, cur)
+	if stay || floor != "" && len(parent(p)) < len(floor) {
+		return ns.crossAt(st, cur)
+	}
+	par := parent(p)
+	if m != cur.Mnt {
+		ns.enter(st, m)
+	}
+	if trail != nil {
+		if l, ok := passed(*trail, par, m); ok {
+			return ns.crossAt(st, l) // its walk here stamped the directories it looked in
+		}
+	}
+	if st != nil {
+		for d, top := par, m.mp(); len(d) > len(top); {
+			d = parent(d)
+			st.lookIn(d) // atIn walks down to par from the mount's root
+		}
+	}
+	l := ns.crossAt(st, ns.atIn(m, par))
+	if trail != nil {
+		*trail = append(*trail, l)
+	}
+	return l
 }
 
 // walkIn walks p from cur, which a relative p starts at.
 func (ns *Namespace) walkIn(cur Loc, p string, followLast bool, hops int, st *walkState, floor string, o *walkOpts) (Loc, error) {
-	if cur.Path != "" {
-		mp := ns.mountPointOf(cur.Path)
-		if mp == "" {
-			mp = "/"
-		}
-		ns.enter(st, mp, ns.srcOf(mp))
-	}
+	ns.enter(st, cur.Mnt)
 	// trail is every location the walk has been at, so ".." returns to one it
 	// passed instead of walking down to it again.
 	var trailBuf [16]Loc
@@ -979,25 +1274,18 @@ func (ns *Namespace) walkIn(cur Loc, p string, followLast bool, hops int, st *wa
 		case "", ".":
 			continue
 		case "..":
-			if o != nil && o.atRoot(cur) {
-				if o.beneath {
-					return Loc{}, &fs.PathError{Op: "resolve", Path: p, Err: ErrCrossDevice}
-				}
-				continue // ".." at the process root stays there
+			if o != nil && o.beneath && ns.isRoot(o, cur) {
+				return Loc{}, &fs.PathError{Op: "resolve", Path: p, Err: ErrCrossDevice}
 			}
 			if cur.Path != "" && cur.Path == st.anchor.Path && sameLoc(cur, st.anchor) {
 				// The held directory the walk began or jumped at goes up
 				// from wherever it is now.
 				st.anchor = Loc{}
 				if l, ok := ns.Locate(cur); ok {
-					cur.Path = strings.TrimSuffix(l.Path, "/")
+					cur.Path, cur.Mnt = strings.TrimSuffix(l.Path, "/"), l.Mnt
 				} else if to, ok := ns.up(cur); ok {
 					cur = to
-					mp := ns.mountPointOf(cur.Path)
-					if mp == "" {
-						mp = "/"
-					}
-					ns.enter(st, mp, ns.srcOf(mp))
+					ns.enter(st, cur.Mnt)
 					if removedDir(cur.Node) {
 						st.anchor = cur
 					}
@@ -1007,24 +1295,8 @@ func (ns *Namespace) walkIn(cur Loc, p string, followLast bool, hops int, st *wa
 				}
 				trail = append(trail[:0], cur)
 			}
-			par := parent(cur.Path)
-			if floor != "" && len(par) < len(floor) {
-				par = floor // a confined symlink's "../" cannot climb above the instance root
-			}
-			abs := "/" + clean(par)
-			best, bestFS := ns.MountOf(abs)
-			ns.enter(st, best, ns.srcOf(best))
+			cur = ns.dotdot(st, o, cur, floor, &trail)
 			tried = false
-			if l, ok := passed(trail, par); ok {
-				cur = l // its walk here stamped the directories it looked in
-				continue
-			}
-			for d, top := par, strings.TrimSuffix(best, "/"); len(d) > len(top); {
-				d = parent(d)
-				st.lookIn(d) // atFrom walks down to par from the mount's root
-			}
-			cur = ns.atFrom(abs, best, bestFS)
-			trail = append(trail, cur)
 			continue
 		}
 		childPath := fastJoin(cur.Path, name)
@@ -1032,16 +1304,17 @@ func (ns *Namespace) walkIn(cur Loc, p string, followLast bool, hops int, st *wa
 		// filesystem's root without requiring the point to exist underneath, so
 		// a bind at a path the backing fs lacks still resolves (a mount point
 		// that does exist ends up here too, with the same result).
-		if mfs, ok := ns.mounts[childPath]; ok {
-			if pt, held := ns.held[childPath]; held && !ns.stillOn(cur, name, pt) {
-				ns.mountMoved()
-				goto look
+		if list, ok := ns.mounts[childPath]; ok {
+			if m := over(list, cur.Mnt); m != nil {
+				if m.held && !ns.stillOn(cur, name, m.pt) {
+					ns.mountMoved()
+					goto look
+				}
+				cur = ns.crossAt(st, Loc{Path: childPath, Mnt: cur.Mnt})
+				trail = append(trail, cur)
+				tried = false
+				continue
 			}
-			ns.enter(st, childPath, ns.srcs[childPath])
-			cur = Loc{FS: mfs, Node: mfs.Root(), Path: childPath}
-			trail = append(trail, cur)
-			tried = false
-			continue
 		}
 	look:
 		if cur.Node.Kind() != Dir {
@@ -1057,7 +1330,7 @@ func (ns *Namespace) walkIn(cur Loc, p string, followLast bool, hops int, st *wa
 		child, err := cur.FS.Lookup(cur.Node, name)
 		if err != nil {
 			if o != nil && o.missingOK && i >= last && errors.Is(err, fs.ErrNotExist) {
-				return Loc{FS: cur.FS, Path: childPath, Dir: cur.Node}, nil
+				return Loc{FS: cur.FS, Path: childPath, Dir: cur.Node, Mnt: cur.Mnt}, nil
 			}
 			return Loc{}, err
 		}
@@ -1078,11 +1351,7 @@ func (ns *Namespace) walkIn(cur Loc, p string, followLast bool, hops int, st *wa
 						return Loc{}, &fs.PathError{Op: "resolve", Path: p, Err: ErrCrossDevice}
 					}
 					cur = ns.begin(l)
-					mp := ns.mountPointOf(cur.Path)
-					if mp == "" {
-						mp = "/"
-					}
-					ns.enter(st, mp, ns.srcOf(mp))
+					ns.enter(st, cur.Mnt)
 					st.anchor, st.lastLink = cur, isLast
 					trail = append(trail[:0], cur)
 					tried = false
@@ -1103,7 +1372,7 @@ func (ns *Namespace) walkIn(cur Loc, p string, followLast bool, hops int, st *wa
 							return Loc{}, &fs.PathError{Op: "resolve", Path: p, Err: ErrNotDir}
 						}
 						st.lastLink = true
-						cur = Loc{FS: cur.FS, Node: child, Path: childPath}
+						cur = Loc{FS: cur.FS, Node: child, Path: childPath, Mnt: cur.Mnt}
 						continue
 					}
 					next, err := ns.walk(tgt, true, hops, st, "", o.forLink(isLast))
@@ -1126,7 +1395,7 @@ func (ns *Namespace) walkIn(cur Loc, p string, followLast bool, hops int, st *wa
 			// process root — which is what a guest tmpfs needs.
 			symFloor := floor
 			if c, ok := cur.FS.(Confined); ok && c.Confined() {
-				symFloor = ns.mountPointOf(cur.Path)
+				symFloor = cur.Mnt.mp()
 			}
 			var next Loc
 			switch {
@@ -1159,26 +1428,25 @@ func (ns *Namespace) walkIn(cur Loc, p string, followLast bool, hops int, st *wa
 			continue
 		}
 		if ns.heldFS != nil && child.Kind() == Dir {
-			if mp, ok := ns.heldOn(cur.FS, child); ok && mp != childPath {
+			if m := ns.heldOn(cur.Mnt, cur.FS, child); m != nil && m.Path != childPath {
 				ns.mountMoved()
-				mfs := ns.mounts[mp]
-				ns.enter(st, mp, ns.srcs[mp])
-				cur = Loc{FS: mfs, Node: mfs.Root(), Path: childPath}
+				ns.enter(st, m)
+				cur = ns.crossAt(st, Loc{FS: m.FS, Node: m.FS.Root(), Path: childPath, Mnt: m})
 				trail = append(trail, cur)
 				tried = false
 				continue
 			}
 		}
-		cur = Loc{FS: cur.FS, Node: child, Path: childPath}
+		cur = Loc{FS: cur.FS, Node: child, Path: childPath, Mnt: cur.Mnt}
 		trail = append(trail, cur)
 	}
 	return cur, nil
 }
 
-// passed is the location at path p the walk has already been at.
-func passed(trail []Loc, p string) (Loc, bool) {
+// passed is the location at path p of m the walk has already been at.
+func passed(trail []Loc, p string, m *Mount) (Loc, bool) {
 	for i := len(trail) - 1; i >= 0; i-- {
-		if trail[i].Path == p {
+		if trail[i].Path == p && trail[i].Mnt == m {
 			return trail[i], true
 		}
 	}
@@ -1227,7 +1495,7 @@ func (ns *Namespace) lookupRest(p string, parts []string, i, last, off int, cur 
 		if followLast && n.Kind() == Symlink {
 			return Loc{}, nil, false
 		}
-		return Loc{FS: cur.FS, Node: n, Path: full}, nil, true
+		return Loc{FS: cur.FS, Node: n, Path: full, Mnt: cur.Mnt}, nil, true
 	case errors.Is(err, ErrStepwise):
 		st.stamps = st.stamps[:took] // the stepwise walk takes its own
 		return Loc{}, nil, false
@@ -1241,7 +1509,7 @@ func (ns *Namespace) lookupRest(p string, parts []string, i, last, off int, cur 
 				return Loc{}, nil, false
 			}
 		}
-		return Loc{FS: cur.FS, Path: full, Dir: dir}, nil, true
+		return Loc{FS: cur.FS, Path: full, Dir: dir, Mnt: cur.Mnt}, nil, true
 	}
 	return Loc{}, err, true
 }
@@ -1258,37 +1526,30 @@ func (o *walkOpts) forLink(last bool) *walkOpts {
 	return &c
 }
 
-// IsMount is whether a filesystem is mounted at the absolute path p.
+// IsMount is whether a walk from the namespace root enters a mount at the
+// absolute path p.
 func (ns *Namespace) IsMount(p string) bool {
-	_, ok := ns.mounts["/"+clean(p)]
-	return ok
+	p = "/" + clean(p)
+	m := ns.mountAt(p)
+	return m != ns.topM && m.Path == p
 }
 
-// MountOf returns the mount point covering the clean absolute path p (the
-// longest at or above it, "/" for the root) and the filesystem mounted there:
-// at "/", one mounted on the root (a root moved there) over the root's own.
+// MountOf returns the mount point of the mount a walk from the namespace root
+// is in at the clean absolute path p ("/" for the root) and its filesystem.
 func (ns *Namespace) MountOf(p string) (string, FileSystem) {
-	best, bestFS := "/", ns.root
-	if mfs, ok := ns.mounts["/"]; ok {
-		bestFS = mfs
-	}
-	for mp, mfs := range ns.mounts {
-		if (p == mp || strings.HasPrefix(p, mp+"/")) && len(mp) > len(best) {
-			best, bestFS = mp, mfs
-		}
-	}
-	return best, bestFS
+	m := ns.mountAt(p)
+	return m.Path, m.FS
 }
 
-// at returns the location for an absolute path already known to resolve, used
-// for "/" and ".." where no lookup or symlink handling is needed.
-// atFrom is that location for the clean absolute abs, which is in bestFS
-// mounted at best as MountOf found them.
-func (ns *Namespace) atFrom(abs, best string, bestFS FileSystem) Loc {
-	// Walk from bestFS root to abs without symlink/mount handling (callers use
-	// this only for "/" and parent of an already-resolved path).
-	cur := Loc{FS: bestFS, Node: bestFS.Root(), Path: strings.TrimSuffix(best, "/")}
-	for _, name := range splitPath(strings.TrimPrefix(abs, best)) {
+// atIn is the location of the clean absolute path p in m, found from m's root
+// without symlink or mount handling (used for the parent of a resolved path).
+func (ns *Namespace) atIn(m *Mount, p string) Loc {
+	cur := Loc{FS: m.FS, Node: m.FS.Root(), Path: m.mp(), Mnt: m}
+	rel, ok := under(absPath(p), m.Path)
+	if !ok {
+		return cur
+	}
+	for _, name := range strings.Split(rel, "/") {
 		if name == "" || name == "." {
 			continue
 		}
@@ -1296,22 +1557,9 @@ func (ns *Namespace) atFrom(abs, best string, bestFS FileSystem) Loc {
 		if err != nil {
 			return cur // best effort; parent of a resolved path exists
 		}
-		cur = Loc{FS: cur.FS, Node: child, Path: fastJoin(cur.Path, name)}
+		cur = Loc{FS: cur.FS, Node: child, Path: fastJoin(cur.Path, name), Mnt: m}
 	}
 	return cur
-}
-
-// mountPointOf returns the longest mount point at or above the absolute path p,
-// or "" if p is in the root filesystem. It is the instance root a confined mount
-// confines its symlinks to.
-func (ns *Namespace) mountPointOf(p string) string {
-	best := ""
-	for mp := range ns.mounts {
-		if (p == mp || strings.HasPrefix(p, mp+"/")) && len(mp) > len(best) {
-			best = mp
-		}
-	}
-	return best
 }
 
 func splitPath(p string) []string { return strings.Split(clean(p), "/") }

@@ -10,7 +10,6 @@ import (
 	"sync"
 
 	"github.com/samyfodil/laboon/core"
-	"github.com/samyfodil/laboon/internal/namespace"
 )
 
 // fileOps is what an open file description does, Linux's file_operations: the
@@ -484,7 +483,7 @@ func (dirOps) reopen(g *dguest, d *dfile, flags int64) (*dfile, lxErrno) {
 	if flags&lxOAccmod != lxORdonly {
 		return nil, lxEISDIR
 	}
-	nd, e := g.dirDesc(namespace.Loc{FS: d.dirFS, Node: d.dirNode, Path: d.name()}, d.name())
+	nd, e := g.dirDesc(d.dirAt(), d.name())
 	if e != 0 {
 		return nil, e
 	}

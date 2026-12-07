@@ -83,6 +83,7 @@ type mntSrc struct {
 	fstype, source string
 	flags          uint64
 	bind           string
+	bindAt         namespace.Loc
 	rec            bool   // a recursive bind: the mounts below the source come too
 	root           string // the root mountinfo names, where it is not the filesystem's own
 }
@@ -190,7 +191,13 @@ func (g *dguest) moveMount(srcAddr, tgtAddr uint64) int64 {
 	oi := rootOf(fs.dynMounts, ns, old)
 	ms, e := fs.moveTree(fs.dynMounts, g.rootSpot(fs.dynMounts), oi, pt)
 	var unpin func()
+	moved := map[int]bool{}
 	if e == 0 {
+		in := map[int]bool{}
+		subtree(fs.dynMounts, oi, in)
+		for i := range in {
+			moved[fs.dynMounts[i].id] = true
+		}
 		unpin = fs.dynMounts[oi].unpin
 		fs.dynMounts = ms
 	}
@@ -202,7 +209,7 @@ func (g *dguest) moveMount(srcAddr, tgtAddr uint64) int64 {
 		unpin()
 	}
 	fs.dynGen.Add(1)
-	fs.moveNsRefs(ns, cleanAbs(old.Path), cleanAbs(pt.Path))
+	fs.moveNsRefs(ns, cleanAbs(old.Path), cleanAbs(pt.Path), moved)
 	return 0
 }
 
@@ -260,7 +267,7 @@ func (g *dguest) mount(srcAddr, tgtAddr, fsAddr, flags, dataAddr uint64) int64 {
 		// filesystem, on the same confined backend and chokepoint; MS_REC
 		// takes the mounts below the source along (bindTree).
 		bfs, bn := g.bindable(src)
-		return g.mountOn(pt, bind.Bind(bfs, bn), mntSrc{bind: cleanAbs(src.Path), flags: flags, rec: flags&msRec != 0}, nil, nil)
+		return g.mountOn(pt, bind.Bind(bfs, bn), mntSrc{bind: cleanAbs(src.Path), bindAt: src, flags: flags, rec: flags&msRec != 0}, nil, nil)
 	}
 	fstype, err := g.readCStr(fsAddr)
 	if err != nil {
@@ -564,8 +571,9 @@ func rewrap(ms []dynMount, i int) fsMove {
 	return fsMove{ns: m.ns, old: old, now: m.mfs}
 }
 
-// mountFlagsOf is the per-mount flags of the mount loc was found in: the
-// deepest mount at or above its path whose filesystem it is in, of g's
+// mountFlagsOf is the per-mount flags of the mount loc was found in: the one
+// its walk names, else the deepest mount at or above its path whose filesystem
+// it is in, of g's
 // namespace, else of another one (a descriptor passed in from there), else,
 // for a filesystem each view makes itself, the one its path is in. A
 // filesystem no mount shows any more is a detached mount's, whose flags went
@@ -576,7 +584,10 @@ func (g *dguest) mountFlagsOf(loc namespace.Loc) uint64 {
 	ms := fs.dynMounts
 	fs.dynMu.Unlock()
 	ns, p := g.mntns(), cleanAbs(loc.Path)
-	best := mountByFS(ms, ns, loc.FS, p)
+	best := walkMount(ms, ns, loc)
+	if best < 0 {
+		best = mountByFS(ms, ns, loc.FS, p)
+	}
 	if best < 0 {
 		best = mountByFS(ms, -1, loc.FS, p)
 	}
@@ -750,7 +761,7 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 		n.ro, n.sbRO, n.desc.super = true, true, "ro"
 	}
 	r := g.rootSpot(ms)
-	s := bindSource(ms, r, src.bind)
+	s := bindSource(ms, r, src)
 	if s >= 0 {
 		from := ms[s]
 		if from.unbindable {
@@ -772,7 +783,7 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 	if src.root != "" {
 		n.root = src.root
 	}
-	d := target(ms, r, n.at)
+	d := targetOf(ms, r, pt)
 	if d >= 0 {
 		if ms[d].at == n.at {
 			// On another mount's root: each view places that mount at its
@@ -864,13 +875,16 @@ func (g *dguest) mountMntNs(at namespace.Loc, b *pnode) int64 {
 	return g.mountOn(at, newPnodeFS(b, devProc, nsfsMagic, at.Path), nsSrc(b), h.drop, keep)
 }
 
-// bindSource is the index of the mount a bind of p, walked from r, shows part
-// of, -1 for a mount that is not a bind.
-func bindSource(ms []dynMount, r rootSpot, p string) int {
-	if p == "" {
+// bindSource is the index of the mount a bind of src shows part of, -1 for a
+// mount that is not a bind.
+func bindSource(ms []dynMount, r rootSpot, src mntSrc) int {
+	if src.bind == "" {
 		return -1
 	}
-	return mtop(ms, r, p)
+	if i := walkMount(ms, r.ns, src.bindAt); i >= 0 {
+		return i
+	}
+	return mtop(ms, r, src.bind)
 }
 
 // nsSrc is how mountinfo shows a bind of the namespace file b.

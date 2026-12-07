@@ -381,7 +381,7 @@ func (g *dguest) openOnce(dirfd int64, p string, how *openHow) (fd int64) {
 		d := pathDesc(loc, gp)
 		d.isDir = isDir
 		if isDir {
-			d.dirNode, d.dirFS = d.path.Node, d.path.FS
+			d.dirNode, d.dirFS, d.dirMnt = d.path.Node, d.path.FS, d.path.Mnt
 		}
 		d.fx.oflags, d.fx.hasFlags = lxOPath, true
 		return g.installD(d, flags)
@@ -491,7 +491,7 @@ func (g *dguest) dirDesc(loc namespace.Loc, gp string) (*dfile, lxErrno) {
 	if e != 0 {
 		return nil, e
 	}
-	d := &dfile{f: f, gp: gp, isDir: true, stub: -1, mem: mem, dirNode: loc.Node, dirFS: loc.FS, dirRel: core.Hold(loc.Node)}
+	d := &dfile{f: f, gp: gp, isDir: true, stub: -1, mem: mem, dirNode: loc.Node, dirFS: loc.FS, dirMnt: loc.Mnt, dirRel: core.Hold(loc.Node)}
 	if mem == nil {
 		d.dh = dirHandle(loc.Node)
 	}

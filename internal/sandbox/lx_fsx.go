@@ -104,37 +104,22 @@ func (r *dirRef) where(g *dguest) (string, bool) {
 	}
 	l, ok := g.vns().Locate(r.held())
 	if !ok {
-		return r.loc.Path, g.unreached(r.loc.FS)
+		return r.loc.Path, false
 	}
 	return l.Path, true
 }
 
-// unreached is whether fsys is the filesystem of a mount of g's namespace that
-// a walk from g's root does not reach (covered, or stacked on that root):
-// Linux names a directory in it by the mounts it is on, as its path in the
-// table.
-func (g *dguest) unreached(fsys core.FileSystem) bool {
-	fs := g.dfs
-	fs.dynMu.Lock()
-	ms := fs.dynMounts
-	fs.dynMu.Unlock()
-	r := g.rootSpot(ms)
-	vis := reached(ms, r)
-	fsys = mounted(fsys)
-	for i, m := range ms {
-		if m.ns == r.ns && m.mfs != nil && (m.mfs == fsys || m.rw == fsys) && !vis[i] {
-			return true
-		}
-	}
-	return false
-}
-
-// dirLoc is the location a held directory d enters at path gp.
-func dirLoc(gp string, n core.Node, fsys core.FileSystem) namespace.Loc {
+// dirLoc is the location a held directory, the object at l, enters at path gp.
+func dirLoc(gp string, l namespace.Loc) namespace.Loc {
 	if gp == "" {
 		gp = "/"
 	}
-	return namespace.Loc{FS: fsys, Node: n, Path: gp}
+	return namespace.Loc{FS: l.FS, Node: l.Node, Path: gp, Mnt: l.Mnt}
+}
+
+// dirAt is the held directory d has open, at the path it is named by.
+func (d *dfile) dirAt() namespace.Loc {
+	return namespace.Loc{FS: d.dirFS, Node: d.dirNode, Path: d.name(), Mnt: d.dirMnt}
 }
 
 // dirPin holds the directory's node for one procFs.
@@ -227,7 +212,7 @@ func (g *dguest) ensurePfs() {
 // setRoot makes the directory at loc g's root.
 func (g *dguest) setRoot(loc namespace.Loc) {
 	g.ensurePfs()
-	if old := g.pfs.root.Swap(&dirRef{loc: dirLoc(loc.Path, loc.Node, loc.FS), pin: pinDir(loc.Node)}); old != nil {
+	if old := g.pfs.root.Swap(&dirRef{loc: dirLoc(loc.Path, loc), pin: pinDir(loc.Node)}); old != nil {
 		old.pin.drop()
 	}
 }
@@ -346,7 +331,7 @@ func (g *dguest) cwdLoc() namespace.Loc {
 // setCwd makes the directory at loc g's working directory.
 func (g *dguest) setCwd(loc namespace.Loc) {
 	g.ensurePfs()
-	if old := g.pfs.cwd.Swap(&dirRef{loc: dirLoc(loc.Path, loc.Node, loc.FS), pin: pinDir(loc.Node)}); old != nil {
+	if old := g.pfs.cwd.Swap(&dirRef{loc: dirLoc(loc.Path, loc), pin: pinDir(loc.Node)}); old != nil {
 		old.pin.drop()
 	}
 }
@@ -391,7 +376,7 @@ func (fs *dfs) chrootRefs(ns int, old, top, nu namespace.Loc) {
 			if !at(r) {
 				continue
 			}
-			n := &dirRef{loc: dirLoc(nu.Path, nu.Node, nu.FS), pin: pinDir(nu.Node)}
+			n := &dirRef{loc: dirLoc(nu.Path, nu), pin: pinDir(nu.Node)}
 			if !ref.CompareAndSwap(r, n) {
 				n.pin.drop()
 			} else if r != nil {
@@ -401,9 +386,10 @@ func (fs *dfs) chrootRefs(ns int, old, top, nu namespace.Loc) {
 	}
 }
 
-// moveNsRefs follows a move of the mount at from to to in the root and
-// working directory of each task of mount namespace ns.
-func (fs *dfs) moveNsRefs(ns int, from, to string) {
+// moveNsRefs follows a move of the mount at from to to, with the mounts
+// below it (moved, by id), in the root and working directory of each task of
+// mount namespace ns that is in one of them.
+func (fs *dfs) moveNsRefs(ns int, from, to string, moved map[int]bool) {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	seen := map[*procFs]bool{}
@@ -414,7 +400,7 @@ func (fs *dfs) moveNsRefs(ns int, from, to string) {
 		seen[p.g.pfs] = true
 		for _, ref := range []*atomic.Pointer[dirRef]{&p.g.pfs.root, &p.g.pfs.cwd} {
 			r := ref.Load()
-			if r == nil {
+			if r == nil || r.loc.Mnt != nil && r.loc.Mnt.ID != 0 && !moved[r.loc.Mnt.ID] {
 				continue
 			}
 			if n, ok := movedPath(r.loc.Path, from, to); ok {
@@ -555,7 +541,7 @@ func (d *dfile) ownLoc() namespace.Loc {
 		l.Path = d.name()
 		return l
 	case d.dirNode != nil && d.dirFS != nil:
-		return namespace.Loc{FS: d.dirFS, Node: d.dirNode, Path: d.name()}
+		return d.dirAt()
 	case d.vn != nil && d.nfs != nil:
 		return namespace.Loc{FS: d.nfs, Node: d.vn, Path: d.name()}
 	case d.sn != nil && d.nfs != nil:
@@ -1650,7 +1636,7 @@ func (d *dfile) mountLoc() namespace.Loc {
 	case d.nfs != nil:
 		return namespace.Loc{FS: d.nfs, Node: d.vn, Path: d.name()}
 	case d.dirFS != nil:
-		return namespace.Loc{FS: d.dirFS, Node: d.dirNode, Path: d.name()}
+		return d.dirAt()
 	}
 	return namespace.Loc{}
 }
