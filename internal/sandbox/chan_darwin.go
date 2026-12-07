@@ -292,8 +292,9 @@ func (g *dguest) atWindow(b []byte) bool {
 	return unsafe.SliceData(b) == unsafe.SliceData(w) && len(b) <= len(w)
 }
 
-// ended is false: a macOS stub's end closes the channel's stop (dead).
-func (c *channel) ended() bool { return false }
+// ended reports the channel ended (end): a thread retired by an exec, or of
+// pid 1, whose channel has no stop of its own, gives up its waits on it.
+func (c *channel) ended() bool { return atomic.LoadUint32(&c.page.state) == stDead }
 
 // execPinsSlots: an exec here does not await its retired threads' slots.
 const execPinsSlots = false
