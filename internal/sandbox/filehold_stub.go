@@ -10,7 +10,8 @@ package sandbox
 // holdFileLocked has this address space hold d's file for its mappings
 // under key. m.mu held.
 func (m *memProc) holdFileLocked(key uint64, d *dfile) {
-	if m.files[key] != nil {
+	if h := m.files[key]; h != nil {
+		h.write(d)
 		return
 	}
 	if h := holdFile(d, 1); h != nil {

@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -443,7 +444,9 @@ func (g *dguest) remount(tgtAddr, flags, dataAddr uint64) int64 {
 	if !g.ps.cred.capable(capSysAdmin) {
 		return sErr(lxEPERM)
 	}
-	g.remountMount(loc, flags)
+	if e := g.remountMount(loc, flags); e != 0 {
+		return sErr(e)
+	}
 	if flags&msBind != 0 || !tmp {
 		return 0
 	}
@@ -484,17 +487,38 @@ func (g *dguest) remountTarget(ms []dynMount, loc namespace.Loc) int {
 
 // remountMount sets the read-only flag and per-mount flags of the mount whose
 // root loc is, and without MS_BIND its superblock's read-only flag, on every
-// mount of that filesystem in every namespace.
-func (g *dguest) remountMount(loc namespace.Loc, flags uint64) {
+// mount of that filesystem in every namespace. Making the mount read-only
+// fails EBUSY while a file is open for writing through it, and the superblock
+// while one is through any of its mounts or a file unlinked from it is open,
+// as Linux's mnt_make_readonly and sb_prepare_remount_readonly.
+func (g *dguest) remountMount(loc namespace.Loc, flags uint64) lxErrno {
 	fs := g.dfs
+	ro := flags&msRdonly != 0
+	if ro && flags&msBind == 0 && g.unlinkedOpen(loc) {
+		return lxEBUSY
+	}
+	fs.busy.mu.Lock()
 	fs.dynMu.Lock()
 	ms := slices.Clone(fs.dynMounts)
 	i := g.remountTarget(ms, loc)
 	if i < 0 {
 		fs.dynMu.Unlock()
-		return
+		fs.busy.mu.Unlock()
+		return 0
 	}
-	ro := flags&msRdonly != 0
+	var busy bool
+	switch {
+	case !ro || ms[i].sbRO:
+	case flags&msBind != 0:
+		busy = !ms[i].ro && fs.busy.writingLocked(ms[i].id, 0)
+	default:
+		busy = fs.busy.writingLocked(0, ms[i].sb)
+	}
+	if busy {
+		fs.dynMu.Unlock()
+		fs.busy.mu.Unlock()
+		return lxEBUSY
+	}
 	ms[i].ro, ms[i].flags = ro, flags&msMntFlags
 	var moved []fsMove
 	for j := range ms {
@@ -519,10 +543,48 @@ func (g *dguest) remountMount(loc namespace.Loc, flags uint64) {
 	ms[i].desc.opts = ms[i].opts()
 	fs.dynMounts = ms
 	fs.dynMu.Unlock()
+	fs.busy.mu.Unlock()
 	fs.dynGen.Add(1)
 	for _, m := range moved {
 		fs.refsOnFS(m)
 	}
+	return 0
+}
+
+// unlinkedOpen is whether a file of the superblock of the mount whose root
+// loc is is open with no name left (Linux's s_remove_count): a description
+// of it, of any access, in any process or in flight.
+func (g *dguest) unlinkedOpen(loc namespace.Loc) bool {
+	fs := g.dfs
+	fs.dynMu.Lock()
+	ms := fs.dynMounts
+	fs.dynMu.Unlock()
+	i := g.remountTarget(ms, loc)
+	if i < 0 || ms[i].sbRO {
+		return false
+	}
+	sb := ms[i].sb
+	o := &fs.ov
+	o.filesMu.Lock()
+	ds := make([]*dfile, 0, len(o.files))
+	for d := range o.files {
+		ds = append(ds, d)
+	}
+	o.filesMu.Unlock()
+	for _, d := range ds {
+		l := d.mountLoc()
+		if l.FS == nil || d.ops == nil {
+			continue
+		}
+		j := mountByFS(ms, -1, l.FS, cleanAbs(l.Path))
+		if j < 0 || ms[j].sb != sb {
+			continue
+		}
+		if st, e := d.ops.stat(g, d); e == 0 && st.nlink == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // raw is the filesystem m mounts, without the read-only wrapper it has while
@@ -583,6 +645,15 @@ func (g *dguest) mountFlagsOf(loc namespace.Loc) uint64 {
 	fs.dynMu.Lock()
 	ms := fs.dynMounts
 	fs.dynMu.Unlock()
+	if i := g.mountIn(ms, loc); i >= 0 {
+		return ms[i].flags
+	}
+	return 0
+}
+
+// mountIn is the index in ms of the mount loc was found in, as mountFlagsOf
+// finds it; -1 for none.
+func (g *dguest) mountIn(ms []dynMount, loc namespace.Loc) int {
 	ns, p := g.mntns(), cleanAbs(loc.Path)
 	best := walkMount(ms, ns, loc)
 	if best < 0 {
@@ -593,13 +664,33 @@ func (g *dguest) mountFlagsOf(loc namespace.Loc) uint64 {
 	}
 	if best < 0 {
 		if best = mtop(ms, g.rootSpot(ms), p); best >= 0 && ms[best].mfs != nil {
-			return 0
+			return -1
 		}
 	}
-	if best < 0 {
-		return 0
+	return best
+}
+
+// writerMount sets the mount the writer d was opened through, and its
+// superblock, in w: the one its walk found it in, or for an O_TMPFILE, its
+// directory's. It reports whether that mount refuses writes now: a remount
+// made it read-only after the walk. g.dfs.busy.mu held.
+func (g *dguest) writerMount(d *dfile, w *writeHold) bool {
+	fs := g.dfs
+	fs.dynMu.Lock()
+	ms := fs.dynMounts
+	fs.dynMu.Unlock()
+	i := -1
+	switch {
+	case !d.fx.unnamed:
+		i = g.mountIn(ms, d.mountLoc())
+	case !d.fx.memfd && strings.HasPrefix(d.gp, "/"):
+		i = mtop(ms, g.rootSpot(ms), path.Dir(d.gp))
 	}
-	return ms[best].flags
+	if i < 0 {
+		return false
+	}
+	w.mnt, w.sb = ms[i].id, ms[i].sb
+	return ms[i].ro || ms[i].sbRO
 }
 
 // noexecFd is noexecDesc for the descriptor fd.
