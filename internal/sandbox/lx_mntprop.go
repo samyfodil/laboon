@@ -320,6 +320,14 @@ func mountByFS(ms []dynMount, ns int, fsys core.FileSystem, p string) int {
 	return best
 }
 
+// hasMount is whether the mount id is attached in some mount namespace, not
+// unmounted.
+func (fs *dfs) hasMount(id int) bool {
+	fs.dynMu.Lock()
+	defer fs.dynMu.Unlock()
+	return indexOfID(fs.dynMounts, id) >= 0
+}
+
 func indexOfID(ms []dynMount, id int) int {
 	return slices.IndexFunc(ms, func(m dynMount) bool { return m.id == id })
 }

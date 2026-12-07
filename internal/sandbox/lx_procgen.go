@@ -436,7 +436,7 @@ func (g *dguest) pidDir(ns *pidns, t *dguest, task bool) *pnode {
 			cwd += " (deleted)"
 		}
 		kids := []pchild{
-			{"exe", p.exeNode(exe, exePin)},
+			{"exe", g.exeNode(exe, exePin)},
 			{"cwd", jlink(cwd, cr.held())},
 			{"root", jlink(g.dPath(t.rootWhere(g)), t.rootLoc())},
 			{"cmdline", pstr(nulJoin(argv))},
@@ -754,7 +754,6 @@ func (g *dguest) pidMaps(p *dguest) []byte {
 	var es []ent
 	pi := p.pi
 	pi.mu.Lock()
-	exe := pi.exe
 	for _, v := range pi.vmas {
 		perm := []byte("---p")
 		if v.prot&lxProtRead != 0 {
@@ -773,7 +772,7 @@ func (g *dguest) pidMaps(p *dguest) []byte {
 	}
 	pi.mu.Unlock()
 	if img := g.imgInfoOf(p); img != nil {
-		es = append(es, ent{img.mainLo, img.mainHi, "r-xp", 0, 0, exe})
+		es = append(es, ent{img.mainLo, img.mainHi, "r-xp", 0, 0, g.exeName(p, func(gp string) fileName { return fileName{path: gp} }).path})
 		if img.interpHi > img.interpLo {
 			es = append(es, ent{img.interpLo, img.interpHi, "r-xp", 0, 0, g.interpOf(p)})
 		}
@@ -1072,12 +1071,22 @@ func (g *dguest) renderMaps(p *dguest, es []mapEnt) []byte {
 	return b.Bytes()
 }
 
-// mapsLines is es as the lines of Linux's /proc/<pid>/maps for process p.
-func (g *dguest) mapsLines(p *dguest, es []mapEnt) []string {
+// exeName is the program p runs as g's maps of it name it: as /proc/<pid>/exe
+// reads, with the pinned file's identity, or by its exe path through imgName.
+func (g *dguest) exeName(p *dguest, imgName func(string) fileName) fileName {
 	pi := p.pi
 	pi.mu.Lock()
-	exe := pi.exe
+	exe, pin := pi.exe, pi.exePin
 	pi.mu.Unlock()
+	if pin == nil || pin.path.Node == nil {
+		return imgName(exe)
+	}
+	id := pin.path.Node.ID()
+	return fileName{path: g.heldPath(exe, pin.path), dev: id.Dev, ino: id.Ino}
+}
+
+// mapsLines is es as the lines of Linux's /proc/<pid>/maps for process p.
+func (g *dguest) mapsLines(p *dguest, es []mapEnt) []string {
 	imgName := func(gp string) fileName {
 		fn := fileName{path: gp}
 		if fi, e := g.lstatGuest(gp); e == 0 { // dev/ino through the routed overlay node
@@ -1121,7 +1130,7 @@ func (g *dguest) mapsLines(p *dguest, es []mapEnt) []string {
 			fn.path = "[heap]"
 		case mapMain:
 			if mainName == nil {
-				n := imgName(exe)
+				n := g.exeName(p, imgName)
 				mainName = &n
 			}
 			fn = *mainName

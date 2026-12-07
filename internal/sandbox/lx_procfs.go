@@ -108,19 +108,50 @@ func jlink(t string, l namespace.Loc) *pnode {
 	return &pnode{kind: pLink, perm: 0o777, target: t, jump: &l}
 }
 
-// exeNode serves /proc/<pid>/exe. When the exec'd file is pinned it is a
-// descriptor-backed magic link (openable after its path is gone, with the
-// " (deleted)" suffix Linux shows); otherwise it is a plain symlink to the
-// exe path.
+// exeNode serves /proc/<pid>/exe to g. When the exec'd file is pinned it is a
+// descriptor-backed magic link, openable after its path is gone, reading as
+// Linux's d_path of it (heldPath); otherwise it is a plain symlink to the exe
+// path.
 func (g *dguest) exeNode(exe string, pin *dfile) *pnode {
 	if pin == nil {
 		return plink(exe)
 	}
 	target := exe
-	if pin.path.Node != nil && !g.reaches(exe, pin.path.Node) {
-		target += " (deleted)"
+	if pin.path.Node != nil {
+		target = g.heldPath(exe, pin.path)
 	}
 	return &pnode{kind: pFdObj, perm: 0o777, fd: pin, target: target}
+}
+
+// heldPath is the path g reads a link to the held l, reached at name, as, as
+// Linux's d_path: from g's root where a name reaches it now, from its mount's
+// root once umount2 detached that mount, and marked deleted when no name in
+// its mount reaches it.
+func (g *dguest) heldPath(name string, l namespace.Loc) string {
+	if m := l.Mnt; m != nil && m.ID != 0 && !g.dfs.hasMount(m.ID) {
+		p := l.Path
+		at, ok := g.vns().LocateIn(m, l)
+		if ok {
+			p = at.Path
+		}
+		rel, _ := below(p, m.Path)
+		return "/" + strings.TrimPrefix(rel, "/") + deleted(!ok)
+	}
+	p, ok := name, g.reaches(name, l.Node)
+	if !ok {
+		var at namespace.Loc
+		if at, ok = g.vns().Locate(l); ok {
+			p = at.Path
+		}
+	}
+	return g.dPath(p) + deleted(!ok)
+}
+
+func deleted(gone bool) string {
+	if gone {
+		return " (deleted)"
+	}
+	return ""
 }
 
 func (n *pnode) child(name string) *pnode {
