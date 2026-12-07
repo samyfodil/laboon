@@ -78,6 +78,11 @@ func TestSuperblockReadOnly(t *testing.T) { runC(t, "mntsb.c", "ALL OK") }
 // or O_PATH description does not.
 func TestRemountReadOnlyBusy(t *testing.T) { runC(t, "remountro.c", "ALL OK") }
 
+// A remount read-only refuses changes through descriptors opened before it:
+// relative to a held directory, of a held file or O_PATH descriptor, in a
+// copy of the namespace too, until a remount makes it writable again.
+func TestSuperblockReadOnlyHeld(t *testing.T) { runC(t, "mntsbheld.c", "ALL OK") }
+
 // noexec refuses execveat of a descriptor, execve of its /proc/self/fd link
 // and an executable mapping of a file on the mount.
 func TestNoexecDescriptor(t *testing.T) { runC(t, "noexecfd.c", "ALL OK") }

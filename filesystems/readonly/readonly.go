@@ -23,6 +23,18 @@ func (r *readOnlyFS) Unwrap() FileSystem { return r.FileSystem }
 // n itself for any other.
 func UnwrapNode(n Node) Node { return unwrap(n) }
 
+// WrapNode is n as a read-only filesystem shows it.
+func WrapNode(n Node) Node { return wrap(n) }
+
+// UnwrapFS is the filesystem fs makes read-only, fs itself when it is not a
+// read-only wrapper.
+func UnwrapFS(fs FileSystem) FileSystem {
+	if r, ok := fs.(*readOnlyFS); ok {
+		return r.FileSystem
+	}
+	return fs
+}
+
 func (r *readOnlyFS) Root() Node { return wrap(r.FileSystem.Root()) }
 
 func (r *readOnlyFS) Lookup(dir Node, name string) (Node, error) {

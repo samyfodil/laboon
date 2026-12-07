@@ -529,7 +529,7 @@ func (g *dguest) pathArgLoc(dirfd int64, addr uint64, follow bool, flags int64) 
 	if !ok {
 		return namespace.Loc{}, nil, lxEBADF
 	}
-	return d.ownLoc(), d, 0
+	return g.heldLoc(d.ownLoc()), d, 0
 }
 
 // ownLoc is the object d holds: an O_PATH description's, a directory's, a
@@ -1123,6 +1123,9 @@ func (g *dguest) setAttrAt(fsys core.FileSystem, n core.Node, u core.AttrUpdate)
 // store (and, for the overlay, copy-up), or the node of a special or a
 // directory. A read-only mount's handle and node refuse it with EROFS.
 func (g *dguest) inPlaceSetAttr(d *dfile, u core.AttrUpdate) lxErrno {
+	if g.descRO(d) {
+		return lxEROFS
+	}
 	if d.ops != nil {
 		return d.ops.setattr(g, d, u)
 	}
@@ -1535,7 +1538,7 @@ func (g *dguest) statfs(dirfd int64, pathAddr, bufAddr uint64) int64 {
 		}
 		nsFile = d.isNsFile()
 		fsp = d.name()
-		ro = d.reachedRO()
+		ro = g.descRO(d)
 		if l := d.mountLoc(); l.FS != nil {
 			mf = g.mountFlagsOf(l)
 		}

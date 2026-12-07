@@ -80,6 +80,7 @@ type dfs struct {
 	dynMu     sync.Mutex    // guards dynMounts
 	dynMounts []dynMount    // mount(2) mounts, replayed into each guest namespace
 	dynGen    atomic.Uint64 // bumped on every dynMounts change; a guest rebuilds its view when its stamp is stale
+	rewraps   atomic.Uint64 // bumped when a remount wraps or unwraps a mount's filesystem read-only (heldLoc)
 	nextMntID int           // on dynMu: mount ids and peer group ids (lx_mntprop.go)
 	nextGroup int
 	mntOwner  map[int]*userNs // on dynMu: the user namespace each mount namespace was made in, where it is not the initial one
@@ -1442,7 +1443,7 @@ func (g *dguest) startLoc(dirfd int64) (namespace.Loc, lxErrno) {
 	if d.dirNode == nil || d.dirFS == nil {
 		return namespace.Loc{}, lxENOTDIR
 	}
-	return d.dirAt(), 0
+	return g.heldLoc(d.dirAt()), 0
 }
 
 // linkTarget reads gp as a symlink through the overlay (upper wins, whiteouts
