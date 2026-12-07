@@ -130,13 +130,13 @@ func (g *dguest) useVn(d *dfile) lxErrno {
 }
 
 // fileLoc is the node the regular file d was opened through, which its
-// filesystem keeps current with the file's renames, with its filesystem;
-// false for a description with none.
+// filesystem keeps current with the file's renames, with its filesystem and
+// mount; false for a description with none.
 func (d *dfile) fileLoc(name string) (namespace.Loc, bool) {
 	if d.vf == nil || d.vn == nil || d.nfs == nil || d.fx.unnamed {
 		return namespace.Loc{}, false
 	}
-	return namespace.Loc{FS: d.nfs, Node: d.vn, Path: name}, true
+	return namespace.Loc{FS: d.nfs, Node: d.vn, Path: name, Mnt: d.vmnt}, true
 }
 
 // pinVn pins the node d was opened through, so it reaches d's object once no

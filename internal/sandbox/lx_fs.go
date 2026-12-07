@@ -924,6 +924,7 @@ type dfile struct {
 	path     namespace.Loc             // O_PATH: the object it names, held until the last reference goes
 	pathRel  func()                    // releases path's hold
 	vuse     vnUse                     // what it keeps of vn: followed, pinned once needed, counted as a writer
+	vmnt     *namespace.Mount          // the mount vn was opened through
 	dirNode  core.Node                 // a directory's node as its open found it, which fchdir enters
 	dirFS    core.FileSystem
 	dirMnt   *namespace.Mount
