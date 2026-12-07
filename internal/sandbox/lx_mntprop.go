@@ -105,7 +105,10 @@ func (g *dguest) rootSpot(ms []dynMount) rootSpot {
 		return nsRoot(ms, ns)
 	}
 	r := rootSpot{ns: ns, at: cleanAbs(l.Path)}
-	i := mountByFS(ms, ns, l.FS, r.at)
+	i := walkMount(ms, ns, l)
+	if i < 0 {
+		i = mountByFS(ms, ns, l.FS, r.at)
+	}
 	if i < 0 {
 		i = mtop(ms, nsRoot(ms, ns), r.at)
 	}
@@ -166,6 +169,19 @@ func mtop(ms []dynMount, r rootSpot, p string) int {
 func target(ms []dynMount, r rootSpot, p string) int {
 	d := mtop(ms, r, p)
 	if d >= 0 && ms[d].at == p {
+		d = stackTop(ms, d)
+	}
+	return d
+}
+
+// targetOf is target for the place loc a walk found: the mount it found loc
+// in, or where loc is that mount's root, the topmost stacked there.
+func targetOf(ms []dynMount, r rootSpot, loc namespace.Loc) int {
+	d := walkMount(ms, r.ns, loc)
+	if d < 0 {
+		return target(ms, r, cleanAbs(loc.Path))
+	}
+	if loc.Node != nil && loc.Node.ID() == loc.Mnt.FS.Root().ID() {
 		d = stackTop(ms, d)
 	}
 	return d
@@ -235,6 +251,9 @@ func reached(ms []dynMount, r rootSpot) map[int]bool {
 // stale, the mount whose filesystem's root it is; -1 when loc is not a
 // mount's root.
 func rootOf(ms []dynMount, ns int, loc namespace.Loc) int {
+	if i := walkMount(ms, ns, loc); i >= 0 && loc.Node != nil && loc.Node.ID() == loc.Mnt.FS.Root().ID() {
+		return i
+	}
 	p := cleanAbs(loc.Path)
 	loc.FS = mounted(loc.FS)
 	for i := len(ms) - 1; i >= 0; i-- {
@@ -257,9 +276,24 @@ func rootOf(ms []dynMount, ns int, loc namespace.Loc) int {
 	return -1
 }
 
+// walkMount is the index of the mount of namespace ns a walk found loc in, -1
+// when it names none of them.
+func walkMount(ms []dynMount, ns int, loc namespace.Loc) int {
+	if loc.Mnt == nil || loc.Mnt.ID == 0 {
+		return -1
+	}
+	if i := indexOfID(ms, loc.Mnt.ID); i >= 0 && ms[i].ns == ns {
+		return i
+	}
+	return -1
+}
+
 // mountOf is the index of the mount a walk from r found loc in, -1 if none.
 func mountOf(ms []dynMount, r rootSpot, loc namespace.Loc) int {
 	if i := rootOf(ms, r.ns, loc); i >= 0 {
+		return i
+	}
+	if i := walkMount(ms, r.ns, loc); i >= 0 {
 		return i
 	}
 	return mtop(ms, r, cleanAbs(loc.Path))
@@ -627,7 +661,7 @@ func (fs *dfs) moveTree(ms []dynMount, r rootSpot, oi int, pt namespace.Loc) ([]
 		return nil, lxEINVAL
 	}
 	to := cleanAbs(pt.Path)
-	d := target(ms, r, to)
+	d := targetOf(ms, r, pt)
 	if d < 0 {
 		return nil, lxEINVAL
 	}

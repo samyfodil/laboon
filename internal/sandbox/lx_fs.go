@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -347,28 +348,7 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 	fs.dynMu.Lock()
 	binds, dm := fs.binds, fs.dynMounts
 	fs.dynMu.Unlock()
-	// atHome is the base mounts of g's namespace at their homes.
-	atHome := map[string]dynMount{}
-	for _, m := range dm {
-		if m.base && m.ns == g.mntns() && m.at == m.home {
-			atHome[m.home] = m
-		}
-	}
-	// own is the filesystem of the base mount at, f where the view makes it,
-	// read-only while that mount or its superblock is.
-	own := func(at string, f core.FileSystem) core.FileSystem {
-		m, ok := atHome[at]
-		switch {
-		case !ok:
-			return f
-		case m.mfs != nil:
-			return m.mfs
-		case f != nil && (m.ro || m.sbRO):
-			return readonly.ReadOnly(f)
-		}
-		return f
-	}
-	ns := namespace.NewNamespace(own("/", fs.overlay))
+	nsID := g.mntns()
 	// The kernel filesystems are there whether or not the image has their mount
 	// points.
 	// /dev unions the synthetic device nodes over the overlay's own /dev.
@@ -391,79 +371,130 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 		}
 		return nil
 	}
-	// A base mount is at its home unless its namespace moved it away from
-	// there (MS_MOVE, pivot_root) and left none of it there, or a mount
-	// covers it there or g's root is out of its reach (reached).
-	vis := reached(dm, g.rootSpot(dm))
-	away := map[string]bool{}
-	for _, m := range dm {
-		if m.base && m.ns == g.mntns() && m.at != m.home {
-			away[m.home] = true
+	// fsOf is the filesystem the mount m shows g: a base mount's own, or the
+	// one the view makes for it, read-only while the mount or its superblock
+	// is; a mount(2) mount's as g reads it.
+	fsOf := func(m dynMount) core.FileSystem {
+		if !m.base {
+			return forReader(m.mfs, g)
 		}
-	}
-	for i, m := range dm {
-		if m.base && m.ns == g.mntns() && m.at == m.home && !vis[i] {
-			away[m.home] = true
+		if m.mfs != nil {
+			return m.mfs
 		}
-	}
-	for i, m := range dm {
-		if m.base && m.ns == g.mntns() && m.at == m.home && vis[i] {
-			delete(away, m.home)
+		f := view(m.home, m.at)
+		if f != nil && (m.ro || m.sbRO) {
+			f = readonly.ReadOnly(f)
 		}
+		return f
 	}
-	for _, home := range []string{"/proc", "/sys", cgRoot, "/dev"} {
-		if !away[home] {
-			ns.MountShadow(home, own(home, view(home, home)))
-		}
-	}
-	if shm := fs.shmFS(); shm != nil && !away["/dev/shm"] {
-		ns.MountShadow("/dev/shm", own("/dev/shm", shm))
-	}
-	for _, m := range binds {
-		if !away[m.at] {
-			ns.MountShadow(m.at, own(m.at, m.mfs)) // Config.Mounts host-directory binds
-		}
-	}
+	// A guest sees every mount of its own mount namespace, which started with
+	// a copy of its parent's (inheritMounts) and receives what propagates to
+	// it, each on its parent mount, and enters them as a walk meets them. A
+	// mount made in one namespace must not appear in a sibling's.
 	inNs := map[int]bool{}
 	for _, m := range dm {
-		if m.ns == g.mntns() {
+		if m.ns == nsID {
 			inNs[m.id] = true
 		}
 	}
+	rootIdx := slices.IndexFunc(dm, func(m dynMount) bool { return m.ns == nsID && !inNs[m.parent] })
+	var ns *namespace.Namespace
+	placed := map[int]*namespace.Mount{}
+	if rootIdx >= 0 && dm[rootIdx].at == "/" {
+		ns = namespace.NewNamespace(fsOf(dm[rootIdx]))
+		ns.SetRootID(dm[rootIdx].id)
+		placed[dm[rootIdx].id] = ns.RootMount()
+	} else {
+		// The namespace's root mount is elsewhere (a pivot_root put it at
+		// the new root's place): the run's root holds the places mounts
+		// are at.
+		ns = namespace.NewNamespace(fs.overlay)
+	}
+	kids := map[int][]int{}
+	var orphans []int
 	for i, m := range dm {
-		// A guest sees the mounts of its own mount namespace, which started
-		// with a copy of its parent's (inheritMounts) and receives what
-		// propagates to it. A mount made in one namespace must not appear in
-		// a sibling's -- e.g. one nested container must not see another's mounts.
-		// A base mount is at its home, above, and also wherever a pivot_root
-		// moved it, the home then out of the moved processes' reach.
-		if m.base && m.at == m.home || m.ns != g.mntns() || !vis[i] {
-			continue
+		switch {
+		case m.ns != nsID || i == rootIdx:
+		case inNs[m.parent]:
+			kids[m.parent] = append(kids[m.parent], i)
+		default:
+			orphans = append(orphans, i)
 		}
-		if m.base {
-			f := m.mfs
-			if f == nil {
-				if f = view(m.home, m.at); f != nil && (m.ro || m.sbRO) {
-					f = readonly.ReadOnly(f)
-				}
-			}
-			if f != nil {
-				ns.MountShadow(m.at, f)
-			}
-			continue
+	}
+	// attach puts m on parent. A mount(2) mount is on its directory wherever
+	// that is now; a directory no path reaches any more has had its mount
+	// detached. A mount on no directory (a base mount, one stacked on a
+	// mount's root, a namespace's root) is at its place.
+	attach := func(m dynMount, parent *namespace.Mount, f core.FileSystem) *namespace.Mount {
+		if m.base || m.pt.Node == nil {
+			return ns.Attach(parent, namespace.Loc{Path: m.at}, f, m.id)
 		}
-		// The mount is on its directory wherever that is now; a directory no
-		// path reaches any more has had its mount detached. The root of the
-		// namespace's tree (a pivot_root's new root, whose old mount point
-		// went with the old root) is on no directory: it stays where it is.
-		if pt, ok := ns.Locate(m.pt); ok {
-			ns.MountOn(pt, forReader(m.mfs, g))
-			if cleanAbs(pt.Path) != m.at {
-				fs.relocated(m.id, cleanAbs(pt.Path))
-			}
-		} else if !inNs[m.parent] {
-			ns.MountShadow(m.at, forReader(m.mfs, g))
+		pt := m.pt
+		if mounted(pt.FS) == mounted(parent.FS) {
+			pt.FS = parent.FS
 		}
+		l, ok := ns.LocateIn(parent, pt)
+		if !ok {
+			if l, ok = ns.Locate(pt); ok {
+				parent = l.Mnt
+			}
+		}
+		switch {
+		case ok:
+			if cleanAbs(l.Path) != m.at {
+				fs.relocated(m.id, cleanAbs(l.Path))
+			}
+			return ns.Attach(parent, l, f, m.id)
+		case !inNs[m.parent]:
+			return ns.Attach(parent, namespace.Loc{Path: m.at}, f, m.id)
+		}
+		return nil
+	}
+	var place func(i int, parent *namespace.Mount)
+	place = func(i int, parent *namespace.Mount) {
+		m := dm[i]
+		on := parent
+		if f := fsOf(m); f != nil {
+			on = attach(m, parent, f)
+			if on == nil {
+				return
+			}
+			placed[m.id] = on
+		}
+		for _, k := range kids[m.id] {
+			place(k, on)
+		}
+	}
+	if rootIdx >= 0 && placed[dm[rootIdx].id] != nil {
+		for _, k := range kids[dm[rootIdx].id] {
+			place(k, ns.RootMount())
+		}
+	} else if rootIdx >= 0 {
+		place(rootIdx, ns.RootMount())
+	}
+	for _, i := range orphans {
+		place(i, ns.RootMount())
+	}
+	for _, b := range binds {
+		if !slices.ContainsFunc(dm, func(m dynMount) bool { return m.ns == nsID && m.base && m.mfs == b.mfs }) {
+			ns.MountShadow(b.at, b.mfs) // a Config.Mounts bind made after the base mounts
+		}
+	}
+	// A path from the namespace root starts at the root of the mount on "/"
+	// that g's root is on or below.
+	r := g.rootSpot(dm)
+	for id := r.mnt; id != 0; {
+		j := indexOfID(dm, id)
+		if j < 0 || dm[j].ns != nsID {
+			break
+		}
+		if dm[j].at == "/" {
+			if m := placed[id]; m != nil {
+				ns.SetTop(m)
+			}
+			break
+		}
+		id = dm[j].parent
 	}
 	ns.OnMountMoved(func() { fs.dynGen.Add(1) })
 	return ns
@@ -895,6 +926,7 @@ type dfile struct {
 	vuse     vnUse                     // what it keeps of vn: followed, pinned once needed, counted as a writer
 	dirNode  core.Node                 // a directory's node as its open found it, which fchdir enters
 	dirFS    core.FileSystem
+	dirMnt   *namespace.Mount
 	dirRel   func()   // releases a directory description's hold of dirNode
 	tfd      *timerfd // set for a timerfd (f is its readiness pipe's read end)
 	pty      *ptmx    // set for any end of a supervisor terminal (tty.go)
@@ -1401,7 +1433,7 @@ func (g *dguest) startLoc(dirfd int64) (namespace.Loc, lxErrno) {
 	if d.dirNode == nil || d.dirFS == nil {
 		return namespace.Loc{}, lxENOTDIR
 	}
-	return namespace.Loc{FS: d.dirFS, Node: d.dirNode, Path: d.name()}, 0
+	return d.dirAt(), 0
 }
 
 // linkTarget reads gp as a symlink through the overlay (upper wins, whiteouts
@@ -1964,7 +1996,7 @@ func (g *dguest) applyInitDir(cfg Config) error {
 	if gp == "" {
 		gp = "/"
 	}
-	g.setCwd(dirLoc(gp, loc.Node, loc.FS))
+	g.setCwd(dirLoc(gp, loc))
 	return nil
 }
 
@@ -2344,7 +2376,7 @@ func (g *dguest) fchdir(fd int64) int64 {
 	if d.dirNode == nil || d.dirFS == nil {
 		return sErr(lxENOTDIR)
 	}
-	g.setCwd(dirLoc(d.name(), d.dirNode, d.dirFS))
+	g.setCwd(d.dirAt())
 	return 0
 }
 

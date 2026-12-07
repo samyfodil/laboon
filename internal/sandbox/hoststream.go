@@ -338,7 +338,7 @@ func (g *dguest) reopenHost(d *dfile, flags int64) (*dfile, lxErrno) {
 	}
 	nd := &dfile{f: f, gp: d.name(), isDir: d.isDir, stub: -1, ops: d.ops}
 	if d.dirNode != nil {
-		nd.dirNode, nd.dirFS, nd.dirRel = d.dirNode, d.dirFS, core.Hold(d.dirNode)
+		nd.dirNode, nd.dirFS, nd.dirMnt, nd.dirRel = d.dirNode, d.dirFS, d.dirMnt, core.Hold(d.dirNode)
 		if d.dh != nil {
 			nd.dh = dirHandle(d.dirNode)
 		}

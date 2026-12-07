@@ -1,11 +1,14 @@
 // moveroot.c -- a root moved onto / as Linux has it (crun's no-pivot: mount
 // --move . /, chroot .). A task's root is a mount and a place in it: a task
 // that has not chrooted, the mover included, still resolves / in the old
-// root mount and never enters the mount stacked on it, though its mountinfo
-// lists both and a relative walk from a directory in the moved root stays
-// there. chroot(".") from the moved root's top enters it: / and .. at / are
-// the new root, mountinfo shows only its mounts, and a task forked before
-// keeps the old root.
+// root mount, as a walk does not enter what is mounted where it starts,
+// though its mountinfo lists both. ".." at its root, or up to it, enters the
+// mount stacked there, as follow_dotdot steps into the mounts on the place it
+// reaches. A relative walk from a directory in the moved root stays in it
+// and crosses its mounts, and an absolute symlink met there restarts at the
+// task's root. chroot(".") from the moved root's top enters it: / and .. at
+// / are the new root, mountinfo shows only its mounts, and a task forked
+// before keeps the old root.
 #include "t.h"
 #include <sched.h>
 #include <sys/mount.h>
@@ -59,6 +62,10 @@ static int reap(pid_t pid) {
 static void oldview(const char *who) {
     CHECK(exists("/oldmarker") && !exists("/etc/newmarker") && !exists("/sub/inner"), "%s: / is the old root", who);
     CHECK(exists("/nr") && !exists("/nr/etc"), "%s: /nr is the old root's empty directory", who);
+    CHECK(exists("/./oldmarker") && !exists("/./etc/newmarker"), "%s: /. is the old root", who);
+    CHECK(exists("/../etc/newmarker") && exists("/../sub/inner") && !exists("/../oldmarker"),
+          "%s: .. at / enters the root stacked on it", who);
+    CHECK(exists("/nr/../etc/newmarker") && exists("/../proc/self/status"), "%s: so does .. up to /", who);
     CHECK(listed("/") == 2 && listed("/sub") == 1, "%s: mountinfo lists both roots: %d %d", who, listed("/"), listed("/sub"));
     CHECK(linkis("/proc/self/root", "/"), "%s: /proc/self/root", who);
 }
@@ -107,6 +114,7 @@ int main(void) {
     CHECK(touch("/oldmarker"), "old root marker");
     CHECK(tmpfs("/nr") && mk("/nr/etc") && touch("/nr/etc/newmarker") && mk("/nr/proc"), "new root");
     CHECK(tmpfs("/nr/sub") && touch("/nr/sub/inner"), "a mount in it");
+    CHECK(symlink("/oldmarker", "/nr/abs") == 0 && symlink("/etc/newmarker", "/nr/abs2") == 0, "absolute links in it");
     CHECK(mount("proc", "/nr/proc", "proc", 0, 0) == 0, "its proc");
     chrooted();
 
@@ -130,8 +138,13 @@ int main(void) {
     CHECK(cwdis("/"), "the mover's cwd reads /");
     CHECK(exists("etc/newmarker") && exists("../etc/newmarker") && !exists("../oldmarker"),
           "a relative walk from the moved root stays in it");
+    CHECK(exists("sub/inner") && exists("proc/self/status") && exists("./sub/../sub/inner"),
+          "and crosses its mounts");
+    CHECK(exists("abs") && !exists("abs2"), "an absolute link there restarts at the old root");
     CHECK(faccessat(newroot, "etc/newmarker", F_OK, 0) == 0 && faccessat(newroot, "/etc/newmarker", F_OK, 0) != 0,
           "openat from it: relative in the new root, absolute in the old");
+    CHECK(faccessat(newroot, "sub/inner", F_OK, 0) == 0 && faccessat(newroot, "../oldmarker", F_OK, 0) != 0,
+          "a descriptor opened before the move walks in the moved root");
     CHECK(tmpfs("/after") && touch("/after/f") && exists("/after/f"), "a mount made on the old root");
     CHECK(listed("/after") == 1, "is listed");
 
@@ -142,6 +155,7 @@ int main(void) {
     CHECK(chroot(".") == 0 && chdir("/") == 0, "chroot into it");
     CHECK(exists("/etc/newmarker") && exists("/sub/inner") && !exists("/oldmarker") && !exists("/after"), "/ is the new root");
     CHECK(exists("/../etc/newmarker") && !exists("/../oldmarker"), ".. at / stays");
+    CHECK(!exists("/abs") && exists("/abs2"), "an absolute link restarts at the new root");
     CHECK(exists("/proc/self/status") && linkis("/proc/self/root", "/") && cwdis("/"), "its proc, root and cwd");
     CHECK(exists("/proc/self/root/etc/newmarker"), "through /proc/self/root");
     CHECK(listed("/") == 1 && listed("/proc") == 1 && listed("/sub") == 1 && listed("") == 3,

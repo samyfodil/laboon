@@ -1070,7 +1070,7 @@ func (t *dguest) fdNode(d *dfile) *pnode {
 func (d *dfile) heldDir() (namespace.Loc, bool) {
 	switch {
 	case d.dirNode != nil && d.dirFS != nil:
-		return namespace.Loc{FS: d.dirFS, Node: d.dirNode, Path: d.name()}, true
+		return d.dirAt(), true
 	case d.fx.opath && d.isDir && d.path.Node != nil:
 		l := d.path
 		l.Path = d.name()

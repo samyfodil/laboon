@@ -98,6 +98,12 @@ func TestOverMount(t *testing.T) { runC(t, "overmount.c", "ALL OK") }
 
 // A root moved onto / is a mount stacked on the old root: a task that has not
 // chrooted, the mover and a task forked before included, keeps the old root
-// at /, a relative walk from the moved root stays in it, and chroot(".")
-// there enters it, with its own / and .., /proc/self/root and mountinfo.
+// at /, though ".." there enters the moved root, a relative walk from the
+// moved root stays in it and crosses its mounts, and chroot(".") there
+// enters it, with its own / and .., /proc/self/root and mountinfo.
 func TestMoveOntoRoot(t *testing.T) { runC(t, "moveroot.c", "ALL OK") }
+
+// A directory held in a covered mount walks in that mount and its own mounts,
+// ".." from its root climbs above the mount point, where the covering mount
+// is entered, and ".." up to the covered root enters the mount stacked there.
+func TestCoveredMountWalk(t *testing.T) { runC(t, "mntcover.c", "ALL OK") }
