@@ -124,7 +124,7 @@ func init() {
 // each with the mounts on it (pivotMounts), and each process of the namespace
 // whose root or working directory is the old root moves to the new one.
 func (g *dguest) pivotRoot(newAddr, oldAddr uint64) int64 {
-	if !g.capableFs(capSysAdmin) {
+	if !g.mayMount() {
 		return sErr(lxEPERM)
 	}
 	nl, e := g.enterable(newAddr)
@@ -235,7 +235,7 @@ func (g *dguest) mount(srcAddr, tgtAddr, fsAddr, flags, dataAddr uint64) int64 {
 	case flags&msBind == 0 && flags&propagation != 0:
 		return g.changePropagation(tgtAddr, flags&^perMount)
 	}
-	if !g.ps.cred.capable(capSysAdmin) {
+	if !g.mayMount() {
 		return sErr(lxEPERM)
 	}
 	if flags&(msBind|msMove) == msMove {
@@ -443,7 +443,7 @@ func (g *dguest) remount(tgtAddr, flags, dataAddr uint64) int64 {
 	if i < 0 && !tmp {
 		return 0
 	}
-	if !g.ps.cred.capable(capSysAdmin) {
+	if !g.mayMount() {
 		return sErr(lxEPERM)
 	}
 	if e := g.remountMount(loc, flags); e != 0 {
@@ -1240,6 +1240,9 @@ func (g *dguest) umount2(tgtAddr, flags uint64) int64 {
 		return sErr(e)
 	}
 	walked(g, "umount", root)
+	if !g.mayMount() {
+		return sErr(lxEPERM)
+	}
 	fs := g.dfs
 	fs.dynMu.Lock()
 	idx := -1

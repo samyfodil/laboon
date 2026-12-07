@@ -201,19 +201,20 @@ func (g *dguest) withCreds(f func(c *creds) int64) int64 {
 }
 
 // ptraceMayAccess is Linux's PTRACE_MODE_ATTACH_REALCREDS check of me against
-// t: same real ids all round, t dumpable and holding no capability me lacks,
-// or else CAP_SYS_PTRACE. The caller holds mu.
+// t: same real ids all round, t dumpable, in me's user namespace and holding
+// no capability me lacks, or else CAP_SYS_PTRACE over t's user namespace. The
+// caller holds mu.
 func ptraceMayAccess(me, t *pstate) bool {
 	if me == t {
 		return true
 	}
 	c, tc := &me.cred, &t.cred
-	if c.capable(capSysPtrace) {
+	if c.nsCapable(tc.userns, capSysPtrace) {
 		return true
 	}
 	return is(c.ruid, tc.ruid) && is(c.ruid, tc.euid) && is(c.ruid, tc.suid) &&
 		is(c.rgid, tc.rgid) && is(c.rgid, tc.egid) && is(c.rgid, tc.sgid) &&
-		t.dumpable == 1 && tc.capPrm&^c.capPrm == 0
+		t.dumpable == 1 && c.userns == tc.userns && tc.capPrm&^c.capPrm == 0
 }
 
 func (g *dguest) setuid(uid uint32) int64 {
@@ -634,18 +635,18 @@ func (g *dguest) unshareNs(flags int64) {
 	if flags&lxCloneNewPid != 0 {
 		// unshare(CLONE_NEWPID) does not move the caller; its next children
 		// become pid 1 (then 2, ...) in a new pid namespace.
-		n.pidChild = g.ps.ns.child(fs.nextNsID)
+		n.pidChild = g.ps.ns.child(fs.nextNsID, g.ps.cred.userns)
 		fs.nextNsID++
 	}
 	if flags&lxCloneNewNet != 0 {
 		// unshare(CLONE_NEWNET) moves the caller into a new empty network
 		// namespace, cutting it off from the host network.
-		n.net = fs.newNetns()
+		n.net = fs.newNetns(g.ps.cred.userns)
 	}
 	if flags&lxCloneNewUts != 0 {
 		// unshare(CLONE_NEWUTS) gives the caller a private copy of the node and
 		// domain names.
-		n.uts = n.uts.clone(fs.nextNsID)
+		n.uts = n.uts.clone(fs.nextNsID, g.ps.cred.userns)
 		fs.nextNsID++
 	}
 	if flags&lxCloneNewIpc != 0 {

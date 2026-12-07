@@ -237,18 +237,21 @@ func (g *dguest) rootLoc() namespace.Loc {
 	return namespace.Loc{}
 }
 
-// chroot sets the process root. Like Linux it needs CAP_SYS_ADMIN and leaves
-// the working directory where it was (now possibly outside the new root, which
-// a following chdir fixes). Chromium's sandbox chroots to an empty directory to
-// drop filesystem access; the re-rooting is real, so a later path lookup under
-// the old tree no longer resolves.
+// chroot sets the process root. Like Linux it needs CAP_SYS_CHROOT, checked
+// after the walk, and leaves the working directory where it was (now possibly
+// outside the new root, which a following chdir fixes). Chromium's sandbox
+// chroots to an empty directory to drop filesystem access; the re-rooting is
+// real, so a later path lookup under the old tree no longer resolves.
 func (g *dguest) chroot(pathAddr uint64) int64 {
-	if !g.capableFs(capSysAdmin) {
-		return sErr(lxEPERM)
-	}
 	loc, e := g.enterable(pathAddr)
 	if e != 0 {
 		return sErr(e)
+	}
+	g.dfs.mu.Lock()
+	ok := g.ps.cred.capable(capSysChroot)
+	g.dfs.mu.Unlock()
+	if !ok {
+		return sErr(lxEPERM)
 	}
 	g.setRoot(loc)
 	return 0
@@ -303,11 +306,22 @@ func (t *dguest) rootWhere(g *dguest) string {
 	return "/"
 }
 
-// capableFs reports whether the process holds a capability, for the fs layer.
-func (g *dguest) capableFs(cap uint) bool {
+// capableFs reports whether the process holds a capability over user
+// namespace u, for the fs layer.
+func (g *dguest) capableFs(cap uint, u *userNs) bool {
 	g.dfs.mu.Lock()
 	defer g.dfs.mu.Unlock()
-	return g.ps.cred.capable(cap)
+	return g.ps.cred.nsCapable(u, cap)
+}
+
+// mayMount is Linux's may_mount: CAP_SYS_ADMIN over the user namespace that
+// owns the caller's mount namespace.
+func (g *dguest) mayMount() bool {
+	fs := g.dfs
+	fs.dynMu.Lock()
+	owner := fs.mntOwner[g.mntns()]
+	fs.dynMu.Unlock()
+	return g.capableFs(capSysAdmin, owner)
 }
 
 func (g *dguest) cwdRef() *dirRef {
@@ -996,7 +1010,7 @@ func (g *dguest) mknodat(dirfd int64, pathAddr uint64, mode uint32, dev uint64) 
 		// A container runtime populates the container's /dev with the standard
 		// device nodes. The backend holds a device as a placeholder plus its
 		// number in the overlay metadata; open maps the number to a host device.
-		if !g.ps.cred.capable(capMknod) {
+		if !g.capableFs(capMknod, nil) {
 			return sErr(lxEPERM)
 		}
 		if mode&lxSIFMT == lxSIFCHR {

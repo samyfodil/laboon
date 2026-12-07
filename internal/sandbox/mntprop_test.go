@@ -205,6 +205,12 @@ func TestUserNamespaceMaps(t *testing.T) { runC(t, "usermap.c", "ALL OK") }
 // open of setgroups needs CAP_SYS_ADMIN over the namespace.
 func TestUserNamespaceMapOpener(t *testing.T) { runC(t, "idmapopen.c", "ALL OK") }
 
+// Capabilities are checked in the user namespace Linux checks them in: the
+// one owning the mount or UTS namespace changed, the target process's, the
+// initial one for device nodes and priorities, and only over files whose
+// owner the caller's namespace maps.
+func TestUserNamespaceCapabilities(t *testing.T) { runC(t, "nscaps.c", "ALL OK") }
+
 // A mount covers the mounts below its mount point until it goes, and a root
 // moved onto / hides the old root's mounts from a chroot into it, its
 // mountinfo and a setns into its namespace.

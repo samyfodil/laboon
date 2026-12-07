@@ -1543,16 +1543,17 @@ func (sr *sigRun) killTargets(g *dguest, pid int) []*sigProc {
 	return out
 }
 
-// killOK reports whether g may send sig to process tgid, per kill(2): privileged
-// (CAP_KILL), or the sender's real or effective uid equals the target's real or
-// saved uid, or SIGCONT within the same session. The caller holds dfs.mu.
+// killOK reports whether g may send sig to process tgid, per kill(2): CAP_KILL
+// over the target's user namespace, or the sender's real or effective uid
+// equals the target's real or saved uid, or SIGCONT within the same session.
+// The caller holds dfs.mu.
 func (g *dguest) killOK(tgid, sig int) bool {
 	t := g.dfs.pt[tgid]
 	if t == nil {
 		return true // gone/zombie: let send resolve it, no creds to judge
 	}
 	c, tc := &g.ps.cred, &t.cred
-	if c.capable(capKill) {
+	if c.nsCapable(tc.userns, capKill) {
 		return true
 	}
 	if is(c.euid, tc.ruid, tc.suid) || is(c.ruid, tc.ruid, tc.suid) {

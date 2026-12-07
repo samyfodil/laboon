@@ -53,7 +53,7 @@ func TestNsBindWalkedNetnsEnds(t *testing.T) {
 					in = append(in, p.g)
 				}
 			}
-			id := fs.newNetns()
+			id := fs.newNetns(nil)
 			fs.mu.Unlock()
 			for _, t := range in {
 				t.setNetns(id)

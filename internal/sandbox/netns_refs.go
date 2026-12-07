@@ -47,6 +47,7 @@ func (fs *dfs) netRelease(id int32) {
 	last := fs.netRefs[id] <= 0
 	if last {
 		delete(fs.netRefs, id)
+		delete(fs.netOwner, id)
 	}
 	fs.netRefMu.Unlock()
 	if n := fs.netReady.Load(); last && n != nil {
@@ -56,11 +57,27 @@ func (fs *dfs) netRelease(id int32) {
 	}
 }
 
-// newNetns is a fresh, empty network namespace id; the caller holds fs.mu.
-func (fs *dfs) newNetns() int32 {
+// newNetns is a fresh, empty network namespace id, made in user namespace
+// owner; the caller holds fs.mu.
+func (fs *dfs) newNetns(owner *userNs) int32 {
 	id := int32(fs.nextNsID)
 	fs.nextNsID++
+	if owner != nil {
+		fs.netRefMu.Lock()
+		if fs.netOwner == nil {
+			fs.netOwner = map[int32]*userNs{}
+		}
+		fs.netOwner[id] = owner
+		fs.netRefMu.Unlock()
+	}
 	return id
+}
+
+// netnsOwner is the user namespace network namespace id was made in.
+func (fs *dfs) netnsOwner(id int32) *userNs {
+	fs.netRefMu.Lock()
+	defer fs.netRefMu.Unlock()
+	return fs.netOwner[id]
 }
 
 // nsHold is a socket's hold on the namespace it was made in.

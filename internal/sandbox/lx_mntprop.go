@@ -782,7 +782,7 @@ func (g *dguest) changePropagation(tgtAddr, flags uint64) int64 {
 	default:
 		return sErr(lxEINVAL)
 	}
-	if !g.ps.cred.capable(capSysAdmin) {
+	if !g.mayMount() {
 		return sErr(lxEPERM)
 	}
 	loc, e := g.lookupLoc(lxAtFdcwd, tgtAddr, true)
