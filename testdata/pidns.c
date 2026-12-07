@@ -7,25 +7,35 @@
 #include <sched.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <sys/mount.h>
 #include <sys/wait.h>
 #include <sys/types.h>
 
 static int pfd[2];
 
+static int statpid(const char *path) {
+	int pid = -1;
+	FILE *f = fopen(path, "r");
+	if (f) {
+		if (fscanf(f, "%d", &pid) != 1) pid = -1;
+		fclose(f);
+	}
+	return pid;
+}
+
 static int child_fn(void *arg) {
 	pid_t self = getpid();
 	pid_t parent = getppid();
-	// /proc resolves in this namespace: self and its namespace pid 1 are both
-	// us, and /proc/self/stat reports pid 1 (the namespace view).
-	int b = open("/proc/1/stat", O_RDONLY);
-	int statpid = -1;
-	FILE *sf = fopen("/proc/self/stat", "r");
-	if (sf) {
-		if (fscanf(sf, "%d", &statpid) != 1) statpid = -1;
-		fclose(sf);
-	}
-	int procOK = b >= 0 && statpid == 1;
-	if (b >= 0) close(b);
+	// The inherited /proc was mounted in the outer namespace and keeps showing
+	// it: self is our outer pid and /proc/1 is the outer init. A proc mounted
+	// from in here shows this namespace, where we are 1.
+	int outer = statpid("/proc/self/stat");
+	int init = statpid("/proc/1/stat");
+	int inner = -1;
+	if (unshare(CLONE_NEWNS) == 0 && mount("none", "/", 0, MS_REC | MS_PRIVATE, 0) == 0 &&
+	    mount("proc", "/proc", "proc", 0, 0) == 0)
+		inner = statpid("/proc/self/stat");
+	int procOK = init == 1 && inner == 1;
 	// A grandchild forked here is pid 2 in this namespace.
 	pid_t grand = fork();
 	if (grand == 0) {
@@ -34,7 +44,7 @@ static int child_fn(void *arg) {
 	int st = 0;
 	waitpid(grand, &st, 0);
 	int grandOK = WIFEXITED(st) && WEXITSTATUS(st) == 0;
-	int report[4] = {(int)self, (int)parent, grandOK, procOK};
+	int report[5] = {(int)self, (int)parent, grandOK, procOK, outer};
 	write(pfd[1], report, sizeof report);
 	_exit(0);
 }
@@ -48,7 +58,7 @@ int main(void) {
 		perror("clone(CLONE_NEWPID)");
 		return 11;
 	}
-	int report[4] = {0, 0, 0, 0};
+	int report[5] = {0, 0, 0, 0, 0};
 	if (read(pfd[0], report, sizeof report) != (ssize_t)sizeof report) return 12;
 	int st = 0;
 	pid_t w = waitpid(kid, &st, 0);
@@ -72,8 +82,8 @@ int main(void) {
 		fprintf(stderr, "parent sees child as pid 1 (namespaces not separated)\n");
 		return 17;
 	}
-	if (!report[3]) {
-		fprintf(stderr, "/proc/self or /proc/1 did not resolve inside the namespace\n");
+	if (report[4] != kid || !report[3]) {
+		fprintf(stderr, "inherited /proc/self is %d want %d, or /proc/1 is not init, or a new proc is not pid 1\n", report[4], kid);
 		return 18;
 	}
 
