@@ -282,9 +282,6 @@ func rlimPages(b, page uint64) uint64 {
 
 func init() {
 	syscalls[lxShmget] = func(g *dguest, a [6]uint64) int64 { return g.ipc().shmget(g, int32(a[0]), a[1], int64(a[2])) }
-	syscalls[lcShmat] = func(g *dguest, a [6]uint64) int64 { return g.ipc().shmat(g, int(int32(a[0])), int64(a[1])) }
-	syscalls[lcShmAttached] = func(g *dguest, a [6]uint64) int64 { return g.ipc().attached(g, int(int32(a[0]))) }
-	syscalls[lcShmGone] = func(g *dguest, a [6]uint64) int64 { return shmGone(g, a[0]) }
 	syscalls[lxShmctl] = func(g *dguest, a [6]uint64) int64 { return g.ipc().shmctl(g, int(int32(a[0])), int64(a[1]), a[2]) }
 	syscalls[lxSemget] = func(g *dguest, a [6]uint64) int64 {
 		return g.ipc().semget(g, int32(a[0]), int64(int32(a[1])), int64(a[2]))
@@ -661,7 +658,7 @@ type shmSeg struct {
 	ctime   int64
 	cpid    taskPid
 	lpid    taskPid
-	nattch  int
+	nattch  int // the mappings of its attachments: Linux counts each VMA (shm_open)
 	removed bool
 	lockBy  ucKey  // whom SHM_LOCK charged, while SHM_LOCKED
 	locked  uint64 // the pages it charged
@@ -669,11 +666,14 @@ type shmSeg struct {
 
 // shmAttach is one process's attachment, for shmdt and fork/exit accounting.
 // It holds the namespace the segment is in, as Linux's shm_file_data does,
-// so the segment stays though the process leaves that namespace.
+// so the segment stays though the process leaves that namespace. parts
+// counts its mappings in the process, which a partial munmap or mprotect
+// splits on Linux; a stub that serves shmat keeps an attachment one part.
 type shmAttach struct {
-	id  int
-	seg *shmSeg
-	ns  *ipcNS
+	id    int
+	seg   *shmSeg
+	ns    *ipcNS
+	parts int
 }
 
 // attach records one more attachment of segment id; ns.mu is held.
@@ -682,7 +682,7 @@ func (ns *ipcNS) attach(id int, s *shmSeg, pid taskPid) *shmAttach {
 	s.atime = now()
 	s.lpid = pid
 	ns.get()
-	return &shmAttach{id: id, seg: s, ns: ns}
+	return &shmAttach{id: id, seg: s, ns: ns, parts: 1}
 }
 
 func (ns *ipcNS) shmget(g *dguest, key int32, size uint64, flg int64) int64 {
@@ -753,38 +753,6 @@ func (shmOps) mapObject(d *dfile, _ bool, fn func(int, io.ReaderAt) error) (bool
 
 func pageUp(n uint64) uint64 { return (n + darwinPage - 1) &^ (darwinPage - 1) }
 
-// shmat and shmdt are served in the stub (stub/macos/mem.zig), which maps a
-// segment's file like any shared file mapping. It asks here for the file
-// (lcShmat), reports the mapping made (lcShmAttached), and reports an
-// attachment once none of it is mapped any more (lcShmGone), whether by
-// shmdt, munmap or a mapping over it.
-
-// shmat returns the stub's fd for segment id's file and its size in pages.
-func (ns *ipcNS) shmat(g *dguest, id int, flg int64) int64 {
-	c := g.ipcCaller(ns)
-	ns.mu.Lock()
-	s := ns.shm[id]
-	if s == nil {
-		ns.mu.Unlock()
-		return sErr(lxEINVAL)
-	}
-	if !c.may(&s.perm, shmatAccess(flg)) {
-		ns.mu.Unlock()
-		return sErr(lxEACCES)
-	}
-	s.d.refs.Add(1) // held while sending, against a concurrent IPC_RMID
-	ns.mu.Unlock()
-	defer s.d.unref()
-	// The stub maps the segment itself, so hand it a backing it understands:
-	// a stub fd (a /proc-fd pairing) on Linux and macOS, a duplicated section
-	// handle on Windows. pages counts the stub's own page size.
-	tok, pages, e := g.shmBack(s.d, s.size)
-	if e != 0 {
-		return sErr(e)
-	}
-	return tok | int64(pages)<<32
-}
-
 // shmatAccess is the access shmat with flags flg asks of a segment.
 func shmatAccess(flg int64) int64 {
 	m := int64(ipcRead)
@@ -801,47 +769,36 @@ func shmatAccess(flg int64) int64 {
 // copies keep their parent's names.
 var shmCookies atomic.Uint64
 
-func (ns *ipcNS) attached(g *dguest, id int) int64 {
-	pid := g.taskPid(g.tgid)
-	ns.mu.Lock()
-	s := ns.shm[id]
-	if s == nil {
-		ns.mu.Unlock()
-		return sErr(lxEINVAL)
-	}
-	at := ns.attach(id, s, pid)
-	ns.mu.Unlock()
-	c := shmCookies.Add(1)
-	g.mp.mu.Lock()
-	g.mp.shm[c] = at
-	g.mp.mu.Unlock()
-	return int64(c)
-}
+// detach drops the attachment, all its parts, destroying its segment if it
+// was removed and this was the last, and lets go of its namespace.
+func (at *shmAttach) detach(pid taskPid) { at.close(pid, at.parts, true) }
 
-func shmGone(g *dguest, c uint64) int64 {
-	g.mp.mu.Lock()
-	at := g.mp.shm[c]
-	delete(g.mp.shm, c)
-	g.mp.mu.Unlock()
-	if at != nil {
-		at.detach(g.taskPid(g.tgid))
-	}
-	return 0
-}
-
-// detach drops the attachment, destroying its segment if it was removed and
-// this was the last, and lets go of its namespace.
-func (at *shmAttach) detach(pid taskPid) {
+// open counts one more mapping of the attachment (shm_open).
+func (at *shmAttach) open(pid taskPid) {
 	ns, s := at.ns, at.seg
 	ns.mu.Lock()
-	s.nattch--
+	s.nattch++
+	s.atime = now()
+	s.lpid = pid
+	ns.mu.Unlock()
+}
+
+// close uncounts n mappings of the attachment (shm_close), destroying its
+// segment if it was removed and they were the last; gone, the attachment
+// has no mapping left and lets go of its namespace.
+func (at *shmAttach) close(pid taskPid, n int, gone bool) {
+	ns, s := at.ns, at.seg
+	ns.mu.Lock()
+	s.nattch -= n
 	s.dtime = now()
 	s.lpid = pid
 	if s.nattch == 0 && (s.removed || ns.lim.rmidForced != 0) {
 		ns.removeShm(at.id, s)
 	}
 	ns.mu.Unlock()
-	ns.put()
+	if gone {
+		ns.put()
+	}
 }
 
 // removeShm destroys segment id with its key; ns.mu is held.
@@ -1042,7 +999,7 @@ func (m *memProc) forkShm(c *memProc, g *dguest) {
 	m.mu.Lock()
 	ats := make(map[uint64]*shmAttach, len(m.shm))
 	for a, at := range m.shm {
-		ats[a] = &shmAttach{id: at.id, seg: at.seg, ns: at.ns}
+		ats[a] = &shmAttach{id: at.id, seg: at.seg, ns: at.ns, parts: at.parts}
 	}
 	m.mu.Unlock()
 	if len(ats) == 0 {
@@ -1051,7 +1008,7 @@ func (m *memProc) forkShm(c *memProc, g *dguest) {
 	pid := g.taskPid(g.tgid)
 	for _, at := range ats {
 		at.ns.mu.Lock()
-		at.seg.nattch++
+		at.seg.nattch += at.parts
 		at.seg.atime = now()
 		at.seg.lpid = pid
 		at.ns.mu.Unlock()
@@ -1065,10 +1022,7 @@ func (m *memProc) forkShm(c *memProc, g *dguest) {
 // detachAll drops every attachment: at exit (the mappings die with the
 // process) and at exec (the stub unmaps them as it resets).
 func (m *memProc) detachAll(g *dguest) {
-	m.mu.Lock()
-	ats := m.shm
-	m.shm = map[uint64]*shmAttach{}
-	m.mu.Unlock()
+	ats := m.takeShm(g)
 	if len(ats) == 0 {
 		return
 	}
