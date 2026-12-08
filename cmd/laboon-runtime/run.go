@@ -15,8 +15,6 @@ import (
 	"github.com/samyfodil/laboon/filesystems/hostfs"
 )
 
-const defaultStateRoot = "/run/laboon-runtime"
-
 // specOptions maps an OCI bundle to the laboon run: the program is the first
 // process arg, resolved inside the bundle's rootfs, with its env, working
 // directory, user and bind mounts.

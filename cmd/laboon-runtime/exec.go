@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"syscall"
 
 	"github.com/samyfodil/laboon"
 )
@@ -50,7 +49,7 @@ func cmdExec(root string, args []string) int {
 		self, _ := os.Executable()
 		cmd := exec.Command(self, "__exec", s.Rootfs, pf)
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		detachCmd(cmd)
 		if err := cmd.Start(); err != nil {
 			die(err)
 		}
