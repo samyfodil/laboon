@@ -164,7 +164,7 @@ func init() {
 	syscalls[lxReadlinkat] = func(g *dguest, a [6]uint64) int64 { return g.readlinkat(int64(a[0]), a[1], a[2], int64(a[3])) }
 	// statx(dirfd, path, flags, mask, buf); mask (a[3]) ignored — we
 	// always report STATX_BASIC_STATS.
-	syscalls[lxStatx] = func(g *dguest, a [6]uint64) int64 { return g.statx(int64(a[0]), a[1], int64(a[2]), a[4]) }
+	syscalls[lxStatx] = func(g *dguest, a [6]uint64) int64 { return g.statx(int64(a[0]), a[1], int64(a[2]), a[3], a[4]) }
 	syscalls[lxUname] = func(g *dguest, a [6]uint64) int64 { return g.uname(a[0]) }
 	syscalls[lxChdir] = func(g *dguest, a [6]uint64) int64 { return g.chdir(a[0]) }
 	syscalls[lxFchdir] = func(g *dguest, a [6]uint64) int64 { return g.fchdir(int64(a[0])) }

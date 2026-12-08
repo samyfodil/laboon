@@ -1112,7 +1112,7 @@ func (g *dguest) fdNode(d *dfile) *pnode {
 			// gone or unreachable -- runc opens its exec fifo O_PATH before
 			// pivot_root, then reopens it through /proc/self/fd (O_WRONLY) to start
 			// the container, once the fifo sits outside the new root. A followed
-			// stat reports the object's own identity (fdLinkStat), so fstat(fd) and
+			// stat reports the object's own identity (fdLinkObj), so fstat(fd) and
 			// stat(/proc/self/fd/<n>) agree the way a runtime's fifo check expects.
 			l := d.path
 			l.Path = name
@@ -1167,19 +1167,19 @@ func (d *dfile) heldDir() (namespace.Loc, bool) {
 	return namespace.Loc{}, false
 }
 
-// fdLinkStat answers a followed stat of /proc/<pid>/fd/<n> that names an object
-// with no followable path (a pipe, socket, or an O_PATH fd whose name is gone):
-// the kernel's magic link references the open object, so the result is that
-// descriptor's own stat (identity equal to fstat(fd)), not the synthetic link
-// node. A plain fd link to a live name is a symlink and resolves through its
-// name before reaching here. ok is false for any non-fd-link path.
-func (g *dguest) fdLinkStat(gp string) (lxStat, lxErrno, bool) {
+// fdLinkObj is the description a followed stat of /proc/<pid>/fd/<n> answers
+// for when the link names an object with no followable path (a pipe, socket,
+// or an O_PATH fd whose name is gone): the kernel's magic link references the
+// open object, so the result is that descriptor's own stat (identity equal to
+// fstat(fd)), not the synthetic link node. A plain fd link to a live name is a
+// symlink and resolves through its name before reaching here. It is nil for
+// any non-fd-link path.
+func (g *dguest) fdLinkObj(gp string) *dfile {
 	n, e, handled := g.pseudo(gp)
-	if !handled || e != 0 || n.kind != pFdObj || n.fd == nil {
-		return lxStat{}, 0, false
+	if !handled || e != 0 || n.kind != pFdObj {
+		return nil
 	}
-	s, se := g.fdStatOf(n.fd)
-	return s, se, true
+	return n.fd
 }
 
 func (g *dguest) fdTarget(d *dfile) string {

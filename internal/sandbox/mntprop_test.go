@@ -327,3 +327,7 @@ func TestFdLinkTerminal(t *testing.T) { runC(t, "fdtty.c", "ALL OK") }
 // mount, within it once detached, below the reader's chroot; a namespace
 // file's as its nsfs name.
 func TestFdLinkProc(t *testing.T) { runC(t, "fdproc.c", "ALL OK") }
+
+// statx's stx_mnt_id is the id mountinfo and fdinfo show for the object's
+// mount, and STATX_MNT_ID_UNIQUE that mount's 64-bit unique id.
+func TestStatxMount(t *testing.T) { runC(t, "statxmnt.c", "ALL OK") }

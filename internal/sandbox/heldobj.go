@@ -200,6 +200,18 @@ func (g *dguest) mntID(d *dfile) int {
 	return g.fileMount(d, g.fdTarget(d)).ID
 }
 
+// locMntID is the id of the mount of the object at loc, as mountinfo shows it.
+func (g *dguest) locMntID(loc namespace.Loc) int {
+	if loc.Mnt == nil {
+		l, err := g.vns().Resolve(loc.Path, false)
+		if err != nil || l.Mnt == nil {
+			return 0
+		}
+		loc = l
+	}
+	return loc.Mnt.ID
+}
+
 // fileMount is the mount of d's file, whose link reads as target: nsfs for a
 // namespace link, the mount d was opened through, else by its kind a memfd's
 // shm, a pipe's pipefs, a socket's sockfs, for a path (stdio) the mount g's
