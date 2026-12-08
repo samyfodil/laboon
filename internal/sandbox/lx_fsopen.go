@@ -704,10 +704,12 @@ func (g *dguest) openTmpfile(dir namespace.Loc, flags, mode int64) int64 {
 	if flags&lxOAccmod == lxORdonly {
 		return sErr(lxEINVAL)
 	}
-	d, e := g.anonDesc(path.Join(dir.Path, "#tmpfile"), g.createPerm(mode))
+	d, e := g.anonDesc("", g.createPerm(mode))
 	if e != 0 {
 		return sErr(e)
 	}
+	// Linux names it #<ino> in dir, a name no lookup finds (d_tmpfile).
+	d.gp = path.Join(dir.Path, "#"+strconv.FormatUint(d.vn.ID().Ino, 10)) + " (deleted)"
 	d.vmnt = dir.Mnt
 	return g.installD(d, flags)
 }

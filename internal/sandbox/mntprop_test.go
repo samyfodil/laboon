@@ -341,3 +341,7 @@ func TestPtmxPath(t *testing.T) { runC(t, "ptmxpath.c", "ALL OK") }
 // so a write whose buffer faults has removed it too; a write of no bytes
 // removes nothing.
 func TestKillPrivWrite(t *testing.T) { runC(t, "killprivw.c", "ALL OK") }
+
+// /proc/self/fd/<n> of an O_TMPFILE file reads "#<ino> (deleted)" in its
+// directory, as Linux's d_path of it.
+func TestTmpfileLink(t *testing.T) { runC(t, "tmpfilelink.c", "ALL OK") }

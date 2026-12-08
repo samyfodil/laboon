@@ -834,7 +834,7 @@ func fdOfLink(n core.Node) *dfile {
 
 // linkUnnamed gives an O_TMPFILE file a name at np. It has no host name to link,
 // so the name is created in the backend (which copies up its parents) and the
-// file's data copied into it.
+// file's data copied into it; the description stays of the unnamed file.
 func (g *dguest) linkUnnamed(od *dfile, dloc namespace.Loc, np string) int64 {
 	if od.vf == nil {
 		return sErr(lxEBADF)
@@ -856,7 +856,6 @@ func (g *dguest) linkUnnamed(od *dfile, dloc namespace.Loc, np string) int64 {
 	if cerr != nil {
 		return sErr(osErrno(cerr))
 	}
-	od.fx.unnamed = false
 	g.notify(np, inCreate, 0)
 	return 0
 }
