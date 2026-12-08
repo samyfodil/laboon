@@ -23,6 +23,9 @@ const (
 
 	nlmsgError  = 2
 	nlmsgDone   = 3
+	rtmBase     = 16
+	rtmMax      = 123
+	rtnlKindGet = 2 // the low two bits of a request type less rtmBase: new, del, get, set
 	rtmNewlink  = 16
 	rtmDellink  = 17
 	rtmGetlink  = 18
@@ -141,8 +144,11 @@ func isDone(m []byte) bool {
 	return len(m) >= nlmsgHdrLen && uint16(m[4])|uint16(m[5])<<8 == nlmsgDone
 }
 
-// nlReplies answers the netlink requests in req, in order.
-func (g *dguest) nlReplies(req []byte, netns int32) []nlOut {
+// nlReplies answers the routing netlink requests in req, in order. admin is
+// whether both the sender and the socket's opener hold CAP_NET_ADMIN over the
+// socket's network namespace, which every request but a get needs, as
+// Linux's rtnetlink_rcv_msg.
+func (g *dguest) nlReplies(req []byte, netns int32, admin bool) []nlOut {
 	pid := uint32(g.tgid) // replies are addressed to the socket's port id
 	var out []nlOut
 	for off := 0; off+nlmsgHdrLen <= len(req); {
@@ -155,6 +161,11 @@ func (g *dguest) nlReplies(req []byte, netns int32) []nlOut {
 		seq := le32(req[off+8:])
 		rq := req[off : off+l] // the request message, which an error echoes
 		body := req[off+nlmsgHdrLen : off+l]
+		if typ >= rtmBase && typ <= rtmMax && (typ-rtmBase)&3 != rtnlKindGet && len(body) > 0 && !admin {
+			out = append(out, nlOut{dgram: nlErr(seq, pid, lxEPERM, rq)})
+			off += (l + 3) &^ 3
+			continue
+		}
 		// Every namespace is answered from its model. netns is the namespace of
 		// the socket the request came on (captured at socket time), not the
 		// caller's current one -- a runtime makes a socket inside the container
@@ -372,8 +383,9 @@ const (
 )
 
 // ifIoctl serves the SIOCGIF* requests (struct ifreq at arg, or struct
-// ifconf for SIOCGIFCONF). ok is false for any other request.
-func (g *dguest) ifIoctl(req, arg uint64) (int64, bool) {
+// ifconf for SIOCGIFCONF) and SIOCSIFFLAGS, on a socket of network namespace
+// netns. ok is false for any other request.
+func (g *dguest) ifIoctl(req, arg uint64, netns int32) (int64, bool) {
 	switch req {
 	case lxSiocgifconf:
 		return g.ifconf(arg), true
@@ -384,6 +396,9 @@ func (g *dguest) ifIoctl(req, arg uint64) (int64, bool) {
 		b, err := g.readMem(arg, ifreqSize)
 		if err != nil {
 			return sErr(lxEFAULT), true
+		}
+		if !g.netCapable(netns, capNetAdmin) {
+			return sErr(lxEPERM), true // devinet_ioctl, dev_ioctl
 		}
 		if cstr(b[:16]) != "lo" {
 			return sErr(lxENODEV), true

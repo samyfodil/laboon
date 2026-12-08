@@ -863,7 +863,7 @@ func (g *dguest) opener() opener {
 	c, dac := dacCredOf(&g.ps.cred)
 	u := g.ps.cred
 	u.groups = slices.Clone(u.groups)
-	return opener{cred: c, dac: dac, ucred: u, cgns: g.namespaces().cgns}
+	return opener{cred: c, dac: dac, ucred: u, cgns: g.namespaces().cgns.group()}
 }
 
 type memFile struct {

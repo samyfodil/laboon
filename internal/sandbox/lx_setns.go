@@ -46,7 +46,7 @@ type nsRef struct {
 	uts  *utsState
 	ipc  *ipcNS
 	pid  *pidns
-	cg   *cgGroup
+	cg   *cgNs
 	user *userNs
 }
 
@@ -196,9 +196,10 @@ func (g *dguest) mayJoin(kinds int64, ref nsRef, net int32) lxErrno {
 		return lxEPERM // ipcns_install: CAP_SYS_ADMIN over the user namespace it was made in too
 	}
 	if kinds&setnsNewUts != 0 && !c.nsCapable(ref.uts.userns(), capSysAdmin) ||
+		kinds&setnsNewCgroup != 0 && !c.nsCapable(ref.cg.userns(), capSysAdmin) ||
 		kinds&setnsNewPid != 0 && !c.nsCapable(ref.pid.userns(), capSysAdmin) ||
 		kinds&setnsNewNet != 0 && !c.nsCapable(g.dfs.netnsOwner(net), capSysAdmin) {
-		return lxEPERM // utsns_install, pidns_install, netns_install
+		return lxEPERM // utsns_install, cgroupns_install, pidns_install, netns_install
 	}
 	if kinds == setnsNewNs && !own {
 		return lxEINVAL

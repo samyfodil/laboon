@@ -76,6 +76,9 @@ func (g *dguest) setsockopt(fd int64, level, name int, val uint64, vlen int64) i
 	} else if !(level == lxSolSocket && (name == 25 || name == lxSoLinger)) {
 		return sErr(lxEINVAL)
 	}
+	if e := g.maySetsockopt(s.netns, level, name, v); e != 0 {
+		return sErr(e)
+	}
 	n := s.n
 	n.mu.Lock()
 	defer n.mu.Unlock()

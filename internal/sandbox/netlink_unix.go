@@ -15,6 +15,7 @@ import (
 type netlinkState struct {
 	peer    int         // host end the replies are written into
 	proto   int         // NETLINK_ROUTE (0) or NETLINK_NETFILTER
+	admin   bool        // its opener held CAP_NET_ADMIN over its network namespace
 	overrun atomic.Bool // replies were dropped: the next receive fails with ENOBUFS
 	dump    *nlDump
 }
@@ -35,8 +36,8 @@ func (g *dguest) netlinkSocket(typ, proto, flags int) int64 {
 	unix.SetNonblock(fds[1], true)
 	d := newSockFile(fds[0], lxAFNetlink, typ, proto)
 	unix.SetsockoptInt(fds[0], unix.SOL_SOCKET, unix.SO_RCVBUF, 1<<20)
-	d.sk.nl = &netlinkState{peer: fds[1], proto: proto, dump: newNlDump(g.guestPageSize())}
 	d.sk.netns = g.netns() // a netlink socket works in the netns it was created in
+	d.sk.nl = &netlinkState{peer: fds[1], proto: proto, dump: newNlDump(g.guestPageSize()), admin: g.netCapable(d.sk.netns, capNetAdmin)}
 	d.sk.nsRef.set(g.dfs, d.sk.netns)
 	return g.installSock(d, flags)
 }
@@ -52,7 +53,8 @@ func (g *dguest) netlinkSend(d *dfile, iovs [][2]uint64) int64 {
 	if d.sk.nl.proto == netlinkNetfilter {
 		reply = g.nftReplies
 	}
-	for _, dg := range d.sk.nl.dump.queue(reply(req, d.sk.netns), uint32(g.tgid)) {
+	admin := d.sk.nl.admin && g.netCapable(d.sk.netns, capNetAdmin)
+	for _, dg := range d.sk.nl.dump.queue(reply(req, d.sk.netns, admin), uint32(g.tgid)) {
 		if !d.sk.nl.put(dg) {
 			break
 		}

@@ -669,7 +669,7 @@ func (g *dguest) unshareNs(flags int64) {
 	if flags&lxCloneNewCgroup != 0 {
 		// unshare(CLONE_NEWCGROUP) roots the caller's cgroup namespace at its
 		// cgroup: /proc/<pid>/cgroup and a cgroup2 mount it makes start there.
-		n.cgns = fs.cgStore().cgOf(g.ps)
+		n.cgns = &cgNs{root: fs.cgStore().cgOf(g.ps), owner: g.ps.cred.userns}
 	}
 	g.setNsproxy(n, &left)
 	fs.mu.Unlock()

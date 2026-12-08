@@ -228,6 +228,9 @@ func (g *dguest) setsockopt(fd int64, level, name int, val uint64, vlen int64) i
 	default:
 		return sErr(lxEINVAL)
 	}
+	if e := g.maySetsockopt(sk.netns, level, name, v); e != 0 {
+		return sErr(e)
+	}
 	switch om.kind {
 	case optNoop, optRecv:
 		if om.kind == optRecv {

@@ -50,9 +50,9 @@ func FuzzNftReplies(f *testing.F) {
 	f.Add(nlMsg(nfnlSubsysNftables<<8|nftMsgGetGen, 0, 1, 0, nfgen(0)))
 	f.Fuzz(func(t *testing.T, req []byte) {
 		g := &dguest{dfs: &dfs{}}
-		g.nftReplies(req, 0)
-		g.nftReplies(req, 1)
-		g.nftReplies(req, 0)
+		g.nftReplies(req, 0, true)
+		g.nftReplies(req, 1, true)
+		g.nftReplies(req, 0, true)
 		checkNlUsed(t, g.netState())
 	})
 }
@@ -85,7 +85,7 @@ func TestNftBudget(t *testing.T) {
 		return nlMsg(nfnlSubsysNftables<<8|msg, nlmFAck, 1, 0, body)
 	}
 	errno := func(req []byte) int32 {
-		out := g.nftReplies(req, 0)
+		out := g.nftReplies(req, 0, true)
 		if len(out) != 1 || len(out[0].dgram) < nlmsgHdrLen+4 {
 			t.Fatalf("want one ack, got %d replies", len(out))
 		}
@@ -130,9 +130,9 @@ func FuzzNlReplies(f *testing.F) {
 	f.Add(nlMsg(rtmNewlink, 1, 1, 0, append(make([]byte, 16), rtattr(iflaIfname, cstrb("br0"))...)))
 	f.Fuzz(func(t *testing.T, req []byte) {
 		g := &dguest{dfs: &dfs{}}
-		g.nlReplies(req, 1)
-		g.nlReplies(req, 2)
-		g.nlReplies(req, 1)
+		g.nlReplies(req, 1, true)
+		g.nlReplies(req, 2, true)
+		g.nlReplies(req, 1, true)
 		checkNlUsed(t, g.netState())
 	})
 }

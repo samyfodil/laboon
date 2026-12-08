@@ -236,6 +236,21 @@ func TestUserNamespaceMapOpener(t *testing.T) { runC(t, "idmapopen.c", "ALL OK")
 // owner the caller's namespace maps.
 func TestUserNamespaceCapabilities(t *testing.T) { runC(t, "nscaps.c", "ALL OK") }
 
+// setns into a cgroup namespace needs CAP_SYS_ADMIN over the user namespace
+// that made it as well as in the caller's own.
+func TestCgroupNamespaceOwner(t *testing.T) { runC(t, "cgnsowner.c", "ALL OK") }
+
+// /proc/sys/kernel/hostname and domainname are the global root's to write,
+// by its euid alone, as sysctls of the initial namespace's table.
+func TestUTSSysctls(t *testing.T) { runC(t, "utssysctl.c", "ALL OK") }
+
+// The network capabilities are checked over the user namespace owning the
+// socket's network namespace: binding a port below its
+// ip_unprivileged_port_start, raw and packet sockets, rtnetlink changes,
+// nfnetlink, SIOCSIFFLAGS and the privileged socket options; BPF loads and
+// the forced buffer sizes need the initial namespace's.
+func TestNetCapabilities(t *testing.T) { runC(t, "netcaps.c", "ALL OK") }
+
 // A file's mode and explicit times are its owner's or CAP_FOWNER's to change,
 // a touch also anyone's who may write it; chmod and chown drop set-group-ID
 // for a caller outside the group without CAP_FSETID.

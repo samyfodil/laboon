@@ -263,14 +263,17 @@ func (g *dguest) socket(family, typ, proto int) int64 {
 		}
 		return g.netlinkSocket(typ&0xf, proto, typ&^0xf)
 	}
-	dw, ok := dwFamily(family)
-	if !ok {
-		return sErr(lxEAFNOSUPPORT)
-	}
 	flags := typ &^ 0xf
 	base := typ & 0xf
 	if flags&^(lxSockNonblock|lxSockCloexec) != 0 {
 		return sErr(lxEINVAL)
+	}
+	if e := g.mayRawSocket(family, base, proto); e != 0 {
+		return sErr(e)
+	}
+	dw, ok := dwFamily(family)
+	if !ok {
+		return sErr(lxEAFNOSUPPORT)
 	}
 	if family != lxAFUnix && !g.hostNet() {
 		// A non-host network namespace, or a run without networking, has no
@@ -297,8 +300,8 @@ func (g *dguest) socket(family, typ, proto int) int64 {
 	if base == lxSockRaw && family != lxAFUnix {
 		// A raw socket writes its own IP header, whose destination the egress
 		// policy never sees, and reads every packet of its protocol the host
-		// gets: refused as Linux refuses it without CAP_NET_RAW, whatever the
-		// supervisor holds.
+		// gets: refused even to a guest holding CAP_NET_RAW (mayRawSocket),
+		// with the errno Linux gives one without it.
 		return sErr(lxEPERM)
 	}
 	hbase := base
@@ -309,7 +312,15 @@ func (g *dguest) socket(family, typ, proto int) int64 {
 	if err != nil {
 		return sErr(osErrno(err))
 	}
-	return g.installSock(newSockFile(fd, family, base, proto), flags)
+	d := newSockFile(fd, family, base, proto)
+	d.sk.inNetns(g.dfs, g.netns())
+	return g.installSock(d, flags)
+}
+
+// inNetns makes s a socket of network namespace id, holding it.
+func (s *dsock) inNetns(fs *dfs, id int32) {
+	s.netns = id
+	s.nsRef.set(fs, id)
 }
 
 func (g *dguest) socketpair(family, typ, proto int, svAddr uint64) int64 {
@@ -337,6 +348,8 @@ func (g *dguest) socketpair(family, typ, proto int, svAddr uint64) int64 {
 	}
 	da := newSockFile(fds[0], family, typ, proto)
 	db := newSockFile(fds[1], family, typ, proto)
+	da.sk.inNetns(g.dfs, g.netns())
+	db.sk.inNetns(g.dfs, g.netns())
 	cl := newCredLink(g.curCred())
 	da.sk.cl, da.sk.side, da.sk.sp = cl, 0, sp
 	db.sk.cl, db.sk.side, db.sk.sp = cl, 1, sp
@@ -490,6 +503,11 @@ func (g *dguest) bind(fd int64, addr, addrlen uint64) int64 {
 	raw, e := g.readSockaddr(addr, addrlen)
 	if e != 0 {
 		return sErr(e)
+	}
+	if d.sk.inet() {
+		if e := g.mayBindPort(d.sk.netns, d.sk.family, raw); e != 0 {
+			return sErr(e)
+		}
 	}
 	if d.sk.virt {
 		if vnetStream(d) {
@@ -719,6 +737,7 @@ func (g *dguest) accept4(fd int64, addr, lenAddr uint64, flags int) int64 {
 		peer = nd.sk.peer
 	} else {
 		nd = newSockFile(nfd, d.sk.family, d.sk.typ, d.sk.proto)
+		nd.sk.inNetns(g.dfs, d.sk.netns)
 		if d.sk.family == lxAFUnix {
 			peer = []byte{lxAFUnix, 0}
 			if su, ok := sa.(*unix.SockaddrUnix); ok && su.Name != "" {
@@ -1156,7 +1175,7 @@ func (g *dguest) sockIoctl(d *dfile, req, arg uint64) (int64, bool) {
 	case lxSiocatmark:
 		v, err = unix.IoctlGetInt(hostFd(d.f), hostSIOCATMARK)
 	default:
-		return g.ifIoctl(req, arg)
+		return g.ifIoctl(req, arg, d.sk.netns)
 	}
 	if err != nil {
 		return sErr(osErrno(err)), true

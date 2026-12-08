@@ -211,7 +211,7 @@ func (g *dguest) newNamespaces(child *dguest, flags uint64, ps *pstate) {
 		fs.nextNsID++
 	}
 	if flags&lxCloneNewCgroup != 0 {
-		n.cgns = fs.cgStore().cgOf(ps)
+		n.cgns = &cgNs{root: fs.cgStore().cgOf(ps), owner: ps.cred.userns}
 	}
 	var left nsLeft
 	child.setNsproxy(n, &left) // g still holds from: nothing is left to release

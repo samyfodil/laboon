@@ -120,7 +120,7 @@ func TestNftPublishNeedsNet(t *testing.T) {
 		port := free.Addr().(*net.TCPAddr).Port
 		free.Close()
 		g := &dguest{dfs: &dfs{}, cfg: Config{Net: withNet}}
-		g.nftReplies(nftBatch(t, port), 0)
+		g.nftReplies(nftBatch(t, port), 0, true)
 		n := g.netState()
 		n.mu.Lock()
 		rules := len(n.nftns[0].tables[0].chains[0].rules)

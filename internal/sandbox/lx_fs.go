@@ -143,6 +143,7 @@ type dfs struct {
 	netRefMu sync.Mutex           // guards netRefs
 	netRefs  map[int32]int        // the holds on each live network namespace (netns_refs.go)
 	netOwner map[int32]*userNs    // on netRefMu: the user namespace each was made in, where it is not the initial one
+	netPorts map[int32]int        // on netRefMu: each one's ip_unprivileged_port_start, where it is not the default
 
 	memUsed atomic.Int64 // guest memory committed, for Config.MaxBytes (Linux, where the supervisor maps it)
 
