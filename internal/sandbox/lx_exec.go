@@ -25,6 +25,8 @@ type execTarget struct {
 	skip   uint64   // guest argv entries the prefix replaces
 	elf    string   // the guest path of the ELF that runs, when it was found by path
 	from   *dfile   // the descriptor the ELF runs from (AT_EMPTY_PATH, proc-fd), referenced until drop or exePin
+	b      bprm     // the credentials and the rest the ELF's exec gives
+	file   execFile // what they were computed from
 }
 
 // drop releases the descriptor t holds, if exePin has not taken it.
@@ -465,6 +467,13 @@ func (g *dguest) execTarget(dirfd int64, pathAddr, argvAddr uint64, flags int64)
 			if e := checkELF(head, elfMach(g)); e != 0 {
 				return failS(e)
 			}
+			where := po.loc
+			if depth == 0 && fexecChecked {
+				where = from.mountLoc()
+			}
+			if t.file, e = g.execFileOf(s.po, where); e != 0 {
+				return failS(e)
+			}
 			t.src, t.elf = s, cur
 			if depth == 0 {
 				if from != nil {
@@ -505,5 +514,57 @@ func (g *dguest) execTarget(dirfd int64, pathAddr, argvAddr uint64, flags int64)
 		cur = fexec.loc.Path
 	}
 	t.gp, t.prefix, t.skip = gp, prefix, skip
+	b, e := g.execCreds(t.file)
+	if e != 0 {
+		t.drop()
+		return execTarget{}, e
+	}
+	t.b = b
 	return t, 0
+}
+
+// execFileOf is what the credentials an exec of the ELF po gives depend on:
+// its attributes, read from the open file, and those of where, the mount it
+// was found in.
+func (g *dguest) execFileOf(po progOpen, where namespace.Loc) (execFile, lxErrno) {
+	info, err := po.f.Stat()
+	if err != nil {
+		return execFile{}, osErrno(err)
+	}
+	f := execFile{a: info.Attr()}
+	f.nosuid = where.FS != nil && g.mountFlagsOf(where)&msNosuid != 0
+	if c, ok := g.fsCred(); ok {
+		f.unread = !dacPermits(&c, f.a.Uid, f.a.Gid, f.a.Mode&0o7777, false, mayRead)
+	}
+	return f, 0
+}
+
+// execCreds is the outcome for g's credentials of an exec of the program
+// file f.
+func (g *dguest) execCreds(f execFile) (bprm, lxErrno) {
+	fs := g.dfs
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	f.nnp = g.ps.noNewPrivs
+	if pr := fs.ptraceRun(); pr != nil {
+		f.tracer = pr.linkCred(g.pid)
+	}
+	f.shared = g.fsShared()
+	return execCreds(&g.ps.cred, f, g.ps.personality, g.ps.rlim[rlimitStack].cur)
+}
+
+// fsShared is whether g's root, cwd and umask are shared with a task outside
+// its thread group, which makes a privileged exec unsafe (check_unsafe_exec).
+// The caller holds dfs.mu.
+func (g *dguest) fsShared() bool {
+	if g.pfs == nil {
+		return false
+	}
+	n := int32(0)
+	for _, p := range g.dfs.procs {
+		if p.ps == g.ps && p.g != nil && p.g.pfs == g.pfs {
+			n++
+		}
+	}
+	return g.pfs.users.Load() > n
 }

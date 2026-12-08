@@ -63,6 +63,7 @@ type lxStat struct {
 	size, blocks               int64
 	blksize                    uint32
 	atime, mtime, ctime, btime syscall.Timespec
+	fcaps                      bool // it has capabilities (security.capability)
 }
 
 // nodeStat builds a guest stat reply from a resolved vfs node's attributes and
@@ -83,6 +84,7 @@ func nodeStat(a core.Attr, id core.NodeID) lxStat {
 		mtime: syscall.NsecToTimespec(a.Mtime),
 		ctime: syscall.NsecToTimespec(a.Ctime),
 		btime: syscall.NsecToTimespec(a.Btime),
+		fcaps: a.Fcaps.Magic != 0,
 	}
 	if a.Blksize > 0 {
 		s.blksize = uint32(a.Blksize)

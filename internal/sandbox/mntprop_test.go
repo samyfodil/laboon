@@ -256,6 +256,14 @@ func TestNetCapabilities(t *testing.T) { runC(t, "netcaps.c", "ALL OK") }
 // for a caller outside the group without CAP_FSETID.
 func TestOwnerAttrs(t *testing.T) { runC(t, "ownerattr.c", "ALL OK") }
 
+// execve of a set-user-ID or set-group-ID file, or one with file
+// capabilities, computes the new credentials as Linux does, with the
+// privileged exec's AT_SECURE, dumpable, personality, parent-death signal and
+// stack limit; nosuid, no_new_privs, an unprivileged tracer or a shared fs
+// struct withhold the privilege. security.capability round-trips, namespaced
+// by its root id, and a write, truncate or chown drops it.
+func TestSetidExec(t *testing.T) { runC(t, "suidexec.c", "ALL OK") }
+
 // A mount covers the mounts below its mount point until it goes, and a root
 // moved onto / hides the old root's mounts from a chroot into it, its
 // mountinfo and a setns into its namespace.

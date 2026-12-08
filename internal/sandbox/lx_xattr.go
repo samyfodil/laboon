@@ -6,10 +6,12 @@ import (
 	"strings"
 
 	"github.com/samyfodil/laboon/core"
+	"github.com/samyfodil/laboon/internal/namespace"
 )
 
-// Extended attributes, as on a filesystem that keeps none (darwin keeps real
-// ones, xattr_darwin.go): a file lists no names, and an attribute call passes
+// Extended attributes, as on a filesystem that keeps none but a file's
+// capabilities (security.capability, lx_fcaps.go; darwin keeps real ones,
+// xattr_darwin.go): a file lists no other names, and an attribute call passes
 // Linux's checks and then finds no handler. Tools that copy attributes (cp -a,
 // Python's shutil) take both in their stride.
 
@@ -59,19 +61,26 @@ func (g *dguest) noXattrCall(op, kind uint64, a [6]uint64) int64 {
 	if op == xattrSet && a[4]&^(lxXattrCreate|lxXattrReplace) != 0 {
 		return sErr(lxEINVAL)
 	}
+	if r, ok := g.capXattrCall(op, kind, a); ok {
+		return r
+	}
 	var x xattrInode
 	var ro bool
+	var loc namespace.Loc
+	var d *dfile
 	if kind == 2 {
-		d, ok := g.ft.get(int(int32(a[0])))
-		if !ok || d.fx.opath {
+		dd, ok := g.ft.get(int(int32(a[0])))
+		if !ok || dd.fx.opath {
 			return sErr(lxEBADF)
 		}
+		d = dd
 		x, ro = g.fdXattrInode(d), g.descRO(d)
 	} else {
-		loc, e := g.lookupLoc(lxAtFdcwd, a[0], kind == 0)
+		l, e := g.lookupLoc(lxAtFdcwd, a[0], kind == 0)
 		if e != 0 {
 			return sErr(e)
 		}
+		loc = l
 		ro = core.IsReadOnly(loc.FS)
 		fi, e := g.lstatFound(loc)
 		if e != 0 {
@@ -80,6 +89,9 @@ func (g *dguest) noXattrCall(op, kind uint64, a [6]uint64) int64 {
 		x.mode = lxModeOf(fi)
 	}
 	if op == xattrList {
+		if d == nil || !nameless(d) {
+			return g.xattrValue(g.capName(loc, d), a[1], int64(a[2]))
+		}
 		return g.noXattr(x, op, "", a[1], int64(a[2]))
 	}
 	name, e := g.xattrName(a[1])

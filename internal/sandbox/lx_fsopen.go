@@ -524,6 +524,7 @@ func (g *dguest) openRest(loc namespace.Loc, fi os.FileInfo, flags int64, wr boo
 			return sErr(osErrno(err))
 		}
 		if flags&lxOTrunc != 0 {
+			g.killPrivAt(loc)
 			// The backend truncated the file; a live shared backing is the
 			// file's copy while it is mapped, so it is truncated too.
 			if wr {

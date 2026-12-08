@@ -200,6 +200,9 @@ func pnodeAttr(n *pnode, born int64) core.Attr {
 // kept by a node that keeps its owner (cgroupfs), and an owner or time change
 // is otherwise accepted and not kept.
 func (n *pnodeNode) SetAttr(u core.AttrUpdate) error {
+	if u.Fcaps != nil {
+		return core.ErrXattrUnsupported
+	}
 	if u.Mode != nil {
 		return lxErr(lxEPERM)
 	}
@@ -391,6 +394,9 @@ func (n *devNodeU) Stat() (core.Attr, error) {
 func (n *devNodeU) SetAttr(u core.AttrUpdate) error {
 	if n.ov != nil {
 		return n.ov.SetAttr(u)
+	}
+	if u.Fcaps != nil {
+		return core.ErrXattrUnsupported
 	}
 	// A synthetic device (null, zero, ...) has fixed identity, but root may
 	// chown and chmod it — a container runtime does this to the std streams it

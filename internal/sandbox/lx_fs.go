@@ -929,6 +929,9 @@ type dfile struct {
 	refs  atomic.Int32
 
 	rkind atomic.Uint32 // the host file's readKind, once asked
+	// privSeen is privGen+1 as it was when a write found the file without
+	// set-id bits or capabilities to drop (killPriv).
+	privSeen atomic.Uint64
 
 	nonblock atomic.Bool               // O_NONBLOCK: a status flag of the description, as on Linux
 	ev       *eventfd                  // set for an eventfd (f is its readiness pipe's read end)
@@ -2430,6 +2433,9 @@ func osErrno(err error) lxErrno {
 	}
 	if errors.Is(err, core.ErrLoop) {
 		return lxELOOP
+	}
+	if errors.Is(err, core.ErrXattrUnsupported) {
+		return lxEOPNOTSUPP
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		return lxENOENT

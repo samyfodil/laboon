@@ -2,6 +2,8 @@
 
 package sandbox
 
+import "github.com/samyfodil/laboon/core"
+
 // Guest credentials. The guest starts as root with every capability and may
 // switch ids the way Linux allows (setuid & co., capabilities following the
 // uid transitions as cap_emulate_setxuid does). Threads share their process's
@@ -127,8 +129,9 @@ func (g *dguest) shownIDs(gid bool, ids ...*uint32) {
 	}
 }
 
-// auxIDs is the AT_UID, AT_EUID, AT_GID and AT_EGID entries of g's next
-// image: its ids as its user namespace shows them (Linux's create_elf_tables).
+// auxIDs is the AT_UID, AT_EUID, AT_GID, AT_EGID and AT_SECURE entries of g's
+// next image: its ids as its user namespace shows them (Linux's
+// create_elf_tables), and whether its exec was privileged.
 func (g *dguest) auxIDs() []uint64 {
 	g.dfs.mu.Lock()
 	defer g.dfs.mu.Unlock()
@@ -136,6 +139,7 @@ func (g *dguest) auxIDs() []uint64 {
 	return []uint64{
 		11, uint64(c.shown(c.ruid, false)), 12, uint64(c.shown(c.euid, false)),
 		13, uint64(c.shown(c.rgid, true)), 14, uint64(c.shown(c.egid, true)),
+		23, uint64(b2i(g.ps.secure)),
 	}
 }
 
@@ -157,23 +161,152 @@ func (c *creds) fixCaps(oldR, oldE, oldS uint32) {
 	}
 }
 
-// onExec applies execve's credential transform for a file without file
-// capabilities or set-id bits: the saved ids take the effective ones, and root
-// (by real or effective uid) gets the bounding set.
-func (c *creds) onExec() {
-	c.suid, c.fsuid = c.euid, c.euid
-	c.sgid, c.fsgid = c.egid, c.egid
-	c.keepcaps = false
-	if root := c.root(); c.ruid == root || c.euid == root {
-		c.capPrm = c.capBnd | c.capAmb
-		if c.euid == root {
-			c.capEff = c.capPrm
-		} else {
-			c.capEff = c.capAmb
-		}
-	} else {
-		c.capPrm, c.capEff = c.capAmb, c.capAmb
+// bprm is what an execve makes of the caller's credentials and the program
+// file it runs, as Linux's bprm_fill_uid and cap_bprm_creds_from_file: the
+// new credentials, whether the exec is privileged (AT_SECURE), and the
+// personality and stack limit the new image starts with.
+type bprm struct {
+	cred   creds
+	secure bool
+	pers   uint32
+	stack  uint64
+	// dumpable is the process's dumpable flag after the exec.
+	dumpable int
+	// noPdeath clears the parent-death signal: a privileged exec or a change
+	// of credentials.
+	noPdeath bool
+}
+
+const (
+	secNoroot      = 1 << 0                                                     // SECBIT_NOROOT
+	secKeepCaps    = 1 << 4                                                     // SECBIT_KEEP_CAPS
+	perClearSetid  = 0x0400000 | addrNoRandomize | addrCompatLayout | 0x0100000 // PER_CLEAR_ON_SETID: READ_IMPLIES_EXEC, ADDR_NO_RANDOMIZE, ADDR_COMPAT_LAYOUT, MMAP_PAGE_ZERO
+	secureStackMax = 8 << 20                                                    // _STK_LIM
+)
+
+// execFile is what an exec's credentials depend on of the program file and
+// the task running it.
+type execFile struct {
+	a      core.Attr // the file's owner, mode and capabilities
+	nosuid bool      // it is on a nosuid mount
+	unread bool      // the task may not read it (would_dump)
+	nnp    bool      // the task has no_new_privs
+	shared bool      // its fs struct is shared outside its thread group (LSM_UNSAFE_SHARE)
+	tracer *creds    // its ptracer_cred, nil when it is not traced
+}
+
+// fileCaps is get_vfs_caps_from_disk: the capabilities c gives a task whose
+// user namespace is ns, false when there are none for it (none recorded, or
+// a root id that is root of neither ns nor one above it).
+func fileCaps(c core.Fcaps, ns *userNs) (core.Fcaps, bool, lxErrno) {
+	if c.Magic == 0 {
+		return c, false, 0
 	}
+	if core.FcapsSize(c.Magic) == 0 {
+		return c, false, lxEINVAL
+	}
+	if c.Magic&core.FcapsRevisionMask != core.FcapsRevision3 {
+		c.RootID = 0
+	}
+	if !rootOwnsNs(c.RootID, ns) {
+		return c, false, 0
+	}
+	c.Permitted &= capAll
+	c.Inheritable &= capAll
+	return c, true, 0
+}
+
+// rootOwnsNs is rootid_owns_currentns: the kernel uid k is root of ns or of
+// a namespace above it.
+func rootOwnsNs(k uint32, ns *userNs) bool {
+	for ; ; ns = ns.parent {
+		if ns.view(k, false) == 0 {
+			return true
+		}
+		if ns == nil {
+			return false
+		}
+	}
+}
+
+// execCreds computes an exec's credentials from old's, the task's, for the
+// program file f.
+func execCreds(old *creds, f execFile, pers uint32, stack uint64) (bprm, lxErrno) {
+	n := old.clone()
+	b := bprm{pers: pers, stack: stack}
+	var perClear uint32
+	a := f.a
+	if !f.nosuid && !f.nnp && a.Mode&0o6000 != 0 && old.userns.view(a.Uid, false) != noID && old.userns.view(a.Gid, true) != noID {
+		if a.Mode&0o4000 != 0 {
+			perClear, n.euid = perClearSetid, a.Uid
+		}
+		if a.Mode&0o2010 == 0o2010 {
+			perClear, n.egid = perClearSetid, a.Gid
+		}
+	}
+	n.capPrm = 0
+	effective, hasFcap := false, false
+	if !f.nosuid {
+		fc, ok, e := fileCaps(a.Fcaps, old.userns)
+		if e != 0 {
+			return b, e
+		}
+		if ok {
+			effective, hasFcap = fc.Magic&core.FcapsEffective != 0, true
+			n.capPrm = n.capBnd&fc.Permitted | n.capInh&fc.Inheritable
+			if effective && fc.Permitted&^n.capPrm != 0 {
+				return b, lxEPERM // a capability the file forces is out of reach
+			}
+		}
+	}
+	root := n.root()
+	if n.securebits&secNoroot == 0 && !(hasFcap && n.ruid != root && n.euid == root) {
+		if n.euid == root || n.ruid == root {
+			n.capPrm = old.capBnd | old.capInh
+		}
+		if n.euid == root {
+			effective = true
+		}
+	}
+	gained := n.capPrm&^old.capPrm != 0
+	if gained {
+		perClear = perClearSetid
+	}
+	setid := n.euid != old.ruid || n.egid != old.rgid
+	if (setid || gained) && (f.nnp || f.shared || f.tracer != nil && !f.tracer.nsCapable(n.userns, capSysPtrace)) {
+		if !old.capable(capSetuid) || f.nnp {
+			n.euid, n.egid = n.ruid, n.rgid
+		}
+		n.capPrm &= old.capPrm
+	}
+	n.suid, n.fsuid = n.euid, n.euid
+	n.sgid, n.fsgid = n.egid, n.egid
+	if hasFcap || setid {
+		n.capAmb = 0
+	}
+	n.capPrm |= n.capAmb
+	if effective {
+		n.capEff = n.capPrm
+	} else {
+		n.capEff = n.capAmb
+	}
+	n.securebits &^= secKeepCaps
+	n.keepcaps = false
+	b.secure = setid || n.ruid != root && (effective || n.capPrm&^n.capAmb != 0)
+	b.pers &^= perClear
+	if b.secure {
+		b.stack = min(b.stack, secureStackMax)
+	}
+	// begin_new_exec judges dumpability by the old ids; commit_creds then
+	// makes a change of ids or a gain of capabilities non-dumpable.
+	changed := credsRaised(old, &n)
+	b.dumpable = 1
+	if f.unread || old.euid != old.ruid || old.egid != old.rgid || changed {
+		b.dumpable = 0
+	}
+	b.noPdeath = b.secure || changed
+	b.cred = n
+	return b, 0
 }
 
 func is(v uint32, set ...uint32) bool {
@@ -187,17 +320,24 @@ func is(v uint32, set ...uint32) bool {
 
 // withCreds runs f on the caller's credentials under the registry lock. As
 // Linux's commit_creds does, a change of effective or fs ids, or a gain in
-// permitted capabilities, makes the process non-dumpable (suid_dumpable 0).
+// permitted capabilities, makes the process non-dumpable (suid_dumpable 0)
+// and clears its parent-death signal.
 func (g *dguest) withCreds(f func(c *creds) int64) int64 {
 	g.dfs.mu.Lock()
 	defer g.dfs.mu.Unlock()
 	old := g.ps.cred
 	r := f(&g.ps.cred)
-	c := &g.ps.cred
-	if c.euid != old.euid || c.egid != old.egid || c.fsuid != old.fsuid || c.fsgid != old.fsgid || c.capPrm&^old.capPrm != 0 {
+	if credsRaised(&old, &g.ps.cred) {
 		g.ps.dumpable = 0
+		g.ps.pdeathsig = 0
 	}
 	return r
+}
+
+// credsRaised is commit_creds's test of a change from old to c that makes
+// a process non-dumpable.
+func credsRaised(old, c *creds) bool {
+	return c.euid != old.euid || c.egid != old.egid || c.fsuid != old.fsuid || c.fsgid != old.fsgid || c.capPrm&^old.capPrm != 0
 }
 
 // ptraceMayAccess is Linux's PTRACE_MODE_ATTACH_REALCREDS check of me against
@@ -215,6 +355,15 @@ func ptraceMayAccess(me, t *pstate) bool {
 	return is(c.ruid, tc.ruid) && is(c.ruid, tc.euid) && is(c.ruid, tc.suid) &&
 		is(c.rgid, tc.rgid) && is(c.rgid, tc.egid) && is(c.rgid, tc.sgid) &&
 		t.dumpable == 1 && c.userns == tc.userns && tc.capPrm&^c.capPrm == 0
+}
+
+// ptraceTracemeOK is cap_ptrace_traceme: a task t may make its parent p its
+// tracer when p is in t's user namespace holding every capability t holds,
+// or has CAP_SYS_PTRACE over t's namespace. Ids and dumpability do not
+// matter. The caller holds mu.
+func ptraceTracemeOK(p, t *pstate) bool {
+	c, tc := &p.cred, &t.cred
+	return c.userns == tc.userns && tc.capPrm&^c.capPrm == 0 || c.nsCapable(tc.userns, capSysPtrace)
 }
 
 func (g *dguest) setuid(uid uint32) int64 {

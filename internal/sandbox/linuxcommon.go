@@ -61,6 +61,12 @@ func (g *dguest) drawLayout() layout {
 	pers := g.ps.personality
 	rlimStack := g.ps.rlim[rlimitStack].cur
 	g.dfs.mu.Unlock()
+	return drawLayout(pers, rlimStack)
+}
+
+// drawLayout is the layout of an image run with personality pers and
+// RLIMIT_STACK's soft limit rlimStack.
+func drawLayout(pers uint32, rlimStack uint64) layout {
 	// The stack's top is STACK_TOP, the task size, as on Linux, and the mmap
 	// area lies below it.
 	stackBase := uint64(vmTaskSize)

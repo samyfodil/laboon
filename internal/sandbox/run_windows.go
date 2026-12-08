@@ -389,7 +389,6 @@ func (r *procRun) boot(dg *dguest, src imageSrc, argv, env []string, ready func(
 		7, base, // AT_BASE
 		9, img.entry, // AT_ENTRY
 		17, lxUserHZ, // AT_CLKTCK
-		23, 0, // AT_SECURE
 	}
 	auxv = append(auxv, dg.auxIDs()...)
 	if guestArch == "aarch64" {
