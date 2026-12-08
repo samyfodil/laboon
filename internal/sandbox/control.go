@@ -18,12 +18,40 @@ type Control struct {
 	pid   int                 // the leader the run ended with
 	pidOf func() int          // the leader now, while the run is up
 	send  func(sig int) error // nil until the guest starts and once it ends
+	up    chan struct{}       // closed once the guest starts; made on first use
 }
 
 func (c *Control) publish(pidOf func() int, send func(int) error) {
 	c.mu.Lock()
 	c.pidOf, c.send = pidOf, send
+	if up := c.upLocked(); !isClosed(up) {
+		close(up)
+	}
 	c.mu.Unlock()
+}
+
+func (c *Control) upLocked() chan struct{} {
+	if c.up == nil {
+		c.up = make(chan struct{})
+	}
+	return c.up
+}
+
+func isClosed(c chan struct{}) bool {
+	select {
+	case <-c:
+		return true
+	default:
+		return false
+	}
+}
+
+// Started is closed once the guest is up, from when Pid and Signal reach it.
+// A run that ends before its guest starts never closes it.
+func (c *Control) Started() <-chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.upLocked()
 }
 
 func (c *Control) revoke() {

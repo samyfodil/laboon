@@ -72,6 +72,7 @@ func RunImage(ctx context.Context, ref string, opts ...Option) (int, error) {
 type Process struct {
 	cancel  context.CancelFunc
 	control *sandbox.Control
+	started chan struct{}
 	done    chan struct{}
 	code    int
 	err     error
@@ -102,13 +103,26 @@ func start(ctx context.Context, prog string, cfg sandbox.Config) *Process {
 	ctx, cancel := context.WithCancel(ctx)
 	ctrl := &sandbox.Control{}
 	cfg.Control = ctrl
-	p := &Process{cancel: cancel, control: ctrl, done: make(chan struct{})}
+	p := &Process{cancel: cancel, control: ctrl, started: make(chan struct{}), done: make(chan struct{})}
 	go func() {
 		defer cancel()
 		p.code, p.err = sandbox.Run(ctx, prog, cfg)
 		close(p.done)
 	}()
+	go func() {
+		select {
+		case <-ctrl.Started():
+		case <-p.done:
+		}
+		close(p.started)
+	}()
 	return p
+}
+
+// Started is closed once the guest is running, from when Pid and Signal
+// reach it, or once the run has ended without getting there.
+func (p *Process) Started() <-chan struct{} {
+	return p.started
 }
 
 // Wait waits for the process to exit and returns what Run would: a run that
