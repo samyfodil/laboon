@@ -445,7 +445,7 @@ func (g *dguest) pidDir(ns *pidns, t *dguest, task bool) *pnode {
 			{"mountinfo", pfileR(func(r *dguest) []byte { return r.mountTable(t, true) })},
 			{"mounts", pfileR(func(r *dguest) []byte { return r.mountTable(t, false) })},
 			{"fd", goneWith(g.fdDir(p), gone)},
-			{"fdinfo", goneWith(g.fdinfoDir(p), gone)},
+			{"fdinfo", goneWith(g.fdinfoDir(ns, p), gone)},
 			{"oom_score_adj", ints("0")},
 			{"oom_adj", ints("0")},
 			{"oom_score", pstr("666\n")},
@@ -842,7 +842,7 @@ func (g *dguest) pidLimits(p *dguest) []byte {
 
 const lxRlimInfinity = ^uint64(0)
 
-func (g *dguest) fdinfoDir(p *dguest) *pnode {
+func (g *dguest) fdinfoDir(ns *pidns, p *dguest) *pnode {
 	return pdir(func() []pchild {
 		p.ft.mu.Lock()
 		fds := make([]int, 0, len(p.ft.fds))
@@ -853,13 +853,13 @@ func (g *dguest) fdinfoDir(p *dguest) *pnode {
 		sort.Ints(fds)
 		out := make([]pchild, 0, len(fds))
 		for _, fd := range fds {
-			out = append(out, pchild{strconv.Itoa(fd), pfile(func() []byte { return fdinfo(p, fd) })})
+			out = append(out, pchild{strconv.Itoa(fd), pfileR(func(r *dguest) []byte { return fdinfo(p, r.procNs(ns), fd) })})
 		}
 		return out
 	})
 }
 
-func fdinfo(p *dguest, fd int) []byte {
+func fdinfo(p *dguest, in *pidns, fd int) []byte {
 	d, ok := p.ft.get(fd)
 	if !ok {
 		return nil
@@ -879,7 +879,7 @@ func fdinfo(p *dguest, fd int) []byte {
 			ino = st.ino
 		}
 		if k, ok := d.ops.(fdinfoer); ok {
-			more = k.fdinfo(p, d)
+			more = k.fdinfo(p, in, d)
 		}
 	} else if st, e := p.fdStatOf(d); e == 0 {
 		ino = st.ino

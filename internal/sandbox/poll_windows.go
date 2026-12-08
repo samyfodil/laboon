@@ -218,7 +218,7 @@ func (evOps) poll(_ *dguest, d *dfile, w *waiter) (uint16, pollKind) {
 	return m, pollQueue
 }
 
-func (evOps) fdinfo(_ *dguest, d *dfile) string {
+func (evOps) fdinfo(_ *dguest, _ *pidns, d *dfile) string {
 	ev := d.ev
 	ev.n.mu.Lock()
 	defer ev.n.mu.Unlock()

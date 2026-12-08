@@ -168,7 +168,7 @@ func drainPipe(f *os.File) {
 	})
 }
 
-func (evOps) fdinfo(_ *dguest, d *dfile) string {
+func (evOps) fdinfo(_ *dguest, _ *pidns, d *dfile) string {
 	ev := d.ev
 	ev.mu.Lock()
 	defer ev.mu.Unlock()
