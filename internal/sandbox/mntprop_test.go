@@ -33,6 +33,15 @@ func TestIPCSysctls(t *testing.T) { runC(t, "ipcsysctl.c", "ALL OK") }
 // against RLIMIT_MEMLOCK up the user namespaces.
 func TestSysvIPCUsers(t *testing.T) { runC(t, "sysvproc.c", "ALL OK") }
 
+// A SysV attachment is shared with a fork child, both ways, and counted in
+// shm_nattch until the child detaches it, unmaps it, exits or execs.
+func TestShmFork(t *testing.T) { runC(t, "shmfork.c", "ALL OK") }
+
+// A SysV attachment lasts while any part of it is mapped: unmapping all its
+// parts or mapping over all of it detaches it, and shmdt unmaps only what is
+// left of it.
+func TestShmUnmap(t *testing.T) { runC(t, "shmunmap.c", "ALL OK") }
+
 // pivot_root moves the old root's mount to put_old, where a propagation
 // change, a detaching umount and rmdir act on it, and makes the new root's
 // mount the root; its EINVAL, EBUSY and ENOTDIR cases are Linux's.

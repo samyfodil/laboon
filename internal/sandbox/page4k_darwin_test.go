@@ -31,13 +31,13 @@ func TestPage4K(t *testing.T) {
 	}
 }
 
-// TestShmForkHvf runs shmfork (testdata/shmfork.c), linked for 4 KiB pages,
-// in the VM: a SysV attachment maps the segment's file shared, a fork child
-// keeps it shared both ways and counts in shm_nattch, and its unmap, exit or
-// exec detaches it.
+// TestShmForkHvf runs shmfork (testdata/shmfork.c), linked for 4 KiB pages
+// (shmfork4k), in the VM: a SysV attachment maps the segment's file shared, a
+// fork child keeps it shared both ways and counts in shm_nattch, and its
+// unmap, exit or exec detaches it.
 func TestShmForkHvf(t *testing.T) {
 	needHvf(t)
-	root, exe := guestRoot(t, "shmfork+musl")
+	root, exe := guestRoot(t, "shmfork4k")
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	var out bytes.Buffer

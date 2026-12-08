@@ -1,11 +1,10 @@
-// build: -static-pie -Wl,-z,max-page-size=4096
-// libc: musl
 // shmfork.c -- a SysV attachment across fork, exit and exec, as Linux keeps
 // it: a fork child shares the parent's attachment (stores show both ways)
 // and counts in shm_nattch, which names the forking process in shm_lpid; the
 // count drops when the child detaches, unmaps the last of it, exits or execs;
-// and a removed segment lives while a child still holds it. Linked for 4 KiB
-// pages, so an arm64 macOS host runs it in the VM.
+// and a removed segment lives while a child still holds it. scripts/guests.sh
+// links it for 4 KiB pages too (shmfork4k), which an arm64 macOS host runs in
+// the VM.
 #include "t.h"
 #include <sys/mman.h>
 #include <sys/shm.h>
