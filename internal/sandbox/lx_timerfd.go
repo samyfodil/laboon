@@ -7,8 +7,9 @@ import (
 	"time"
 )
 
-// timerfd: a counter of expirations driven by a Go timer, readable while the
-// count is non-zero (tfdOps).
+// timerfd: a counter of expirations by the timer's clock as the guest reads
+// it (tclock), driven by a Go timer, readable while the count is non-zero
+// (tfdOps).
 
 const (
 	lxTimerfdCreate  = 85
@@ -35,16 +36,15 @@ func init() {
 
 type timerfd struct {
 	pollNote
-	mu       sync.Mutex
-	clock    int64
-	interval time.Duration
-	deadline time.Time // next expiry; zero when disarmed
-	count    uint64
-	flags    int64  // of the last settime
-	gen      uint64 // bumped on every settime, so a stale timer callback is ignored
-	t        *time.Timer
-	cond     *sync.Cond
-	closed   bool
+	mu     sync.Mutex
+	clock  int64
+	e      expiry
+	count  uint64
+	flags  int64  // of the last settime
+	gen    uint64 // bumped on every settime, so a stale timer callback is ignored
+	t      *time.Timer
+	cond   *sync.Cond
+	closed bool
 }
 
 func (g *dguest) timerfdCreate(clock, flags int64) int64 {
@@ -84,14 +84,29 @@ func putTimespec(b []byte, d time.Duration) {
 	put64(b[8:], uint64(d%time.Second))
 }
 
+// clk is the clock the timer's setting is timed by.
+func (t *timerfd) clk() tclock {
+	return tclock{id: t.clock}.timing(t.flags&lxTfdTimerAbstime != 0)
+}
+
+// catchUp counts the expiries due by the timer's clock that its Go timer has
+// not yet: a read, poll or gettime sees every one that has come, as on Linux.
+// The caller holds mu.
+func (t *timerfd) catchUp() time.Duration {
+	now, _ := t.clk().now()
+	if n := t.e.due(now); n > 0 {
+		t.setCount(t.count + n)
+	}
+	return now
+}
+
 // current returns the itimerspec gettime reports: the interval and the time
 // left until the next expiry. The caller holds mu.
 func (t *timerfd) current() []byte {
+	now := t.catchUp()
 	b := make([]byte, itimerspecSize)
-	putTimespec(b, t.interval)
-	if !t.deadline.IsZero() {
-		putTimespec(b[16:], max(time.Until(t.deadline), time.Nanosecond))
-	}
+	putTimespec(b, t.e.interval)
+	putTimespec(b[16:], t.e.left(now))
 	return b
 }
 
@@ -135,15 +150,13 @@ func (g *dguest) timerfdSettime(fd, flags int64, newAddr, oldAddr uint64) int64 
 		t.t = nil
 	}
 	t.setCount(0)
-	t.interval, t.deadline, t.flags = interval, time.Time{}, flags
+	t.e, t.flags = expiry{interval: interval}, flags
 	if value != 0 {
-		delay := value
-		if flags&lxTfdTimerAbstime != 0 {
-			delay = value - clockNow(t.clock)
-		}
-		t.deadline = time.Now().Add(delay)
+		clk := t.clk()
+		now, _ := clk.now()
+		t.e.set(now, value, flags&lxTfdTimerAbstime != 0)
 		gen := t.gen
-		t.t = time.AfterFunc(max(delay, 0), func() { t.fire(gen, d) })
+		t.t = time.AfterFunc(clk.wait(t.e.next-now), func() { t.fire(gen) })
 	}
 	t.mu.Unlock()
 	if oldAddr != 0 {
@@ -166,25 +179,18 @@ func (t *timerfd) setCount(n uint64) {
 }
 
 // fire counts the expiries due (more than one if the timer fell behind a
-// periodic interval) and schedules the next.
-func (t *timerfd) fire(gen uint64, d *dfile) {
+// periodic interval) and waits for the next; a Go timer that fired before
+// the timer's clock got to it waits again for the rest.
+func (t *timerfd) fire(gen uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if gen != t.gen || t.closed || t.deadline.IsZero() {
+	if gen != t.gen || t.closed || t.e.next == 0 {
 		return
 	}
-	now := time.Now()
-	n := uint64(1)
-	if t.interval > 0 {
-		if late := now.Sub(t.deadline); late > 0 {
-			n += uint64(late / t.interval)
-		}
-		t.deadline = t.deadline.Add(time.Duration(n) * t.interval)
-		t.t = time.AfterFunc(max(time.Until(t.deadline), 0), func() { t.fire(gen, d) })
-	} else {
-		t.deadline = time.Time{}
+	now := t.catchUp()
+	if t.e.next != 0 {
+		t.t = time.AfterFunc(t.clk().wait(t.e.next-now), func() { t.fire(gen) })
 	}
-	t.setCount(t.count + n)
 }
 
 func (t *timerfd) close() {
@@ -203,7 +209,7 @@ func (g *dguest) timerfdRead(d *dfile, v [][2]uint64) int64 {
 	}
 	t := d.tfd
 	t.mu.Lock()
-	for t.count == 0 {
+	for t.catchUp(); t.count == 0; t.catchUp() {
 		if d.nonblock.Load() {
 			t.mu.Unlock()
 			return sErr(lxEAGAIN)

@@ -104,7 +104,7 @@ func (tfdOps) poll(_ *dguest, d *dfile, w *waiter) (uint16, pollKind) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	queue(&t.wq, w)
-	if t.count != 0 {
+	if t.catchUp(); t.count != 0 {
 		return lxPollIn, pollQueue
 	}
 	return 0, pollQueue
