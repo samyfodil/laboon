@@ -6,6 +6,7 @@
 // set-group-ID by the same rule, which a caller that may not chmod the file
 // may not do. A read-only mount refuses all of it EROFS first.
 #include "t.h"
+#include <grp.h>
 #include <linux/capability.h>
 #include <sched.h>
 #include <sys/mount.h>
