@@ -109,7 +109,7 @@ func (g *dguest) joinNs(kinds int64, ref nsRef, net int32, pid int) lxErrno {
 			return lxEPERM
 		}
 	}
-	if e := g.mayJoin(kinds, ref); e != 0 {
+	if e := g.mayJoin(kinds, ref, net); e != 0 {
 		fs.mu.Unlock()
 		return e
 	}
@@ -158,11 +158,12 @@ func (g *dguest) joinNs(kinds int64, ref nsRef, net int32, pid int) lxErrno {
 // install does on Linux, in validate_nsset's order: a user namespace (one
 // g's process is not in, g alone in its process and its root and working
 // directory its own) first, whose capabilities the rest are then checked
-// with; a mount namespace needs g's root and working directory its own when
-// it is all that is joined; a pid namespace must be g's or one below it; a
-// time namespace (the run's only one) needs g's process single-threaded. The
-// caller holds fs.mu.
-func (g *dguest) mayJoin(kinds int64, ref nsRef) lxErrno {
+// with: CAP_SYS_ADMIN in g's own and over the user namespace each was made
+// in (network namespace net's for a network one); a mount namespace needs
+// g's root and working directory its own when it is all that is joined; a
+// pid namespace must be g's or one below it; a time namespace (the run's
+// only one) needs g's process single-threaded. The caller holds fs.mu.
+func (g *dguest) mayJoin(kinds int64, ref nsRef, net int32) lxErrno {
 	c := g.ps.cred
 	own := g.pfs == nil || g.pfs.users.Load() == 1
 	if kinds&setnsNewUser != 0 {
@@ -193,6 +194,11 @@ func (g *dguest) mayJoin(kinds int64, ref nsRef) lxErrno {
 	}
 	if kinds&setnsNewIpc != 0 && !c.nsCapable(ref.ipc.owner, capSysAdmin) {
 		return lxEPERM // ipcns_install: CAP_SYS_ADMIN over the user namespace it was made in too
+	}
+	if kinds&setnsNewUts != 0 && !c.nsCapable(ref.uts.userns(), capSysAdmin) ||
+		kinds&setnsNewPid != 0 && !c.nsCapable(ref.pid.userns(), capSysAdmin) ||
+		kinds&setnsNewNet != 0 && !c.nsCapable(g.dfs.netnsOwner(net), capSysAdmin) {
+		return lxEPERM // utsns_install, pidns_install, netns_install
 	}
 	if kinds == setnsNewNs && !own {
 		return lxEINVAL

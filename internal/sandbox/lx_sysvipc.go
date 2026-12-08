@@ -1666,7 +1666,12 @@ func (g *dguest) ipcSysctls() []pchild {
 				uid, gid := ns.root()
 				return uid, gid, 0o644
 			},
-			may: func(o *dguest, want int) bool { return want&mayWrite == 0 || ns.byRoot(o) },
+			mayOpen: func(o *dguest, write bool) lxErrno {
+				if write && !ns.byRoot(o) {
+					return lxEACCES
+				}
+				return 0
+			},
 			gen: func(r *dguest) []byte { return ns.sysctl(name, uint64(r.guestPageSize())) },
 			put: func(w *dguest, _ *opener, b []byte) lxErrno {
 				if !ns.byRoot(w) {

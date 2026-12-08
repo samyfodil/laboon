@@ -124,7 +124,7 @@ func init() {
 // each with the mounts on it (pivotMounts), and each process of the namespace
 // whose root or working directory is the old root moves to the new one.
 func (g *dguest) pivotRoot(newAddr, oldAddr uint64) int64 {
-	if !g.capableFs(capSysAdmin) {
+	if !g.mayMount() {
 		return sErr(lxEPERM)
 	}
 	nl, e := g.enterable(newAddr)
@@ -235,7 +235,7 @@ func (g *dguest) mount(srcAddr, tgtAddr, fsAddr, flags, dataAddr uint64) int64 {
 	case flags&msBind == 0 && flags&propagation != 0:
 		return g.changePropagation(tgtAddr, flags&^perMount)
 	}
-	if !g.ps.cred.capable(capSysAdmin) {
+	if !g.mayMount() {
 		return sErr(lxEPERM)
 	}
 	if flags&(msBind|msMove) == msMove {
@@ -443,7 +443,7 @@ func (g *dguest) remount(tgtAddr, flags, dataAddr uint64) int64 {
 	if i < 0 && !tmp {
 		return 0
 	}
-	if !g.ps.cred.capable(capSysAdmin) {
+	if !g.mayMount() {
 		return sErr(lxEPERM)
 	}
 	if e := g.remountMount(loc, flags); e != 0 {
@@ -547,6 +547,9 @@ func (g *dguest) remountMount(loc namespace.Loc, flags uint64) lxErrno {
 	fs.dynMu.Unlock()
 	fs.busy.mu.Unlock()
 	fs.dynGen.Add(1)
+	if len(moved) > 0 {
+		fs.rewraps.Add(1)
+	}
 	for _, m := range moved {
 		fs.refsOnFS(m)
 	}
@@ -677,22 +680,69 @@ func (g *dguest) mountIn(ms []dynMount, loc namespace.Loc) int {
 // directory's. It reports whether that mount refuses writes now: a remount
 // made it read-only after the walk. g.dfs.busy.mu held.
 func (g *dguest) writerMount(d *dfile, w *writeHold) bool {
-	fs := g.dfs
-	fs.dynMu.Lock()
-	ms := fs.dynMounts
-	fs.dynMu.Unlock()
-	i := -1
-	switch {
-	case !d.fx.unnamed:
-		i = g.mountIn(ms, d.mountLoc())
-	case !d.fx.memfd && strings.HasPrefix(d.gp, "/"):
-		i = mtop(ms, g.rootSpot(ms), path.Dir(d.gp))
-	}
+	ms := g.dfs.mountsNow()
+	i := g.descMount(ms, d)
 	if i < 0 {
 		return false
 	}
 	w.mnt, w.sb = ms[i].id, ms[i].sb
 	return ms[i].ro || ms[i].sbRO
+}
+
+func (fs *dfs) mountsNow() []dynMount {
+	fs.dynMu.Lock()
+	defer fs.dynMu.Unlock()
+	return fs.dynMounts
+}
+
+// descMount is the index in ms of the mount d was opened through: the one
+// its walk found it in, or for an O_TMPFILE, its directory's; -1 for none.
+func (g *dguest) descMount(ms []dynMount, d *dfile) int {
+	switch {
+	case !d.fx.unnamed:
+		if l := d.mountLoc(); l.FS != nil {
+			return g.mountIn(ms, l)
+		}
+	case !d.fx.memfd && strings.HasPrefix(d.gp, "/"):
+		return mtop(ms, g.rootSpot(ms), path.Dir(d.gp))
+	}
+	return -1
+}
+
+// descRO is whether the mount d was opened through refuses changes now: it
+// or its superblock is read-only, though it was not when d was opened, as
+// Linux's mnt_want_write_file checks the file's mount at each change.
+func (g *dguest) descRO(d *dfile) bool {
+	if d.reachedRO() {
+		return true
+	}
+	ms := g.dfs.mountsNow()
+	i := g.descMount(ms, d)
+	return i >= 0 && (ms[i].ro || ms[i].sbRO)
+}
+
+// heldLoc is the location l, held since a walk found it, in the filesystem
+// its mount shows now: wrapped read-only while the mount or its superblock
+// is read-only, unwrapped once neither is, so a change through a descriptor
+// or working directory taken before a remount meets the mount's state now,
+// as Linux's mnt_want_write checks the mount of a held path.
+func (g *dguest) heldLoc(l namespace.Loc) namespace.Loc {
+	fs := g.dfs
+	if l.FS == nil || fs.rewraps.Load() == 0 {
+		return l
+	}
+	ms := fs.mountsNow()
+	i := g.mountIn(ms, l)
+	if i < 0 || ms[i].mfs == nil || l.FS == ms[i].mfs || readonly.UnwrapFS(l.FS) != ms[i].raw() {
+		return l
+	}
+	l.FS = ms[i].mfs
+	if ms[i].rw != nil {
+		l.Node = readonly.WrapNode(l.Node)
+	} else {
+		l.Node = readonly.UnwrapNode(l.Node)
+	}
+	return l
 }
 
 // noexecFd is noexecDesc for the descriptor fd.
@@ -1190,6 +1240,9 @@ func (g *dguest) umount2(tgtAddr, flags uint64) int64 {
 		return sErr(e)
 	}
 	walked(g, "umount", root)
+	if !g.mayMount() {
+		return sErr(lxEPERM)
+	}
 	fs := g.dfs
 	fs.dynMu.Lock()
 	idx := -1

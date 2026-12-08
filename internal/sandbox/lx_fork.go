@@ -195,10 +195,10 @@ func (g *dguest) newNamespaces(child *dguest, flags uint64, ps *pstate) {
 	n := from.copied()
 	n.pidChild = nil
 	if flags&lxCloneNewNet != 0 {
-		n.net = fs.newNetns() // empty: no host network there
+		n.net = fs.newNetns(ps.cred.userns) // empty: no host network there
 	}
 	if flags&lxCloneNewUts != 0 {
-		n.uts = n.uts.clone(fs.nextNsID)
+		n.uts = n.uts.clone(fs.nextNsID, ps.cred.userns)
 		fs.nextNsID++
 	}
 	if flags&lxCloneNewIpc != 0 {
@@ -409,7 +409,7 @@ func (g *dguest) cloneNamespaces(child *dguest, ps *pstate, gpid int, r cloneReq
 		ps.cred.capEff, ps.cred.capPrm, ps.cred.capBnd, ps.cred.capInh = capAll, capAll, capAll, capAll
 	}
 	if flags&lxCloneNewPid != 0 {
-		ps.ns = g.ps.ns.child(fs.nextNsID) // where the child is pid 1
+		ps.ns = g.ps.ns.child(fs.nextNsID, ps.cred.userns) // where the child is pid 1
 		fs.nextNsID++
 	} else if pc := g.namespaces().pidChild; pc != nil {
 		ps.ns = pc // a prior unshare(CLONE_NEWPID) placed the caller's children here

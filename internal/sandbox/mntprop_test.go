@@ -84,6 +84,11 @@ func TestSuperblockReadOnly(t *testing.T) { runC(t, "mntsb.c", "ALL OK") }
 // or O_PATH description does not.
 func TestRemountReadOnlyBusy(t *testing.T) { runC(t, "remountro.c", "ALL OK") }
 
+// A remount read-only refuses changes through descriptors opened before it:
+// relative to a held directory, of a held file or O_PATH descriptor, in a
+// copy of the namespace too, until a remount makes it writable again.
+func TestSuperblockReadOnlyHeld(t *testing.T) { runC(t, "mntsbheld.c", "ALL OK") }
+
 // noexec refuses execveat of a descriptor, execve of its /proc/self/fd link
 // and an executable mapping of a file on the mount.
 func TestNoexecDescriptor(t *testing.T) { runC(t, "noexecfd.c", "ALL OK") }
@@ -200,6 +205,17 @@ func TestSetnsMountOwner(t *testing.T) { runC(t, "mntowner.c", "ALL OK") }
 // CAP_SETGID over the parent, a gid map unprivileged only after setgroups
 // "deny".
 func TestUserNamespaceMaps(t *testing.T) { runC(t, "usermap.c", "ALL OK") }
+
+// A uid_map or gid_map write is checked against the credentials the file was
+// opened with, a map of the parent's root needs CAP_SETFCAP, and a write
+// open of setgroups needs CAP_SYS_ADMIN over the namespace.
+func TestUserNamespaceMapOpener(t *testing.T) { runC(t, "idmapopen.c", "ALL OK") }
+
+// Capabilities are checked in the user namespace Linux checks them in: the
+// one owning the mount or UTS namespace changed, the target process's, the
+// initial one for device nodes and priorities, and only over files whose
+// owner the caller's namespace maps.
+func TestUserNamespaceCapabilities(t *testing.T) { runC(t, "nscaps.c", "ALL OK") }
 
 // A mount covers the mounts below its mount point until it goes, and a root
 // moved onto / hides the old root's mounts from a chroot into it, its

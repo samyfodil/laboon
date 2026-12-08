@@ -7,6 +7,7 @@ import (
 	"hash/fnv"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -49,29 +50,29 @@ type procMemIO func(addr uint64, b []byte, write bool) error
 var openProcMem func(r, target *dguest) (procMemIO, lxErrno)
 
 type pnode struct {
-	mem    *dguest
-	kind   pkind
-	perm   uint32
-	gen    func(r *dguest) []byte                        // r is the reading guest
-	kids   func() []pchild                               // pDir: the listed children
-	nlink  func() uint32                                 // pDir: its link count, if cheaper than counting kids
-	gone   func() bool                                   // pDir: a process's or thread's: whether it was reaped
-	find   func(string) *pnode                           // pDir: lookup of unlisted names (/proc/<tid>)
-	look   func(string) *pnode                           // pDir: lookup without building the listing (fd/)
-	target string                                        // pLink, and the readlink text of a pFdObj
-	jump   *namespace.Loc                                // pLink: the held object a walk through it continues at
-	rdev   uint64                                        // pDev Linux device number
-	fd     *dfile                                        // pFdObj; a pLink to an open regular file
-	pin    bool                                          // pLink: a walk through it pins fd's node, which no name reaches, first
-	write  bool                                          // pFile: writes accepted (and dropped unless put)
-	put    func(w *dguest, by *opener, b []byte) lxErrno // pFile: applies a write, checked against the file's opener
-	owned  bool                                          // its owner and mode checked against the opener (cgroupfs)
-	may    func(g *dguest, want int) bool                // whether g may open it for want, in place of its mode (an ipc sysctl's ipc_permissions)
-	attr   func() (uid, gid, mode uint32)                // its owner and permission bits, if not root's and perm
-	chown  func(uid, gid uint32) error                   // gives an owned node another owner and group
-	netns  int32                                         // a "net:[...]" pLink: the network namespace it names
-	pins   bool                                          // a bound network namespace file: any open of it may hold netns
-	ns     *nsRef                                        // a namespace pLink: the namespaces of the task it was taken from
+	mem     *dguest
+	kind    pkind
+	perm    uint32
+	gen     func(r *dguest) []byte                        // r is the reading guest
+	kids    func() []pchild                               // pDir: the listed children
+	nlink   func() uint32                                 // pDir: its link count, if cheaper than counting kids
+	gone    func() bool                                   // pDir: a process's or thread's: whether it was reaped
+	find    func(string) *pnode                           // pDir: lookup of unlisted names (/proc/<tid>)
+	look    func(string) *pnode                           // pDir: lookup without building the listing (fd/)
+	target  string                                        // pLink, and the readlink text of a pFdObj
+	jump    *namespace.Loc                                // pLink: the held object a walk through it continues at
+	rdev    uint64                                        // pDev Linux device number
+	fd      *dfile                                        // pFdObj; a pLink to an open regular file
+	pin     bool                                          // pLink: a walk through it pins fd's node, which no name reaches, first
+	write   bool                                          // pFile: writes accepted (and dropped unless put)
+	put     func(w *dguest, by *opener, b []byte) lxErrno // pFile: applies a write, checked against the file's opener
+	mayOpen func(g *dguest, write bool) lxErrno           // pFile: refuses an open, as the file's own open does
+	owned   bool                                          // its owner and mode checked against the opener (cgroupfs)
+	attr    func() (uid, gid, mode uint32)                // its owner and permission bits, if not root's and perm
+	chown   func(uid, gid uint32) error                   // gives an owned node another owner and group
+	netns   int32                                         // a "net:[...]" pLink: the network namespace it names
+	pins    bool                                          // a bound network namespace file: any open of it may hold netns
+	ns      *nsRef                                        // a namespace pLink: the namespaces of the task it was taken from
 }
 
 // owner is n's owner, group and permission bits.
@@ -731,21 +732,23 @@ func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
 		if wr && !n.write {
 			return sErr(lxEACCES), true
 		}
-		want := mayRead
-		switch flags & lxOAccmod {
-		case lxOWronly:
-			want = mayWrite
-		case lxORdwr:
-			want |= mayWrite
+		if n.mayOpen != nil {
+			if e := n.mayOpen(g, wr); e != 0 {
+				return sErr(e), true
+			}
 		}
 		if n.owned {
+			want := mayRead
+			switch flags & lxOAccmod {
+			case lxOWronly:
+				want = mayWrite
+			case lxORdwr:
+				want |= mayWrite
+			}
 			uid, gid, perm := n.owner()
 			if c, ok := g.fsCred(); ok && !dacPermits(&c, uid, gid, perm, false, want) {
 				return sErr(lxEACCES), true
 			}
-		}
-		if n.may != nil && !n.may(g, want) {
-			return sErr(lxEACCES), true
 		}
 		m := &memFile{n: n, id: loc.Node.ID(), name: path.Base(gp), rd: flags&lxOAccmod != lxOWronly, wr: wr, by: g.opener()}
 		if n.mem != nil {
@@ -837,9 +840,10 @@ func (fs *dfs) openEmpty() (*os.File, error) {
 // checked against these, as Linux checks them against the file's f_cred and
 // the cgroup namespace it was opened in, not whoever writes to it later.
 type opener struct {
-	cred dacCred
-	dac  bool // cred is held to DAC (dacCredOf)
-	cgns *cgGroup
+	cred  dacCred
+	dac   bool  // cred is held to DAC (dacCredOf)
+	ucred creds // the credentials it opened with whole, as Linux's f_cred
+	cgns  *cgGroup
 }
 
 // opener is g as an opener of a file now.
@@ -847,7 +851,9 @@ func (g *dguest) opener() opener {
 	g.dfs.mu.Lock()
 	defer g.dfs.mu.Unlock()
 	c, dac := dacCredOf(&g.ps.cred)
-	return opener{cred: c, dac: dac, cgns: g.namespaces().cgns}
+	u := g.ps.cred
+	u.groups = slices.Clone(u.groups)
+	return opener{cred: c, dac: dac, ucred: u, cgns: g.namespaces().cgns}
 }
 
 type memFile struct {

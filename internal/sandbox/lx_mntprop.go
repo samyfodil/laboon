@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/samyfodil/laboon/core"
+	"github.com/samyfodil/laboon/filesystems/readonly"
 	"github.com/samyfodil/laboon/internal/namespace"
 )
 
@@ -304,9 +305,10 @@ func mountOf(ms []dynMount, r rootSpot, loc namespace.Loc) int {
 // or above p, else the last; -1 if none.
 func mountByFS(ms []dynMount, ns int, fsys core.FileSystem, p string) int {
 	fsys = mounted(fsys)
+	raw := readonly.UnwrapFS(fsys)
 	best, bl := -1, -1
 	for i, m := range ms {
-		if ns >= 0 && m.ns != ns || m.mfs == nil || m.mfs != fsys && m.rw != fsys {
+		if ns >= 0 && m.ns != ns || m.mfs == nil || m.mfs != fsys && m.rw != fsys && m.raw() != raw {
 			continue
 		}
 		l := 0
@@ -780,7 +782,7 @@ func (g *dguest) changePropagation(tgtAddr, flags uint64) int64 {
 	default:
 		return sErr(lxEINVAL)
 	}
-	if !g.ps.cred.capable(capSysAdmin) {
+	if !g.mayMount() {
 		return sErr(lxEPERM)
 	}
 	loc, e := g.lookupLoc(lxAtFdcwd, tgtAddr, true)

@@ -2,7 +2,11 @@
 
 package sandbox
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/samyfodil/laboon/core"
+)
 
 // Extended attributes, as on a filesystem that keeps none (darwin keeps real
 // ones, xattr_darwin.go): a file lists no names, and an attribute call passes
@@ -56,17 +60,19 @@ func (g *dguest) noXattrCall(op, kind uint64, a [6]uint64) int64 {
 		return sErr(lxEINVAL)
 	}
 	var x xattrInode
+	var ro bool
 	if kind == 2 {
 		d, ok := g.ft.get(int(int32(a[0])))
 		if !ok || d.fx.opath {
 			return sErr(lxEBADF)
 		}
-		x = g.fdXattrInode(d)
+		x, ro = g.fdXattrInode(d), g.descRO(d)
 	} else {
 		loc, e := g.lookupLoc(lxAtFdcwd, a[0], kind == 0)
 		if e != 0 {
 			return sErr(e)
 		}
+		ro = core.IsReadOnly(loc.FS)
 		fi, e := g.lstatFound(loc)
 		if e != 0 {
 			return sErr(e)
@@ -79,6 +85,9 @@ func (g *dguest) noXattrCall(op, kind uint64, a [6]uint64) int64 {
 	name, e := g.xattrName(a[1])
 	if e != 0 {
 		return sErr(e)
+	}
+	if ro && (op == xattrRemove || op == xattrSet && uint64(a[3]) <= xattrSizeMax) {
+		return sErr(lxEROFS) // mnt_want_write follows copying the call's arguments in, precedes the inode's checks
 	}
 	return g.noXattr(x, op, name, a[2], int64(a[3]))
 }
