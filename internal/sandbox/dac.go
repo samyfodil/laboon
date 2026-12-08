@@ -15,6 +15,7 @@ const (
 	capDacOverride   = 1
 	capDacReadSearch = 2
 	capFowner        = 3
+	capFsetid        = 4
 )
 
 // dacCred is the part of a process's credentials file access looks at: the fs
@@ -74,6 +75,18 @@ func dacChownOK(c *dacCred, owner, group, uid, gid uint32) bool {
 		return false
 	}
 	return gid == noChange || c.uid == owner && (gid == group || c.inGroup(gid))
+}
+
+// dacOwnerOK is inode_owner_or_capable: c is the inode's owner or holds
+// CAP_FOWNER in a user namespace that maps it.
+func dacOwnerOK(c *dacCred, owner uint32) bool {
+	return c.uid == owner || c.has(capFowner) && c.ns.view(owner, false) != noID
+}
+
+// dacKeepsSgid is in_group_or_capable: c is in the inode's group or holds
+// CAP_FSETID over it, so a change of its mode or owner keeps set-group-ID.
+func dacKeepsSgid(c *dacCred, owner, group uint32) bool {
+	return c.inGroup(group) || c.wrt(owner, group).has(capFsetid)
 }
 
 // dacStickyOK is the sticky-directory rule for unlink and rename: in a +t

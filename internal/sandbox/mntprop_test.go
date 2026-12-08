@@ -211,6 +211,11 @@ func TestUserNamespaceMapOpener(t *testing.T) { runC(t, "idmapopen.c", "ALL OK")
 // owner the caller's namespace maps.
 func TestUserNamespaceCapabilities(t *testing.T) { runC(t, "nscaps.c", "ALL OK") }
 
+// A file's mode and explicit times are its owner's or CAP_FOWNER's to change,
+// a touch also anyone's who may write it; chmod and chown drop set-group-ID
+// for a caller outside the group without CAP_FSETID.
+func TestOwnerAttrs(t *testing.T) { runC(t, "ownerattr.c", "ALL OK") }
+
 // A mount covers the mounts below its mount point until it goes, and a root
 // moved onto / hides the old root's mounts from a chroot into it, its
 // mountinfo and a setns into its namespace.
