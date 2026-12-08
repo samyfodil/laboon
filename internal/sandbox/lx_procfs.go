@@ -698,6 +698,21 @@ func (g *dguest) reopen(d *dfile, flags int64) (*dfile, lxErrno) {
 	return ops.reopen(g, d, flags)
 }
 
+// openNsFile is the nsfs file the magic link n at loc opens, reached at gp.
+func (g *dguest) openNsFile(loc namespace.Loc, n *pnode, gp string) (*dfile, lxErrno) {
+	d := &dfile{gp: gp, stub: -1, mem: &memFile{n: n, id: loc.Node.ID(), name: path.Base(gp), rd: true}, spec: loc}
+	if isNsLink(n) && isNetLink(n) && (n.pins || g.mayEnterNetns(n.netns)) && !d.netPin.hold(g.dfs, n.netns) {
+		return nil, lxENOENT // the namespace the walk found has ended
+	}
+	if isNsLink(n) && nsKind(n) == setnsNewNs && n.ns != nil && !d.mntPin.hold(g.dfs, n.ns.mnt) {
+		return nil, lxENOENT
+	}
+	if isNsLink(n) && nsKind(n) == setnsNewIpc && n.ns != nil && !d.ipcPin.hold(n.ns.ipc) {
+		return nil, lxENOENT
+	}
+	return d, 0
+}
+
 // dupMode is dupFile when f's host access mode allows acc, EACCES otherwise.
 func dupMode(f *os.File, acc int64) (*os.File, lxErrno) {
 	host, _, err := hostAccMode(f)
@@ -808,15 +823,8 @@ func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
 		if !magicTarget(n.target) {
 			return sErr(lxELOOP), true
 		}
-		d = &dfile{gp: gp, stub: -1, mem: &memFile{n: n, id: loc.Node.ID(), name: path.Base(gp), rd: true}, spec: loc}
-		if isNsLink(n) && isNetLink(n) && (n.pins || g.mayEnterNetns(n.netns)) && !d.netPin.hold(g.dfs, n.netns) {
-			return sErr(lxENOENT), true // the namespace the walk found has ended
-		}
-		if isNsLink(n) && nsKind(n) == setnsNewNs && n.ns != nil && !d.mntPin.hold(g.dfs, n.ns.mnt) {
-			return sErr(lxENOENT), true
-		}
-		if isNsLink(n) && nsKind(n) == setnsNewIpc && n.ns != nil && !d.ipcPin.hold(n.ns.ipc) {
-			return sErr(lxENOENT), true
+		if d, e = g.openNsFile(loc, n, gp); e != 0 {
+			return sErr(e), true
 		}
 	default:
 		return sErr(lxELOOP), true

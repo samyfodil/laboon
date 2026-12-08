@@ -758,6 +758,9 @@ func (g *dguest) reopenPath(d *dfile, flags int64) (*dfile, lxErrno) {
 	if h, ok := loc.Node.(*heldNode); ok {
 		return g.reopenHeld(h, flags)
 	}
+	if n, _ := pseudoNode(loc.Node); n != nil && n.kind == pLink && magicTarget(n.target) {
+		return g.openNsFile(loc, n, d.gp) // a namespace file, as nsfs opens it
+	}
 	switch loc.Node.Kind() {
 	case core.Symlink:
 		return nil, lxELOOP

@@ -354,3 +354,7 @@ func TestFdLinkNofollow(t *testing.T) { runC(t, "fdnofollow.c", "ALL OK") }
 // descriptor of it is closed, as Linux's keeps the inode: its stat, its
 // link, a file's data, but no open end.
 func TestOpathHeldObject(t *testing.T) { runC(t, "opathheld.c", "ALL OK") }
+
+// An O_PATH descriptor of a namespace file reopens through its link as the
+// nsfs file, by its name or through a bind of it.
+func TestNsFileReopen(t *testing.T) { runC(t, "nsreopen.c", "ALL OK") }
