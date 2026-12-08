@@ -264,6 +264,10 @@ func TestOwnerAttrs(t *testing.T) { runC(t, "ownerattr.c", "ALL OK") }
 // by its root id, and a write, truncate or chown drops it.
 func TestSetidExec(t *testing.T) { runC(t, "suidexec.c", "ALL OK") }
 
+// The auxv's AT_UID, AT_EUID, AT_GID and AT_EGID are the new image's ids and
+// AT_SECURE is set by a set-id exec, as root and as another user.
+func TestAuxIDs(t *testing.T) { runC(t, "auxids.c", "ALL OK") }
+
 // A mount covers the mounts below its mount point until it goes, and a root
 // moved onto / hides the old root's mounts from a chroot into it, its
 // mountinfo and a setns into its namespace.
