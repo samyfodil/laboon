@@ -13,15 +13,26 @@ import (
 // state is what laboon-runtime persists per container so the create/start/kill/
 // delete calls (made as separate processes) share one view.
 type state struct {
-	OCIVersion string `json:"ociVersion"`
-	ID         string `json:"id"`
-	Pid        int    `json:"pid"`      // the detached monitor's host pid
-	GuestPid   int    `json:"guestPid"` // the guest's host leader pid, for pause/unpause
-	Status     string `json:"status"`
-	Bundle     string `json:"bundle"`
-	Rootfs     string `json:"rootfs"`
-	ExitCode   int    `json:"exitCode"`
-	Pipe       string `json:"pipe,omitempty"` // the monitor's control pipe (Windows)
+	OCIVersion   string `json:"ociVersion"`
+	ID           string `json:"id"`
+	Pid          int    `json:"pid"`                    // the detached monitor's host pid
+	MonitorStart int64  `json:"monitorStart,omitempty"` // and its start time, as procStart reports it
+	GuestPid     int    `json:"guestPid"`               // the guest's host leader pid, for pause/unpause
+	Status       string `json:"status"`
+	Bundle       string `json:"bundle"`
+	Rootfs       string `json:"rootfs"`
+	ExitCode     int    `json:"exitCode"`
+	Pipe         string `json:"pipe,omitempty"` // the monitor's control pipe (Windows)
+}
+
+// alive reports whether the container's monitor is still running: its pid
+// names a live process that started when the monitor did.
+func (s *state) alive() bool {
+	if s.Pid <= 0 {
+		return false
+	}
+	born, ok := procStart(s.Pid)
+	return ok && (s.MonitorStart == 0 || born == s.MonitorStart)
 }
 
 func stateDir(root, id string) string { return filepath.Join(root, id) }
@@ -80,9 +91,14 @@ func cmdState(root string, args []string) int {
 	if err != nil {
 		die(err)
 	}
+	// A monitor that ended without recording it (killed, say) leaves the
+	// container stopped all the same.
 	status := s.Status
-	if status == "running" && !alive(s.Pid) {
-		status = "stopped"
+	switch status {
+	case "created", "running", "paused":
+		if !s.alive() {
+			status = "stopped"
+		}
 	}
 	json.NewEncoder(os.Stdout).Encode(map[string]any{
 		"ociVersion": s.OCIVersion,
@@ -115,7 +131,7 @@ func cmdKill(root string, args []string) int {
 	if err != nil {
 		die(err)
 	}
-	if !alive(s.Pid) {
+	if !s.alive() {
 		die(fmt.Errorf("container %q is not running", id))
 	}
 	if err := signalContainer(root, s, sig); err != nil {
@@ -136,7 +152,7 @@ func cmdDelete(root string, args []string) int {
 		}
 		die(err)
 	}
-	if alive(s.Pid) {
+	if s.alive() {
 		if !*force {
 			die(fmt.Errorf("container %q is still running", id))
 		}

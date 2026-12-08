@@ -76,23 +76,6 @@ func (r *rt) wantStatus(id, want string) {
 	}
 }
 
-// awaitStatus waits for id to report want, passing through from on the way.
-// Some steps return before the state reads their end: start on Linux and
-// macOS returns once the monitor is released, before it records the guest
-// running, and a monitor killed there reads as running until it is reaped.
-func (r *rt) awaitStatus(id, want, from string) {
-	r.t.Helper()
-	for {
-		switch got := r.state(id).Status; got {
-		case want:
-			return
-		case from:
-		default:
-			r.t.Fatalf("%s is %s, want %s", id, got, want)
-		}
-	}
-}
-
 func (r *rt) exitCode(id string) int {
 	r.t.Helper()
 	b, err := os.ReadFile(filepath.Join(r.root, id, "state.json"))
@@ -147,19 +130,20 @@ func (c *container) ended(t *testing.T) {
 	}
 }
 
-// startRunning starts c and waits for its guest to say it is up and the state
-// to read running.
+// startRunning starts c, which reads running once start returns, and waits
+// for its guest to say it is up.
 func (r *rt) startRunning(c *container) {
 	r.t.Helper()
 	r.wantStatus(c.id, "created")
 	r.must("start", c.id)
+	r.wantStatus(c.id, "running")
 	c.says(r.t, "ready")
-	r.awaitStatus(c.id, "running", "created")
 }
 
 // bundle makes an OCI bundle whose process is the trapterm guest, which says
 // "ready" and exits 3 on SIGTERM.
 func bundle(t *testing.T) string {
+	needHvf(t)
 	dir := t.TempDir()
 	rootfs := filepath.Join(dir, "rootfs")
 	if err := os.MkdirAll(rootfs, 0o755); err != nil {
@@ -234,7 +218,7 @@ func TestKill(t *testing.T) {
 	r.fails("delete", c.id)
 	r.must("kill", c.id, "KILL")
 	c.ended(t)
-	r.awaitStatus(c.id, "stopped", "running")
+	r.wantStatus(c.id, "stopped")
 	r.fails("kill", c.id, "TERM")
 	r.must("delete", c.id)
 

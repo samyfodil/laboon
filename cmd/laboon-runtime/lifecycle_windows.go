@@ -50,17 +50,19 @@ func (s *state) save(root string) error {
 	return os.WriteFile(filepath.Join(stateDir(root, s.ID), "state.json"), b, 0o600)
 }
 
-func alive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
+// procStart reports when process pid started, and whether it is still
+// running.
+func procStart(pid int) (int64, bool) {
+	h, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
 	if err != nil {
-		return false
+		return 0, false
 	}
 	defer windows.CloseHandle(h)
-	ev, err := windows.WaitForSingleObject(h, 0)
-	return err == nil && ev != windows.WAIT_OBJECT_0
+	if ev, err := windows.WaitForSingleObject(h, 0); err != nil || ev == windows.WAIT_OBJECT_0 {
+		return 0, false
+	}
+	born, err := startTime(h)
+	return born, err == nil
 }
 
 // cmdCreate prepares a container and leaves it held at a start barrier: a
@@ -106,12 +108,15 @@ func cmdCreate(root string, args []string) int {
 	if err != nil {
 		fail(err)
 	}
+	// Until Release, the process handle keeps the monitor's pid, so this is
+	// its start time.
+	born, _ := procStart(cmd.Process.Pid)
 	var one [1]byte
 	if n, err := ready.Read(one[:]); n != 1 {
 		cmd.Wait()
 		fail(fmt.Errorf("container %q: the monitor ended before it was ready: %v", c.id, err))
 	}
-	s.Pid, s.Status = cmd.Process.Pid, "created"
+	s.Pid, s.MonitorStart, s.Status = cmd.Process.Pid, born, "created"
 	s.save(root)
 	if c.pidFile != "" {
 		os.WriteFile(c.pidFile, []byte(strconv.Itoa(cmd.Process.Pid)), 0o644)
@@ -140,7 +145,7 @@ func cmdPause(root string, args []string) int {
 	if err != nil {
 		die(err)
 	}
-	if s.Status != "running" || !alive(s.Pid) {
+	if s.Status != "running" || !s.alive() {
 		die(fmt.Errorf("container %q is not running", s.ID))
 	}
 	if err := request(s, "pause"); err != nil {
@@ -154,7 +159,7 @@ func cmdResume(root string, args []string) int {
 	if err != nil {
 		die(err)
 	}
-	if s.Status != "paused" || !alive(s.Pid) {
+	if s.Status != "paused" || !s.alive() {
 		die(fmt.Errorf("container %q is not paused", s.ID))
 	}
 	if err := request(s, "resume"); err != nil {
@@ -324,7 +329,8 @@ func (m *monitor) do(req string) (int, error) {
 		}
 		m.proc = proc
 		go m.wait()
-		return -1, m.update(func(s *state) { s.Status, s.Pid = "running", os.Getpid() })
+		<-proc.Started()
+		return -1, m.update(func(s *state) { s.Status = "running" })
 	case "signal":
 		n, err := strconv.Atoi(arg)
 		if err != nil || n < 1 || n > 64 {
@@ -338,8 +344,7 @@ func (m *monitor) do(req string) (int, error) {
 		}
 		err = m.proc.Signal(syscall.Signal(n))
 		if errors.Is(err, syscall.ESRCH) {
-			// The guest is not up yet, or already gone: end the run, as
-			// laboon does for a signal before its guest runs.
+			// The guest has ended, or its run did before it started.
 			m.proc.Kill()
 			return -1, nil
 		}
