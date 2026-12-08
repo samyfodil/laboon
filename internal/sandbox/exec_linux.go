@@ -61,7 +61,7 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	if err != nil {
 		return fail(osErrno(err))
 	}
-	lay := dg.drawLayout()
+	lay := drawLayout(t.b.pers, t.b.stack)
 	exe, err := dg.loadELF(pf, lay.exe, lay.mm)
 	if err != nil {
 		pf.close()
@@ -121,7 +121,7 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	dg.dfs.mu.Lock()
 	dg.ps.execing = false
 	dg.dfs.mu.Unlock()
-	dg.execDone(t.comm)
+	dg.execDone(&t)
 	dg.noteExec(t.gp, t.comm, argv, dg.exePin(&t, pf.loc))
 	dg.mp.detachAll(dg) // exec detaches every SysV segment
 	m := dg.mp
@@ -292,7 +292,6 @@ func (dg *dguest) setupImages(exe, interp *image, argv, env []string, lay layout
 		7, interpBase, // AT_BASE
 		9, exe.entry, // AT_ENTRY
 		17, lxUserHZ, // AT_CLKTCK
-		23, 0, // AT_SECURE
 	}
 	auxv = append(auxv, dg.auxIDs()...)
 	dg.mp.mu.Lock()

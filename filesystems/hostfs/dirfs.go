@@ -142,6 +142,9 @@ func (n *dirNode) Stat() (core.Attr, error) {
 }
 
 func (n *dirNode) SetAttr(u core.AttrUpdate) error {
+	if u.Fcaps != nil {
+		return core.ErrXattrUnsupported
+	}
 	hp := n.fs.hp(n.p)
 	if u.Mode != nil {
 		if err := os.Chmod(hp, os.FileMode(*u.Mode&0o777)); err != nil {

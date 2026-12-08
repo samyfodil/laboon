@@ -1126,6 +1126,7 @@ func (g *dguest) setAttrAt(fsys core.FileSystem, n core.Node, u core.AttrUpdate)
 	if core.IsReadOnly(fsys) {
 		return syscall.EROFS
 	}
+	noteSetid(u)
 	if err := n.SetAttr(u); err != nil {
 		return err
 	}
@@ -1143,6 +1144,7 @@ func (g *dguest) inPlaceSetAttr(d *dfile, u core.AttrUpdate) lxErrno {
 	if g.descRO(d) {
 		return lxEROFS
 	}
+	noteSetid(u)
 	if d.ops != nil {
 		return d.ops.setattr(g, d, u)
 	}
@@ -1361,10 +1363,7 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 		if gid == ^uint32(0) {
 			gid = cur.gid
 		}
-		u := core.AttrUpdate{Uid: &uid, Gid: &gid}
-		if perm != cur.mode&0o7777 {
-			u.Mode = &perm
-		}
+		u := chownUpdate(cur, &uid, &gid, perm)
 		if err := g.setAttrAt(loc.FS, loc.Node, u); err != nil {
 			return sErr(osErrno(err))
 		}
@@ -1389,15 +1388,26 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 	if gid == ^uint32(0) {
 		gid = cur.gid
 	}
-	u := core.AttrUpdate{Uid: &uid, Gid: &gid}
-	if perm != cur.mode&0o7777 {
-		u.Mode = &perm
-	}
+	u := chownUpdate(cur, &uid, &gid, perm)
 	if e := g.inPlaceSetAttr(d, u); e != 0 {
 		return sErr(e)
 	}
 	g.notify(gp, inAttrib, 0)
 	return 0
+}
+
+// chownUpdate is the change a chown to uid and gid makes of an inode whose
+// stat is cur, leaving it the permission bits perm (chownMode): a file other
+// than a directory loses its capabilities too (ATTR_KILL_PRIV).
+func chownUpdate(cur lxStat, uid, gid *uint32, perm uint32) core.AttrUpdate {
+	u := core.AttrUpdate{Uid: uid, Gid: gid}
+	if perm != cur.mode&0o7777 {
+		u.Mode = &perm
+	}
+	if cur.fcaps && cur.mode&lxSIFMT != lxSIFDIR {
+		u.Fcaps = &core.Fcaps{}
+	}
+	return u
 }
 
 func (g *dguest) utimensat(dirfd int64, pathAddr, timesAddr uint64, flags int64) int64 {
@@ -1520,6 +1530,7 @@ func (g *dguest) truncate(pathAddr uint64, length int64) int64 {
 	if err != nil {
 		return sErr(osErrno(err))
 	}
+	g.killPrivAt(loc)
 	sbh := g.dfs.sharedOf(loc.Node, f)
 	err = g.truncated(sbh, func() error { return g.dfs.truncateLive(loc.Node, f, length) })
 	if err == nil {

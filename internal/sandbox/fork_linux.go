@@ -107,11 +107,8 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 	stop := make(chan struct{})
 	resetStubLocal(fs.mem, idx)
 	cch := newChannel(fs.mem, idx, slotsAddr, fs.done, stop)
-	child := g.fork(cch, idx, gpid)
+	child := g.fork(cch, idx, gpid, r.flags)
 	child.rseqReg, child.forkMask = g.rseqReg, g.affinity()
-	if r.flags&cloneFs != 0 && g.pfs != nil {
-		child.setPfs(g.pfs.share()) // CLONE_FS: share root and cwd, so a chroot here reaches the parent
-	}
 	child.mp = g.mp.forkCopy(fs, g)
 	defer g.mp.forkEnd()
 	child.mp.hopPend = h

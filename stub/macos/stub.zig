@@ -1421,14 +1421,14 @@ fn cloneBootstrap(arg: ?*anyopaque) callconv(.C) ?*anyopaque {
 // is the guest's envp at args[3]. The strings are copied out before the old
 // image's memory is released (its brk heap, where a program often builds the
 // environment it passes), as Linux copies them out of the old address space
-// before tearing it down. args[4] / args[5] pack the
-// uid|euid<<32 / gid|egid<<32 for the auxv. The new images map at fresh
-// kernel-picked bases; the old mappings leak until the process exits, as the
-// Linux path leaves them for exit to reclaim. It returns only on E2BIG, before
+// before tearing it down. args[4] / args[5] pack the uid|euid<<32 /
+// gid|egid<<32 for the auxv, and the high half of args[0] its AT_SECURE. The
+// new images map at fresh kernel-picked bases; the old mappings leak until
+// the process exits, as the Linux path leaves them for exit to reclaim. It returns only on E2BIG, before
 // anything is loaded.
 fn lcExec(ch: *chan.Chan) u64 {
     const buf = scratch(ch);
-    const nprefix: usize = @intCast(ch.args[0]);
+    const nprefix: usize = @intCast(ch.args[0] & 0xffffffff);
     var off: usize = 0;
     const next = struct {
         fn f(b: [*]u8, o: *usize) [*:0]const u8 {
@@ -1502,7 +1502,7 @@ fn lcExec(ch: *chan.Chan) u64 {
     g_threads.store(1, .seq_cst);
     proc.resetOnExec();
     mem.reset();
-    g_auxids = .{ ch.args[4] & 0xffffffff, ch.args[4] >> 32, ch.args[5] & 0xffffffff, ch.args[5] >> 32 };
+    g_auxids = .{ ch.args[4] & 0xffffffff, ch.args[4] >> 32, ch.args[5] & 0xffffffff, ch.args[5] >> 32, ch.args[0] >> 32 };
     const interp: ?[*:0]const u8 = if (interpRaw[0] == 0) null else interpRaw;
     if (tstate.arm64) loadAndEnter(mainPath, interp, mainSites, interpSites, argv[0..nv], envp[0..nenv]);
     // An x86-64 syscall is served inside the SIGILL handler of its trap, which
@@ -1547,8 +1547,9 @@ const MAX_ARG_STRLEN: usize = 32 * 4096; // Linux's per-string limit
 const ARG_MAX: usize = 2 << 20; // RLIMIT_STACK/4 for the 8 MiB default stack
 const GUEST_STACK: u64 = 8 << 20; // the main thread's stack, as RLIMIT_STACK says
 
-// g_auxids is the uid, euid, gid, egid the next image's auxv reports.
-var g_auxids: [4]u64 = .{ 0, 0, 0, 0 };
+// g_auxids is the uid, euid, gid, egid and AT_SECURE the next image's auxv
+// reports.
+var g_auxids: [5]u64 = .{ 0, 0, 0, 0, 0 };
 
 // tramp_common is the shared thunk. Entry: sp = guest_sp-160 (the island's
 // sp), [sp]=&epilogue, [sp+16]=guest x16, [sp+24]=guest x17, x17=resume, x16
@@ -1998,7 +1999,7 @@ fn buildInitStack(stkBase: u64, stkSize: u64, argv: []const [*:0]const u8, envp:
         .{ AT_HWCAP, hwcap.hwcap[0] },
         .{ AT_HWCAP2, hwcap.hwcap[1] },
         .{ AT_CLKTCK, 100 },
-        .{ AT_SECURE, @intFromBool(g_auxids[0] != g_auxids[1] or g_auxids[2] != g_auxids[3]) },
+        .{ AT_SECURE, g_auxids[4] },
         .{ AT_RANDOM, randAddr },
         .{ AT_EXECFN, execfn },
         .{ AT_NULL, 0 },
@@ -2465,9 +2466,9 @@ extern "c" var environ: [*c][*c]u8;
 
 // parseMarker decodes the argv[0] the supervisor gives a stub it starts for
 // an execve in a forked process: "lc-stub@<slot offset>@<uid|euid<<32>@
-// <gid|egid<<32>@<argc>", hex. That stub's guest argv is argv[6..6+argc] and
-// its guest environment the rest of argv: its own environment stays empty, so
-// guest variables (DYLD_*, Malloc*) never configure the host process. A plain
+// <gid|egid<<32>@<argc|AT_SECURE<<32>", hex. That stub's guest argv is
+// argv[6..6+argc] and its guest environment the rest of argv: its own
+// environment stays empty, so guest variables (DYLD_*, Malloc*) never configure the host process. A plain
 // "lc-stub" is the run's first process (slot 0, root ids, env from environ).
 fn parseMarker(a0: [*:0]const u8) ?[4]u64 {
     var it = std.mem.splitScalar(u8, std.mem.span(a0), '@');
@@ -2481,9 +2482,9 @@ fn parseMarker(a0: [*:0]const u8) ?[4]u64 {
 // parks on its own slot, fully set up and sandboxed, until the supervisor
 // hands it a program: the path of a job file in the slot scratch holding
 // NUL-separated fields -- target slot offset, uid|euid<<32, gid|egid<<32 and
-// argc (hex), the four host paths main takes in argv[2..5], argv, then envp.
-// It acks on the pool slot (which it never touches again), adopts the target
-// slot and loads the program.
+// argc|AT_SECURE<<32 (hex), the four host paths main takes in argv[2..5],
+// argv, then envp. It acks on the pool slot (which it never touches again),
+// adopts the target slot and loads the program.
 fn poolOffset(a0: [*:0]const u8) ?u64 {
     var it = std.mem.splitScalar(u8, std.mem.span(a0), '@');
     if (!std.mem.eql(u8, it.next() orelse return null, "lc-stub")) return null;
@@ -2521,8 +2522,8 @@ fn poolRun(base: [*]u8) noreturn {
     for (&num, 0..) |*v, i| v.* = std.fmt.parseInt(u64, std.mem.span(f[i]), 16) catch _exit(9);
     g_chan = @ptrCast(@alignCast(base + num[0]));
     sig.startThread(slotIndex(g_chan));
-    g_auxids = .{ num[1] & 0xffffffff, num[1] >> 32, num[2] & 0xffffffff, num[2] >> 32 };
-    const argc: usize = @intCast(@min(num[3], f.len - 8));
+    g_auxids = .{ num[1] & 0xffffffff, num[1] >> 32, num[2] & 0xffffffff, num[2] >> 32, num[3] >> 32 };
+    const argc: usize = @intCast(@min(num[3] & 0xffffffff, f.len - 8));
     const interp: ?[*:0]const u8 = if (f[5][0] == 0) null else f[5];
     loadAndEnter(f[4], interp, f[6], f[7], f[8 .. 8 + argc], f[8 + argc ..]);
 }
@@ -2541,7 +2542,7 @@ pub fn main() void {
     g_base = base;
     g_chan = if (marker) |m| @ptrCast(@alignCast(base + m[0])) else slotAt(base, 0);
     if (pool) |off| g_chan = @ptrCast(@alignCast(base + off));
-    if (marker) |m| g_auxids = .{ m[1] & 0xffffffff, m[1] >> 32, m[2] & 0xffffffff, m[2] >> 32 };
+    if (marker) |m| g_auxids = .{ m[1] & 0xffffffff, m[1] >> 32, m[2] & 0xffffffff, m[2] >> 32, m[3] >> 32 };
 
     // Auto-reap forked children so they never linger as zombies; this also lets
     // the supervisor detect a child that died by signal via kill(pid, 0). Set
@@ -2578,7 +2579,7 @@ pub fn main() void {
     var gargv: []const [*:0]const u8 = rest;
     var genv: []const [*:0]const u8 = &.{};
     if (marker) |mk| {
-        const argc: usize = @intCast(@min(mk[3], rest.len));
+        const argc: usize = @intCast(@min(mk[3] & 0xffffffff, rest.len));
         gargv = rest[0..argc];
         genv = rest[argc..];
     } else {

@@ -491,6 +491,11 @@ func (f *overlay) copyUp(n *overlayNode) (Node, error) {
 	if a.Kind != Symlink && (a.Atime != 0 || a.Mtime != 0) {
 		tn.SetAttr(AttrUpdate{Atime: &a.Atime, Mtime: &a.Mtime})
 	}
+	if a.Fcaps.Magic != 0 {
+		if err := tn.SetAttr(AttrUpdate{Fcaps: &a.Fcaps}); err != nil {
+			return nil, err
+		}
+	}
 	f.setTop(n, tn)
 	return tn, nil
 }

@@ -45,6 +45,9 @@ func (g *dguest) xattr(op, kind uint64, a [6]uint64) int64 {
 	if op == xattrSet && a[4]&^(lxXattrCreate|lxXattrReplace) != 0 {
 		return sErr(lxEINVAL)
 	}
+	if r, ok := g.capXattrCall(op, kind, a); ok {
+		return r
+	}
 	var at namespace.Loc
 	var d *dfile
 	if kind == 2 {
@@ -54,6 +57,9 @@ func (g *dguest) xattr(op, kind uint64, a [6]uint64) int64 {
 		}
 		if _, ok := g.xattrFile(dd); !ok {
 			x := g.fdXattrInode(dd)
+			if op == xattrList && !nameless(dd) {
+				return g.xattrValue(g.capName(namespace.Loc{}, dd), a[1], int64(a[2]))
+			}
 			if op == xattrList {
 				return g.noXattr(x, op, "", a[1], int64(a[2]))
 			}
@@ -78,7 +84,7 @@ func (g *dguest) xattr(op, kind uint64, a [6]uint64) int64 {
 				}
 				x := xattrInode{mode: lxModeOf(fi)}
 				if op == xattrList {
-					return g.noXattr(x, op, "", a[1], int64(a[2]))
+					return g.xattrValue(g.capName(loc, nil), a[1], int64(a[2]))
 				}
 				name, e := g.xattrName(a[1])
 				if e != 0 {
@@ -206,10 +212,11 @@ func (g *dguest) listxattr(at namespace.Loc, d *dfile, buf uint64, size int64) i
 	}
 	var out []byte
 	for _, nm := range strings.Split(string(raw), "\x00") {
-		if lxXattrNamespace(nm) {
+		if lxXattrNamespace(nm) && nm != xattrCaps {
 			out = append(append(out, nm...), 0)
 		}
 	}
+	out = append(out, g.capName(at, d)...)
 	if size == 0 {
 		return int64(len(out))
 	}

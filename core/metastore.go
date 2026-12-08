@@ -51,7 +51,7 @@ func (s *MetaStore) Update(id NodeID, f func(*Override)) {
 		s.m[id] = o
 	}
 	f(o)
-	if !o.HasMode && !o.HasOwner && !o.Special {
+	if o.Empty() {
 		delete(s.m, id)
 	}
 	s.n.Store(int32(len(s.m)))

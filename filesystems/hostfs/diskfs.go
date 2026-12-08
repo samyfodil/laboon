@@ -84,7 +84,7 @@ func (d *DiskFS) ov(p string) *core.Override {
 
 func (d *DiskFS) gc(p string) {
 	p = clean(p)
-	if o := d.over[p]; o != nil && !o.HasMode && !o.HasOwner && !o.Special {
+	if o := d.over[p]; o != nil && o.Empty() {
 		delete(d.over, p)
 	}
 }
@@ -266,6 +266,7 @@ func (n *diskNode) Stat() (core.Attr, error) {
 		if o.Special {
 			a.Kind, a.Rdev = o.Kind, o.Rdev
 		}
+		a.Fcaps = o.Fcaps
 	}
 	n.fs.mu.Unlock()
 	return a, nil
@@ -300,6 +301,12 @@ func (n *diskNode) SetAttr(u core.AttrUpdate) error {
 			o.Gid = *u.Gid
 		}
 		o.HasOwner = o.Uid != 0 || o.Gid != 0
+		n.fs.gc(n.p)
+		n.fs.mu.Unlock()
+	}
+	if u.Fcaps != nil {
+		n.fs.mu.Lock()
+		n.fs.ov(n.p).Fcaps = *u.Fcaps
 		n.fs.gc(n.p)
 		n.fs.mu.Unlock()
 	}

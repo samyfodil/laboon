@@ -929,6 +929,9 @@ type dfile struct {
 	refs  atomic.Int32
 
 	rkind atomic.Uint32 // the host file's readKind, once asked
+	// privSeen is privGen+1 as it was when a write found the file without
+	// set-id bits or capabilities to drop (killPriv).
+	privSeen atomic.Uint64
 
 	nonblock atomic.Bool               // O_NONBLOCK: a status flag of the description, as on Linux
 	ev       *eventfd                  // set for an eventfd (f is its readiness pipe's read end)
@@ -1209,14 +1212,16 @@ func (g *dguest) child(ch *hostChan, slot, pid int, ft *ftable) *dguest {
 	return c
 }
 
-// fork returns the child's copy of this process: same cwd, its own fd table
-// whose entries share this one's open-file descriptions, and a fresh address
-// space (its own futex table). cloneThread builds threads directly via child().
-func (g *dguest) fork(ch *hostChan, slot, pid int) *dguest {
+// fork returns the child's copy of this process: its own fd table whose
+// entries share this one's open-file descriptions, a fresh address space (its
+// own futex table), and its own root and cwd unless the clone flags name
+// CLONE_FS, which shares them, so a chroot there reaches this process too.
+// cloneThread builds threads directly via child().
+func (g *dguest) fork(ch *hostChan, slot, pid int, flags uint64) *dguest {
 	c := g.child(ch, slot, pid, g.ft.clone())
 	c.pi = g.pi.forked()
 	c.rseqReg = g.rseqReg
-	if g.pfs != nil {
+	if g.pfs != nil && flags&cloneFs == 0 {
 		c.setPfs(g.pfs.clone())
 	}
 	return c
@@ -2428,6 +2433,9 @@ func osErrno(err error) lxErrno {
 	}
 	if errors.Is(err, core.ErrLoop) {
 		return lxELOOP
+	}
+	if errors.Is(err, core.ErrXattrUnsupported) {
+		return lxEOPNOTSUPP
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		return lxENOENT

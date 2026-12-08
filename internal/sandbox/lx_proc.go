@@ -97,6 +97,7 @@ type pstate struct {
 
 	personality uint32
 	dumpable    int
+	secure      bool // its image runs privileged (AT_SECURE)
 	noNewPrivs  bool
 	subreaper   bool
 	pdeathsig   int
@@ -631,15 +632,20 @@ func (fs *dfs) forgetProc(ps *pstate) {
 }
 
 // execDone records a successful execve: setpgid on the process now fails with
-// EACCES, the thread takes the program's name, and a vfork parent resumes.
-func (g *dguest) execDone(prog string) {
+// EACCES, the thread takes the program's name, the process the credentials
+// and the rest t's exec gives (execCreds), and a vfork parent resumes.
+func (g *dguest) execDone(t *execTarget) {
 	fs := g.dfs
 	fs.mu.Lock()
 	ps := g.ps
 	ps.execed = true
-	ps.comm = map[int]string{g.pid: commOf(prog)}
-	ps.dumpable = 1
-	ps.cred.onExec()
+	ps.comm = map[int]string{g.pid: commOf(t.comm)}
+	b := &t.b
+	ps.cred, ps.dumpable, ps.secure, ps.personality = b.cred, b.dumpable, b.secure, b.pers
+	ps.rlim[rlimitStack].cur = b.stack
+	if b.noPdeath {
+		ps.pdeathsig = 0
+	}
 	if ps.vforkDone != nil {
 		close(ps.vforkDone)
 		ps.vforkDone = nil

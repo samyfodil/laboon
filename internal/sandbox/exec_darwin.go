@@ -79,7 +79,7 @@ func (g *dguest) execve(dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	// process execing a native target; any other combination (either side HVF
 	// or the Rosetta host) respawns into a stub of the right kind.
 	respawn := (g.ps.forked || g.ps.threads > 1 || g.ps.shared || target != backendNative || g.ps.hvf || g.ps.rosetta) && fs.run != nil
-	layout := execLayout(g.ps.personality, g.ps.rlim[rlimitStack].cur, g.cfg)
+	layout := execLayout(t.b.pers, t.b.stack, g.cfg)
 	fs.mu.Unlock()
 	// The stub that loads the program, this one or the fresh one on this slot,
 	// reads how to place it here.
@@ -119,13 +119,13 @@ func (g *dguest) execve(dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	g.closeExec() // drop close-on-exec fds; the rest survive the exec
 	execHook(g)
 	g.endRseq()
-	g.execDone(t.comm)
+	g.execDone(&t)
 	g.noteExec(gp, t.comm, argv, g.exePin(&t, namespace.Loc{}))
 	g.dfs.mu.Lock()
-	c := g.ps.cred
+	c, sec := g.ps.cred, uint64(b2i(g.ps.secure))<<32
 	g.dfs.mu.Unlock()
 	g.ch.page.args = [6]uint64{
-		uint64(len(prefix)), argvAddr, skip, envpAddr,
+		uint64(len(prefix)) | sec, argvAddr, skip, envpAddr,
 		uint64(c.shown(c.ruid, false)) | uint64(c.shown(c.euid, false))<<32, uint64(c.shown(c.rgid, true)) | uint64(c.shown(c.egid, true))<<32,
 	}
 	g.ch.reply(repExec)
@@ -325,11 +325,11 @@ func (g *dguest) execRespawn(t *execTarget, main, interp *execSrc, mainSites, in
 	fs.mu.Lock()
 	g.ps.execing = false
 	fs.mu.Unlock()
-	g.execDone(t.comm)
+	g.execDone(t)
 	g.noteExec(gp, t.comm, argv, g.exePin(t, namespace.Loc{}))
 
 	fs.mu.Lock()
-	c := g.ps.cred
+	c, sec := g.ps.cred, uint64(b2i(g.ps.secure))<<32
 	fs.mu.Unlock()
 	pg := g.ch.page
 	pg.state, pg.kind, pg.stubSleep, pg.supSleep, pg.rip = 0, 0, 0, 0, 0
@@ -345,7 +345,7 @@ func (g *dguest) execRespawn(t *execTarget, main, interp *execSrc, mainSites, in
 			host, herr := link.add(main)
 			interpHost, ierr := link.add(interp)
 			job := []string{fmt.Sprintf("%x", slotOff), fmt.Sprintf("%x", uids), fmt.Sprintf("%x", gids),
-				fmt.Sprintf("%x", len(argv)), host, interpHost, mainSites, interpSites}
+				fmt.Sprintf("%x", uint64(len(argv))|sec), host, interpHost, mainSites, interpSites}
 			if herr == nil && ierr == nil && link.commit() == nil && p.assign(fs, append(append(job, argv...), envv...)) {
 				cmd, mp = p.cmd, p.mp
 			} else {
@@ -360,7 +360,7 @@ func (g *dguest) execRespawn(t *execTarget, main, interp *execSrc, mainSites, in
 		if host, err = link.add(main); err == nil {
 			interpHost, err = link.add(interp)
 		}
-		marker := fmt.Sprintf("lc-stub@%x@%x@%x@%x", slotOff, uids, gids, len(argv))
+		marker := fmt.Sprintf("lc-stub@%x@%x@%x@%x", slotOff, uids, gids, uint64(len(argv))|sec)
 		args := append(append([]string{marker, run.chanPath, host, interpHost, mainSites, interpSites}, argv...), envv...)
 		if err == nil {
 			if cmd, mp, err = run.spawn(run.stubFor(target), args, link.files, &fs.mu); err == nil {

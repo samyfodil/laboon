@@ -41,3 +41,28 @@ func TestMetaCodec(t *testing.T) {
 		DecodeMeta(full[:i], func(string, Override) {})
 	}
 }
+
+// TestMetaCodecFcaps round-trips a file's capabilities, with and without the
+// rest of an override, and their attribute value.
+func TestMetaCodecFcaps(t *testing.T) {
+	c := Fcaps{Magic: FcapsRevision3 | FcapsEffective, Permitted: 1<<13 | 1<<40, Inheritable: 1 << 5, RootID: 100000}
+	in := map[string]*Override{
+		"bin/ping": {Fcaps: c},
+		"bin/su":   {Mode: 0o4755, HasMode: true, Fcaps: Fcaps{Magic: FcapsRevision2, Permitted: 1}},
+	}
+	got := map[string]Override{}
+	DecodeMeta(EncodeMeta(in), func(p string, o Override) { got[p] = o })
+	for p, want := range in {
+		if got[p] != *want {
+			t.Errorf("%q: got %+v, want %+v", p, got[p], *want)
+		}
+	}
+	for _, f := range []Fcaps{c, {Magic: FcapsRevision2, Permitted: 1 << 33}, {Magic: FcapsRevision1, Permitted: 3, Inheritable: 4}} {
+		if g, ok := ParseFcaps(f.Bytes()); !ok || g != f {
+			t.Errorf("%+v: parsed %+v %v", f, g, ok)
+		}
+	}
+	if _, ok := ParseFcaps(c.Bytes()[:20]); ok {
+		t.Error("a v3 value of a v2 size parsed")
+	}
+}

@@ -71,6 +71,10 @@ type tracee struct {
 	g       *dguest
 	tracer  int
 	options uint64
+	// cred is Linux's ptracer_cred: the credentials of the task that linked
+	// it, as they were then (the tracee's own for PTRACE_TRACEME), which an
+	// exec gaining privilege must find CAP_SYS_PTRACE in.
+	cred creds
 
 	attached  bool
 	stopped   bool
@@ -171,14 +175,14 @@ func (g *dguest) ptrace(a [6]uint64) int64 {
 	pr := fs.ptraceRun()
 	if a[0] == ptraceTraceme {
 		parent := fs.pt[g.ps.ppid]
-		if parent == nil || parent.zombie || parent == g.ps || !ptraceMayAccess(parent, g.ps) || pr != nil && pr.traced(g.pid) {
+		if parent == nil || parent.zombie || parent == g.ps || !ptraceTracemeOK(parent, g.ps) || pr != nil && pr.traced(g.pid) {
 			return sErr(lxEPERM)
 		}
 		if pr == nil {
 			pr = &ptraceRun{fs: fs, tasks: map[int]*tracee{}}
 			fs.tracing = pr
 		}
-		pr.tasks[g.pid] = &tracee{ps: g.ps, g: g, tracer: parent.tgid, attached: true}
+		pr.tasks[g.pid] = &tracee{ps: g.ps, g: g, tracer: parent.tgid, attached: true, cred: g.ps.cred.clone()}
 		g.ptraceAttach()
 		return 0
 	}
@@ -544,6 +548,15 @@ func (pr *ptraceRun) traced(tid int) bool {
 	return t != nil && t.attached
 }
 
+// linkCred is the ptracer_cred of tid, nil when it is not traced. The caller
+// holds dfs.mu.
+func (pr *ptraceRun) linkCred(tid int) *creds {
+	if t := pr.tasks[tid]; t != nil && t.attached {
+		return &t.cred
+	}
+	return nil
+}
+
 func (pr *ptraceRun) traceStopped(tid int) bool {
 	t := pr.tasks[tid]
 	return t != nil && t.attached && t.stopped
@@ -823,7 +836,7 @@ func (g *dguest) ptraceFork(child *dguest, r cloneReq) int {
 	if t.options&(1<<event) == 0 {
 		return 0
 	}
-	pr.tasks[child.pid] = &tracee{ps: child.ps, g: child, tracer: t.tracer, options: t.options, attached: true, seized: t.seized, newborn: true, call: t.call}
+	pr.tasks[child.pid] = &tracee{ps: child.ps, g: child, tracer: t.tracer, options: t.options, attached: true, seized: t.seized, newborn: true, call: t.call, cred: t.cred}
 	frame := child.traceFrame()
 	copy(frame, g.traceFrame())
 	put64(frame[8:], 1)
@@ -1100,7 +1113,7 @@ func (g *dguest) ptraceAttachTo(tid int, seize bool, options uint64) int64 {
 		pr = &ptraceRun{fs: fs, tasks: map[int]*tracee{}}
 		fs.tracing = pr
 	}
-	pr.tasks[tid] = &tracee{ps: dp.ps, g: target, tracer: g.tgid, attached: true, seized: seize, options: options}
+	pr.tasks[tid] = &tracee{ps: dp.ps, g: target, tracer: g.tgid, attached: true, seized: seize, options: options, cred: g.ps.cred.clone()}
 	target.ptraceAttach()
 	fs.mu.Unlock()
 	sr := g.sigs()

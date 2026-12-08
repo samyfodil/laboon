@@ -55,8 +55,8 @@ func (g *dguest) cloneVMProc(r cloneReq, cfg Config) int {
 	}
 	child := g.child(cch, idx, gpid, ft)
 	child.pi = g.pi.forked()
-	if g.pfs != nil {
-		child.setPfs(g.pfs.clone())
+	if g.pfs != nil && r.flags&cloneFs == 0 {
+		child.setPfs(g.pfs.clone()) // with CLONE_FS, child() already shares g's
 	}
 	child.mp = g.mp.share()
 
@@ -187,7 +187,7 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 	}
 	stop := make(chan struct{})
 	cch.stop = stop
-	child := g.fork(cch, idx, gpid)
+	child := g.fork(cch, idx, gpid, r.flags)
 	child.forkWin = sync.OnceFunc(fs.pc.forkEnd)
 	child.mp = mp
 	g.mp.forkShm(mp, g)

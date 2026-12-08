@@ -473,9 +473,42 @@ func (g *dguest) pidDir(ns *pidns, t *dguest, task bool) *pnode {
 		if !task {
 			kids = append(kids, pchild{"task", g.taskDir(ns, p)})
 		}
+		for _, k := range kids {
+			if k.n.attr == nil {
+				perm := k.n.perm
+				k.n.attr = func() (uint32, uint32, uint32) {
+					uid, gid := g.dumpOwner(p, false)
+					return uid, gid, perm
+				}
+			}
+		}
 		return kids
 	})
+	n.attr = func() (uint32, uint32, uint32) {
+		uid, gid := g.dumpOwner(p, true)
+		return uid, gid, n.perm
+	}
 	return goneWith(n, gone)
+}
+
+// dumpOwner is task_dump_owner: who owns /proc/<pid> of process p, its
+// effective ids, and what that holds, the same while p is dumpable and its
+// user namespace's root otherwise.
+func (g *dguest) dumpOwner(p *dguest, dir bool) (uid, gid uint32) {
+	g.dfs.mu.Lock()
+	defer g.dfs.mu.Unlock()
+	c := &p.ps.cred
+	if dir || p.ps.dumpable == 1 {
+		return c.euid, c.egid
+	}
+	uid, ok := c.userns.kid(0, false)
+	if !ok {
+		uid = 0
+	}
+	if gid, ok = c.userns.kid(0, true); !ok {
+		gid = 0
+	}
+	return uid, gid
 }
 
 // goneWith is the directory n of a process or thread, which gone reports
