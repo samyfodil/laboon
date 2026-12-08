@@ -35,16 +35,16 @@ func (g *dguest) pollWait(ds []*dfile, timeout time.Duration, ready func([]uint1
 		return true
 	}}
 	defer w.done()
-	var deadline time.Time
+	var dl deadline
 	if timeout > 0 {
-		deadline = time.Now().Add(timeout)
+		dl = deadlineIn(timeout)
 	}
 	ask(w)
 	for {
 		if ready(masks) {
 			return masks, 0
 		}
-		switch e := g.block(tw, deadline); e {
+		switch e := g.block(tw, dl); e {
 		case 0:
 		case lxEAGAIN:
 			return masks, 0
@@ -87,7 +87,7 @@ func (g *dguest) pollFor(fdsAddr, nfds uint64, timeout time.Duration, tmo uint64
 	if nfds > 1<<16 {
 		return sErr(lxEINVAL)
 	}
-	start := time.Now()
+	start := monoNow()
 	var b []byte
 	if nfds > 0 {
 		var err error
@@ -160,7 +160,7 @@ func (g *dguest) selectFor(nfds int64, rAddr, wAddr, xAddr uint64, timeout time.
 	if nfds < 0 || nfds > 1<<16 {
 		return sErr(lxEINVAL)
 	}
-	start := time.Now()
+	start := monoNow()
 	words := int((nfds + 63) / 64)
 	sets := [3][]byte{}
 	for i, addr := range []uint64{rAddr, wAddr, xAddr} {

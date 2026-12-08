@@ -521,12 +521,12 @@ func (ns *ipcNS) newID(k ipcKind, key int32) int {
 	return id
 }
 
-// wait blocks on cond (ns.mu held) until it is signalled or deadline (zero:
+// wait blocks on cond (ns.mu held) until it is signalled or dl (zero:
 // none) passes, which the caller checks. It reports false on teardown or a
 // signal (semop, msgsnd and msgrcv then fail with EINTR, never restarted).
-func (ns *ipcNS) wait(g *dguest, deadline time.Time) bool {
-	if !deadline.IsZero() {
-		t := time.AfterFunc(max(time.Until(deadline), 0), ns.cond.Broadcast)
+func (ns *ipcNS) wait(g *dguest, dl deadline) bool {
+	if dl != 0 {
+		t := time.AfterFunc(max(dl.left(), 0), ns.cond.Broadcast)
 		defer t.Stop()
 	}
 	return g.condWaitIntr(ns.cond)
@@ -1110,7 +1110,7 @@ func (ns *ipcNS) semop(g *dguest, id int, sopsAddr, nsops, tsAddr uint64) int64 
 		b := raw[i*6:]
 		ops[i] = sembuf{binary.LittleEndian.Uint16(b), int16(binary.LittleEndian.Uint16(b[2:])), int16(binary.LittleEndian.Uint16(b[4:]))}
 	}
-	var deadline time.Time
+	var dl deadline
 	if tsAddr != 0 {
 		ts, err := g.readMem(tsAddr, 16)
 		if err != nil {
@@ -1120,7 +1120,7 @@ func (ns *ipcNS) semop(g *dguest, id int, sopsAddr, nsops, tsAddr uint64) int64 
 		if sec < 0 || nsec < 0 || nsec >= 1e9 {
 			return sErr(lxEINVAL)
 		}
-		deadline = time.Now().Add(time.Duration(sec)*time.Second + time.Duration(nsec))
+		dl = deadlineIn(time.Duration(sec)*time.Second + time.Duration(nsec))
 	}
 	c := g.ipcCaller(ns)
 	ns.mu.Lock()
@@ -1161,7 +1161,7 @@ func (ns *ipcNS) semop(g *dguest, id int, sopsAddr, nsops, tsAddr uint64) int64 
 			ns.cond.Broadcast()
 			return 0
 		}
-		if ops[blockOn].flg&ipcNowait != 0 || (!deadline.IsZero() && !time.Now().Before(deadline)) {
+		if ops[blockOn].flg&ipcNowait != 0 || dl.passed() {
 			return sErr(lxEAGAIN)
 		}
 		v := &s.vals[ops[blockOn].num]
@@ -1170,7 +1170,7 @@ func (ns *ipcNS) semop(g *dguest, id int, sopsAddr, nsops, tsAddr uint64) int64 
 		} else {
 			v.ncnt++
 		}
-		alive := ns.wait(g, deadline)
+		alive := ns.wait(g, dl)
 		if zero {
 			v.zcnt--
 		} else {
@@ -1562,7 +1562,7 @@ func (ns *ipcNS) msgsnd(g *dguest, id int, addr uint64, size, flg int64) int64 {
 		if flg&ipcNowait != 0 {
 			return sErr(lxEAGAIN)
 		}
-		if !ns.wait(g, time.Time{}) {
+		if !ns.wait(g, 0) {
 			return sErr(lxEINTR)
 		}
 	}
@@ -1626,7 +1626,7 @@ func (ns *ipcNS) msgrcv(g *dguest, id int, addr uint64, size, typ, flg int64) in
 		if flg&ipcNowait != 0 {
 			return sErr(lxENOMSG)
 		}
-		if !ns.wait(g, time.Time{}) {
+		if !ns.wait(g, 0) {
 			return sErr(lxEINTR)
 		}
 		waited = true

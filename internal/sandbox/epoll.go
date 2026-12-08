@@ -438,9 +438,9 @@ func (g *dguest) epollWait(epfd int64, evAddr uint64, maxEvents int64, timeout i
 	if timeout == 0 {
 		return 0
 	}
-	var deadline time.Time
+	var dl deadline
 	if timeout > 0 {
-		deadline = time.Now().Add(time.Duration(timeout) * time.Millisecond)
+		dl = deadlineIn(time.Duration(timeout) * time.Millisecond)
 	}
 	tw, e := g.threadWait()
 	if e != 0 {
@@ -458,7 +458,7 @@ func (g *dguest) epollWait(epfd int64, evAddr uint64, maxEvents int64, timeout i
 			w.done()
 			return g.epollDeliver(ep, evAddr, evs, fit, more)
 		}
-		switch e := g.block(tw, deadline); e {
+		switch e := g.block(tw, dl); e {
 		case 0:
 		case lxEAGAIN:
 			return 0

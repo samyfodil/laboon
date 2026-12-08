@@ -195,9 +195,9 @@ func (g *dguest) nanosleep(clock int64, flags, reqAddr, remAddr uint64) int64 {
 		if d -= clockNow(clock); d <= 0 {
 			return 0 // the time has passed (a negative wait has no limit)
 		}
-		return g.sleepUntil(time.Now().Add(d), 0, true)
+		return g.sleepUntil(deadlineIn(d), 0, true)
 	}
-	return g.sleepUntil(time.Now().Add(d), remAddr, false)
+	return g.sleepUntil(deadlineIn(d), remAddr, false)
 }
 
 // sleepUntil sleeps until end, or until a signal the stub must take (a
@@ -207,9 +207,9 @@ func (g *dguest) nanosleep(clock int64, flags, reqAddr, remAddr uint64) int64 {
 // ERESTART_RESTARTBLOCK with the rest of it as the thread's restart_syscall
 // (a handler makes it EINTR), and an absolute one ERESTARTNOHAND, as Linux's
 // hrtimer_nanosleep.
-func (g *dguest) sleepUntil(end time.Time, remAddr uint64, absolute bool) int64 {
+func (g *dguest) sleepUntil(end deadline, remAddr uint64, absolute bool) int64 {
 	for {
-		left := time.Until(end)
+		left := end.left()
 		if left <= 0 {
 			return 0
 		}
@@ -217,7 +217,7 @@ func (g *dguest) sleepUntil(end time.Time, remAddr uint64, absolute bool) int64 
 		if g.ch.dead() {
 			return 0
 		}
-		if left = time.Until(end); left <= 0 || !g.sigIntr() || !g.settle(^g.sigs().ld(tOff(g.slot)+stMask)) {
+		if left = end.left(); left <= 0 || !g.sigIntr() || !g.settle(^g.sigs().ld(tOff(g.slot)+stMask)) {
 			continue
 		}
 		if absolute {

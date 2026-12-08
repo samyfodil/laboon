@@ -40,10 +40,10 @@ func init() {
 			}
 			timeout = time.Duration(sec)*time.Second + time.Duration(min(usec, 999999))*time.Microsecond
 		}
-		start := time.Now()
+		start := monoNow()
 		r := g.selectFor(int64(int32(a[0])), a[1], a[2], a[3], timeout, 0)
 		if a[4] != 0 && r >= 0 {
-			left := max(timeout-time.Since(start), 0)
+			left := max(timeout-(monoNow()-start), 0)
 			g.writeMem(a[4], timevalBytes(left))
 		}
 		return r
@@ -146,7 +146,7 @@ func (g *dguest) eventfdRead(d *dfile, vec [][2]uint64) int64 {
 			n.mu.Unlock()
 			return sErr(lxEAGAIN)
 		}
-		if e := g.wait(n, time.Time{}); e != 0 {
+		if e := g.wait(n, 0); e != 0 {
 			n.mu.Unlock()
 			return sErr(e)
 		}
@@ -186,7 +186,7 @@ func (g *dguest) eventfdWrite(d *dfile, vec [][2]uint64) int64 {
 		if d.nonblock.Load() {
 			return sErr(lxEAGAIN)
 		}
-		if e := g.wait(n, time.Time{}); e != 0 {
+		if e := g.wait(n, 0); e != 0 {
 			return sErr(e)
 		}
 	}

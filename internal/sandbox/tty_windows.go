@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strconv"
 	"sync"
-	"time"
 )
 
 // A Windows terminal's hub is the run's socket state: its lock and bus, so
@@ -37,8 +36,8 @@ func (d *ttyDev) free() {}
 
 // ttyWait parks until the next change on d, a signal, the deadline or
 // teardown. It is called and returns with d.mu held. 0 means look again.
-func (g *dguest) ttyWait(d *ttyDev, deadline time.Time) lxErrno {
-	return g.wait(d.n, deadline)
+func (g *dguest) ttyWait(d *ttyDev, dl deadline) lxErrno {
+	return g.wait(d.n, dl)
 }
 
 func (g *dguest) newTTY() (*ttyDev, lxErrno) {

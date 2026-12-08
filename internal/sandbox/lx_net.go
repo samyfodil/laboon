@@ -519,7 +519,7 @@ func (g *dguest) recvmmsg(fd int64, vec uint64, vlen, flags uint32, tsAddr uint6
 	if e != 0 {
 		return sErr(e)
 	}
-	var end time.Time
+	var end deadline
 	if tsAddr != 0 {
 		b, err := g.readMem(tsAddr, 16)
 		if err != nil {
@@ -529,9 +529,9 @@ func (g *dguest) recvmmsg(fd int64, vec uint64, vlen, flags uint32, tsAddr uint6
 		if sec < 0 || nsec < 0 || nsec >= 1e9 {
 			return sErr(lxEINVAL)
 		}
-		end = time.Now().Add(time.Duration(sec)*time.Second + time.Duration(nsec))
+		end = deadlineIn(time.Duration(sec)*time.Second + time.Duration(nsec))
 		defer func() {
-			left := max(time.Until(end), 0)
+			left := max(end.left(), 0)
 			var ts [16]byte
 			put64(ts[:], uint64(left/time.Second))
 			put64(ts[8:], uint64(left%time.Second))
@@ -562,7 +562,7 @@ func (g *dguest) recvmmsg(fd int64, vec uint64, vlen, flags uint32, tsAddr uint6
 		if err := g.writeMem(at+msghdrSize, b[:]); err != nil {
 			return sErr(lxEFAULT)
 		}
-		if !end.IsZero() && !time.Now().Before(end) {
+		if end.passed() {
 			i++
 			break
 		}

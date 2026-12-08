@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -23,6 +22,13 @@ import (
 // capabilities: no filesystem, registry, network or cross-process handles of
 // its own. It sees only the handles the supervisor lets it inherit, and a job
 // object with kill-on-close ends it with the supervisor.
+//
+// Its token is the supervisor's own put in the AppContainer
+// (NtCreateLowBoxToken), so no AppContainer profile is needed. CreateProcess
+// given the AppContainer instead looks its profile up in the user's registry
+// hive, which Windows unloads when the user's last logon session ends: a
+// supervisor started outside one, or whose session closed, could then start
+// no stub ("The system cannot find the file specified").
 
 const appContainerName = "laboon.stub"
 
@@ -30,41 +36,27 @@ var (
 	modUserenv  = windows.NewLazySystemDLL("userenv.dll")
 	modKernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
-	procCreateAppContainerProfile = modUserenv.NewProc("CreateAppContainerProfile")
-	procDeriveAppContainerSid     = modUserenv.NewProc("DeriveAppContainerSidFromAppContainerName")
-	procGetAppContainerFolderPath = modUserenv.NewProc("GetAppContainerFolderPath")
-	procVirtualAllocEx            = modKernel32.NewProc("VirtualAllocEx")
-	procVirtualFreeEx             = modKernel32.NewProc("VirtualFreeEx")
-	procFlushInstructionCache     = modKernel32.NewProc("FlushInstructionCache")
+	procDeriveAppContainerSid = modUserenv.NewProc("DeriveAppContainerSidFromAppContainerName")
+	procNtCreateLowBoxToken   = modNtdll.NewProc("NtCreateLowBoxToken")
+	procVirtualAllocEx        = modKernel32.NewProc("VirtualAllocEx")
+	procVirtualFreeEx         = modKernel32.NewProc("VirtualFreeEx")
+	procFlushInstructionCache = modKernel32.NewProc("FlushInstructionCache")
 )
 
 const (
-	procThreadAttributeSecurityCapabilities = 0x00020009
 	procThreadAttributeAllAppPackagesPolicy = 0x0002000F
 	allAppPackagesOptOut                    = 1
 	jobUILimitAll                           = 0xff // every JOB_OBJECT_UILIMIT_* bit
 )
 
-type securityCapabilities struct {
-	sid      *windows.SID
-	caps     uintptr
-	ncaps    uint32
-	reserved uint32
-}
-
-// appContainerSID is the stub's AppContainer SID, its profile made on first
-// use.
+// appContainerSID is the stub's AppContainer SID.
 var appContainerSID = sync.OnceValues(func() (*windows.SID, error) {
-	return ensureAppContainer(appContainerName)
+	return deriveAppContainerSID(appContainerName)
 })
 
-// ensureAppContainer returns the SID of the AppContainer name, making its
-// profile if there is none. A process starts in an AppContainer only while
-// its profile is there, and CreateAppContainerProfile on a profile that
-// exists takes it down and puts it back, failing every stub started under it
-// meanwhile (ERROR_FILE_NOT_FOUND). So the profile is made only when missing,
-// under a lock every supervisor in the session takes for it.
-func ensureAppContainer(name string) (*windows.SID, error) {
+// deriveAppContainerSID is the SID of the AppContainer name, which is made
+// from the name alone.
+func deriveAppContainerSID(name string) (*windows.SID, error) {
 	name16, err := windows.UTF16PtrFromString(name)
 	if err != nil {
 		return nil, err
@@ -73,56 +65,24 @@ func ensureAppContainer(name string) (*windows.SID, error) {
 	if hr, _, _ := procDeriveAppContainerSid.Call(uintptr(unsafe.Pointer(name16)), uintptr(unsafe.Pointer(&sid))); hr != 0 {
 		return nil, fmt.Errorf("AppContainer SID: hresult %#x", hr)
 	}
-	if appContainerExists(sid) {
-		return sid, nil
-	}
-	lock, err := windows.UTF16PtrFromString(`Local\` + name + ".profile")
-	if err != nil {
-		return nil, err
-	}
-	// A mutex is owned by a thread.
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	mu, err := windows.CreateMutex(nil, false, lock)
-	if mu == 0 {
-		return nil, fmt.Errorf("AppContainer profile lock: %w", err)
-	}
-	defer windows.CloseHandle(mu)
-	if ev, err := windows.WaitForSingleObject(mu, windows.INFINITE); err != nil || ev != windows.WAIT_OBJECT_0 && ev != windows.WAIT_ABANDONED {
-		return nil, fmt.Errorf("AppContainer profile lock: wait %#x: %v", ev, err)
-	}
-	defer windows.ReleaseMutex(mu)
-	if appContainerExists(sid) {
-		return sid, nil
-	}
-	var made *windows.SID
-	hr, _, _ := procCreateAppContainerProfile.Call(uintptr(unsafe.Pointer(name16)), uintptr(unsafe.Pointer(name16)),
-		uintptr(unsafe.Pointer(name16)), 0, 0, uintptr(unsafe.Pointer(&made)))
-	switch hr {
-	case 0:
-		windows.FreeSid(made)
-	case hresultAlreadyExists: // made by a supervisor that does not take the lock
-	default:
-		return nil, fmt.Errorf("AppContainer profile: hresult %#x", hr)
-	}
 	return sid, nil
 }
 
-// hresultAlreadyExists is HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS).
-const hresultAlreadyExists = 0x800700b7
-
-// appContainerExists reports whether sid's AppContainer has a profile.
-func appContainerExists(sid *windows.SID) bool {
-	s, err := windows.UTF16PtrFromString(sid.String())
-	if err != nil {
-		return false
+// lowBoxToken is a primary token for a stub: the supervisor's, in the
+// AppContainer sid with no capabilities.
+func lowBoxToken(sid *windows.SID) (windows.Token, error) {
+	var own windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY, &own); err != nil {
+		return 0, err
 	}
-	var path *uint16
-	if hr, _, _ := procGetAppContainerFolderPath.Call(uintptr(unsafe.Pointer(s)), uintptr(unsafe.Pointer(&path))); hr != 0 {
-		return false
+	defer own.Close()
+	var tok windows.Token
+	st, _, _ := procNtCreateLowBoxToken.Call(uintptr(unsafe.Pointer(&tok)), uintptr(own),
+		windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE|windows.TOKEN_ASSIGN_PRIMARY, 0, uintptr(unsafe.Pointer(sid)), 0, 0, 0, 0)
+	if st != 0 {
+		return 0, fmt.Errorf("AppContainer token: %w", windows.NTStatus(st))
 	}
-	windows.CoTaskMemFree(unsafe.Pointer(path))
-	return true
+	return tok, nil
 }
 
 // stubPath writes the embedded stub to the user cache, named by content, so
@@ -220,15 +180,16 @@ func startStub(job windows.Handle, handles []windows.Handle, extra ...uint64) (*
 	for _, v := range extra {
 		cmd += fmt.Sprintf(" %x", v)
 	}
-	attrs, err := windows.NewProcThreadAttributeList(4)
+	tok, err := lowBoxToken(sid)
+	if err != nil {
+		return nil, err
+	}
+	defer tok.Close()
+	attrs, err := windows.NewProcThreadAttributeList(3)
 	if err != nil {
 		return nil, err
 	}
 	defer attrs.Delete()
-	caps := securityCapabilities{sid: sid}
-	if err := attrs.Update(procThreadAttributeSecurityCapabilities, unsafe.Pointer(&caps), unsafe.Sizeof(caps)); err != nil {
-		return nil, fmt.Errorf("security capabilities: %w", err)
-	}
 	optOut := uint32(allAppPackagesOptOut)
 	if err := attrs.Update(procThreadAttributeAllAppPackagesPolicy, unsafe.Pointer(&optOut), unsafe.Sizeof(optOut)); err != nil {
 		return nil, fmt.Errorf("LPAC policy: %w", err)
@@ -250,7 +211,7 @@ func startStub(job windows.Handle, handles []windows.Handle, extra ...uint64) (*
 	flags := uint32(windows.EXTENDED_STARTUPINFO_PRESENT | windows.CREATE_SUSPENDED | windows.DETACHED_PROCESS)
 	var s *stubProc
 	for try := 0; ; try++ {
-		if err := windows.CreateProcess(nil, cmdp, nil, nil, true, flags, nil, nil, &si.StartupInfo, &pi); err != nil {
+		if err := windows.CreateProcessAsUser(tok, nil, cmdp, nil, nil, true, flags, nil, nil, &si.StartupInfo, &pi); err != nil {
 			return nil, fmt.Errorf("start stub: %w", err)
 		}
 		s = &stubProc{proc: pi.Process, thread: pi.Thread}

@@ -136,7 +136,7 @@ func (ft *futexTable) takeLocked(k futexKey, n int, mask uint32, to *futexKey) i
 }
 
 func (ft *futexTable) wait(dg *dguest, k futexKey, uaddr uint64, val uint32, timeout uint64, absolute, realtime bool, mask uint32) int64 {
-	var deadline time.Time
+	var dl deadline
 	if timeout != 0 {
 		b, err := dg.readMem(timeout, 16)
 		if err != nil {
@@ -154,7 +154,7 @@ func (ft *futexTable) wait(dg *dguest, k futexKey, uaddr uint64, val uint32, tim
 			}
 			d -= clockNow(clock)
 		}
-		deadline = time.Now().Add(d)
+		dl = deadlineIn(d)
 	}
 	ft.mu.Lock()
 	b, err := dg.readMem(uaddr, 4)
@@ -197,11 +197,9 @@ func (ft *futexTable) wait(dg *dguest, k futexKey, uaddr uint64, val uint32, tim
 	if t := dg.sigs().thread(dg.pid); t != nil {
 		kick = t.kick()
 	}
-	var timer <-chan time.Time
-	if !deadline.IsZero() {
-		tm := time.NewTimer(time.Until(deadline))
+	tm, timer := dl.timer()
+	if tm != nil {
 		defer tm.Stop()
-		timer = tm.C
 	}
 	for {
 		// A signal or the stub's end after these checks kicks the thread,
@@ -216,7 +214,10 @@ func (ft *futexTable) wait(dg *dguest, k futexKey, uaddr uint64, val uint32, tim
 		case <-me:
 			return 0
 		case <-timer:
-			return leave(sErr(lxETIMEDOUT))
+			if dl.passed() {
+				return leave(sErr(lxETIMEDOUT))
+			}
+			tm.Reset(dl.left())
 		case <-kick:
 		case <-dg.ch.done:
 			return leave(sErr(lxEINTR))

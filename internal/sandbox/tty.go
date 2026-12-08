@@ -399,10 +399,10 @@ func (g *dguest) slaveRead(df *dfile, bufAddr uint64, n int64) int64 {
 		return r
 	}
 	d.mu.Lock()
-	var deadline time.Time
+	var dl deadline
 	last := 0
 	if l := d.ld; !l.canon() && l.cc(lxVMIN) == 0 && l.cc(lxVTIME) > 0 {
-		deadline = time.Now().Add(time.Duration(l.cc(lxVTIME)) * 100 * time.Millisecond)
+		dl = deadlineIn(time.Duration(l.cc(lxVTIME)) * 100 * time.Millisecond)
 	}
 	var b []byte
 	for {
@@ -424,9 +424,9 @@ func (g *dguest) slaveRead(df *dfile, bufAddr uint64, n int64) int64 {
 			vmin, vtime := int(l.cc(lxVMIN)), time.Duration(l.cc(lxVTIME))*100*time.Millisecond
 			have := len(l.ready)
 			if vmin > 0 && vtime > 0 && have > last {
-				deadline, last = time.Now().Add(vtime), have // the inter-byte timer
+				dl, last = deadlineIn(vtime), have // the inter-byte timer
 			}
-			expired := !deadline.IsZero() && !time.Now().Before(deadline)
+			expired := dl.passed()
 			if vmin == 0 && vtime == 0 || have > 0 && have >= min(vmin, int(n)) || expired ||
 				have > 0 && df.nonblock.Load() {
 				b, _ = l.take(int(n))
@@ -437,7 +437,7 @@ func (g *dguest) slaveRead(df *dfile, bufAddr uint64, n int64) int64 {
 			d.mu.Unlock()
 			return sErr(lxEAGAIN)
 		}
-		if e := g.ttyWait(d, deadline); e != 0 && e != lxEAGAIN {
+		if e := g.ttyWait(d, dl); e != 0 && e != lxEAGAIN {
 			d.mu.Unlock()
 			return waitErr(e)
 		}
@@ -513,7 +513,7 @@ func (g *dguest) ptyOut(df *dfile, b []byte) lxErrno {
 		if df.nonblock.Load() {
 			return lxEAGAIN
 		}
-		if e := g.ttyWait(d, time.Time{}); e != 0 {
+		if e := g.ttyWait(d, 0); e != 0 {
 			return e
 		}
 	}
@@ -539,7 +539,7 @@ func (g *dguest) masterRead(df *dfile, bufAddr uint64, n int64) int64 {
 			d.mu.Unlock()
 			return sErr(lxEAGAIN)
 		}
-		if e := g.ttyWait(d, time.Time{}); e != 0 {
+		if e := g.ttyWait(d, 0); e != 0 {
 			d.mu.Unlock()
 			return waitErr(e)
 		}
@@ -574,7 +574,7 @@ func (g *dguest) masterWrite(df *dfile, bufAddr uint64, n int64) int64 {
 				}
 				return sErr(lxEAGAIN)
 			}
-			if e := g.ttyWait(d, time.Time{}); e != 0 {
+			if e := g.ttyWait(d, 0); e != 0 {
 				d.mu.Unlock()
 				return waitErr(e)
 			}

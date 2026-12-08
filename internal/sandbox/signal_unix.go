@@ -26,12 +26,12 @@ func (g *dguest) wakeFd() (*sigThread, int, lxErrno) {
 }
 
 // waitMs is the poll timeout, in whole milliseconds rounded up, that ends at
-// deadline; -1 (no limit) for a zero deadline.
-func waitMs(deadline time.Time) int {
-	if deadline.IsZero() {
+// dl; -1 (no limit) for none.
+func waitMs(dl deadline) int {
+	if dl == 0 {
 		return -1
 	}
-	return int(max(time.Until(deadline)+time.Millisecond-1, 0) / time.Millisecond)
+	return int(max(dl.left()+time.Millisecond-1, 0) / time.Millisecond)
 }
 
 // drainWake empties the wake pipe read end fd.

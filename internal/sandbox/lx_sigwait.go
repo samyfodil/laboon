@@ -28,36 +28,32 @@ func (g *dguest) rtSigsuspend(maskAddr, size uint64) int64 {
 // waitSignal blocks until a signal is to be taken or d passes (negative: no
 // limit).
 func (g *dguest) waitSignal(d time.Duration) {
-	var deadline time.Time
+	var dl deadline
 	if d >= 0 {
-		deadline = time.Now().Add(d)
+		dl = deadlineIn(d)
 	}
 	t := g.sigs().thread(g.pid)
 	for !g.sigIntr() {
-		if !g.awaitKick(t, deadline) {
+		if !g.awaitKick(t, dl) {
 			return
 		}
 	}
 }
 
 // awaitKick blocks until t is kicked (a signal for it was sent; the kick
-// channel holds one), the guest is torn down, or deadline passes (zero: none).
-// It reports whether to look again: false once the deadline or the guest is
-// gone.
-func (g *dguest) awaitKick(t *sigThread, deadline time.Time) bool {
+// channel holds one), the guest is torn down, or dl passes (zero: none). It
+// reports whether to look again: false once dl or the guest is gone.
+func (g *dguest) awaitKick(t *sigThread, dl deadline) bool {
 	var kick chan struct{}
 	if t != nil {
 		kick = t.kick()
 	}
-	var expired <-chan time.Time
-	if !deadline.IsZero() {
-		left := time.Until(deadline)
-		if left <= 0 {
-			return false
-		}
-		tm := time.NewTimer(left)
+	if dl.passed() {
+		return false
+	}
+	tm, expired := dl.timer()
+	if tm != nil {
 		defer tm.Stop()
-		expired = tm.C
 	}
 	select {
 	case <-kick:
@@ -65,6 +61,7 @@ func (g *dguest) awaitKick(t *sigThread, deadline time.Time) bool {
 	case <-g.ch.done:
 	case <-g.ch.stop:
 	case <-expired:
+		return !dl.passed()
 	}
 	return false
 }
@@ -92,9 +89,9 @@ func (g *dguest) rtSigtimedwait(setAddr, infoAddr, tsAddr, size uint64) int64 {
 	o := tOff(g.slot)
 	sr.st(o+stWaitset, set)
 	defer sr.st(o+stWaitset, 0)
-	var deadline time.Time
+	var dl deadline
 	if d >= 0 {
-		deadline = time.Now().Add(d)
+		dl = deadlineIn(d)
 	}
 	t := sr.thread(g.pid)
 	for {
@@ -122,7 +119,7 @@ func (g *dguest) rtSigtimedwait(setAddr, infoAddr, tsAddr, size uint64) int64 {
 		if g.sigIntr() || g.ch.dead() {
 			return sErr(lxEINTR)
 		}
-		if !g.awaitKick(t, deadline) {
+		if !g.awaitKick(t, dl) {
 			if g.ch.dead() {
 				return sErr(lxEINTR)
 			}

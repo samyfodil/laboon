@@ -352,9 +352,9 @@ func (g *dguest) vloSend(d *dfile, iovs [][2]uint64, dst uint32, port uint16, v6
 // loopback, until one answers other than EAGAIN. A blocking call waits for
 // either, ended by a signal or the guest's teardown, as sockIO's are.
 func (g *dguest) dualIO(d *dfile, nonblock bool, timeo time.Duration, op func(h int) error) error {
-	var end time.Time
+	var end deadline
 	if timeo > 0 {
-		end = time.Now().Add(timeo)
+		end = deadlineIn(timeo)
 	}
 	for {
 		vlo := d.sk.vlo
@@ -378,8 +378,8 @@ func (g *dguest) dualIO(d *dfile, nonblock bool, timeo time.Duration, op func(h 
 			return unix.EAGAIN
 		}
 		wait := time.Duration(-1)
-		if !end.IsZero() {
-			if wait = time.Until(end); wait <= 0 {
+		if end != 0 {
+			if wait = end.left(); wait <= 0 {
 				return unix.EAGAIN
 			}
 		}

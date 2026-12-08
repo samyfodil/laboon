@@ -4,7 +4,6 @@ package sandbox
 
 import (
 	"os"
-	"time"
 )
 
 // bufferPipe belongs to the supervisor, including across fork/exec and
@@ -100,7 +99,7 @@ func (p *bufferPipe) read(g *dguest, d *dfile, b []byte, nb, whole bool) (int, e
 		if readParkHook != nil {
 			readParkHook(g)
 		}
-		if e := g.wait(p.n, time.Time{}); e != 0 {
+		if e := g.wait(p.n, 0); e != 0 {
 			return 0, pipeWaitError(e)
 		}
 	}
@@ -146,7 +145,7 @@ func (p *bufferPipe) write(g *dguest, d *dfile, b []byte, nb bool) (int, error) 
 		if nb {
 			return 0, lxErr(lxEAGAIN)
 		}
-		if e := g.wait(p.n, time.Time{}); e != 0 {
+		if e := g.wait(p.n, 0); e != 0 {
 			return 0, pipeWaitError(e)
 		}
 	}
