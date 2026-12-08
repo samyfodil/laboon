@@ -109,6 +109,9 @@ type WinFS struct {
 	rootAbs, upperAbs, workAbs string
 	lowerExact, upperExact     bool // the layer is case-insensitive: check exact names
 	anchors                    []*winAnchor
+	// walkMu is held shared by every walk and alone by an exchange, whose
+	// renames no walk may come between (see hRename).
+	walkMu sync.RWMutex
 }
 
 // HostONonblock is the host open flag for a non-blocking open; Windows files
@@ -897,39 +900,67 @@ func removeDirAt(pl winPlace) (bool, error) {
 }
 
 // hRename has no atomic exchange to call: it parks from under a temporary
-// name, in the work directory or, on a raw bind without one, beside from.
+// name, in the work directory or, on a raw bind without one, beside from,
+// then renames to into from's place and the parked object into to's. It holds
+// walkMu alone, so no walk sees the names between those renames or opens a
+// handle below a parked directory, which would stop NTFS moving it again.
 func (fs *WinFS) hRename(from, to string, exchange bool) error {
 	if !exchange {
 		return fs.rename(from, to, true)
 	}
+	fs.walkMu.Lock()
+	defer fs.walkMu.Unlock()
+	tmp, err := fs.park(from)
+	if err != nil {
+		return err
+	}
+	if err := fs.renameWalk(to, from, false); err != nil {
+		fs.renameWalk(tmp, from, false)
+		return err
+	}
+	if err := fs.renameWalk(tmp, to, false); err != nil {
+		fs.renameWalk(from, to, false)
+		fs.renameWalk(tmp, from, false)
+		return err
+	}
+	return nil
+}
+
+// park renames from to a temporary name of its own and returns it. A new
+// name is tried only while the one refused is taken.
+func (fs *WinFS) park(from string) (string, error) {
 	dir := fs.workAbs
 	if dir == "" {
 		dir = filepath.Dir(from)
 	}
-	var tmp string
 	for {
-		tmp = filepath.Join(dir, ".xchg-"+strconv.FormatUint(hostSeq.Add(1), 10))
-		err := fs.rename(from, tmp, false)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
-			return err
+		tmp := filepath.Join(dir, ".xchg-"+strconv.FormatUint(hostSeq.Add(1), 10))
+		err := fs.renameWalk(from, tmp, false)
+		if err == nil || !errors.Is(err, windows.ERROR_ALREADY_EXISTS) || !fs.existsWalk(tmp) {
+			return tmp, err
 		}
 	}
-	if err := fs.rename(to, from, true); err != nil {
-		fs.rename(tmp, from, true)
-		return err
-	}
-	return fs.rename(tmp, to, true)
+}
+
+// existsWalk reports whether p names an object, for a caller that holds
+// walkMu.
+func (fs *WinFS) existsWalk(p string) bool {
+	return fs.openWalk(p, 0, shareAll, 0, func(windows.Handle, *windows.ByHandleFileInformation, winPlace) error { return nil }) == nil
 }
 
 func (fs *WinFS) rename(from, to string, replace bool) error {
-	err := fs.openObj(from, windows.DELETE, shareAll, 0, func(h windows.Handle, _ *windows.ByHandleFileInformation, pl winPlace) error {
+	fs.walkMu.RLock()
+	defer fs.walkMu.RUnlock()
+	return fs.renameWalk(from, to, replace)
+}
+
+// renameWalk is rename for a caller that holds walkMu.
+func (fs *WinFS) renameWalk(from, to string, replace bool) error {
+	err := fs.openWalk(from, windows.DELETE, shareAll, 0, func(h windows.Handle, _ *windows.ByHandleFileInformation, pl winPlace) error {
 		if pl.base == "" {
 			return lxEBUSY
 		}
-		return fs.at(to, true, func(tl winPlace) error {
+		return fs.walk(to, true, func(tl winPlace) error {
 			if tl.base == "" {
 				return lxEBUSY
 			}
@@ -1056,7 +1087,7 @@ func (fs *WinFS) hLink(from, to string) error {
 		if fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
 			return lxEPERM
 		}
-		return fs.at(to, true, func(tl winPlace) error {
+		return fs.walk(to, true, func(tl winPlace) error {
 			if tl.base == "" {
 				return windows.ERROR_ALREADY_EXISTS
 			}

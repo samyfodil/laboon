@@ -222,6 +222,13 @@ type winPlace struct {
 // kernel refuses a reparse point on the way (OBJ_DONT_REPARSE). The handles
 // the walk opens are closed when op returns.
 func (fs *WinFS) at(p string, parent bool, op func(pl winPlace) error) error {
+	fs.walkMu.RLock()
+	defer fs.walkMu.RUnlock()
+	return fs.walk(p, parent, op)
+}
+
+// walk is at for a caller that holds walkMu.
+func (fs *WinFS) walk(p string, parent bool, op func(pl winPlace) error) error {
 	if i := strings.Index(p, `\`+idMark); i >= 0 {
 		return fs.atID(p[:i], p[i+2:], parent, op)
 	}
@@ -432,7 +439,14 @@ func (fs *WinFS) atID(base, tok string, parent bool, op func(pl winPlace) error)
 // its exact name, and returns it with its handle information. A reparse point
 // is opened as itself; the caller decides what it means.
 func (fs *WinFS) openObj(p string, access, share, opts uint32, use func(h windows.Handle, fi *windows.ByHandleFileInformation, pl winPlace) error) error {
-	return fs.at(p, false, func(pl winPlace) error {
+	fs.walkMu.RLock()
+	defer fs.walkMu.RUnlock()
+	return fs.openWalk(p, access, share, opts, use)
+}
+
+// openWalk is openObj for a caller that holds walkMu.
+func (fs *WinFS) openWalk(p string, access, share, opts uint32, use func(h windows.Handle, fi *windows.ByHandleFileInformation, pl winPlace) error) error {
+	return fs.walk(p, false, func(pl winPlace) error {
 		h, _, err := ntCreate(pl.dir, pl.base, access|windows.FILE_READ_ATTRIBUTES, share, 0, windows.FILE_OPEN, opts)
 		if err != nil {
 			return err
