@@ -707,7 +707,7 @@ pub const Vmm = struct {
         const r = v.handleMem(ch, sc, exchange);
         if (noexec) if (r) |a| if (!isErrU(a)) markNoexec(a, a + ((sc.args[1] + 0xfff) & ~@as(u64, 0xfff)));
         switch (sc.nr) {
-            NR_MMAP, NR_MUNMAP, NR_MREMAP, NR_BRK => publishMem(),
+            NR_MMAP, NR_MUNMAP, NR_MREMAP, NR_BRK, NR_SHMAT, NR_SHMDT => publishMem(),
             else => {},
         }
         return r;
@@ -813,6 +813,8 @@ pub const Vmm = struct {
                 else => return 0,
             },
             NR_MREMAP => return mremap(v, ch, sc, exchange),
+            NR_SHMAT => return shmat(v, ch, sc, exchange),
+            NR_SHMDT => return shmdt(v, ch, sc.args[0], exchange),
             NR_MINCORE => {
                 const addr = sc.args[0];
                 if (addr & 0xfff != 0) return neg(EINVAL);
@@ -2217,6 +2219,7 @@ const LazyVma = struct {
     fill: bool, // private RAM copied from the backing on a touch (fillApply)
     st: []u8, // per host page: LST_* | the guest's protection << 4
     eof: u64 = NO_EOF, // the file's end rounded up to a guest page, as last heard
+    shm: u64, // a SysV attachment's cookie (shmat), 0 for a file's mapping
 };
 var g_lazy: std.ArrayListUnmanaged(LazyVma) = .{};
 var g_lazy_mu: std.Thread.Mutex = .{};
@@ -2269,6 +2272,12 @@ fn lazyNeedLocked(a: u64, store: bool, force: bool, out: *LazyAsk) Need {
     const p: u64 = (st >> 4) & 7;
     if (store and e.shared and (e.ro or (force and p & PROT_WRITE == 0))) return .fault;
     if (!force and p & (if (store) PROT_WRITE else PROT_READ) == 0) return .fault;
+    if (e.shm != 0) {
+        // A segment's file is whole: its pages open without the pager.
+        const want = st | LST_R | (if (store and !e.ro) LST_W else 0);
+        if (want != st) setPage(e, i, want);
+        return .none;
+    }
     out.* = .{ .at = a, .id = e.id, .off = e.boff + i * HP, .op = if (store and e.shared) PG_WRITE else PG_READ, .store = store };
     const past = pastEof(e, a);
     // Past the end only the end is asked for: a store there is asked again,
@@ -2698,14 +2707,14 @@ fn lazyMap(v: *Vmm, ch: *chan.Chan, sc: Syscall, region: u64, len: u64, fill: bo
     const id = fdlink.idOf(sfd) orelse return neg(EBADF);
     const hlo = rdHP(region);
     const hhi = upHP(region + len);
-    const r = mapBacking(v, region, len, hlo, hhi, sc.args[5] - (region - hlo), id, sfd, shared, ro, fill, prot);
+    const r = mapBacking(v, region, len, hlo, hhi, sc.args[5] - (region - hlo), id, sfd, shared, ro, fill, prot, 0);
     if (isErrU(r) and !lazyMapsId(id))
         _ = v.serveSyscall(ch, .{ .nr = LC_UNMAPFILE, .args = .{ id, 0, 0, 0, 0, 0 }, .elr = sc.elr, .spsr = sc.spsr }, exchange);
     if (!isErrU(r)) addMap(region, region + len, prot, M_FILE, shared, sc.args[5], id);
     return r;
 }
 
-fn mapBacking(v: *Vmm, region: u64, len: u64, hlo: u64, hhi: u64, boff: u64, id: u64, sfd: i32, shared: bool, ro: bool, fill: bool, prot: u64) u64 {
+fn mapBacking(v: *Vmm, region: u64, len: u64, hlo: u64, hhi: u64, boff: u64, id: u64, sfd: i32, shared: bool, ro: bool, fill: bool, prot: u64, shm: u64) u64 {
     if (shared and ro and prot & PROT_WRITE != 0) return neg(EACCES);
     const st = gpa.alloc(u8, @intCast((hhi - hlo) / HP)) catch return neg(ENOMEM);
     @memset(st, @as(u8, @intCast(prot & 7)) << 4);
@@ -2727,7 +2736,7 @@ fn mapBacking(v: *Vmm, region: u64, len: u64, hlo: u64, hhi: u64, boff: u64, id:
     }
     g_lazy_mu.lock();
     defer g_lazy_mu.unlock();
-    g_lazy.append(gpa, .{ .lo = region, .hi = region + len, .hlo = hlo, .hhi = hhi, .boff = boff, .id = id, .sfd = sfd, .shared = shared, .ro = ro, .fill = fill, .st = st }) catch {
+    g_lazy.append(gpa, .{ .lo = region, .hi = region + len, .hlo = hlo, .hhi = hhi, .boff = boff, .id = id, .sfd = sfd, .shared = shared, .ro = ro, .fill = fill, .st = st, .shm = shm }) catch {
         restoreRam(v, hlo, hhi);
         gpa.free(st);
         return neg(ENOMEM);
@@ -2776,6 +2785,87 @@ fn readIn(v: *Vmm, ch: *chan.Chan, sc: Syscall, addr: u64, lo: u64, hi: u64, exc
     vmaRecord(lo, flen, sc.args[4], off, fileWb(sc.args[2], sc.args[3]));
 }
 
+// ---- SysV shared memory. The supervisor owns segments and their accounting
+// (sandbox/lx_sysvipc.go); an attachment is a shared lazy mapping of the
+// segment's file whose pages open without the pager (lazyNeedLocked), tagged
+// with the attachment's cookie, which shmdt finds, a fork child keeps, and
+// the supervisor hears of once none of it is mapped (LC_SHMGONE). The file's
+// 16 KiB host pages keep their place only at an address on one, and take
+// the whole of the last: an address off them, or one whose last host page
+// holds another mapping, is EINVAL. --
+const NR_SHMAT: u64 = 196;
+const NR_SHMDT: u64 = 197;
+const LC_SHMAT: u64 = 0x4c430003; // (shmid, shmflg) -> stub fd | guest pages << 32
+const LC_SHMATTACHED: u64 = 0x4c430004; // (shmid) -> attachment cookie
+const LC_SHMGONE: u64 = 0x4c430005; // (cookie): none of the attachment is mapped
+
+fn shmat(v: *Vmm, ch: *chan.Chan, sc: Syscall, exchange: ExchangeFn) u64 {
+    const SHM_RDONLY: u64 = 0o10000;
+    const SHM_RND: u64 = 0o20000;
+    const SHM_REMAP: u64 = 0o40000;
+    const SHM_EXEC: u64 = 0o100000;
+    const flg = sc.args[2];
+    var addr = sc.args[1];
+    if (addr != 0) {
+        if (flg & SHM_RND != 0) {
+            addr &= ~(GP - 1);
+        } else if (addr & (GP - 1) != 0) return neg(EINVAL);
+        if (addr & (HP - 1) != 0) return neg(EINVAL);
+    } else if (flg & SHM_REMAP != 0) return neg(EINVAL);
+    const k = v.serveSyscall(ch, .{ .nr = LC_SHMAT, .args = .{ sc.args[0], flg, 0, 0, 0, 0 }, .elr = sc.elr, .spsr = sc.spsr }, exchange);
+    if (isErrU(k)) return k;
+    const sfd: i32 = @intCast(k & 0xffffffff);
+    const n = (k >> 32) * GP;
+    const id = fdlink.idOf(sfd) orelse return neg(EBADF);
+    var prot: u64 = if (flg & SHM_RDONLY != 0) PROT_READ else PROT_READ | PROT_WRITE;
+    if (flg & SHM_EXEC != 0) prot |= PROT_EXEC;
+    var r: u64 = addr;
+    if (addr == 0) {
+        if (overCap(n)) return neg(ENOMEM);
+        r = bump(n, 0) orelse return neg(ENOMEM);
+    } else {
+        if (addr < MMAP_MIN) return neg(EPERM);
+        if (addr +| n > EXT_TOP) return neg(ENOMEM);
+        if (anyMapped(addr + n, upHP(addr + n))) return neg(EINVAL);
+        if (flg & SHM_REMAP == 0 and anyMapped(addr, addr + n)) return neg(EINVAL);
+        if (overCap(n -| mappedIn(addr, addr + n))) return neg(ENOMEM);
+        lazyUnmap(v, ch, addr, addr + n, exchange);
+        vmaWriteBack(v, ch, addr, addr + n, true, sc, exchange);
+        dropMaps(addr, addr + n);
+    }
+    const c = v.serveSyscall(ch, .{ .nr = LC_SHMATTACHED, .args = .{ sc.args[0], 0, 0, 0, 0, 0 }, .elr = sc.elr, .spsr = sc.spsr }, exchange);
+    if (isErrU(c)) return c;
+    const m = mapBacking(v, r, n, r, upHP(r + n), 0, id, sfd, true, flg & SHM_RDONLY != 0, false, prot, c);
+    if (isErrU(m)) {
+        _ = v.serveSyscall(ch, .{ .nr = LC_SHMGONE, .args = .{ c, 0, 0, 0, 0, 0 }, .elr = sc.elr, .spsr = sc.spsr }, exchange);
+        return m;
+    }
+    addMap(r, r + n, prot, M_FILE, true, 0, id);
+    return r;
+}
+
+// shmdt unmaps the attachment that starts at addr, every part of it.
+fn shmdt(v: *Vmm, ch: *chan.Chan, addr: u64, exchange: ExchangeFn) u64 {
+    var c: u64 = 0;
+    g_lazy_mu.lock();
+    for (g_lazy.items) |e| {
+        if (e.shm != 0 and e.lo == addr and e.boff + (e.lo - e.hlo) == 0) c = e.shm;
+    }
+    g_lazy_mu.unlock();
+    if (c == 0) return neg(EINVAL);
+    while (true) {
+        var part: ?[2]u64 = null;
+        g_lazy_mu.lock();
+        for (g_lazy.items) |e| {
+            if (e.shm == c) part = .{ e.lo, e.hi };
+        }
+        g_lazy_mu.unlock();
+        const p = part orelse return 0;
+        lazyUnmap(v, ch, p[0], p[1], exchange);
+        dropMaps(p[0], p[1]);
+    }
+}
+
 fn lazyMapsId(id: u64) bool {
     g_lazy_mu.lock();
     defer g_lazy_mu.unlock();
@@ -2809,6 +2899,7 @@ fn lazyIn(lo: u64, hi: u64) bool {
 }
 
 fn letLocked(v: *Vmm, ch: *chan.Chan, e: *LazyVma, j: usize, exchange: ExchangeFn) void {
+    if (e.shm != 0) return;
     _ = lcCall(v, ch, LC_PAGER, .{ e.id, e.boff + j * HP, PG_LET, HP, 0, 0 }, exchange);
 }
 
@@ -2820,6 +2911,8 @@ fn lazyUnmap(v: *Vmm, ch: *chan.Chan, lo: u64, hi: u64, exchange: ExchangeFn) vo
     while (holeIn(lo, hi)) |h| cede(v, ch, h, lo, hi, exchange);
     var gone: std.ArrayListUnmanaged(u64) = .{};
     defer gone.deinit(gpa);
+    var cut: std.ArrayListUnmanaged(u64) = .{};
+    defer cut.deinit(gpa);
     g_lazy_mu.lock();
     var i: usize = 0;
     while (i < g_lazy.items.len) {
@@ -2842,15 +2935,16 @@ fn lazyUnmap(v: *Vmm, ch: *chan.Chan, lo: u64, hi: u64, exchange: ExchangeFn) vo
         restoreRam(v, plo, phi);
         if (left) {
             if (gpa.dupe(u8, e.st[0..@intCast((plo - e.hlo) / HP)])) |st| {
-                g_lazy.append(gpa, .{ .lo = e.lo, .hi = rlo, .hlo = e.hlo, .hhi = plo, .boff = e.boff, .id = e.id, .sfd = e.sfd, .shared = e.shared, .ro = e.ro, .fill = e.fill, .st = st, .eof = e.eof }) catch gpa.free(st);
+                g_lazy.append(gpa, .{ .lo = e.lo, .hi = rlo, .hlo = e.hlo, .hhi = plo, .boff = e.boff, .id = e.id, .sfd = e.sfd, .shared = e.shared, .ro = e.ro, .fill = e.fill, .st = st, .eof = e.eof, .shm = e.shm }) catch gpa.free(st);
             } else |_| {}
         }
         if (right) {
             if (gpa.dupe(u8, e.st[@intCast((phi - e.hlo) / HP)..])) |st| {
-                g_lazy.append(gpa, .{ .lo = rhi, .hi = e.hi, .hlo = phi, .hhi = e.hhi, .boff = e.boff + (phi - e.hlo), .id = e.id, .sfd = e.sfd, .shared = e.shared, .ro = e.ro, .fill = e.fill, .st = st, .eof = e.eof }) catch gpa.free(st);
+                g_lazy.append(gpa, .{ .lo = rhi, .hi = e.hi, .hlo = phi, .hhi = e.hhi, .boff = e.boff + (phi - e.hlo), .id = e.id, .sfd = e.sfd, .shared = e.shared, .ro = e.ro, .fill = e.fill, .st = st, .eof = e.eof, .shm = e.shm }) catch gpa.free(st);
             } else |_| {}
         }
         if (!left and !right) gone.append(gpa, e.id) catch {};
+        if (e.shm != 0) cut.append(gpa, e.shm) catch {};
         gpa.free(e.st);
         _ = g_lazy.swapRemove(i);
     }
@@ -2863,9 +2957,24 @@ fn lazyUnmap(v: *Vmm, ch: *chan.Chan, lo: u64, hi: u64, exchange: ExchangeFn) vo
             n += 1;
         }
     }
+    const nc = shmGoneLocked(cut.items);
     g_lazy_any.store(g_lazy.items.len != 0, .release);
     g_lazy_mu.unlock();
     for (gone.items[0..n]) |id| _ = lcCall(v, ch, LC_UNMAPFILE, .{ id, 0, 0, 0, 0, 0 }, exchange);
+    for (cut.items[0..nc]) |c| _ = lcCall(v, ch, LC_SHMGONE, .{ c, 0, 0, 0, 0, 0 }, exchange);
+}
+
+// shmGoneLocked keeps, at the front of cs, the attachments it names once
+// each that no lazy mapping holds any more, and returns how many.
+fn shmGoneLocked(cs: []u64) usize {
+    var n: usize = 0;
+    outer: for (cs) |c| {
+        for (g_lazy.items) |e| if (e.shm == c) continue :outer;
+        for (cs[0..n]) |d| if (d == c) continue :outer;
+        cs[n] = c;
+        n += 1;
+    }
+    return n;
 }
 
 // holeIn is the host page of a lazy mapping that [lo, hi) cuts a hole in,
@@ -2917,6 +3026,8 @@ fn cede(v: *Vmm, ch: *chan.Chan, h: u64, xlo: u64, xhi: u64, exchange: ExchangeF
     const host = v.ram + @as(usize, @intCast(h));
     var gone: [8]u64 = undefined;
     var ng: usize = 0;
+    var cut: [8]u64 = undefined;
+    var nc: usize = 0;
     g_lazy_mu.lock();
     for (parts[0..np]) |r| {
         const e = lazyAtLocked(r[0]) orelse continue;
@@ -2936,17 +3047,21 @@ fn cede(v: *Vmm, ch: *chan.Chan, h: u64, xlo: u64, xhi: u64, exchange: ExchangeF
         if (e.st[j] & LST_W != 0) letLocked(v, ch, &g_lazy.items[i], j, exchange);
         if (h > e.hlo and e.lo < h) {
             if (gpa.dupe(u8, e.st[0..j])) |st| {
-                g_lazy.append(gpa, .{ .lo = e.lo, .hi = @min(e.hi, h), .hlo = e.hlo, .hhi = h, .boff = e.boff, .id = e.id, .sfd = e.sfd, .shared = e.shared, .ro = e.ro, .fill = e.fill, .st = st, .eof = e.eof }) catch gpa.free(st);
+                g_lazy.append(gpa, .{ .lo = e.lo, .hi = @min(e.hi, h), .hlo = e.hlo, .hhi = h, .boff = e.boff, .id = e.id, .sfd = e.sfd, .shared = e.shared, .ro = e.ro, .fill = e.fill, .st = st, .eof = e.eof, .shm = e.shm }) catch gpa.free(st);
             } else |_| {}
         }
         if (h + HP < e.hhi and e.hi > h + HP) {
             if (gpa.dupe(u8, e.st[j + 1 ..])) |st| {
-                g_lazy.append(gpa, .{ .lo = @max(e.lo, h + HP), .hi = e.hi, .hlo = h + HP, .hhi = e.hhi, .boff = e.boff + (h + HP - e.hlo), .id = e.id, .sfd = e.sfd, .shared = e.shared, .ro = e.ro, .fill = e.fill, .st = st, .eof = e.eof }) catch gpa.free(st);
+                g_lazy.append(gpa, .{ .lo = @max(e.lo, h + HP), .hi = e.hi, .hlo = h + HP, .hhi = e.hhi, .boff = e.boff + (h + HP - e.hlo), .id = e.id, .sfd = e.sfd, .shared = e.shared, .ro = e.ro, .fill = e.fill, .st = st, .eof = e.eof, .shm = e.shm }) catch gpa.free(st);
             } else |_| {}
         }
         if (ng < gone.len) {
             gone[ng] = e.id;
             ng += 1;
+        }
+        if (e.shm != 0 and nc < cut.len) {
+            cut[nc] = e.shm;
+            nc += 1;
         }
         gpa.free(e.st);
         _ = g_lazy.swapRemove(i);
@@ -2965,9 +3080,11 @@ fn cede(v: *Vmm, ch: *chan.Chan, h: u64, xlo: u64, xhi: u64, exchange: ExchangeF
             n += 1;
         }
     }
+    nc = shmGoneLocked(cut[0..nc]);
     g_lazy_any.store(g_lazy.items.len != 0, .release);
     g_lazy_mu.unlock();
     for (gone[0..n]) |id| _ = lcCall(v, ch, LC_UNMAPFILE, .{ id, 0, 0, 0, 0, 0 }, exchange);
+    for (cut[0..nc]) |c| _ = lcCall(v, ch, LC_SHMGONE, .{ c, 0, 0, 0, 0, 0 }, exchange);
 }
 
 // lazySync is msync over [lo, hi): the shared lazy pages held writable are
@@ -2980,7 +3097,7 @@ fn lazySync(v: *Vmm, ch: *chan.Chan, lo: u64, hi: u64, exchange: ExchangeFn) voi
     defer rs.deinit(gpa);
     g_lazy_mu.lock();
     for (g_lazy.items) |*e| {
-        if (!e.shared or e.hi <= lo or e.lo >= hi) continue;
+        if (!e.shared or e.shm != 0 or e.hi <= lo or e.lo >= hi) continue;
         const a0 = rdHP(@max(lo, e.lo));
         const a1 = upHP(@min(hi, e.hi));
         var a = a0;
@@ -3051,7 +3168,7 @@ fn lazyBacked(a: u64) bool {
 }
 
 // LazyRec is a lazy mapping as a fork child takes it, its page states after.
-pub const LazyRec = extern struct { lo: u64, hi: u64, hlo: u64, hhi: u64, boff: u64, id: u64, sfd: i32, flags: u32, eof: u64 };
+pub const LazyRec = extern struct { lo: u64, hi: u64, hlo: u64, hhi: u64, boff: u64, id: u64, sfd: i32, flags: u32, eof: u64, shm: u64 };
 
 // lazyList writes the lazy mappings for a fork child to fd.
 fn lazyList(fd: c_int, off: *i64) bool {
@@ -3061,7 +3178,7 @@ fn lazyList(fd: c_int, off: *i64) bool {
     if (!pwriteAll(fd, @ptrCast(&n), 8, off.*)) return false;
     off.* += 8;
     for (g_lazy.items) |e| {
-        const r = LazyRec{ .lo = e.lo, .hi = e.hi, .hlo = e.hlo, .hhi = e.hhi, .boff = e.boff, .id = e.id, .sfd = e.sfd, .flags = @as(u32, @intFromBool(e.shared)) | @as(u32, @intFromBool(e.ro)) << 1 | @as(u32, @intFromBool(e.fill)) << 2, .eof = e.eof };
+        const r = LazyRec{ .lo = e.lo, .hi = e.hi, .hlo = e.hlo, .hhi = e.hhi, .boff = e.boff, .id = e.id, .sfd = e.sfd, .flags = @as(u32, @intFromBool(e.shared)) | @as(u32, @intFromBool(e.ro)) << 1 | @as(u32, @intFromBool(e.fill)) << 2, .eof = e.eof, .shm = e.shm };
         if (!pwriteAll(fd, @ptrCast(&r), @sizeOf(LazyRec), off.*) or !pwriteAll(fd, e.st.ptr, e.st.len, off.* + @sizeOf(LazyRec))) return false;
         off.* += @intCast(@sizeOf(LazyRec) + e.st.len);
     }
@@ -3074,7 +3191,7 @@ fn lazyList(fd: c_int, off: *i64) bool {
 // touches open them as the parent's did, coherent with it.
 pub fn adoptLazy(v: *Vmm, r: LazyRec, st: []const u8) bool {
     const own = gpa.dupe(u8, st) catch return false;
-    const e = LazyVma{ .lo = r.lo, .hi = r.hi, .hlo = r.hlo, .hhi = r.hhi, .boff = r.boff, .id = r.id, .sfd = r.sfd, .shared = r.flags & 1 != 0, .ro = r.flags & 2 != 0, .fill = r.flags & 4 != 0, .st = own, .eof = r.eof };
+    const e = LazyVma{ .lo = r.lo, .hi = r.hi, .hlo = r.hlo, .hhi = r.hhi, .boff = r.boff, .id = r.id, .sfd = r.sfd, .shared = r.flags & 1 != 0, .ro = r.flags & 2 != 0, .fill = r.flags & 4 != 0, .st = own, .eof = r.eof, .shm = r.shm };
     var j: usize = 0;
     while (j < own.len) {
         const page = e.hlo + j * HP;
@@ -3422,7 +3539,7 @@ fn lazyRemap(v: *Vmm, ch: *chan.Chan, old: u64, on: u64, dst: u64, nn: u64, keep
         const foff = p.e.boff + (p.lo - p.e.hlo);
         if (p.kept) {
             const hlo = rdHP(dlo);
-            const r = mapBacking(v, dlo, p.dhi - dlo, hlo, upHP(p.dhi), foff - (dlo - hlo), p.e.id, p.e.sfd, p.e.shared, p.e.ro, false, prot);
+            const r = mapBacking(v, dlo, p.dhi - dlo, hlo, upHP(p.dhi), foff - (dlo - hlo), p.e.id, p.e.sfd, p.e.shared, p.e.ro, false, prot, p.e.shm);
             if (isErrU(r)) return r;
             lazyEofAt(v, dlo, p.e.eof);
             if (p.e.shared) continue;
@@ -3448,7 +3565,7 @@ fn lazyRemap(v: *Vmm, ch: *chan.Chan, old: u64, on: u64, dst: u64, nn: u64, keep
         while (j < ihi) : (j += HP) {
             if (holdsCopy(p, j -% delta, j -% delta + HP)) carry(v, ch, p, delta, j, j + HP, exchange);
         }
-        const r = mapBacking(v, ilo, ihi - ilo, ilo, ihi, foff + (ilo - dlo), p.e.id, p.e.sfd, false, p.e.ro, true, prot);
+        const r = mapBacking(v, ilo, ihi - ilo, ilo, ihi, foff + (ilo - dlo), p.e.id, p.e.sfd, false, p.e.ro, true, prot, 0);
         if (isErrU(r)) return r;
         lazyEofAt(v, ilo, p.e.eof);
         g_lazy_mu.lock();
@@ -4263,6 +4380,19 @@ fn vforkWait(v: *Vmm, ch: *chan.Chan, sc: Syscall, exchange: ExchangeFn) u64 {
     return v.serveSyscall(ch, .{ .nr = NR_VFORK_WAIT, .args = .{ 0, 0, 0, 0, 0, 0 }, .elr = sc.elr, .spsr = sc.spsr }, exchange);
 }
 
+// forkFailed retires the slot the supervisor set up for a child forkSpawn did
+// not make and reports none, as the native stub does (stub.zig lcFork), so the
+// supervisor lets go of the child it made ready.
+fn forkFailed(v: *Vmm, ch: *chan.Chan, sc: Syscall, child_off: u64, flags: u64, exchange: ExchangeFn) u64 {
+    const cc: *chan.Chan = @ptrCast(@alignCast(g_chan_base + @as(usize, @intCast(child_off))));
+    cc.kind = chan.MSG_SYSCALL;
+    cc.nr = NR_EXIT;
+    chan.postReq(cc);
+    _ = reportForked(v, ch, sc, 0, exchange);
+    if (flags & CLONE_VFORK != 0) _ = vforkWait(v, ch, sc, exchange);
+    return neg(EAGAIN);
+}
+
 // forkSpawn is the parent's REP_FORK handler. It snapshots the used guest RAM --
 // every mapping, the heap, and the page tables and vectors above the stack, the
 // rest being sparse zero -- into a fresh file by reading the parent's own mmap
@@ -4282,26 +4412,26 @@ fn forkSpawn(v: *Vmm, ch: *chan.Chan, sc: Syscall, exchange: ExchangeFn) u64 {
 
     var vram_buf: [64]u8 = undefined;
     var regs_buf: [64]u8 = undefined;
-    const vram_path = std.fmt.bufPrintZ(&vram_buf, "/tmp/lc-fork-{d}-{d}-r", .{ pid, gpid }) catch return neg(EAGAIN);
-    const regs_path = std.fmt.bufPrintZ(&regs_buf, "/tmp/lc-fork-{d}-{d}-s", .{ pid, gpid }) catch return neg(EAGAIN);
+    const vram_path = std.fmt.bufPrintZ(&vram_buf, "/tmp/lc-fork-{d}-{d}-r", .{ pid, gpid }) catch return forkFailed(v, ch, sc, child_off, flags, exchange);
+    const regs_path = std.fmt.bufPrintZ(&regs_buf, "/tmp/lc-fork-{d}-{d}-s", .{ pid, gpid }) catch return forkFailed(v, ch, sc, child_off, flags, exchange);
 
     // 1. Snapshot the used RAM (reading v.ram, coherent with guest writes).
     const maps = mapsSnapshot();
     defer gpa.free(maps);
     const cfd = open(vram_path.ptr, O_RDWR_V | O_CREAT_V | O_TRUNC_V, @as(c_int, 0o600));
-    if (cfd < 0) return neg(EAGAIN);
+    if (cfd < 0) return forkFailed(v, ch, sc, child_off, flags, exchange);
     var copied = ftruncate(cfd, @intCast(v.ram_len)) == 0 and
         copyRam(v, cfd, g_brk_start, g_brk_cur) and
         copyRam(v, cfd, L3_BASE, EXT_BASE);
     for (maps) |e| copied = copied and copyMapped(v, cfd, e.lo, e.hi);
     _ = close(cfd);
-    if (!copied) return neg(EAGAIN);
+    if (!copied) return forkFailed(v, ch, sc, child_off, flags, exchange);
 
     // 2. Save the parent's registers.
     var regs: ForkRegs = undefined;
     saveForkRegs(v, sc, &regs);
     const rfd = open(regs_path.ptr, O_RDWR_V | O_CREAT_V | O_TRUNC_V, @as(c_int, 0o600));
-    if (rfd < 0) return neg(EAGAIN);
+    if (rfd < 0) return forkFailed(v, ch, sc, child_off, flags, exchange);
     _ = write(rfd, @ptrCast(&regs), @sizeOf(ForkRegs));
     // and the mappings, for the child's /proc/self/maps.
     const count: u64 = maps.len;
@@ -4319,14 +4449,14 @@ fn forkSpawn(v: *Vmm, ch: *chan.Chan, sc: Syscall, exchange: ExchangeFn) u64 {
     off += @intCast(8 + files.items.len * @sizeOf(fdlink.ForkEnt));
     ok = ok and lazyList(rfd, &off);
     _ = close(rfd);
-    if (!ok) return neg(EAGAIN);
+    if (!ok) return forkFailed(v, ch, sc, child_off, flags, exchange);
 
     // 3. posix_spawn a fresh stub (new task -> HVF works) for the child.
     var self_buf: [1024]u8 = undefined;
     var self_size: u32 = self_buf.len;
-    if (_NSGetExecutablePath(&self_buf, &self_size) != 0) return neg(EAGAIN);
+    if (_NSGetExecutablePath(&self_buf, &self_size) != 0) return forkFailed(v, ch, sc, child_off, flags, exchange);
     var mk_buf: [160]u8 = undefined;
-    const marker = std.fmt.bufPrintZ(&mk_buf, "lc-fork@{x}@{x}@{x}@{x}@{x}", .{ child_off, flags, tls, ctid, gpid }) catch return neg(EAGAIN);
+    const marker = std.fmt.bufPrintZ(&mk_buf, "lc-fork@{x}@{x}@{x}@{x}@{x}", .{ child_off, flags, tls, ctid, gpid }) catch return forkFailed(v, ch, sc, child_off, flags, exchange);
     const self_z: [*:0]const u8 = @ptrCast(&self_buf);
     var argv = [_]?[*:0]const u8{ marker.ptr, g_chan_path, vram_path.ptr, regs_path.ptr, null };
     // The child starts with kicks (SIGUSR1) blocked, as it inherits this
@@ -4345,7 +4475,7 @@ fn forkSpawn(v: *Vmm, ch: *chan.Chan, sc: Syscall, exchange: ExchangeFn) u64 {
     {
         _ = close(link);
         _ = pthread_sigmask(SIG_SETMASK, &old_mask, null);
-        return neg(EAGAIN);
+        return forkFailed(v, ch, sc, child_off, flags, exchange);
     }
     var cpid: c_int = 0;
     const spawned = posix_spawn(&cpid, self_z, if (link >= 0) @ptrCast(&fa) else null, null, @ptrCast(&argv), environ);
@@ -4354,7 +4484,7 @@ fn forkSpawn(v: *Vmm, ch: *chan.Chan, sc: Syscall, exchange: ExchangeFn) u64 {
         _ = close(link);
     }
     _ = pthread_sigmask(SIG_SETMASK, &old_mask, null);
-    if (spawned != 0) return neg(EAGAIN);
+    if (spawned != 0) return forkFailed(v, ch, sc, child_off, flags, exchange);
 
     // 4. Report the child's pid; hold for vfork.
     const cc: *chan.Chan = @ptrCast(@alignCast(g_chan_base + @as(usize, @intCast(child_off))));

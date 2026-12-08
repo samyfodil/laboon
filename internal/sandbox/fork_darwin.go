@@ -190,9 +190,7 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 	child := g.fork(cch, idx, gpid)
 	child.forkWin = sync.OnceFunc(fs.pc.forkEnd)
 	child.mp = mp
-	if !g.ps.hvf {
-		g.mp.forkShm(mp, g)
-	}
+	g.mp.forkShm(mp, g)
 
 	fs.mu.Lock()
 	ppid, sig := g.ps.tgid, r.exitSignal

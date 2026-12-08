@@ -31,6 +31,22 @@ func TestPage4K(t *testing.T) {
 	}
 }
 
+// TestShmForkHvf runs shmfork (testdata/shmfork.c), linked for 4 KiB pages,
+// in the VM: a SysV attachment maps the segment's file shared, a fork child
+// keeps it shared both ways and counts in shm_nattch, and its unmap, exit or
+// exec detaches it.
+func TestShmForkHvf(t *testing.T) {
+	needHvf(t)
+	root, exe := guestRoot(t, "shmfork+musl")
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	code, err := Run(ctx, exe, Config{Args: []string{exe}, RootFS: HostRoot(root), Stdout: &out, Stderr: &out})
+	if err != nil || code != 0 || !strings.Contains(out.String(), "pagesize=4096\n") || !strings.Contains(out.String(), "ALL OK") {
+		t.Fatalf("code=%d err=%v out=%q", code, err, out.String())
+	}
+}
+
 // TestPage4KDynamic runs page4k as a dynamic PIE in Alpine, linked for 4 KiB
 // pages with a library linked so too: ld-musl maps both at 4 KiB. A shell execs
 // into it, and it execs back out into the shell's busybox, linked for the
