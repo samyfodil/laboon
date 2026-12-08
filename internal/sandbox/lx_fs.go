@@ -380,6 +380,8 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 			return newCgroupFS(fs.cgStore(), cgRoot, at)
 		case "/dev":
 			return dev
+		case "/dev/pts":
+			return newPnodeFS(g.ptsDir(), devDevtmp, devptsMagic, at)
 		}
 		return nil
 	}

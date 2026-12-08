@@ -331,3 +331,8 @@ func TestFdLinkProc(t *testing.T) { runC(t, "fdproc.c", "ALL OK") }
 // statx's stx_mnt_id is the id mountinfo and fdinfo show for the object's
 // mount, and STATX_MNT_ID_UNIQUE that mount's 64-bit unique id.
 func TestStatxMount(t *testing.T) { runC(t, "statxmnt.c", "ALL OK") }
+
+// A pty slave opens only on a devpts (EIO elsewhere), and a ptmx off devpts
+// through the devpts mounted at "pts" beside it (ENOENT with none, ENODEV
+// with another filesystem there), as Linux's drivers find them.
+func TestPtmxPath(t *testing.T) { runC(t, "ptmxpath.c", "ALL OK") }
