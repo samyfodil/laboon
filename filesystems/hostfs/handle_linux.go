@@ -36,7 +36,7 @@ func (fs *LinuxFS) openChild(dir *hostHandle, name string) (int, os.FileInfo, er
 		return -1, nil, &os.PathError{Op: "lookup", Path: name, Err: err}
 	}
 	fi := &HostInfo{name: name}
-	if err := unix.Fstat(fd, (*unix.Stat_t)(unsafe.Pointer(&fi.st))); err != nil {
+	if err := fi.statx(fd, "", unix.AT_EMPTY_PATH); err != nil {
 		unix.Close(fd)
 		return -1, nil, err
 	}
@@ -65,7 +65,7 @@ func (fs *LinuxFS) statAt(dir *hostHandle, name string) (os.FileInfo, error) {
 
 func (fs *LinuxFS) statH(h *hostHandle) (os.FileInfo, error) {
 	fi := &HostInfo{}
-	if err := unix.Fstat(h.fd, (*unix.Stat_t)(unsafe.Pointer(&fi.st))); err != nil {
+	if err := fi.statx(h.fd, "", unix.AT_EMPTY_PATH); err != nil {
 		return nil, err
 	}
 	return fi, nil

@@ -134,11 +134,11 @@ func (fs *LinuxFS) hLstat(p string) (os.FileInfo, error) {
 	fi := &HostInfo{name: filepath.Base(p)}
 	var err error
 	if d, rel, _ := fs.beneath(p); rel == "" && d != unix.AT_FDCWD {
-		err = unix.Fstat(d, (*unix.Stat_t)(unsafe.Pointer(&fi.st)))
+		err = fi.statx(d, "", unix.AT_EMPTY_PATH)
 		runtime.KeepAlive(fs)
 	} else {
 		err = fs.atParent(p, func(d int, base string) error {
-			return unix.Fstatat(d, base, (*unix.Stat_t)(unsafe.Pointer(&fi.st)), unix.AT_SYMLINK_NOFOLLOW)
+			return fi.statx(d, base, unix.AT_SYMLINK_NOFOLLOW)
 		})
 	}
 	if err != nil {
@@ -465,18 +465,65 @@ func StatOf(fi os.FileInfo) (HostStat, bool) {
 	if !ok {
 		return HostStat{}, false
 	}
-	return HostStat{
+	s := HostStat{
 		dev: st.Dev, ino: st.Ino, rdev: st.Rdev,
 		mode: st.Mode, nlink: uint32(st.Nlink), uid: st.Uid, gid: st.Gid,
 		size: st.Size, blocks: st.Blocks, blksize: uint32(st.Blksize),
 		atime: st.Atim, mtime: st.Mtim, ctime: st.Ctim,
-	}, true
+	}
+	if h, ok := fi.(*HostInfo); ok {
+		s.btime = h.btime
+	}
+	return s, true
 }
 
-// HostInfo is the os.FileInfo of an hLstat, built like the os package's own.
+// HostInfo is the os.FileInfo of an hLstat, built like the os package's own,
+// with the birth time a filesystem that keeps one reports.
 type HostInfo struct {
-	name string
-	st   syscall.Stat_t
+	name  string
+	st    syscall.Stat_t
+	btime syscall.Timespec
+}
+
+// statx fills fi from the object at (dirfd, name).
+func (h *HostInfo) statx(dirfd int, name string, flags int) error {
+	var x unix.Statx_t
+	if err := unix.Statx(dirfd, name, flags, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &x); err != nil {
+		return err
+	}
+	ts := func(t unix.StatxTimestamp) syscall.Timespec { return syscall.Timespec{Sec: t.Sec, Nsec: int64(t.Nsec)} }
+	st := &h.st
+	*st = syscall.Stat_t{
+		Dev: unix.Mkdev(x.Dev_major, x.Dev_minor), Ino: x.Ino, Rdev: unix.Mkdev(x.Rdev_major, x.Rdev_minor),
+		Mode: uint32(x.Mode), Uid: x.Uid, Gid: x.Gid, Size: int64(x.Size), Blocks: int64(x.Blocks),
+		Atim: ts(x.Atime), Mtim: ts(x.Mtime), Ctim: ts(x.Ctime),
+	}
+	setInt(&st.Nlink, uint64(x.Nlink))
+	setInt(&st.Blksize, uint64(x.Blksize))
+	h.btime = syscall.Timespec{}
+	if x.Mask&unix.STATX_BTIME != 0 {
+		h.btime = ts(x.Btime)
+	}
+	return nil
+}
+
+// setInt stores v in a Stat_t field whose width is the architecture's.
+func setInt[T ~int32 | ~int64 | ~uint32 | ~uint64](p *T, v uint64) { *p = T(v) }
+
+// fstatInfo is the os.FileInfo of the open file f, its birth time with it.
+func fstatInfo(f *os.File) (os.FileInfo, error) {
+	rc, err := f.SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+	fi := &HostInfo{name: filepath.Base(f.Name())}
+	if cerr := rc.Control(func(fd uintptr) { err = fi.statx(int(fd), "", unix.AT_EMPTY_PATH) }); cerr != nil {
+		return nil, cerr
+	}
+	if err != nil {
+		return nil, &os.PathError{Op: "stat", Path: f.Name(), Err: err}
+	}
+	return fi, nil
 }
 
 func (h *HostInfo) Name() string       { return h.name }
