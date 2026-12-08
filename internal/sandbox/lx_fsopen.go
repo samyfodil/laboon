@@ -312,6 +312,9 @@ func (g *dguest) openOnce(dirfd int64, p string, how *openHow) (fd int64) {
 	if wloc.Node != nil {
 		how.found = wloc.Node.ID()
 	}
+	if !opath && !follow && !excl && wloc.Node != nil && wloc.Node.Kind() == core.Symlink {
+		return sErr(lxELOOP) // may_open refuses a symlink, a magic link too
+	}
 	if (creat || flags&lxOAccmod != lxORdonly || flags&lxOTrunc != 0) && readOnlyMount(wloc) {
 		return sErr(lxEROFS)
 	}

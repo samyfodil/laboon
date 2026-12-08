@@ -1077,12 +1077,40 @@ func darwinRdev(r uint64) uint64 {
 // object; a pipe, socket, stdio, namespace, or unnamed file is a pFdObj, as is
 // a file no name reaches: a walk through it lands on the object (objLoc),
 // whose open reopens it. An O_PATH descriptor of such an object reads as it.
+// Its mode is d's access (fdLinkPerm).
 func (g *dguest) fdNode(d *dfile) *pnode {
+	n := g.fdLink(d)
+	n.perm = fdLinkPerm(d)
+	return n
+}
+
+// fdLinkPerm is the permission of d's /proc/<pid>/fd link, as Linux's
+// tid_fd_update_inode gives it: r-x for a description open for reading, -wx
+// for writing, none for O_PATH.
+func fdLinkPerm(d *dfile) uint32 {
+	if d.fx.opath {
+		return 0
+	}
+	if !d.fx.hasFlags {
+		return 0o700
+	}
+	switch d.fx.oflags & lxOAccmod {
+	case lxORdonly:
+		return 0o500
+	case lxOWronly:
+		return 0o300
+	case lxORdwr:
+		return 0o700
+	}
+	return 0
+}
+
+func (g *dguest) fdLink(d *dfile) *pnode {
 	if h, ok := d.path.Node.(*heldNode); ok {
 		if !h.live() {
 			return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: h.target}
 		}
-		return g.fdNode(h.d)
+		return g.fdLink(h.d)
 	}
 	obj := func(target string) *pnode {
 		l := g.objLoc(d, target)

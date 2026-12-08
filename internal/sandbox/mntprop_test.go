@@ -345,3 +345,7 @@ func TestKillPrivWrite(t *testing.T) { runC(t, "killprivw.c", "ALL OK") }
 // /proc/self/fd/<n> of an O_TMPFILE file reads "#<ino> (deleted)" in its
 // directory, as Linux's d_path of it.
 func TestTmpfileLink(t *testing.T) { runC(t, "tmpfilelink.c", "ALL OK") }
+
+// An O_NOFOLLOW open of /proc/self/fd/<n> fails ELOOP whatever it holds, and
+// the link's mode is the descriptor's access.
+func TestFdLinkNofollow(t *testing.T) { runC(t, "fdnofollow.c", "ALL OK") }
