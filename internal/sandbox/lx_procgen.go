@@ -534,7 +534,7 @@ func (g *dguest) nsDir(p *dguest) *pnode {
 		if n.pidChild != nil {
 			childns = uint64(initNs+1) + uint64(n.pidChild.id)*0x10000
 		}
-		cgns := cgNsID(n.cgns)
+		cgns := cgNsID(n.cgns.group())
 		mntns := uint64(initNs+6) + uint64(n.mnt)*0x10000
 		netns := uint64(initNs+5) + uint64(n.net)*0x10000
 		uts := uint64(initNs+3) + uint64(n.uts.id)*0x10000

@@ -13,7 +13,7 @@ type nsproxy struct {
 	uts      *utsState // node and domain names
 	ipc      *ipcNS    // System V IPC objects
 	pidChild *pidns    // where the task's children are created; nil is its own pid namespace
-	cgns     *cgGroup  // the root of its cgroup namespace; nil is the hierarchy's
+	cgns     *cgNs     // its cgroup namespace; nil is the initial one
 	users    int       // tasks holding it; under dfs.mu
 }
 

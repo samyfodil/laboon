@@ -146,6 +146,29 @@ func (g *dguest) cgroupOfFd(fd uint64) (*cgGroup, lxErrno) {
 	return cg, 0
 }
 
+// cgNs is a cgroup namespace: the cgroup it is rooted at and the user
+// namespace it was made in.
+type cgNs struct {
+	root  *cgGroup
+	owner *userNs
+}
+
+// group is the cgroup ns is rooted at, nil for the initial namespace.
+func (ns *cgNs) group() *cgGroup {
+	if ns == nil {
+		return nil
+	}
+	return ns.root
+}
+
+// userns is the user namespace ns was made in.
+func (ns *cgNs) userns() *userNs {
+	if ns == nil {
+		return nil
+	}
+	return ns.owner
+}
+
 // cgNsOf is the root of cgroup namespace ns, nil being the hierarchy's.
 func (s *cgStore) cgNsOf(ns *cgGroup) *cgGroup {
 	if ns == nil {
@@ -682,7 +705,7 @@ func (g *dguest) procCgroup(p *dguest) []byte {
 	s := g.dfs.cgStore()
 	g.dfs.mu.Lock()
 	defer g.dfs.mu.Unlock()
-	return []byte("0::" + s.cgOf(p.ps).rel(s.cgNsOf(g.namespaces().cgns)) + "\n")
+	return []byte("0::" + s.cgOf(p.ps).rel(s.cgNsOf(g.namespaces().cgns.group())) + "\n")
 }
 
 // cgNsID is the inode of cgroup namespace ns, for /proc/<pid>/ns/cgroup.
@@ -699,5 +722,5 @@ func (g *dguest) cgroupMountRoot() string {
 	s := g.dfs.cgStore()
 	g.dfs.mu.Lock()
 	defer g.dfs.mu.Unlock()
-	return s.cgNsOf(g.namespaces().cgns).path
+	return s.cgNsOf(g.namespaces().cgns.group()).path
 }
