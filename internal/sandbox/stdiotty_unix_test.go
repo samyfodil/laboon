@@ -115,9 +115,10 @@ func TestStdioHostTerminal(t *testing.T) {
 		code int
 		err  error
 	}
+	prog := guestPath(t, "ttyraw")
 	done := make(chan result, 1)
 	go func() {
-		code, err := Run(context.Background(), guestPath(t, "ttyraw"), Config{
+		code, err := Run(context.Background(), prog, Config{
 			Args: []string{"ttyraw", "hold"}, Stdin: s, Stdout: s, Stderr: s, HostTerminal: true,
 		})
 		done <- result{code, err}
@@ -190,12 +191,13 @@ func (tt *testTerm) await(s string) {
 // echoed and read, a resize raises SIGWINCH with the new size, and ^C raises
 // SIGINT in the foreground group.
 func TestTerminalInput(t *testing.T) {
+	prog := guestPath(t, "ttyraw")
 	tt := newTestTerm()
 	done := make(chan struct{})
 	var code int
 	var err error
 	go func() {
-		code, err = Run(context.Background(), guestPath(t, "ttyraw"), Config{Args: []string{"ttyraw", "input"}, Terminal: tt})
+		code, err = Run(context.Background(), prog, Config{Args: []string{"ttyraw", "input"}, Terminal: tt})
 		close(done)
 	}()
 	tt.await("ready\r\n")
@@ -215,12 +217,13 @@ func TestTerminalInput(t *testing.T) {
 // Input typed faster than the guest reads it waits for room in the line
 // discipline, as a pty master's writer does; none of it is lost.
 func TestTerminalInputFull(t *testing.T) {
+	prog := guestPath(t, "ttyraw")
 	tt := newTestTerm()
 	done := make(chan struct{})
 	var code int
 	var err error
 	go func() {
-		code, err = Run(context.Background(), guestPath(t, "ttyraw"), Config{Args: []string{"ttyraw", "fill", "16384"}, Terminal: tt})
+		code, err = Run(context.Background(), prog, Config{Args: []string{"ttyraw", "fill", "16384"}, Terminal: tt})
 		close(done)
 	}()
 	tt.await("ready\n")
