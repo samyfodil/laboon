@@ -18,6 +18,7 @@ const service = @import("service.zig");
 const smaps = @import("smaps.zig");
 const life = @import("life.zig");
 const fdlink = @import("fdlink.zig");
+const hwcap = @import("hwcap.zig");
 
 // chan.zig calls root.deadThread() when the supervisor marks the slot ST_DEAD
 // (this thread's guest process is ending). For the VMM that is the vcpu thread.
@@ -211,8 +212,18 @@ const AT_PHENT: u64 = 4;
 const AT_PHNUM: u64 = 5;
 const AT_PAGESZ: u64 = 6;
 const AT_BASE: u64 = 7;
+const AT_FLAGS: u64 = 8;
 const AT_ENTRY: u64 = 9;
+const AT_UID: u64 = 11;
+const AT_EUID: u64 = 12;
+const AT_GID: u64 = 13;
+const AT_EGID: u64 = 14;
+const AT_HWCAP: u64 = 16;
+const AT_CLKTCK: u64 = 17;
+const AT_SECURE: u64 = 23;
 const AT_RANDOM: u64 = 25;
+const AT_HWCAP2: u64 = 26;
+const AT_EXECFN: u64 = 31;
 
 fn put64(ram: []u8, at: u64, v: u64) void {
     @as(*u64, @ptrCast(@alignCast(ram.ptr + at))).* = v;
@@ -231,7 +242,8 @@ fn pushStr(ram: []u8, top: *u64, s: [*:0]u8) u64 {
 // random bytes grow down from stack_top, then the vector
 // (argc, argv.., NULL, envp.., NULL, auxv) sits below them, 16-aligned, with the
 // returned sp at argc -- exactly what a libc _start expects.
-fn buildStack(ram: []u8, stack_top: u64, argv: [][*:0]u8, envp: [][*:0]u8, ld: Loaded, at_base: u64, vdso: u64) u64 {
+// ids holds the uid, euid, gid, egid and AT_SECURE the supervisor passed.
+fn buildStack(ram: []u8, stack_top: u64, argv: [][*:0]u8, envp: [][*:0]u8, ld: Loaded, at_base: u64, vdso: u64, ids: [5]u64) u64 {
     var top: u64 = stack_top;
     top -= 16; // 16 random bytes for AT_RANDOM
     const rnd = top;
@@ -241,13 +253,33 @@ fn buildStack(ram: []u8, stack_top: u64, argv: [][*:0]u8, envp: [][*:0]u8, ld: L
     for (argv, 0..) |a, i| argv_va[i] = pushStr(ram, &top, a);
     for (envp, 0..) |e, i| envp_va[i] = pushStr(ram, &top, e);
     top &= ~@as(u64, 0xf);
-    // argc + argv + NULL + envp + NULL + eight auxv pairs (PHDR/PHENT/PHNUM/
-    // PAGESZ/BASE/ENTRY/RANDOM/NULL). PHDR/PHENT/PHNUM let musl locate PT_TLS and
-    // size the per-thread TLS block; omitting them left cloned threads' static
-    // TLS overlapping the pthread tsd[] (thread-local destructors then corrupt
-    // it). BASE is the interpreter load base (0 when the guest is static), which
-    // a dynamic ld.so reads to relocate itself.
-    const nslots = 1 + argv.len + 1 + envp.len + 1 + 18;
+    // PHDR/PHENT/PHNUM let musl locate PT_TLS and size the per-thread TLS
+    // block; omitting them left cloned threads' static TLS overlapping the
+    // pthread tsd[] (thread-local destructors then corrupt it). BASE is the
+    // interpreter load base (0 when the guest is static), which a dynamic ld.so
+    // reads to relocate itself.
+    const aux = [_][2]u64{
+        .{ if (vdso != 0) AT_SYSINFO_EHDR else AT_IGNORE, vdso },
+        .{ AT_PHDR, ld.phdr },
+        .{ AT_PHENT, ld.phent },
+        .{ AT_PHNUM, ld.phnum },
+        .{ AT_PAGESZ, 4096 },
+        .{ AT_BASE, at_base },
+        .{ AT_FLAGS, 0 },
+        .{ AT_ENTRY, ld.entry },
+        .{ AT_UID, ids[0] },
+        .{ AT_EUID, ids[1] },
+        .{ AT_GID, ids[2] },
+        .{ AT_EGID, ids[3] },
+        .{ AT_HWCAP, hwcap.hwcap[0] },
+        .{ AT_HWCAP2, hwcap.hwcap[1] },
+        .{ AT_CLKTCK, 100 },
+        .{ AT_SECURE, ids[4] },
+        .{ AT_RANDOM, rnd },
+        .{ AT_EXECFN, if (argv.len > 0) argv_va[0] else rnd },
+        .{ AT_NULL, 0 },
+    };
+    const nslots = 1 + argv.len + 1 + envp.len + 1 + 2 * aux.len;
     const sp = (top - @as(u64, nslots) * 8) & ~@as(u64, 0xf);
     var w = sp;
     put64(ram, w, argv.len);
@@ -264,17 +296,6 @@ fn buildStack(ram: []u8, stack_top: u64, argv: [][*:0]u8, envp: [][*:0]u8, ld: L
     }
     put64(ram, w, 0);
     w += 8; // envp NULL
-    const aux = [_][2]u64{
-        .{ if (vdso != 0) AT_SYSINFO_EHDR else AT_IGNORE, vdso },
-        .{ AT_PHDR, ld.phdr },
-        .{ AT_PHENT, ld.phent },
-        .{ AT_PHNUM, ld.phnum },
-        .{ AT_PAGESZ, 4096 },
-        .{ AT_BASE, at_base },
-        .{ AT_ENTRY, ld.entry },
-        .{ AT_RANDOM, rnd },
-        .{ AT_NULL, 0 },
-    };
     for (aux) |pair| {
         put64(ram, w, pair[0]);
         put64(ram, w + 8, pair[1]);
@@ -397,22 +418,22 @@ fn mapChannel(chan_path: [*:0]const u8) [*]u8 {
 }
 
 // A respawn (an execve that crosses into this stub) is spawned with a marker
-// "lc-stub@<slotOff>@<uids>@<gids>@<argc>" in argv[0], giving this process's own
-// channel slot and the count of guest argv entries (the guest's env follows
-// them inline). The initial spawn has a plain argv[0], slot 0, and its env in
-// the process environment.
-const Marker = struct { slot_off: usize, argc: usize };
+// "lc-stub@<slotOff>@<uid|euid<<32>@<gid|egid<<32>@<argc|AT_SECURE<<32>" (hex)
+// in argv[0], giving this process's own channel slot, the ids its auxv
+// reports and the count of guest argv entries (the guest's env follows them
+// inline). The initial spawn has a plain argv[0], slot 0, root ids and its env
+// in the process environment.
+const Marker = struct { slot_off: usize, argc: usize, ids: [5]u64 };
 
 fn parseMarker(a0: [*:0]const u8) ?Marker {
     var it = std.mem.splitScalar(u8, std.mem.span(a0), '@');
     _ = it.next(); // "lc-stub"
-    const off_s = it.next() orelse return null;
-    _ = it.next() orelse return null; // uids
-    _ = it.next() orelse return null; // gids
-    const argc_s = it.next() orelse return null;
+    var num: [4]u64 = undefined;
+    for (&num) |*v| v.* = std.fmt.parseInt(u64, it.next() orelse return null, 16) catch return null;
     return .{
-        .slot_off = std.fmt.parseInt(usize, off_s, 16) catch return null,
-        .argc = std.fmt.parseInt(usize, argc_s, 16) catch return null,
+        .slot_off = @intCast(num[0]),
+        .argc = @intCast(num[3] & 0xffffffff),
+        .ids = .{ num[1] & 0xffffffff, num[1] >> 32, num[2] & 0xffffffff, num[2] >> 32, num[3] >> 32 },
     };
 }
 
@@ -426,6 +447,7 @@ pub fn main() void {
     const chan_path = argv[1];
     const guest_path = argv[2];
     service.start(serviceMaps, serviceSmaps, &lazy_code);
+    hwcap.init();
 
     const ram = mapRamFile()[0..RAM_LEN];
     var vm = vmm.Vmm.init(ram.ptr, RAM_LEN) catch _exit(1);
@@ -465,7 +487,7 @@ pub fn main() void {
         break :blk e;
     };
     const vdso = vmm.placeVdso(ram.ptr, base);
-    const sp = buildStack(ram, lay.stack_top, gargv, genv, ld, at_base, vdso);
+    const sp = buildStack(ram, lay.stack_top, gargv, genv, ld, at_base, vdso, if (marker) |m| m.ids else .{ 0, 0, 0, 0, 0 });
     const xstack = ld.xstack and ch.flags & chan.LAYOUT_REJECT_RWX == 0;
     vmm.addMap(lay.stack_top - STACK_LEN, lay.stack_top, if (xstack) 7 else 3, vmm.M_STACK, false, 0, 0);
     vm.start(enter, sp);

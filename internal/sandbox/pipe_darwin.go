@@ -14,8 +14,9 @@ import (
 // readiness follow Darwin's buffer sizing, not Linux's. ringPipe holds the
 // bytes, and its wait queue signals its readiness (ringPoll). A read end's
 // description is a dup of a host pipe's read end, a write end's of another's
-// write end, which give the ends their host identity. A FIFO's ring has no
-// host pipe: its ends are the FIFO node's own host descriptors (fifo_darwin.go).
+// write end, which give the ends their host descriptors; both ends are the
+// pipe's one pipefs inode (pipeStat). A FIFO's ring has no host pipe: its
+// ends are the FIFO node's own host descriptors (fifo_darwin.go).
 type ringPipe struct {
 	mu               sync.Mutex
 	bus              chan struct{}
