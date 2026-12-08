@@ -940,7 +940,7 @@ type dfile struct {
 	pathRel  func()                    // releases path's hold
 	vuse     vnUse                     // what it keeps of vn: followed, pinned once needed, counted as a writer
 	vmnt     *namespace.Mount          // the mount vn was opened through
-	spec     namespace.Loc             // a FIFO or device opened by path: the node its walk found, with its filesystem and mount
+	spec     namespace.Loc             // a FIFO, device, terminal or synthetic file opened by path: the node its walk found, with its filesystem and mount
 	dirNode  core.Node                 // a directory's node as its open found it, which fchdir enters
 	dirFS    core.FileSystem
 	dirMnt   *namespace.Mount
@@ -2085,6 +2085,12 @@ func (g *dguest) statLoc(loc namespace.Loc) (lxStat, lxErrno) {
 		if loc, err = g.vns().Resolve(loc.Path, false); err != nil {
 			return lxStat{}, osErrno(err)
 		}
+	}
+	if h, ok := loc.Node.(*heldNode); ok {
+		if !h.live() {
+			return lxStat{}, lxENOENT
+		}
+		return g.fdStatOf(h.d)
 	}
 	a, err := loc.Node.Stat()
 	if err != nil {

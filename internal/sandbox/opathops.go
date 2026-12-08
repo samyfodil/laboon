@@ -46,6 +46,9 @@ func (opathOps) stat(g *dguest, d *dfile) (lxStat, lxErrno) {
 }
 
 func (opathOps) statfs(g *dguest, d *dfile) (core.StatFS, error) {
+	if h, ok := d.path.Node.(*heldNode); ok && h.live() {
+		return g.fdStatfs(h.d)
+	}
 	if d.path.Node != nil {
 		return g.statfsLoc(d.path)
 	}

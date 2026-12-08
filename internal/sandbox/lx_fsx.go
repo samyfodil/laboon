@@ -810,9 +810,12 @@ func (g *dguest) renameat2(odfd int64, oaddr uint64, ndfd int64, naddr uint64, f
 	return 0
 }
 
-// fdOfPseudo returns the open file behind a /proc/<pid>/fd/<n> magic node, or
-// nil when n is not such a node.
+// fdOfPseudo returns the open file behind a /proc/<pid>/fd/<n> magic node or
+// the held object a walk through one lands on, or nil for any other node.
 func fdOfPseudo(n core.Node) *dfile {
+	if h, ok := n.(*heldNode); ok {
+		return h.d
+	}
 	if pn, ok := readonly.UnwrapNode(n).(*pnodeNode); ok && pn.n != nil && pn.n.kind == pFdObj {
 		return pn.n.fd
 	}
@@ -879,6 +882,12 @@ func (g *dguest) linkat(odfd int64, oaddr uint64, ndfd int64, naddr uint64, flag
 	if od != nil && od.fx.unnamed {
 		return g.linkUnnamed(od, dloc, np)
 	}
+	// A /proc/<pid>/fd/<n> source names an already-open file: the O_TMPFILE
+	// materialization apk and dpkg use (write an unnamed file, then link
+	// /proc/self/fd/N to its final name) links the file's data.
+	if d := fdOfPseudo(sloc.Node); d != nil && d.fx.unnamed {
+		return g.linkUnnamed(d, dloc, np)
+	}
 	if sloc, e = g.found(sloc); e != 0 {
 		return sErr(e)
 	}
@@ -893,14 +902,8 @@ func (g *dguest) linkat(odfd int64, oaddr uint64, ndfd int64, naddr uint64, flag
 		return sErr(lxENOENT)
 	}
 	var err error
-	// A /proc/<pid>/fd/<n> source names an already-open file: the O_TMPFILE
-	// materialization apk and dpkg use (write an unnamed file, then link
-	// /proc/self/fd/N to its final name). Link the file behind the fd — its data
-	// for an unnamed one, its real path for a named one.
+	// A named file behind a /proc/<pid>/fd/<n> source is linked by its path.
 	if d := fdOfPseudo(sloc.Node); d != nil {
-		if d.fx.unnamed {
-			return g.linkUnnamed(d, dloc, np)
-		}
 		if nm := d.name(); strings.HasPrefix(nm, "/") {
 			if sloc, err = g.vns().Resolve(nm, false); err != nil {
 				return sErr(osErrno(err))

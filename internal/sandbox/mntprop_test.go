@@ -300,3 +300,22 @@ func TestFdLinkDetached(t *testing.T) { runC(t, "fdlink.c", "ALL OK") }
 // end of its mount namespace, at its path in a namespace the task left, below
 // the reader's chroot; following the link reaches the object.
 func TestFdLinkSpecial(t *testing.T) { runC(t, "fdspecial.c", "ALL OK") }
+
+// /proc/self/fdinfo/<n> mnt_id is the id mountinfo shows for the mount the
+// open file is on, a detached or left mount keeping its own; pipes, sockets,
+// anon inodes and namespace files are on internal mounts mountinfo omits.
+func TestFdinfoMount(t *testing.T) { runC(t, "fdmntid.c", "ALL OK") }
+
+// A walk through /proc/self/fd/<n> lands on the open object where no name
+// reaches it (a pipe, a socket, a memfd, an unlinked FIFO or file, a detached
+// mount's file): an O_PATH open is a descriptor of it, and an open reopens it.
+func TestFdLinkHeldObject(t *testing.T) { runC(t, "fdreopen.c", "ALL OK") }
+
+// /proc/self/fd/<n> of a terminal reads as the path it was opened at: a bind
+// of a pty slave, a mknod'd /dev/tty.
+func TestFdLinkTerminal(t *testing.T) { runC(t, "fdtty.c", "ALL OK") }
+
+// /proc/self/fd/<n> of a /proc file reads as d_path of its open: at its proc
+// mount, within it once detached, below the reader's chroot; a namespace
+// file's as its nsfs name.
+func TestFdLinkProc(t *testing.T) { runC(t, "fdproc.c", "ALL OK") }
