@@ -95,6 +95,10 @@ jobs:
         env:
           ZIG: zig
         run: go test -timeout 100m ./...
+      - name: Test laboon-runtime
+        if: success() || failure()
+        working-directory: cmd/laboon-runtime
+        run: go test -timeout 10m ./...
 
   # macOS and Windows cannot build Linux guests: a Linux runner of each arch
   # stages them (scripts/guests.sh) for the hosts of that arch.
@@ -149,6 +153,7 @@ jobs:
             os=${t%/*}; arch=${t#*/}
             ext=""; [ "$os" = windows ] && ext=.exe
             GOOS=$os GOARCH=$arch go test -c -o "bins/sandbox-$os-$arch$ext" ./internal/sandbox/
+            (cd cmd/laboon-runtime && GOOS=$os GOARCH=$arch go test -c -o "../../bins/runtime-$os-$arch$ext" .)
           done
       - uses: actions/upload-artifact@v4
         with:
@@ -206,6 +211,15 @@ jobs:
           grep -E '^(--- FAIL|FAIL|ok|PASS|panic)|^\s+\S+_test\.go:[0-9]+:' test.log | head -200
           echo "passed: $(grep -c '^--- PASS' test.log)"
           exit $code
+      - name: Test laboon-runtime
+        if: success() || failure()
+        env:
+          LC_GUEST_DIR: ${{ github.workspace }}/guests
+        working-directory: cmd/laboon-runtime
+        run: |
+          bin=../../bins/runtime-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.ext }}
+          chmod +x "$bin"
+          "$bin" -test.v -test.timeout=10m
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
