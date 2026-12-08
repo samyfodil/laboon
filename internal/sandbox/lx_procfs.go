@@ -66,7 +66,8 @@ type pnode struct {
 	write  bool                                          // pFile: writes accepted (and dropped unless put)
 	put    func(w *dguest, by *opener, b []byte) lxErrno // pFile: applies a write, checked against the file's opener
 	owned  bool                                          // its owner and mode checked against the opener (cgroupfs)
-	attr   func() (uid, gid, mode uint32)                // an owned node's owner and permission bits, if not root's and perm
+	may    func(g *dguest, want int) bool                // whether g may open it for want, in place of its mode (an ipc sysctl's ipc_permissions)
+	attr   func() (uid, gid, mode uint32)                // its owner and permission bits, if not root's and perm
 	chown  func(uid, gid uint32) error                   // gives an owned node another owner and group
 	netns  int32                                         // a "net:[...]" pLink: the network namespace it names
 	pins   bool                                          // a bound network namespace file: any open of it may hold netns
@@ -730,18 +731,21 @@ func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
 		if wr && !n.write {
 			return sErr(lxEACCES), true
 		}
+		want := mayRead
+		switch flags & lxOAccmod {
+		case lxOWronly:
+			want = mayWrite
+		case lxORdwr:
+			want |= mayWrite
+		}
 		if n.owned {
-			want := mayRead
-			switch flags & lxOAccmod {
-			case lxOWronly:
-				want = mayWrite
-			case lxORdwr:
-				want |= mayWrite
-			}
 			uid, gid, perm := n.owner()
 			if c, ok := g.fsCred(); ok && !dacPermits(&c, uid, gid, perm, false, want) {
 				return sErr(lxEACCES), true
 			}
+		}
+		if n.may != nil && !n.may(g, want) {
+			return sErr(lxEACCES), true
 		}
 		m := &memFile{n: n, id: loc.Node.ID(), name: path.Base(gp), rd: flags&lxOAccmod != lxOWronly, wr: wr, by: g.opener()}
 		if n.mem != nil {

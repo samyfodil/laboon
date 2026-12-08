@@ -4,9 +4,14 @@ package sandbox
 
 import (
 	"encoding/binary"
+	"fmt"
 	"io"
+	"math"
+	"math/bits"
 	"os"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -92,39 +97,67 @@ const (
 	capSysResource = 24
 )
 
-// Where Linux's default is effectively unlimited, a namespace, and all the
-// run's together (ipcPool), hold these instead, so the supervisor's own
-// resources stay bounded: shmDefault bytes of segment backing (SHMMAX and
-// SHMALL; Linux's defaults before 3.16 allowed 8 GiB of segments), semMns
-// semaphores in all (32 MiB of supervisor heap,
-// where Linux's SEMMNI*SEMMSL would be 32 GiB) and msgPool bytes of queued
-// messages, each charged msgHdr more than its text. A send the pool cannot
-// hold fails with ENOMEM, as Linux's does when its allocation is refused.
+// Where Linux's default is effectively unlimited, a new namespace starts
+// from these instead, and they are also what all the run's namespaces may
+// hold together (ipcPool), so the supervisor's own resources stay bounded:
+// shmDefault bytes of segment backing (SHMMAX and SHMALL; Linux's defaults
+// before 3.16 allowed 8 GiB of segments), semMns semaphores (32 MiB of
+// supervisor heap, where Linux's SEMMNI*SEMMSL would be 32 GiB) and msgPool
+// bytes of queued messages, each charged msgHdr more than its text. A
+// namespace's limits are its own to raise, as a container's are under a
+// memory cgroup: what the pool cannot hold fails with ENOSPC, or for a
+// message ENOMEM, as Linux's allocations do when refused.
 const (
 	shmDefault = 8 << 30
 	msgPool    = 64 << 20
+	ipcMni     = 32768   // IPCMNI: the most objects of a kind a namespace may have
+	semOpHost  = 1 << 16 // the most operations one semop reads, whatever SEMOPM says
 )
 
-// ipcLimits are the segment bounds in the calling process's pages, as
-// IPC_INFO and /proc/sys/kernel report them to it: on darwin each exec picks
-// its own page size, so they are computed per call over a total kept in
-// bytes. A memory cap (Config.MaxBytes) also caps the segments' total.
-type ipcLimits struct {
-	page   uint64
-	shmMax uint64 // bytes in one segment
-	shmAll uint64 // pages in all segments
+// ipcTunables are an IPC namespace's limits, which /proc/sys/kernel reads
+// and sets: a new namespace starts from the defaults, never from its
+// parent's (shm_init_ns, msg_init_ns, sem_init_ns). shmall counts pages of
+// shmUnit bytes, the page size of the process that set it: on darwin each
+// exec picks its own page size, so the default is kept in bytes and shown in
+// each reader's pages.
+type ipcTunables struct {
+	shmMax, shmAll, shmUnit uint64
+	shmMni, rmidForced      int
+	msgMax, msgMnb, msgMni  int
+	sem                     [4]int // SEMMSL, SEMMNS, SEMOPM, SEMMNI
 }
 
-func (g *dguest) ipcLimits() ipcLimits {
-	page := uint64(g.guestPageSize())
-	all := uint64(shmDefault)
-	if g.cfg.MaxBytes > 0 {
-		all = min(all, g.cfg.MaxBytes)
+func (fs *dfs) shmBudget() uint64 {
+	if fs.ipcCap > 0 {
+		return min(shmDefault, fs.ipcCap)
 	}
-	return ipcLimits{page: page, shmMax: all / page * page, shmAll: all / page}
+	return shmDefault
 }
 
-func (l ipcLimits) pages(size uint64) uint64 { return (size + l.page - 1) / l.page }
+func (fs *dfs) ipcDefaults() ipcTunables {
+	all := fs.shmBudget()
+	return ipcTunables{shmMax: all, shmAll: all, shmUnit: 1, shmMni: shmMni,
+		msgMax: msgMax, msgMnb: msgMnb, msgMni: msgMni, sem: [4]int{semMsl, semMns, semOpm, semMni}}
+}
+
+// shmAllBytes is SHMALL in bytes, saturating.
+func (t *ipcTunables) shmAllBytes() uint64 {
+	hi, lo := bits.Mul64(t.shmAll, t.shmUnit)
+	if hi != 0 {
+		return math.MaxUint64
+	}
+	return lo
+}
+
+// shmAllIn is SHMALL in pages of page bytes.
+func (t *ipcTunables) shmAllIn(page uint64) uint64 {
+	if t.shmUnit == page {
+		return t.shmAll
+	}
+	return t.shmAllBytes() / page
+}
+
+func shmPages(size, page uint64) uint64 { return (size + page - 1) / page }
 
 // ipcUse is what IPC objects take of the supervisor: segment bytes and
 // segments (each a host file), semaphores and sets, queues, and queued
@@ -136,16 +169,24 @@ type ipcUse struct {
 }
 
 // ipcPool is what every IPC namespace of a run takes from together, up to
-// the limits one namespace has: however many namespaces a guest makes, the
-// supervisor's memory, files and descriptors their objects hold stay bounded.
+// ipcCeiling: however many namespaces a guest makes, and however it raises
+// their limits, the supervisor's memory, files and descriptors their objects
+// hold stay bounded.
 type ipcPool struct {
 	mu   sync.Mutex
 	used ipcUse
 }
 
-func (l ipcLimits) pool() ipcUse {
-	return ipcUse{shm: l.shmAll * l.page, segs: shmMni, sems: semMns, sets: semMni, queue: msgMni, msg: msgPool}
+func (fs *dfs) ipcCeiling() ipcUse {
+	return ipcUse{shm: fs.shmBudget(), segs: shmMni, sems: semMns, sets: semMni, queue: msgMni, msg: msgPool}
 }
+
+// take charges u to ns's run, if ns is live and u fits under the ceiling.
+func (ns *ipcNS) take(u ipcUse) bool {
+	return !ns.dead && ns.fs.ipcPool.take(u, ns.fs.ipcCeiling())
+}
+
+func (ns *ipcNS) give(u ipcUse) { ns.fs.ipcPool.give(u) }
 
 // take charges u to the pool if it fits under max.
 func (p *ipcPool) take(u, max ipcUse) bool {
@@ -220,6 +261,7 @@ type ipcNS struct {
 	shmTot   uint64
 	semUsed  int
 	msgBytes uint64
+	lim      ipcTunables
 	// undo holds every process with SEM_UNDO adjustments here, which SETVAL
 	// and SETALL clear.
 	undo map[*memProc]bool
@@ -238,7 +280,7 @@ type ipcNS struct {
 
 func (fs *dfs) newIPCNS(id int, owner *userNs) *ipcNS {
 	ns := &ipcNS{shm: map[int]*shmSeg{}, sem: map[int]*semSet{}, msg: map[int]*msgQueue{}, undo: map[*memProc]bool{},
-		fs: fs, id: id, owner: owner}
+		lim: fs.ipcDefaults(), fs: fs, id: id, owner: owner}
 	for i := range ns.keys {
 		ns.keys[i] = map[int32]int{}
 	}
@@ -313,9 +355,10 @@ func (ns *ipcNS) free() {
 		return
 	}
 	ns.dead = true
-	ns.fs.ipcPool.give(ipcUse{shm: ns.shmTot, segs: len(ns.shm), sems: ns.semUsed, sets: len(ns.sem), queue: len(ns.msg), msg: ns.msgBytes})
+	ns.give(ipcUse{shm: ns.shmTot, segs: len(ns.shm), sems: ns.semUsed, sets: len(ns.sem), queue: len(ns.msg), msg: ns.msgBytes})
 	for id, s := range ns.shm {
 		delete(ns.shm, id)
+		s.disown()
 		s.d.unref()
 	}
 	for _, s := range ns.sem {
@@ -534,9 +577,11 @@ func now() int64 { return time.Now().Unix() }
 
 type shmSeg struct {
 	perm    ipcPerm
+	id      int
 	size    uint64
 	charge  uint64 // its pages in its creator's page size, in bytes
 	d       *dfile
+	creator *dguest // the task that made it, until that task exits or leaves the namespace
 	atime   int64
 	dtime   int64
 	ctime   int64
@@ -581,31 +626,44 @@ func (ns *ipcNS) shmget(g *dguest, key int32, size uint64, flg int64) int64 {
 		}
 		return int64(id)
 	}
-	l := g.ipcLimits()
-	if size < 1 || size > l.shmMax {
+	page := uint64(g.guestPageSize())
+	if size < 1 || size > ns.lim.shmMax {
 		return sErr(lxEINVAL)
 	}
-	charge := l.pages(size) * l.page
+	if size > math.MaxUint64-page {
+		return sErr(lxENOSPC)
+	}
+	charge := shmPages(size, page) * page
+	if ns.shmTot+charge < ns.shmTot || ns.shmTot+charge > ns.lim.shmAllBytes() || len(ns.shm) >= min(ns.lim.shmMni, ipcMni) {
+		return sErr(lxENOSPC)
+	}
 	use := ipcUse{shm: charge, segs: 1}
-	if ns.dead || !g.dfs.ipcPool.take(use, l.pool()) {
+	if !ns.take(use) {
 		return sErr(lxENOSPC)
 	}
 	f, err := os.CreateTemp(g.dfs.tmpDir, "lc-shm-")
 	if err != nil {
-		g.dfs.ipcPool.give(use)
+		ns.give(use)
 		return sErr(lxENOSPC)
 	}
 	os.Remove(f.Name())
 	if err := f.Truncate(int64(pageUp(size))); err != nil {
 		f.Close()
-		g.dfs.ipcPool.give(use)
+		ns.give(use)
 		return sErr(lxENOSPC)
 	}
 	d := &dfile{f: f, gp: "SYSV", stub: -1, ops: shmOps{}}
 	d.refs.Add(1)
 	id = ns.newID(kShm, key)
 	ns.shmTot += charge
-	ns.shm[id] = &shmSeg{perm: c.newPerm(key, flg), size: size, charge: charge, d: d, ctime: now(), cpid: g.tgid}
+	s := &shmSeg{perm: c.newPerm(key, flg), id: id, size: size, charge: charge, d: d, ctime: now(), cpid: g.tgid, creator: g}
+	ns.shm[id] = s
+	g.shmMu.Lock()
+	if g.shmMade == nil {
+		g.shmMade = map[*shmSeg]*ipcNS{}
+	}
+	g.shmMade[s] = ns
+	g.shmMu.Unlock()
 	return int64(id)
 }
 
@@ -702,19 +760,69 @@ func (at *shmAttach) detach(pid int) {
 	s.nattch--
 	s.dtime = now()
 	s.lpid = pid
-	if s.removed && s.nattch == 0 {
-		ns.destroyShm(at.id, s)
+	if s.nattch == 0 && (s.removed || ns.lim.rmidForced != 0) {
+		ns.removeShm(at.id, s)
 	}
 	ns.mu.Unlock()
 	ns.put()
+}
+
+// removeShm destroys segment id with its key; ns.mu is held.
+func (ns *ipcNS) removeShm(id int, s *shmSeg) {
+	if ns.keys[kShm][s.perm.key] == id {
+		delete(ns.keys[kShm], s.perm.key)
+	}
+	ns.destroyShm(id, s)
 }
 
 func (ns *ipcNS) destroyShm(id int, s *shmSeg) {
 	if ns.shm[id] == s {
 		delete(ns.shm, id)
 		ns.shmTot -= s.charge
-		ns.fs.ipcPool.give(ipcUse{shm: s.charge, segs: 1})
+		ns.give(ipcUse{shm: s.charge, segs: 1})
+		s.disown()
 		s.d.unref()
+	}
+}
+
+// disown takes s off its creator's list; its namespace's mu is held.
+func (s *shmSeg) disown() {
+	if g := s.creator; g != nil {
+		s.creator = nil
+		g.shmMu.Lock()
+		delete(g.shmMade, s)
+		g.shmMu.Unlock()
+	}
+}
+
+// exitShm leaves the segments g created orphaned, destroying those attached
+// nowhere in a namespace with shm_rmid_forced set, as g exits or leaves its
+// IPC namespace (exit_shm).
+func (g *dguest) exitShm() {
+	g.shmMu.Lock()
+	made := g.shmMade
+	g.shmMade = nil
+	g.shmMu.Unlock()
+	for s, ns := range made {
+		ns.mu.Lock()
+		if s.creator == g {
+			s.creator = nil
+			if ns.lim.rmidForced != 0 && s.nattch == 0 {
+				ns.removeShm(s.id, s)
+			}
+		}
+		ns.mu.Unlock()
+	}
+}
+
+// destroyOrphans destroys every segment attached nowhere whose creator has
+// gone, as setting shm_rmid_forced does (shm_destroy_orphaned); ns.mu is
+// held.
+func (ns *ipcNS) destroyOrphans() {
+	for id, s := range ns.shm {
+		if s.creator == nil && s.nattch == 0 {
+			ns.removeShm(id, s)
+		}
 	}
 }
 
@@ -723,21 +831,21 @@ func (ns *ipcNS) shmctl(g *dguest, id int, cmd int64, buf uint64) int64 {
 	c := g.ipcCaller(ns)
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
-	l := g.ipcLimits()
+	page := uint64(g.guestPageSize())
 	switch cmd {
 	case ipcInfo:
 		var b [72]byte // struct shminfo64
-		put64(b[0:], l.shmMax)
+		put64(b[0:], ns.lim.shmMax)
 		put64(b[8:], 1)
-		put64(b[16:], shmMni)
+		put64(b[16:], uint64(ns.lim.shmMni))
 		put64(b[24:], shmMni)
-		put64(b[32:], l.shmAll)
+		put64(b[32:], ns.lim.shmAllIn(page))
 		return ns.out(g, buf, b[:], ns.maxIndex(kShm))
 	case shmInfo:
 		var b [48]byte // struct shm_info
 		put32(b[0:], uint32(len(ns.shm)))
-		put64(b[8:], l.pages(ns.shmTot))
-		put64(b[16:], l.pages(ns.shmTot))
+		put64(b[8:], shmPages(ns.shmTot, page))
+		put64(b[16:], shmPages(ns.shmTot, page))
 		return ns.out(g, buf, b[:], ns.maxIndex(kShm))
 	}
 	s := ns.shm[id]
@@ -883,12 +991,12 @@ type semVal struct {
 }
 
 func (ns *ipcNS) semget(g *dguest, key int32, nsems, flg int64) int64 {
-	if nsems < 0 || nsems > semMsl {
-		return sErr(lxEINVAL)
-	}
 	c := g.ipcCaller(ns)
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
+	if nsems < 0 || nsems > int64(ns.lim.sem[0]) {
+		return sErr(lxEINVAL)
+	}
 	id, e := ns.lookupKey(kSem, key, flg)
 	if e != 0 {
 		return sErr(e)
@@ -905,7 +1013,8 @@ func (ns *ipcNS) semget(g *dguest, key int32, nsems, flg int64) int64 {
 	if nsems == 0 {
 		return sErr(lxEINVAL)
 	}
-	if ns.dead || !g.dfs.ipcPool.take(ipcUse{sems: int(nsems), sets: 1}, g.ipcLimits().pool()) {
+	if int64(ns.semUsed)+nsems > int64(ns.lim.sem[1]) || len(ns.sem) >= min(ns.lim.sem[3], ipcMni) ||
+		!ns.take(ipcUse{sems: int(nsems), sets: 1}) {
 		return sErr(lxENOSPC)
 	}
 	ns.semUsed += int(nsems)
@@ -924,8 +1033,14 @@ func (ns *ipcNS) semop(g *dguest, id int, sopsAddr, nsops, tsAddr uint64) int64 
 	if nsops == 0 {
 		return sErr(lxEINVAL)
 	}
-	if nsops > semOpm {
+	ns.mu.Lock()
+	opm := ns.lim.sem[2]
+	ns.mu.Unlock()
+	if nsops > uint64(int64(opm)) {
 		return sErr(lxE2BIG)
+	}
+	if nsops > semOpHost {
+		return sErr(lxENOMEM)
 	}
 	raw, err := g.readMem(sopsAddr, int(nsops)*6)
 	if err != nil {
@@ -1046,7 +1161,8 @@ func (ns *ipcNS) semctl(g *dguest, id, num int, cmd int64, arg uint64) int64 {
 	defer ns.mu.Unlock()
 	if cmd == ipcInfo || cmd == semInfo {
 		var b [40]byte // struct seminfo: ten ints
-		info := []uint32{semMns, semMni, semMns, semMns, semMsl, semOpm, semOpm, 20, semVmx, semVmx}
+		t := ns.lim.sem
+		info := []uint32{semMns, uint32(t[3]), uint32(t[1]), semMns, uint32(t[0]), uint32(t[2]), semOpm, 20, semVmx, semVmx}
 		if cmd == semInfo {
 			info[7], info[9] = uint32(len(ns.sem)), uint32(ns.semUsed)
 		}
@@ -1102,7 +1218,7 @@ func (ns *ipcNS) semctl(g *dguest, id, num int, cmd int64, arg uint64) int64 {
 		s.removed = true
 		delete(ns.sem, id)
 		ns.semUsed -= len(s.vals)
-		g.dfs.ipcPool.give(ipcUse{sems: len(s.vals), sets: 1})
+		ns.give(ipcUse{sems: len(s.vals), sets: 1})
 		ns.clearUndo(id, -1)
 		if ns.keys[kSem][s.perm.key] == id {
 			delete(ns.keys[kSem], s.perm.key)
@@ -1328,17 +1444,23 @@ func (ns *ipcNS) msgget(g *dguest, key int32, flg int64) int64 {
 		}
 		return int64(id)
 	}
-	if ns.dead || !g.dfs.ipcPool.take(ipcUse{queue: 1}, g.ipcLimits().pool()) {
+	if len(ns.msg) >= min(ns.lim.msgMni, ipcMni) || !ns.take(ipcUse{queue: 1}) {
 		return sErr(lxENOSPC)
 	}
 	id = ns.newID(kMsg, key)
-	ns.msg[id] = &msgQueue{perm: c.newPerm(key, flg), qbytes: msgMnb, ctime: now()}
+	ns.msg[id] = &msgQueue{perm: c.newPerm(key, flg), qbytes: uint64(ns.lim.msgMnb), ctime: now()}
 	return int64(id)
 }
 
 func (ns *ipcNS) msgsnd(g *dguest, id int, addr uint64, size, flg int64) int64 {
-	if size < 0 || size > msgMax {
+	ns.mu.Lock()
+	most := ns.lim.msgMax
+	ns.mu.Unlock()
+	if size < 0 || size > int64(most) {
 		return sErr(lxEINVAL)
+	}
+	if size+msgHdr > msgPool {
+		return sErr(lxENOMEM)
 	}
 	b, err := g.readMem(addr, 8+int(size))
 	if err != nil {
@@ -1363,7 +1485,7 @@ func (ns *ipcNS) msgsnd(g *dguest, id int, addr uint64, size, flg int64) int64 {
 			return sErr(lxEIDRM)
 		}
 		if q.cbytes+uint64(size) <= q.qbytes && uint64(len(q.msgs)) < q.qbytes {
-			if !g.dfs.ipcPool.take(ipcUse{msg: uint64(size) + msgHdr}, g.ipcLimits().pool()) {
+			if !ns.take(ipcUse{msg: uint64(size) + msgHdr}) {
 				return sErr(lxENOMEM)
 			}
 			q.msgs = append(q.msgs, m)
@@ -1422,7 +1544,7 @@ func (ns *ipcNS) msgrcv(g *dguest, id int, addr uint64, size, typ, flg int64) in
 			q.msgs = append(q.msgs[:i], q.msgs[i+1:]...)
 			q.cbytes -= uint64(len(m.text))
 			ns.msgBytes -= uint64(len(m.text)) + msgHdr
-			g.dfs.ipcPool.give(ipcUse{msg: uint64(len(m.text)) + msgHdr})
+			ns.give(ipcUse{msg: uint64(len(m.text)) + msgHdr})
 			q.rtime = now()
 			q.lrpid = g.tgid
 			ns.cond.Broadcast()
@@ -1460,7 +1582,7 @@ func (ns *ipcNS) msgctl(g *dguest, id int, cmd int64, buf uint64) int64 {
 	defer ns.mu.Unlock()
 	if cmd == ipcInfo || cmd == msgInfo {
 		var b [32]byte // struct msginfo
-		info := []uint32{msgPool / 1024, msgMnb, msgMax, msgMnb, msgMni, msgSsz, msgMnb, 0}
+		info := []uint32{msgPool / 1024, msgMnb, uint32(ns.lim.msgMax), uint32(ns.lim.msgMnb), uint32(ns.lim.msgMni), msgSsz, msgMnb, 0}
 		if cmd == msgInfo {
 			var n, bytes int
 			for _, q := range ns.msg {
@@ -1501,7 +1623,7 @@ func (ns *ipcNS) msgctl(g *dguest, id int, cmd int64, buf uint64) int64 {
 		return ns.out(g, buf, b[:], ret)
 	case ipcSet:
 		b, e := g.ctlSet(c, &q.perm, buf, 96, func(b []byte) lxErrno {
-			if le64(b[88:]) > msgMnb && !c.resource {
+			if le64(b[88:]) > uint64(ns.lim.msgMnb) && !c.resource {
 				return lxEPERM
 			}
 			return 0
@@ -1520,7 +1642,7 @@ func (ns *ipcNS) msgctl(g *dguest, id int, cmd int64, buf uint64) int64 {
 		q.removed = true
 		delete(ns.msg, id)
 		ns.msgBytes -= q.cbytes + uint64(len(q.msgs))*msgHdr
-		g.dfs.ipcPool.give(ipcUse{queue: 1, msg: q.cbytes + uint64(len(q.msgs))*msgHdr})
+		ns.give(ipcUse{queue: 1, msg: q.cbytes + uint64(len(q.msgs))*msgHdr})
 		if ns.keys[kMsg][q.perm.key] == id {
 			delete(ns.keys[kMsg], q.perm.key)
 		}
@@ -1528,4 +1650,136 @@ func (ns *ipcNS) msgctl(g *dguest, id int, cmd int64, buf uint64) int64 {
 		return 0
 	}
 	return sErr(lxEINVAL)
+}
+
+// ---- /proc/sys/kernel ---------------------------------------------------------------------
+
+// ipcSysctls are /proc/sys/kernel's IPC files as g finds them: the limits of
+// g's IPC namespace, read and set there by whoever later reads or writes the
+// file, as Linux looks a sysctl's namespace up at the walk.
+func (g *dguest) ipcSysctls() []pchild {
+	ns := g.ipc()
+	var kids []pchild
+	for _, name := range []string{"shmmax", "shmall", "shmmni", "shm_rmid_forced", "sem", "msgmax", "msgmnb", "msgmni"} {
+		kids = append(kids, pchild{name, &pnode{kind: pFile, perm: 0o644, write: true,
+			attr: func() (uint32, uint32, uint32) {
+				uid, gid := ns.root()
+				return uid, gid, 0o644
+			},
+			may: func(o *dguest, want int) bool { return want&mayWrite == 0 || ns.byRoot(o) },
+			gen: func(r *dguest) []byte { return ns.sysctl(name, uint64(r.guestPageSize())) },
+			put: func(w *dguest, _ *opener, b []byte) lxErrno {
+				if !ns.byRoot(w) {
+					return lxEPERM
+				}
+				return ns.setSysctl(name, uint64(w.guestPageSize()), string(b))
+			}}})
+	}
+	return kids
+}
+
+// root is the kernel uid and gid of root in the user namespace owning ns,
+// global root's where it maps none (ipc_set_ownership): its sysctls' owner.
+func (ns *ipcNS) root() (uid, gid uint32) {
+	ns.fs.mu.Lock()
+	defer ns.fs.mu.Unlock()
+	uid, _ = ns.owner.kid(0, false)
+	gid, _ = ns.owner.kid(0, true)
+	return uid, gid
+}
+
+// byRoot is whether g may write ns's sysctls: only their owner may, the
+// files being mode 0644 and no capability overriding that (ipc_permissions).
+func (ns *ipcNS) byRoot(g *dguest) bool {
+	uid, _ := ns.root()
+	g.dfs.mu.Lock()
+	defer g.dfs.mu.Unlock()
+	return g.ps.cred.euid == uid
+}
+
+func (ns *ipcNS) sysctl(name string, page uint64) []byte {
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	t := &ns.lim
+	var s string
+	switch name {
+	case "shmmax":
+		s = strconv.FormatUint(t.shmMax, 10)
+	case "shmall":
+		s = strconv.FormatUint(t.shmAllIn(page), 10)
+	case "sem":
+		s = fmt.Sprintf("%d\t%d\t%d\t%d", t.sem[0], t.sem[1], t.sem[2], t.sem[3])
+	default:
+		v, _, _ := t.ints(name)
+		s = strconv.Itoa(*v[0])
+	}
+	return []byte(s + "\n")
+}
+
+// ints are the int sysctl name's values in t and the range each may take.
+func (t *ipcTunables) ints(name string) (v []*int, lo, hi int64) {
+	switch name {
+	case "shmmni":
+		return []*int{&t.shmMni}, 0, ipcMni
+	case "shm_rmid_forced":
+		return []*int{&t.rmidForced}, 0, 1
+	case "msgmax":
+		return []*int{&t.msgMax}, 0, math.MaxInt32
+	case "msgmnb":
+		return []*int{&t.msgMnb}, 0, math.MaxInt32
+	case "msgmni":
+		return []*int{&t.msgMni}, 0, ipcMni
+	}
+	return []*int{&t.sem[0], &t.sem[1], &t.sem[2], &t.sem[3]}, math.MinInt32, math.MaxInt32
+}
+
+// setSysctl takes a write of text to sysctl name, by a process of page-byte
+// pages, as proc_doulongvec_minmax and proc_dointvec_minmax parse it: each
+// value in turn, up to the first bad one (EINVAL).
+func (ns *ipcNS) setSysctl(name string, page uint64, text string) lxErrno {
+	f := strings.Fields(text)
+	if len(f) == 0 {
+		return lxEINVAL
+	}
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	t := &ns.lim
+	switch name {
+	case "shmmax", "shmall":
+		v, err := strconv.ParseUint(f[0], 10, 64)
+		if err != nil {
+			return lxEINVAL
+		}
+		if name == "shmmax" {
+			t.shmMax = v
+		} else {
+			t.shmAll, t.shmUnit = v, page
+		}
+		return 0
+	}
+	vals, lo, hi := t.ints(name)
+	semmni := t.sem[3]
+	var e lxErrno
+	for i, p := range vals[:min(len(f), len(vals))] {
+		x, err := strconv.ParseInt(f[i], 10, 64)
+		if err != nil || x < lo || x > hi {
+			e = lxEINVAL
+			break
+		}
+		*p = int(x)
+	}
+	if name == "sem" {
+		// SEMMNI past IPCMNI is ERANGE, and any failure leaves SEMMNI as it
+		// was (proc_ipc_sem_dointvec).
+		if e == 0 && (t.sem[3] < 0 || t.sem[3] > ipcMni) {
+			e = lxERANGE
+		}
+		if e != 0 {
+			t.sem[3] = semmni
+		}
+	}
+	if e == 0 && name == "shm_rmid_forced" && t.rmidForced != 0 {
+		ns.destroyOrphans()
+	}
+	return e
 }

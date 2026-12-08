@@ -125,6 +125,7 @@ type dfs struct {
 	ipcOnce sync.Once       // makes ipcRoot
 	ipcRoot *ipcNS          // the run's IPC namespace
 	ipcPool ipcPool         // what all its IPC namespaces' objects take
+	ipcCap  uint64          // Config.MaxBytes, which also caps the segments' total
 	netOnce sync.Once
 	net     *dnet // sockets' shared state, set up on first use
 
@@ -864,6 +865,9 @@ type dguest struct {
 	nsGone bool                    // under dfs.mu: it exited, and holds nsp no longer
 	traced atomic.Bool
 
+	shmMu   sync.Mutex
+	shmMade map[*shmSeg]*ipcNS // the SysV segments this task created and still holds as creator (Linux's shm_clist)
+
 	restart func() int64 // what restart_syscall resumes: Linux's restart_block (see lxRestartSyscall)
 
 	args  argSet // the inputs of the syscall being served, as the stub copied them
@@ -1166,6 +1170,7 @@ func (t *ftable) share() *ftable {
 
 func newDguest(fs *dfs, ch *hostChan, mem []byte, slot int, cfg Config) *dguest {
 	g := &dguest{dfs: fs, cfg: cfg, ch: ch, mem: mem, slot: slot, ft: newFtable(), pfs: newProcFs(), pi: fs.pst.boot}
+	fs.ipcCap = cfg.MaxBytes
 	n := &nsproxy{uts: &fs.uts, ipc: fs.rootIPC()}
 	fs.mu.Lock()
 	fs.nsGet(n)
@@ -1219,6 +1224,7 @@ func (g *dguest) release() {
 	g.unpin()
 	g.endForkWin()
 	g.setPfs(nil)
+	g.exitShm()
 	g.dropNs()
 	g.dropVcpu()
 	if g.mp != nil {
