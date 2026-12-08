@@ -33,7 +33,7 @@ func waiting(sr *sigRun, f func()) chan struct{} {
 
 func TestTimerDisarmWaitsForSend(t *testing.T) {
 	sr, pt := newSendingTimer()
-	done := waiting(sr, func() { pt.arm(0, 0, true) })
+	done := waiting(sr, func() { pt.arm(tnow{ok: true}, 0, 0, false, true) })
 	select {
 	case <-done:
 		t.Fatal("disarm returned while an expiry was still sending")
@@ -46,7 +46,7 @@ func TestTimerDisarmWaitsForSend(t *testing.T) {
 
 func TestTimerDeleteDuringSettime(t *testing.T) {
 	sr, pt := newSendingTimer()
-	set := waiting(sr, func() { pt.settime(time.Hour, time.Hour, false) })
+	set := waiting(sr, func() { pt.settime(tnow{ok: true}, time.Hour, time.Hour, false, false) })
 	sr.mu.Unlock()
 	del := waiting(sr, func() { pt.remove() })
 	pt.sent()
@@ -58,7 +58,7 @@ func TestTimerDeleteDuringSettime(t *testing.T) {
 	if pt.p.timers[0] != nil {
 		t.Fatal("timer still listed after timer_delete")
 	}
-	if pt.t != nil || !pt.next.IsZero() {
+	if pt.t != nil || pt.e.next != 0 {
 		pt.disarm()
 		t.Fatal("deleted timer still armed")
 	}
@@ -66,9 +66,9 @@ func TestTimerDeleteDuringSettime(t *testing.T) {
 
 func TestTimerRacingSetsKeepOne(t *testing.T) {
 	sr, pt := newSendingTimer()
-	a := waiting(sr, func() { pt.arm(time.Hour, 0, false) })
+	a := waiting(sr, func() { pt.arm(tnow{ok: true}, time.Hour, 0, false, false) })
 	sr.mu.Unlock()
-	b := waiting(sr, func() { pt.arm(2*time.Hour, 0, false) })
+	b := waiting(sr, func() { pt.arm(tnow{ok: true}, 2*time.Hour, 0, false, false) })
 	first := pt.gen
 	pt.sent()
 	sr.mu.Unlock()

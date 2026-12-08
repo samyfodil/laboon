@@ -95,11 +95,13 @@ func monoNow() time.Duration {
 	return time.Duration(c/f)*time.Second + time.Duration(c%f*int64(time.Second)/f)
 }
 
-// clockNow reads a guest clock: wall time for the realtime ones (0, 8), the
-// monotonic clock otherwise.
+// clockNow reads a guest clock as the stub serves it (sig.zig): the precise
+// system time for the realtime ones, the monotonic clock otherwise.
 func clockNow(clock int64) time.Duration {
 	if clock == 0 || clock == 5 || clock == 8 || clock == 11 {
-		return time.Duration(time.Now().UnixNano())
+		var ft windows.Filetime
+		windows.GetSystemTimePreciseAsFileTime(&ft)
+		return time.Duration(ft.Nanoseconds())
 	}
 	return monoNow()
 }
