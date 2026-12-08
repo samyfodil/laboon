@@ -76,3 +76,21 @@ func hostTee(in, out *dfile, n int) (int, lxErrno) {
 	}
 	return int(r), 0
 }
+
+// pipeStat is fstat of a pipe end with no node: its host pipe's, whose inode both
+// ends share, owned by the pipe's creator.
+func (g *dguest) pipeStat(d *dfile) (lxStat, lxErrno) {
+	if d.f == nil {
+		return lxStat{}, lxEBADF
+	}
+	fi, err := g.fileInfo(d)
+	if err != nil {
+		return lxStat{}, osErrno(err)
+	}
+	st := g.linuxStat(fi)
+	if p := d.pipe; p != nil {
+		st.uid, st.gid = p.uid, p.gid
+	}
+	d.attrs().over(&st)
+	return st, 0
+}

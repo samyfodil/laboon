@@ -516,6 +516,34 @@ static void streams(void) {
 	close(w), close(p[0]), close(p[1]), close(s[0]), close(s[1]);
 }
 
+/* A pipe's two ends are one pipefs inode: their fstat, their /proc/self/fd
+   links and a stat through them, their fdinfo's ino and mnt_id, and an end
+   reopened through a link all name it. */
+static void pipeInode(void) {
+	const char *what = "pipeinode";
+	int p[2];
+	CHECK(pipe(p) == 0);
+	struct stat r, w, st;
+	CHECK(fstat(p[0], &r) == 0 && fstat(p[1], &w) == 0);
+	CHECK(r.st_ino == w.st_ino && r.st_dev == w.st_dev && S_ISFIFO(w.st_mode));
+	char path[2][64], link[2][64], info[2][256], want[64];
+	snprintf(want, sizeof want, "pipe:[%lu]", (unsigned long)r.st_ino);
+	for (int i = 0; i < 2; i++) {
+		snprintf(path[i], sizeof path[i], "/proc/self/fd/%d", p[i]);
+		ssize_t n = readlink(path[i], link[i], sizeof link[i] - 1);
+		CHECK(n > 0 && (link[i][n] = 0, strcmp(link[i], want) == 0));
+		CHECK(stat(path[i], &st) == 0 && st.st_ino == r.st_ino && st.st_dev == r.st_dev);
+		CHECK(fdinfo(p[i], info[i], sizeof info[i]) > 0 && strstr(info[i], "mnt_id:"));
+	}
+	char *m0 = strstr(info[0], "mnt_id:"), *m1 = strstr(info[1], "mnt_id:");
+	CHECK(m0 && m1 && strcmp(m0, m1) == 0);
+	snprintf(want, sizeof want, "\nino:\t%lu\n", (unsigned long)r.st_ino);
+	CHECK(strstr(info[0], want) != NULL);
+	int o = open(path[1], O_RDONLY);
+	CHECK(o >= 0 && fstat(o, &st) == 0 && st.st_ino == r.st_ino && st.st_dev == r.st_dev);
+	close(o), close(p[0]), close(p[1]);
+}
+
 /* splice waits as the file read from does: SPLICE_F_NONBLOCK reaches a pipe
    and a unix stream socket; a wait for data is cut short by a signal whose
    handler does not restart calls (EINTR). A periodic timer makes the signal
@@ -670,6 +698,7 @@ int main(void) {
 	spliceKeeps();
 	synth();
 	streams();
+	pipeInode();
 	procdir();
 	pty();
 	unnamed();
