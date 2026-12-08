@@ -110,7 +110,7 @@ func (g *dguest) linuxStat(fi os.FileInfo) lxStat {
 			s.uid, s.gid, _ = pn.owner()
 		}
 		t := syscall.NsecToTimespec(fi.ModTime().UnixNano())
-		s.atime, s.mtime, s.ctime, s.btime = t, t, t, t
+		s.atime, s.mtime, s.ctime = t, t, t
 		return s
 	}
 	s.mode = st.Mode()
@@ -187,7 +187,10 @@ func mntIDUnique(id int) uint64 { return 1<<32 + uint64(id) }
 // with unique).
 func (s *lxStat) statx(mnt int, unique bool) []byte {
 	var b [256]byte
-	mask, id := uint32(lxStatxBasic|lxStatxBtime|lxStatxMntID), uint64(mnt)
+	mask, id := uint32(lxStatxBasic|lxStatxMntID), uint64(mnt)
+	if s.btime != (syscall.Timespec{}) {
+		mask |= lxStatxBtime // the filesystem keeps a birth time
+	}
 	if unique {
 		mask, id = mask&^lxStatxMntID|lxStatxMntIDUnique, mntIDUnique(mnt)
 	}

@@ -291,9 +291,13 @@ func (g *dguest) mount(srcAddr, tgtAddr, fsAddr, flags, dataAddr uint64) int64 {
 	case "mqueue":
 		// It needs only a writable mount point here; the container workloads this
 		// serves do not exercise its object semantics.
-		return g.mountFS(pt, src)
+		backing, err := g.dfs.tmpLayer()
+		if err != nil {
+			return sErr(osErrno(err))
+		}
+		return g.mountOn(pt, mqueueFS{backing}, src, nil, nil)
 	case "devpts":
-		return g.mountOn(pt, newPnodeFS(g.ptsDir(), devDevtmp, devptsMagic, target), src, nil, nil)
+		return g.mountOn(pt, newPnodeFS(g.ptsDir(), newAnonDev(), devptsMagic, target), src, nil, nil)
 	case "proc":
 		f := newPnodeFS(g.procRoot(g.ps.ns), devProc, procMagic, target)
 		f.pidns = g.ps.ns
@@ -1274,18 +1278,6 @@ func (g *dguest) umount2(tgtAddr, flags uint64) int64 {
 	return sErr(lxEINVAL) // nothing mounted here
 }
 
-// mountFS mounts a fresh writable filesystem at target, backed by a confined
-// host layer under the run's temp dir (cleaned when the run ends). It is a
-// core.FileSystem in the Namespace, so every path under it resolves through the
-// same chokepoint and confined backend as the rest of the guest's view.
-func (g *dguest) mountFS(pt namespace.Loc, src mntSrc) int64 {
-	backing, err := g.dfs.tmpLayer()
-	if err != nil {
-		return sErr(osErrno(err))
-	}
-	return g.mountOn(pt, backing, src, nil, nil)
-}
-
 // tmpLayer makes a fresh writable filesystem: a confined host directory under
 // the run's temp dir, removed when the run ends. Its backend is rooted at the
 // directory itself, whatever the run's root, so no host call made for the
@@ -1340,6 +1332,16 @@ func (fs *dfs) releaseOwned() {
 type tmpfsFS struct{ quota.Owned }
 
 func (tmpfsFS) fsType() uint64 { return tmpfsMagic }
+
+// mqueueFS is an mqueue mount: a writable directory with mqueue's statfs,
+// simple_statfs's.
+type mqueueFS struct{ hostfs.OwnedDir }
+
+func (mqueueFS) fsType() uint64 { return mqueueMagic }
+
+func (mqueueFS) StatFS(core.Node) (core.StatFS, error) {
+	return core.StatFS{Bsize: 4096, Type: mqueueMagic}, nil
+}
 
 // shmFS is the run's /dev/shm, shared by every guest: a sticky, world-writable
 // tmpfs, as the kernel's is.

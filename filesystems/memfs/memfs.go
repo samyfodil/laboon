@@ -51,7 +51,7 @@ type memNode struct {
 	tgt  string // symlink target
 	caps *Fcaps // its capabilities, if any
 
-	atime, mtime, ctime int64 // unix nanoseconds
+	atime, mtime, ctime, btime int64 // unix nanoseconds
 
 	kids  map[string]*memNode // directory entries
 	up    *memNode            // a directory's parent: the one it was last in, once it is removed
@@ -66,7 +66,7 @@ func memNow() int64 { return time.Now().UnixNano() }
 func (f *memFS) newNode(k Kind, mode uint32) *memNode {
 	f.ino++
 	t := memNow()
-	n := &memNode{fs: f, ino: f.ino, kind: k, mode: mode & 0o7777, nlink: 1, atime: t, mtime: t, ctime: t}
+	n := &memNode{fs: f, ino: f.ino, kind: k, mode: mode & 0o7777, nlink: 1, atime: t, mtime: t, ctime: t, btime: t}
 	if k == Dir {
 		n.kids = map[string]*memNode{}
 	}
@@ -316,7 +316,7 @@ func (n *memNode) Stat() (Attr, error) {
 	a := Attr{
 		Kind: n.kind, Mode: n.mode, Uid: n.uid, Gid: n.gid, Rdev: n.rdev,
 		Target: n.tgt, Blksize: 4096,
-		Atime: n.atime, Mtime: n.mtime, Ctime: n.ctime,
+		Atime: n.atime, Mtime: n.mtime, Ctime: n.ctime, Btime: n.btime,
 	}
 	if n.caps != nil {
 		a.Fcaps = *n.caps

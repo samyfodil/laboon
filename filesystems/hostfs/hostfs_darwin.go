@@ -572,3 +572,6 @@ func reopenOwn(f *os.File) (*os.File, error) {
 	}
 	return os.NewFile(uintptr(nfd), f.Name()), nil
 }
+
+// fstatInfo is the os.FileInfo of the open file f.
+func fstatInfo(f *os.File) (os.FileInfo, error) { return f.Stat() }

@@ -43,7 +43,15 @@ const (
 	devProc   = 0x16
 	devSys    = 0x15
 	devDevtmp = 0x05
+	devPts    = 0x17
+	devCgroup = 0x1a
 )
+
+var anonMinors atomic.Uint64
+
+// newAnonDev is a new superblock's own anonymous device, as get_anon_bdev
+// gives one, past the fixed ones above.
+func newAnonDev() uint64 { return lxMakedev(0, 0x100+anonMinors.Add(1)) }
 
 type procMemIO func(addr uint64, b []byte, write bool) error
 
@@ -1008,11 +1016,7 @@ func (g *dguest) devRoot() *pnode {
 	n := pdir(func() []pchild {
 		out := make([]pchild, 0, len(devNames))
 		for _, name := range devNames {
-			n := devNode(name)
-			if name == "pts" {
-				n = g.ptsDir()
-			}
-			out = append(out, pchild{name, n})
+			out = append(out, pchild{name, devNode(name)})
 		}
 		return out
 	})

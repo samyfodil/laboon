@@ -11,7 +11,7 @@ import (
 
 // FstatOf is the HostStat of the open file f.
 func FstatOf(f *os.File) (HostStat, error) {
-	fi, err := f.Stat()
+	fi, err := fstatInfo(f)
 	if err != nil {
 		return HostStat{}, err
 	}
