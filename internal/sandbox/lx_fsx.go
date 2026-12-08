@@ -1165,6 +1165,43 @@ func (g *dguest) handleSetAttr(d *dfile, u core.AttrUpdate) lxErrno {
 	return 0
 }
 
+// setLocAttr changes the mode or times of node loc found, if the caller may
+// (maySetattr).
+func (g *dguest) setLocAttr(loc namespace.Loc, u core.AttrUpdate, touch bool) lxErrno {
+	cur, e := g.statLoc(loc)
+	if e != 0 {
+		return e
+	}
+	if e := g.maySetattr(core.IsReadOnly(loc.FS), cur, &u, touch); e != 0 {
+		return e
+	}
+	if err := g.setAttrAt(loc.FS, loc.Node, u); err != nil {
+		return osErrno(err)
+	}
+	return 0
+}
+
+// setDescAttr is setLocAttr of an open file's own object, t (inPlaceSetAttr).
+func (g *dguest) setDescAttr(d *dfile, t attrTarget, u core.AttrUpdate, touch bool) lxErrno {
+	if e := g.maySetattr(g.descRO(d), g.linuxStat(t.fi), &u, touch); e != 0 {
+		return e
+	}
+	return g.inPlaceSetAttr(d, u)
+}
+
+// setNamelessAttr is setLocAttr of a nameless object, whose kind keeps its
+// attributes.
+func (g *dguest) setNamelessAttr(d *dfile, u core.AttrUpdate, touch bool) lxErrno {
+	cur, e := d.ops.stat(g, d)
+	if e != 0 {
+		return e
+	}
+	if e := g.maySetattr(false, cur, &u, touch); e != 0 {
+		return e
+	}
+	return d.ops.setattr(g, d, u)
+}
+
 func (g *dguest) fchmodat(dirfd int64, pathAddr uint64, mode uint32, flags int64) int64 {
 	if flags&^(lxAtSymlinkNofollow|lxAtEmptyPath) != 0 {
 		return sErr(lxEINVAL)
@@ -1191,8 +1228,8 @@ func (g *dguest) fchmodat(dirfd int64, pathAddr uint64, mode uint32, flags int64
 			return sErr(lxEOPNOTSUPP)
 		}
 		m := mode & 0o7777
-		if err := g.setAttrAt(loc.FS, loc.Node, core.AttrUpdate{Mode: &m}); err != nil {
-			return sErr(osErrno(err))
+		if e := g.setLocAttr(loc, core.AttrUpdate{Mode: &m}, false); e != 0 {
+			return sErr(e)
 		}
 		g.notify(gp, inAttrib, 0)
 		return 0
@@ -1205,7 +1242,7 @@ func (g *dguest) fchmodat(dirfd int64, pathAddr uint64, mode uint32, flags int64
 		return sErr(lxEOPNOTSUPP)
 	}
 	perm := mode & 0o7777
-	if e := g.inPlaceSetAttr(d, core.AttrUpdate{Mode: &perm}); e != 0 {
+	if e := g.setDescAttr(d, t, core.AttrUpdate{Mode: &perm}, false); e != 0 {
 		return sErr(e)
 	}
 	g.notify(gp, inAttrib, 0)
@@ -1217,27 +1254,26 @@ func (g *dguest) fchmod(fd int64, mode uint32) int64 {
 	if !ok || d.fx.opath {
 		return sErr(lxEBADF)
 	}
+	perm := mode & 0o7777
 	if nameless(d) {
-		perm := mode & 0o7777
-		return sErr(d.ops.setattr(g, d, core.AttrUpdate{Mode: &perm}))
+		return sErr(g.setNamelessAttr(d, core.AttrUpdate{Mode: &perm}, false))
 	}
 	if !g.fdInPlace(d) {
 		loc, err := g.vns().Resolve(d.name(), false)
 		if err != nil {
 			return sErr(osErrno(err))
 		}
-		m := mode & 0o7777
-		if err := g.setAttrAt(loc.FS, loc.Node, core.AttrUpdate{Mode: &m}); err != nil {
-			return sErr(osErrno(err))
+		if e := g.setLocAttr(loc, core.AttrUpdate{Mode: &perm}, false); e != 0 {
+			return sErr(e)
 		}
 		g.notify(d.name(), inAttrib, 0)
 		return 0
 	}
-	if _, e := g.inPlaceTarget(d); e != 0 {
+	t, e := g.inPlaceTarget(d)
+	if e != 0 {
 		return sErr(e)
 	}
-	perm := mode & 0o7777
-	if e := g.inPlaceSetAttr(d, core.AttrUpdate{Mode: &perm}); e != 0 {
+	if e := g.setDescAttr(d, t, core.AttrUpdate{Mode: &perm}, false); e != 0 {
 		return sErr(e)
 	}
 	g.notify(d.name(), inAttrib, 0)
@@ -1255,14 +1291,17 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 	g.dfs.mu.Lock()
 	named := g.ps.cred.kids(false, &uid) && g.ps.cred.kids(true, &gid)
 	g.dfs.mu.Unlock()
-	// An id the caller's user namespace does not map is EINVAL, after a
-	// read-only mount's EROFS, as Linux's mnt_want_write precedes
-	// chown_common.
-	unnamed := func(fsys core.FileSystem) int64 {
-		if fsys != nil && core.IsReadOnly(fsys) {
-			return sErr(lxEROFS)
+	// A read-only mount is EROFS before an id the caller's user namespace
+	// does not map (EINVAL) or any of the inode's checks, as Linux's
+	// mnt_want_write precedes chown_common.
+	refuse := func(ro bool, cur lxStat) lxErrno {
+		switch {
+		case ro:
+			return lxEROFS
+		case !named:
+			return lxEINVAL
 		}
-		return sErr(lxEINVAL)
+		return g.mayChown(cur, uid, gid)
 	}
 	gp := at.Path
 	if d != nil && !d.held() && !d.fx.opath {
@@ -1283,10 +1322,8 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 		if e != 0 {
 			return sErr(e)
 		}
-		if !named {
-			return unnamed(d.mountLoc().FS)
-		}
-		if e := g.mayChown(cur, uid, gid); e != 0 {
+		fsys := d.mountLoc().FS
+		if e := refuse(fsys != nil && core.IsReadOnly(fsys), cur); e != 0 {
 			return sErr(e)
 		}
 		if u.Uid == nil && u.Gid == nil {
@@ -1296,11 +1333,10 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 	}
 	if !g.fdInPlace(d) {
 		// A pathname (or lower-backed fd) chown routes through the overlay
-		// Namespace, copying up in the backend. chown clears the
-		// set-user-ID bit (and set-group-ID when group-executable) on a non-dir,
-		// non-symlink; a -1 id leaves that id unchanged. Without AT_SYMLINK_NOFOLLOW
-		// the final symlink is followed (incl. a /proc/<pid>/fd magic link, how a
-		// runtime chowns a device it holds open).
+		// Namespace, copying up in the backend. A -1 id leaves that id
+		// unchanged. Without AT_SYMLINK_NOFOLLOW the final symlink is followed
+		// (incl. a /proc/<pid>/fd magic link, how a runtime chowns a device it
+		// holds open).
 		loc, e := g.nodeAt(at, d)
 		if e != 0 {
 			return sErr(e)
@@ -1309,19 +1345,12 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 		if ce != 0 {
 			return sErr(ce)
 		}
-		if !named {
-			return unnamed(loc.FS)
-		}
-		if e := g.mayChown(cur, uid, gid); e != 0 {
+		if e := refuse(core.IsReadOnly(loc.FS), cur); e != 0 {
 			return sErr(e)
 		}
-		isSym := loc.Node.Kind() == core.Symlink
-		perm := cur.mode & 0o7777
-		if loc.Node.Kind() != core.Dir && !isSym {
-			perm &^= 0o4000
-			if perm&0o010 != 0 {
-				perm &^= 0o2000
-			}
+		perm, e := g.chownMode(cur)
+		if e != 0 {
+			return sErr(e)
 		}
 		if uid == ^uint32(0) {
 			uid = cur.uid
@@ -1330,7 +1359,7 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 			gid = cur.gid
 		}
 		u := core.AttrUpdate{Uid: &uid, Gid: &gid}
-		if !isSym && perm != cur.mode&0o7777 {
+		if perm != cur.mode&0o7777 {
 			u.Mode = &perm
 		}
 		if err := g.setAttrAt(loc.FS, loc.Node, u); err != nil {
@@ -1344,19 +1373,12 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 		return sErr(e)
 	}
 	cur := g.linuxStat(t.fi)
-	if !named {
-		return unnamed(d.mountLoc().FS)
-	}
-	if e := g.mayChown(cur, uid, gid); e != 0 {
+	if e := refuse(g.descRO(d), cur); e != 0 {
 		return sErr(e)
 	}
-	perm := cur.mode & 0o7777
-	if !t.fi.IsDir() && t.fi.Mode()&os.ModeSymlink == 0 {
-		// chown clears set-user-ID, and set-group-ID when group-executable.
-		perm &^= 0o4000
-		if perm&0o010 != 0 {
-			perm &^= 0o2000
-		}
+	perm, e := g.chownMode(cur)
+	if e != 0 {
+		return sErr(e)
 	}
 	if uid == ^uint32(0) {
 		uid = cur.uid
@@ -1365,7 +1387,7 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 		gid = cur.gid
 	}
 	u := core.AttrUpdate{Uid: &uid, Gid: &gid}
-	if t.fi.Mode()&os.ModeSymlink == 0 && perm != cur.mode&0o7777 {
+	if perm != cur.mode&0o7777 {
 		u.Mode = &perm
 	}
 	if e := g.inPlaceSetAttr(d, u); e != 0 {
@@ -1421,18 +1443,20 @@ func (g *dguest) utimensat(dirfd int64, pathAddr, timesAddr uint64, flags int64)
 		}
 		return 0
 	}
+	var u core.AttrUpdate
+	if !omit[0] {
+		a := TsNano(ts[0])
+		u.Atime = &a
+	}
+	if !omit[1] {
+		m := TsNano(ts[1])
+		u.Mtime = &m
+	}
+	// Both times now is a touch, which write permission allows too.
+	bothNow := touch[0] && touch[1]
 	if nameless(d) {
-		var u core.AttrUpdate
-		if !omit[0] {
-			a := TsNano(ts[0])
-			u.Atime = &a
-		}
-		if !omit[1] {
-			m := TsNano(ts[1])
-			u.Mtime = &m
-		}
-		e := d.ops.setattr(g, d, u)
-		if e == lxEPERM && touch[0] && touch[1] {
+		e := g.setNamelessAttr(d, u, bothNow)
+		if e == lxEPERM && bothNow {
 			e = lxEACCES // a touch by one not the owner needs write permission, which nobody has on it
 		}
 		return sErr(e)
@@ -1445,34 +1469,17 @@ func (g *dguest) utimensat(dirfd int64, pathAddr, timesAddr uint64, flags int64)
 		if e != 0 {
 			return sErr(e)
 		}
-		var u core.AttrUpdate
-		if !omit[0] {
-			a := TsNano(ts[0])
-			u.Atime = &a
-		}
-		if !omit[1] {
-			m := TsNano(ts[1])
-			u.Mtime = &m
-		}
-		if err := g.setAttrAt(loc.FS, loc.Node, u); err != nil {
-			return sErr(osErrno(err))
+		if e := g.setLocAttr(loc, u, bothNow); e != 0 {
+			return sErr(e)
 		}
 		g.notify(gp, inAttrib, 0)
 		return 0
 	}
-	if _, e := g.inPlaceTarget(d); e != 0 {
+	t, e := g.inPlaceTarget(d)
+	if e != 0 {
 		return sErr(e)
 	}
-	var u core.AttrUpdate
-	if !omit[0] {
-		a := TsNano(ts[0])
-		u.Atime = &a
-	}
-	if !omit[1] {
-		m := TsNano(ts[1])
-		u.Mtime = &m
-	}
-	if e := g.inPlaceSetAttr(d, u); e != 0 {
+	if e := g.setDescAttr(d, t, u, bothNow); e != 0 {
 		return sErr(e)
 	}
 	g.notify(gp, inAttrib, 0)
