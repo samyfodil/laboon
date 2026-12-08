@@ -38,7 +38,6 @@ func (sr *sigRun) markStopped(p *sigProc, stopped bool) {
 func (g *dguest) codeFile(fi os.FileInfo) {}
 
 func (g *dguest) modified(d *dfile) {
-	g.killPriv(d)
 	g.notifyFd(d, inModify)
 }
 

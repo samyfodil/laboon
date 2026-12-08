@@ -331,3 +331,34 @@ func TestFdLinkTerminal(t *testing.T) { runC(t, "fdtty.c", "ALL OK") }
 // mount, within it once detached, below the reader's chroot; a namespace
 // file's as its nsfs name.
 func TestFdLinkProc(t *testing.T) { runC(t, "fdproc.c", "ALL OK") }
+
+// statx's stx_mnt_id is the id mountinfo and fdinfo show for the object's
+// mount, and STATX_MNT_ID_UNIQUE that mount's 64-bit unique id.
+func TestStatxMount(t *testing.T) { runC(t, "statxmnt.c", "ALL OK") }
+
+// A pty slave opens only on a devpts (EIO elsewhere), and a ptmx off devpts
+// through the devpts mounted at "pts" beside it (ENOENT with none, ENODEV
+// with another filesystem there), as Linux's drivers find them.
+func TestPtmxPath(t *testing.T) { runC(t, "ptmxpath.c", "ALL OK") }
+
+// A write removes a file's set-user-ID bit before its data reaches the file,
+// so a write whose buffer faults has removed it too; a write of no bytes
+// removes nothing.
+func TestKillPrivWrite(t *testing.T) { runC(t, "killprivw.c", "ALL OK") }
+
+// /proc/self/fd/<n> of an O_TMPFILE file reads "#<ino> (deleted)" in its
+// directory, as Linux's d_path of it.
+func TestTmpfileLink(t *testing.T) { runC(t, "tmpfilelink.c", "ALL OK") }
+
+// An O_NOFOLLOW open of /proc/self/fd/<n> fails ELOOP whatever it holds, and
+// the link's mode is the descriptor's access.
+func TestFdLinkNofollow(t *testing.T) { runC(t, "fdnofollow.c", "ALL OK") }
+
+// An O_PATH descriptor of a held object keeps the object once every other
+// descriptor of it is closed, as Linux's keeps the inode: its stat, its
+// link, a file's data, but no open end.
+func TestOpathHeldObject(t *testing.T) { runC(t, "opathheld.c", "ALL OK") }
+
+// An O_PATH descriptor of a namespace file reopens through its link as the
+// nsfs file, by its name or through a bind of it.
+func TestNsFileReopen(t *testing.T) { runC(t, "nsreopen.c", "ALL OK") }

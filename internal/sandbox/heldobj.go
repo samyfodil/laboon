@@ -5,7 +5,9 @@ package sandbox
 import (
 	"io/fs"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/internal/namespace"
@@ -49,8 +51,10 @@ func (heldFS) Remove(core.Node, string, bool) error                 { return pse
 func (heldFS) Rename(core.Node, string, core.Node, string) error    { return pseudoROFS("rename") }
 
 func (f heldFS) StatFS(n core.Node) (core.StatFS, error) {
-	if h, ok := n.(*heldNode); ok && h.live() {
-		return h.g.fdStatfs(h.d)
+	if h, ok := n.(*heldNode); ok {
+		if d := h.data(); d != nil {
+			return h.g.fdStatfs(d)
+		}
 	}
 	return core.StatFS{Bsize: 4096, Type: f.magic}, nil
 }
@@ -81,15 +85,171 @@ type heldNode struct {
 // O_PATH descriptor of a pipe does not keep its end open.
 func (n *heldNode) live() bool { return n.d.refs.Load() > 0 }
 
+// gone is whether nothing is left of d's object: d is closed and no O_PATH
+// descriptor holds the object.
+func (n *heldNode) gone() bool { return !n.live() && n.d.objHold.Load() == nil }
+
+// data is the description the object's data is reached through: d while it
+// is open, else the one an O_PATH hold keeps of a file; nil for none.
+func (n *heldNode) data() *dfile {
+	if n.live() {
+		return n.d
+	}
+	if h := n.d.objHold.Load(); h != nil {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.keep
+	}
+	return nil
+}
+
 func (n *heldNode) stat() (lxStat, error) {
-	if !n.live() {
-		return lxStat{}, lxErr(lxENOENT)
+	if d := n.data(); d != nil {
+		s, e := n.g.fdStatOf(d)
+		if e != 0 {
+			return lxStat{}, lxErr(e)
+		}
+		return s, nil
 	}
-	s, e := n.g.fdStatOf(n.d)
-	if e != 0 {
-		return lxStat{}, lxErr(e)
+	if h := n.d.objHold.Load(); h != nil {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.closed {
+			return h.last, nil
+		}
 	}
-	return s, nil
+	return lxStat{}, lxErr(lxENOENT)
+}
+
+// Hold is an O_PATH descriptor's hold of the object, which keeps it, as
+// Linux's O_PATH file keeps its inode, once d closes: a file's data through a
+// description of its own, any other object's attributes as they were.
+func (n *heldNode) Hold() (release func()) {
+	d := n.d
+	for {
+		h := d.objHold.Load()
+		if h == nil {
+			if !n.live() {
+				return func() {}
+			}
+			h = &objHold{g: n.g, d: d}
+			if !d.objHold.CompareAndSwap(nil, h) {
+				continue
+			}
+		}
+		h.mu.Lock()
+		if h.n < 0 {
+			h.mu.Unlock()
+			d.objHold.CompareAndSwap(h, nil)
+			continue
+		}
+		h.n++
+		if h.n == 1 && d.vf != nil && !h.closed {
+			h.keep = n.g.keepData(d)
+		}
+		h.mu.Unlock()
+		var once sync.Once
+		return func() { once.Do(h.drop) }
+	}
+}
+
+// reopenHeld opens the object at h: its data while d or a hold keeps it, as an
+// open of the object's link reopens it; an object with no data left (a pipe
+// all of whose ends are closed, a socket) fails ENXIO, an anonymous inode as
+// its open does.
+func (g *dguest) reopenHeld(h *heldNode, flags int64) (*dfile, lxErrno) {
+	if d := h.data(); d != nil {
+		return g.reopen(d, flags)
+	}
+	if h.gone() {
+		return nil, lxENOENT
+	}
+	if _, ok := h.d.ops.(interface{ anonInode() }); ok {
+		return h.d.ops.reopen(g, h.d, flags)
+	}
+	return nil, lxENXIO
+}
+
+// objHold is what the O_PATH descriptors holding d's object keep of it.
+type objHold struct {
+	g      *dguest
+	d      *dfile
+	mu     sync.Mutex
+	n      int    // the holds; -1 once the last is gone
+	keep   *dfile // a file's: a description of its data
+	closed bool   // d is closed: last is its attributes then, unless keep
+	last   lxStat
+}
+
+// keepData is a description of the file d has open, with d's access, which
+// keeps its data reachable once d is closed; nil when it has no second handle.
+func (g *dguest) keepData(d *dfile) *dfile {
+	acc := int64(lxORdwr)
+	if d.fx.hasFlags {
+		acc = d.fx.oflags & lxOAccmod
+	}
+	k, e := (regOps{}).reopen(g, d, acc)
+	if e != 0 || k == d {
+		return nil
+	}
+	k.refs.Store(1)
+	return k
+}
+
+// closing runs as d's last descriptor closes.
+func (h *objHold) closing(d *dfile) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.n <= 0 || h.keep != nil {
+		return
+	}
+	if s, e := h.g.fdStatOf(d); e == 0 {
+		h.last, h.closed = s, true
+	}
+}
+
+func (h *objHold) drop() {
+	h.mu.Lock()
+	h.n--
+	last, keep := h.n == 0, h.keep
+	if last {
+		h.keep, h.n = nil, -1
+	}
+	h.mu.Unlock()
+	if !last {
+		return
+	}
+	h.d.objHold.CompareAndSwap(h, nil)
+	if keep != nil {
+		keep.unref()
+	}
+}
+
+// setattr changes the attributes kept of an object no descriptor has open.
+func (h *objHold) setattr(u core.AttrUpdate) lxErrno {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.closed {
+		return lxENOENT
+	}
+	s := &h.last
+	if u.Mode != nil {
+		s.mode = s.mode&lxSIFMT | *u.Mode&0o7777
+	}
+	if u.Uid != nil {
+		s.uid = *u.Uid
+	}
+	if u.Gid != nil {
+		s.gid = *u.Gid
+	}
+	if u.Atime != nil {
+		s.atime = syscall.NsecToTimespec(*u.Atime)
+	}
+	if u.Mtime != nil {
+		s.mtime = syscall.NsecToTimespec(*u.Mtime)
+	}
+	s.ctime = syscall.NsecToTimespec(time.Now().UnixNano())
+	return 0
 }
 
 func (n *heldNode) ID() core.NodeID {
@@ -116,10 +276,14 @@ func (n *heldNode) Stat() (core.Attr, error) {
 }
 
 func (n *heldNode) SetAttr(u core.AttrUpdate) error {
-	if !n.live() {
-		return lxErr(lxENOENT)
+	e := lxENOENT
+	switch d := n.data(); {
+	case d != nil:
+		e = n.g.inPlaceSetAttr(d, u)
+	case n.d.objHold.Load() != nil:
+		e = n.d.objHold.Load().setattr(u)
 	}
-	if e := n.g.inPlaceSetAttr(n.d, u); e != 0 {
+	if e != 0 {
 		return lxErr(e)
 	}
 	return nil
@@ -198,6 +362,18 @@ func (g *dguest) mntID(d *dfile) int {
 		return g.mntID(h.d)
 	}
 	return g.fileMount(d, g.fdTarget(d)).ID
+}
+
+// locMntID is the id of the mount of the object at loc, as mountinfo shows it.
+func (g *dguest) locMntID(loc namespace.Loc) int {
+	if loc.Mnt == nil {
+		l, err := g.vns().Resolve(loc.Path, false)
+		if err != nil || l.Mnt == nil {
+			return 0
+		}
+		loc = l
+	}
+	return loc.Mnt.ID
 }
 
 // fileMount is the mount of d's file, whose link reads as target: nsfs for a

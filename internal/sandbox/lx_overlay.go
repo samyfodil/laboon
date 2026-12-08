@@ -171,14 +171,27 @@ func anonStat(ino uint64) lxStat {
 
 // Linux statx mask bits.
 const (
-	lxStatxBasic = 0x7ff
-	lxStatxBtime = 0x800
-	lxStatxMntID = 0x1000
+	lxStatxBasic       = 0x7ff
+	lxStatxBtime       = 0x800
+	lxStatxMntID       = 0x1000
+	lxStatxMntIDUnique = 0x4000
+	lxStatxReserved    = 0x80000000
 )
 
-func (s *lxStat) statx() []byte {
+// mntIDUnique is the 64-bit id statx's STATX_MNT_ID_UNIQUE gives the mount
+// numbered id: laboon never reuses an id, so it is already unique, and is
+// shown above every 32-bit id as Linux's are.
+func mntIDUnique(id int) uint64 { return 1<<32 + uint64(id) }
+
+// statx is s as a struct statx, on the mount numbered mnt (by its unique id
+// with unique).
+func (s *lxStat) statx(mnt int, unique bool) []byte {
 	var b [256]byte
-	put32(b[0:], lxStatxBasic|lxStatxBtime|lxStatxMntID)
+	mask, id := uint32(lxStatxBasic|lxStatxBtime|lxStatxMntID), uint64(mnt)
+	if unique {
+		mask, id = mask&^lxStatxMntID|lxStatxMntIDUnique, mntIDUnique(mnt)
+	}
+	put32(b[0:], mask)
 	put32(b[4:], s.blksize)
 	put32(b[16:], s.nlink)
 	put32(b[20:], s.uid)
@@ -195,7 +208,7 @@ func (s *lxStat) statx() []byte {
 	put32(b[132:], lxMinor(s.rdev))
 	put32(b[136:], lxMajor(s.dev))
 	put32(b[140:], lxMinor(s.dev))
-	put64(b[144:], 1) // stx_mnt_id: one mount, the overlay root
+	put64(b[144:], id)
 	return b[:]
 }
 

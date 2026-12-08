@@ -185,12 +185,11 @@ func (g *dguest) markBacking(sb *shBacking) {
 	}
 }
 
-// modified is a write to d's file: it loses its set-id bits and capabilities
-// (killPriv), inotify hears of it, and the stubs that
+// modified is a write to d's file, which lost its set-id bits and
+// capabilities before it (killPriv): inotify hears of it, and the stubs that
 // map the file shared and executable cool their hot pages of it. A non-host
 // file's writes land in its live backing, which is what the stubs map.
 func (g *dguest) modified(d *dfile) {
-	g.killPriv(d)
 	g.notifyFd(d, inModify)
 	if sb := g.liveBacking(d); sb != nil {
 		if fi, err := sb.f.Stat(); err == nil {

@@ -44,6 +44,9 @@ func (g *dguest) kwrite(d *dfile, b []byte, off int64, nonblock bool) (int, erro
 	if k == nil {
 		return 0, lxErr(lxEINVAL)
 	}
+	if len(b) > 0 {
+		g.killPriv(d)
+	}
 	return k.kwrite(g, d, b, off, nonblock)
 }
 

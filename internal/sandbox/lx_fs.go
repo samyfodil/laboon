@@ -380,6 +380,8 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 			return newCgroupFS(fs.cgStore(), cgRoot, at)
 		case "/dev":
 			return dev
+		case "/dev/pts":
+			return newPnodeFS(g.ptsDir(), devDevtmp, devptsMagic, at)
 		}
 		return nil
 	}
@@ -932,6 +934,9 @@ type dfile struct {
 	// privSeen is privGen+1 as it was when a write found the file without
 	// set-id bits or capabilities to drop (killPriv).
 	privSeen atomic.Uint64
+	// objHold is what O_PATH descriptors of its object, reached through its
+	// /proc/<pid>/fd link, keep of it past its last close (heldobj.go).
+	objHold atomic.Pointer[objHold]
 
 	nonblock atomic.Bool               // O_NONBLOCK: a status flag of the description, as on Linux
 	ev       *eventfd                  // set for an eventfd (f is its readiness pipe's read end)
@@ -1959,46 +1964,61 @@ func (g *dguest) newfstatat(dirfd int64, pathAddr, statAddr uint64, flags int64)
 
 // statPath is the lookup behind newfstatat and statx.
 func (g *dguest) statPath(dirfd int64, pathAddr uint64, flags int64) (lxStat, lxErrno) {
+	s, _, e := g.statPathMnt(dirfd, pathAddr, flags)
+	return s, e
+}
+
+// statPathMnt is statPath that also gives the id of the mount the object is
+// on, as mountinfo shows it.
+func (g *dguest) statPathMnt(dirfd int64, pathAddr uint64, flags int64) (lxStat, int, lxErrno) {
 	dirfd = int64(int32(dirfd))
 	const atNoAutomount, atStatxSync = 0x800, 0x6000
 	if flags&^(lxAtSymlinkNofollow|lxAtEmptyPath|atNoAutomount|atStatxSync) != 0 {
-		return lxStat{}, lxEINVAL
+		return lxStat{}, 0, lxEINVAL
 	}
 	p := ""
 	if pathAddr != 0 {
 		var err error
 		if p, err = g.readCStr(pathAddr); err != nil {
-			return lxStat{}, lxEFAULT
+			return lxStat{}, 0, lxEFAULT
 		}
 	}
 	if p == "" {
 		if flags&lxAtEmptyPath == 0 {
-			return lxStat{}, lxENOENT
+			return lxStat{}, 0, lxENOENT
 		}
 		if dirfd == lxAtFdcwd {
-			return g.statLoc(g.cwdLoc())
+			loc := g.cwdLoc()
+			s, e := g.statLoc(loc)
+			return s, g.locMntID(loc), e
 		}
-		return g.fdStat(dirfd)
+		d, ok := g.ft.lookup(int(dirfd))
+		if !ok {
+			return lxStat{}, 0, lxEBADF
+		}
+		s, e := g.fdStatOf(d)
+		return s, g.mntID(d), e
 	}
 	follow := flags&lxAtSymlinkNofollow == 0
 	loc, errno := g.lookupLoc(dirfd, pathAddr, follow)
 	if errno != 0 {
-		return lxStat{}, errno
+		return lxStat{}, 0, errno
 	}
 	if follow {
-		if s, e, ok := g.fdLinkStat(loc.Path); ok {
-			return s, e
+		if d := g.fdLinkObj(loc.Path); d != nil {
+			s, e := g.fdStatOf(d)
+			return s, g.mntID(d), e
 		}
 	}
 	if loc.Node == nil {
-		return lxStat{}, lxENOENT
+		return lxStat{}, 0, lxENOENT
 	}
 	// The walk's own location is stated, not found again by a second walk.
 	st, e := g.statLoc(loc)
 	if g.ov.mk.await(loc.Path) && loc.Node != nil {
-		return g.statLoc(loc)
+		st, e = g.statLoc(loc)
 	}
-	return st, e
+	return st, g.locMntID(loc), e
 }
 
 // applyInitDir points the init process at cfg.Dir (the image's WorkingDir, or
@@ -2092,10 +2112,11 @@ func (g *dguest) statLoc(loc namespace.Loc) (lxStat, lxErrno) {
 		}
 	}
 	if h, ok := loc.Node.(*heldNode); ok {
-		if !h.live() {
-			return lxStat{}, lxENOENT
+		s, err := h.stat()
+		if err != nil {
+			return lxStat{}, osErrno(err)
 		}
-		return g.fdStatOf(h.d)
+		return s, 0
 	}
 	a, err := loc.Node.Stat()
 	if err != nil {
@@ -2337,15 +2358,19 @@ func (g *dguest) readlinkGuest(gp string) (string, lxErrno) {
 	return "", lxEINVAL // exists but is not a symlink
 }
 
-// statx fills a linux arm64 struct statx (256 bytes). The mask argument is
-// advisory; every basic field and btime is always reported.
-func (g *dguest) statx(dirfd int64, pathAddr uint64, flags int64, bufAddr uint64) int64 {
-	s, e := g.statPath(dirfd, pathAddr, flags)
+// statx fills a linux struct statx (256 bytes). The mask argument is
+// advisory, as Linux's: every basic field and btime is always reported, and the
+// mount's id, its unique one when asked for.
+func (g *dguest) statx(dirfd int64, pathAddr uint64, flags int64, mask, bufAddr uint64) int64 {
+	if mask&lxStatxReserved != 0 {
+		return sErr(lxEINVAL)
+	}
+	s, mnt, e := g.statPathMnt(dirfd, pathAddr, flags)
 	if e != 0 {
 		return sErr(e)
 	}
 	g.ownerShown(&s)
-	return g.putMem(bufAddr, s.statx())
+	return g.putMem(bufAddr, s.statx(mnt, mask&lxStatxMntIDUnique != 0))
 }
 
 // ownerShown has s show its owner as g's user namespace does.

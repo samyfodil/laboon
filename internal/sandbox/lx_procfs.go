@@ -698,6 +698,21 @@ func (g *dguest) reopen(d *dfile, flags int64) (*dfile, lxErrno) {
 	return ops.reopen(g, d, flags)
 }
 
+// openNsFile is the nsfs file the magic link n at loc opens, reached at gp.
+func (g *dguest) openNsFile(loc namespace.Loc, n *pnode, gp string) (*dfile, lxErrno) {
+	d := &dfile{gp: gp, stub: -1, mem: &memFile{n: n, id: loc.Node.ID(), name: path.Base(gp), rd: true}, spec: loc}
+	if isNsLink(n) && isNetLink(n) && (n.pins || g.mayEnterNetns(n.netns)) && !d.netPin.hold(g.dfs, n.netns) {
+		return nil, lxENOENT // the namespace the walk found has ended
+	}
+	if isNsLink(n) && nsKind(n) == setnsNewNs && n.ns != nil && !d.mntPin.hold(g.dfs, n.ns.mnt) {
+		return nil, lxENOENT
+	}
+	if isNsLink(n) && nsKind(n) == setnsNewIpc && n.ns != nil && !d.ipcPin.hold(n.ns.ipc) {
+		return nil, lxENOENT
+	}
+	return d, 0
+}
+
 // dupMode is dupFile when f's host access mode allows acc, EACCES otherwise.
 func dupMode(f *os.File, acc int64) (*os.File, lxErrno) {
 	host, _, err := hostAccMode(f)
@@ -720,9 +735,6 @@ func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
 	}
 	if e != 0 {
 		return sErr(e), true
-	}
-	if h, ok := loc.Node.(*heldNode); ok && !h.live() {
-		return sErr(lxENOENT), true
 	}
 	wr := flags&lxOAccmod != lxORdonly
 	if flags&lxOCreat != 0 && flags&lxOExcl != 0 {
@@ -780,7 +792,12 @@ func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
 		}
 		d = g.openMemDev(m, loc, gp)
 	case pFdObj:
-		if d, e = g.reopen(n.fd, flags); e != 0 {
+		if h, ok := loc.Node.(*heldNode); ok {
+			d, e = g.reopenHeld(h, flags)
+		} else {
+			d, e = g.reopen(n.fd, flags)
+		}
+		if e != 0 {
 			return sErr(e), true
 		}
 		if wr && flags&lxOTrunc != 0 && d.vf != nil {
@@ -806,15 +823,8 @@ func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
 		if !magicTarget(n.target) {
 			return sErr(lxELOOP), true
 		}
-		d = &dfile{gp: gp, stub: -1, mem: &memFile{n: n, id: loc.Node.ID(), name: path.Base(gp), rd: true}, spec: loc}
-		if isNsLink(n) && isNetLink(n) && (n.pins || g.mayEnterNetns(n.netns)) && !d.netPin.hold(g.dfs, n.netns) {
-			return sErr(lxENOENT), true // the namespace the walk found has ended
-		}
-		if isNsLink(n) && nsKind(n) == setnsNewNs && n.ns != nil && !d.mntPin.hold(g.dfs, n.ns.mnt) {
-			return sErr(lxENOENT), true
-		}
-		if isNsLink(n) && nsKind(n) == setnsNewIpc && n.ns != nil && !d.ipcPin.hold(n.ns.ipc) {
-			return sErr(lxENOENT), true
+		if d, e = g.openNsFile(loc, n, gp); e != 0 {
+			return sErr(e), true
 		}
 	default:
 		return sErr(lxELOOP), true
@@ -1077,12 +1087,41 @@ func darwinRdev(r uint64) uint64 {
 // object; a pipe, socket, stdio, namespace, or unnamed file is a pFdObj, as is
 // a file no name reaches: a walk through it lands on the object (objLoc),
 // whose open reopens it. An O_PATH descriptor of such an object reads as it.
+// Its mode is d's access (fdLinkPerm).
 func (g *dguest) fdNode(d *dfile) *pnode {
+	n := g.fdLink(d)
+	n.perm = fdLinkPerm(d)
+	return n
+}
+
+// fdLinkPerm is the permission of d's /proc/<pid>/fd link, as Linux's
+// tid_fd_update_inode gives it: r-x for a description open for reading, -wx
+// for writing, none for O_PATH.
+func fdLinkPerm(d *dfile) uint32 {
+	if d.fx.opath {
+		return 0
+	}
+	if !d.fx.hasFlags {
+		return 0o700
+	}
+	switch d.fx.oflags & lxOAccmod {
+	case lxORdonly:
+		return 0o500
+	case lxOWronly:
+		return 0o300
+	case lxORdwr:
+		return 0o700
+	}
+	return 0
+}
+
+func (g *dguest) fdLink(d *dfile) *pnode {
 	if h, ok := d.path.Node.(*heldNode); ok {
 		if !h.live() {
-			return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: h.target}
+			l := d.path // the object d's hold keeps
+			return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: h.target, jump: &l}
 		}
-		return g.fdNode(h.d)
+		return g.fdLink(h.d)
 	}
 	obj := func(target string) *pnode {
 		l := g.objLoc(d, target)
@@ -1112,7 +1151,7 @@ func (g *dguest) fdNode(d *dfile) *pnode {
 			// gone or unreachable -- runc opens its exec fifo O_PATH before
 			// pivot_root, then reopens it through /proc/self/fd (O_WRONLY) to start
 			// the container, once the fifo sits outside the new root. A followed
-			// stat reports the object's own identity (fdLinkStat), so fstat(fd) and
+			// stat reports the object's own identity (fdLinkObj), so fstat(fd) and
 			// stat(/proc/self/fd/<n>) agree the way a runtime's fifo check expects.
 			l := d.path
 			l.Path = name
@@ -1167,19 +1206,19 @@ func (d *dfile) heldDir() (namespace.Loc, bool) {
 	return namespace.Loc{}, false
 }
 
-// fdLinkStat answers a followed stat of /proc/<pid>/fd/<n> that names an object
-// with no followable path (a pipe, socket, or an O_PATH fd whose name is gone):
-// the kernel's magic link references the open object, so the result is that
-// descriptor's own stat (identity equal to fstat(fd)), not the synthetic link
-// node. A plain fd link to a live name is a symlink and resolves through its
-// name before reaching here. ok is false for any non-fd-link path.
-func (g *dguest) fdLinkStat(gp string) (lxStat, lxErrno, bool) {
+// fdLinkObj is the description a followed stat of /proc/<pid>/fd/<n> answers
+// for when the link names an object with no followable path (a pipe, socket,
+// or an O_PATH fd whose name is gone): the kernel's magic link references the
+// open object, so the result is that descriptor's own stat (identity equal to
+// fstat(fd)), not the synthetic link node. A plain fd link to a live name is a
+// symlink and resolves through its name before reaching here. It is nil for
+// any non-fd-link path.
+func (g *dguest) fdLinkObj(gp string) *dfile {
 	n, e, handled := g.pseudo(gp)
-	if !handled || e != 0 || n.kind != pFdObj || n.fd == nil {
-		return lxStat{}, 0, false
+	if !handled || e != 0 || n.kind != pFdObj {
+		return nil
 	}
-	s, se := g.fdStatOf(n.fd)
-	return s, se, true
+	return n.fd
 }
 
 func (g *dguest) fdTarget(d *dfile) string {

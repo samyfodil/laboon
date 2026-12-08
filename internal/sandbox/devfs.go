@@ -4,6 +4,7 @@ package sandbox
 
 import (
 	"crypto/rand"
+	"path"
 
 	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/internal/namespace"
@@ -225,6 +226,9 @@ func (devOps) release(d *dfile)                                     { d.releaseA
 func (g *dguest) openTermDev(loc namespace.Loc, rdev uint64, flags int64) (int64, bool) {
 	switch major, minor := lxMajor(rdev), lxMinor(rdev); {
 	case major == 5 && minor == 2:
+		if e := g.ptmxDevpts(loc); e != 0 {
+			return sErr(e), true
+		}
 		return g.openPtmx(loc, flags), true
 	case major == 5 && minor == 0:
 		d := g.term.cttyOf(g.mySid())
@@ -233,6 +237,9 @@ func (g *dguest) openTermDev(loc namespace.Loc, rdev uint64, flags int64) (int64
 		}
 		return g.openSlave(d, loc, flags|lxONoctty), true
 	case major == 136:
+		if !onDevpts(loc) {
+			return sErr(lxEIO), true // pts_unix98_lookup finds no pty off devpts
+		}
 		d := g.term.dev(int(minor))
 		if d == nil {
 			return sErr(lxENOENT), true
@@ -240,6 +247,29 @@ func (g *dguest) openTermDev(loc namespace.Loc, rdev uint64, flags int64) (int64
 		return g.openSlave(d, loc, flags), true
 	}
 	return 0, false
+}
+
+func onDevpts(loc namespace.Loc) bool { return loc.FS != nil && fsMagicOf(loc.FS) == devptsMagic }
+
+// ptmxDevpts is the error Linux's devpts_acquire gives the ptmx at loc: none
+// on a devpts, else the devpts must be mounted at "pts" beside it in its mount
+// (ENOENT with nothing there or for a ptmx that is its mount's root, ENODEV
+// for any other object there).
+func (g *dguest) ptmxDevpts(loc namespace.Loc) lxErrno {
+	switch {
+	case onDevpts(loc):
+		return 0
+	case loc.FS == nil || loc.Node == nil || loc.Node.ID() == loc.FS.Root().ID():
+		return lxENOENT
+	}
+	pts, err := g.vns().Resolve(path.Join(path.Dir(loc.Path), "pts"), false)
+	switch {
+	case err != nil || pts.Node == nil:
+		return lxENOENT
+	case !onDevpts(pts) || pts.Node.Kind() != core.Dir || pts.Node.ID() != pts.FS.Root().ID():
+		return lxENODEV
+	}
+	return 0
 }
 
 // openTTY opens the guest terminal device the walk found, reporting false

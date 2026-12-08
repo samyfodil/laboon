@@ -311,6 +311,7 @@ func (regOps) truncate(g *dguest, d *dfile, length int64) int64 {
 	if e := d.checkSeals(st.size, length, false); e != 0 {
 		return sErr(e)
 	}
+	g.killPriv(d)
 	host := hostObj(d.mapObj)
 	if d.vn != nil {
 		host = g.dfs.sharedOf(d.vn, d.vf)

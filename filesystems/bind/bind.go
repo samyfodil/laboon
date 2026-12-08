@@ -54,6 +54,9 @@ func (b *bindFS) Rename(fromDir Node, from string, toDir Node, to string) error 
 	return b.fs.Rename(fromDir, from, toDir, to)
 }
 
+// Unwrap is the filesystem the bind presents a subtree of.
+func (b *bindFS) Unwrap() FileSystem { return b.fs }
+
 // The optional capabilities forward to fs, answering as an absent capability
 // would when fs lacks one.
 

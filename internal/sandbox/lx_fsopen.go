@@ -312,6 +312,9 @@ func (g *dguest) openOnce(dirfd int64, p string, how *openHow) (fd int64) {
 	if wloc.Node != nil {
 		how.found = wloc.Node.ID()
 	}
+	if !opath && !follow && !excl && wloc.Node != nil && wloc.Node.Kind() == core.Symlink {
+		return sErr(lxELOOP) // may_open refuses a symlink, a magic link too
+	}
 	if (creat || flags&lxOAccmod != lxORdonly || flags&lxOTrunc != 0) && readOnlyMount(wloc) {
 		return sErr(lxEROFS)
 	}
@@ -704,10 +707,12 @@ func (g *dguest) openTmpfile(dir namespace.Loc, flags, mode int64) int64 {
 	if flags&lxOAccmod == lxORdonly {
 		return sErr(lxEINVAL)
 	}
-	d, e := g.anonDesc(path.Join(dir.Path, "#tmpfile"), g.createPerm(mode))
+	d, e := g.anonDesc("", g.createPerm(mode))
 	if e != 0 {
 		return sErr(e)
 	}
+	// Linux names it #<ino> in dir, a name no lookup finds (d_tmpfile).
+	d.gp = path.Join(dir.Path, "#"+strconv.FormatUint(d.vn.ID().Ino, 10)) + " (deleted)"
 	d.vmnt = dir.Mnt
 	return g.installD(d, flags)
 }
@@ -751,10 +756,10 @@ func (g *dguest) describe(loc namespace.Loc, nf core.File, gp string) (*dfile, l
 func (g *dguest) reopenPath(d *dfile, flags int64) (*dfile, lxErrno) {
 	loc := d.path
 	if h, ok := loc.Node.(*heldNode); ok {
-		if !h.live() {
-			return nil, lxENOENT
-		}
-		return g.reopen(h.d, flags)
+		return g.reopenHeld(h, flags)
+	}
+	if n, _ := pseudoNode(loc.Node); n != nil && n.kind == pLink && magicTarget(n.target) {
+		return g.openNsFile(loc, n, d.gp) // a namespace file, as nsfs opens it
 	}
 	switch loc.Node.Kind() {
 	case core.Symlink:
