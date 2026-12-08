@@ -15,7 +15,7 @@ import (
 // sockoptKnown lists the settable options per level, by Linux name.
 var sockoptKnown = map[int]map[int]bool{
 	lxSolSocket: {1: true, 2: true, 5: true, 6: true, 7: true, 8: true, 9: true, 10: true, 11: true, 12: true,
-		13: true, 14: true, 15: true, 16: true, 18: true, 19: true, 20: true, 21: true, 25: true, 29: true,
+		13: true, 14: true, 15: true, 16: true, 18: true, 19: true, 20: true, 21: true, 29: true,
 		32: true, 33: true, 34: true, 36: true, 40: true, 46: true, 49: true, 60: true, 66: true, 67: true},
 	lxSolTCP:  {1: true, 2: true, 3: true, 4: true, 5: true, 6: true, 7: true, 8: true, 9: true, 10: true, 12: true, 18: true, 23: true, 25: true, 30: true},
 	lxSolIP:   {1: true, 2: true, 3: true, 8: true, 10: true, 11: true, 12: true, 13: true, 15: true, 19: true, 24: true, 32: true, 33: true, 34: true, 35: true, 36: true, 49: true},
@@ -37,6 +37,9 @@ func (g *dguest) setsockopt(fd int64, level, name int, val uint64, vlen int64) i
 	s := d.sk
 	if s.family == lxAFNetlink && level == lxSolNetlink {
 		return 0 // the membership and reporting options change nothing here
+	}
+	if level == lxSolSocket && (name == lxSoBindtodevice || name == lxSoBindtoifindex) {
+		return g.setBindDev(s, name, val, vlen)
 	}
 	if !sockoptKnown[level][name] {
 		return sErr(lxENOPROTOOPT)
@@ -73,7 +76,7 @@ func (g *dguest) setsockopt(fd int64, level, name int, val uint64, vlen int64) i
 		v = int32(le32(b))
 	} else if len(b) >= 1 && level != lxSolSocket {
 		v = int32(b[0])
-	} else if !(level == lxSolSocket && (name == 25 || name == lxSoLinger)) {
+	} else if !(level == lxSolSocket && name == lxSoLinger) {
 		return sErr(lxEINVAL)
 	}
 	if e := g.maySetsockopt(s.netns, level, name, v); e != 0 {
@@ -123,6 +126,31 @@ func (g *dguest) setsockopt(fd int64, level, name int, val uint64, vlen int64) i
 	return 0
 }
 
+// setBindDev sets SO_BINDTODEVICE or SO_BINDTOIFINDEX of s from the vlen
+// bytes at val. The binding is kept, not applied: laboon routes no packet by
+// its device.
+func (g *dguest) setBindDev(s *dsock, name int, val uint64, vlen int64) int64 {
+	if vlen < 0 {
+		return sErr(lxEINVAL)
+	}
+	b, err := g.readMem(val, int(min(vlen, ifNameMax)))
+	if err != nil {
+		return sErr(lxEFAULT)
+	}
+	idx, e := g.bindDevIndex(s.netns, name, b)
+	if e != 0 {
+		return sErr(e)
+	}
+	rawCap := g.netCapable(s.netns, capNetRaw)
+	s.n.mu.Lock()
+	defer s.n.mu.Unlock()
+	if e := rebindDev(s.bindDev, idx, rawCap); e != 0 {
+		return sErr(e)
+	}
+	s.bindDev = idx
+	return 0
+}
+
 func (g *dguest) getsockopt(fd int64, level, name int, val, lenAddr uint64) int64 {
 	d, e := g.sock(fd)
 	if e != 0 {
@@ -136,7 +164,15 @@ func (g *dguest) getsockopt(fd int64, level, name int, val, lenAddr uint64) int6
 	if room < 0 {
 		return sErr(lxEINVAL)
 	}
-	out, e := sockoptValue(d.sk, level, name)
+	var out []byte
+	if level == lxSolSocket && name == lxSoBindtodevice {
+		d.sk.n.mu.Lock()
+		idx := d.sk.bindDev
+		d.sk.n.mu.Unlock()
+		out, e = g.bindDevName(d.sk.netns, idx, room)
+	} else {
+		out, e = sockoptValue(d.sk, level, name)
+	}
 	if d.sk.family == lxAFNetlink && level == lxSolNetlink {
 		out, e = i32bytes(0), 0
 	}
@@ -177,6 +213,8 @@ func sockoptValue(s *dsock, level, name int) ([]byte, lxErrno) {
 			return i32bytes(s.family), 0
 		case lxSoProtocol:
 			return i32bytes(s.proto), 0
+		case lxSoBindtoifindex:
+			return i32bytes(int(s.bindDev)), 0
 		case lxSoAcceptcon:
 			return i32bytes(int(b2i(s.state == skListening))), 0
 		case lxSoError:

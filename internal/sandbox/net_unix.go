@@ -34,14 +34,15 @@ type dsock struct {
 	typ    int // Linux SOCK_* base type
 	proto  int
 
-	virt   bool   // a virtual INET socket in a non-host netns (vnet; no host network)
-	netns  int32  // the network namespace this socket belongs to, captured at socket()
-	nsRef  nsHold // its hold on netns
-	vbound bool   // vnet: this socket holds a port reservation (sk.vk)
-	vudp   bool   // vnet: the reservation is a datagram endpoint (dnet.vudps)
-	vk     vkey   // vnet: the endpoint reservation key
-	vp     *vport // vnet: its own reservation at vk, among the sockets sharing it
-	vn     *dnet  // vnet: the registry holding the reservation
+	virt    bool   // a virtual INET socket in a non-host netns (vnet; no host network)
+	netns   int32  // the network namespace this socket belongs to, captured at socket()
+	bindDev int32  // the interface SO_BINDTODEVICE bound it to, 0 for none; sk.mu
+	nsRef   nsHold // its hold on netns
+	vbound  bool   // vnet: this socket holds a port reservation (sk.vk)
+	vudp    bool   // vnet: the reservation is a datagram endpoint (dnet.vudps)
+	vk      vkey   // vnet: the endpoint reservation key
+	vp      *vport // vnet: its own reservation at vk, among the sockets sharing it
+	vn      *dnet  // vnet: the registry holding the reservation
 
 	mu         sync.Mutex
 	name       []byte // AF_UNIX: the guest sockaddr it is bound to
@@ -505,7 +506,8 @@ func (g *dguest) bind(fd int64, addr, addrlen uint64) int64 {
 		return sErr(e)
 	}
 	if d.sk.inet() {
-		if e := g.mayBindPort(d.sk.netns, d.sk.family, raw); e != 0 {
+		nonlocal := optOr(d.sk, lxSolIP, lxIPFreebind, 0) != 0 || optOr(d.sk, lxSolIP, lxIPTransparent, 0) != 0
+		if e := g.mayBindPort(d.sk.netns, d.sk.family, raw, nonlocal); e != 0 {
 			return sErr(e)
 		}
 	}

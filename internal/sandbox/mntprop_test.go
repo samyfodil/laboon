@@ -251,6 +251,13 @@ func TestUTSSysctls(t *testing.T) { runC(t, "utssysctl.c", "ALL OK") }
 // the forced buffer sizes need the initial namespace's.
 func TestNetCapabilities(t *testing.T) { runC(t, "netcaps.c", "ALL OK") }
 
+// An IPv4 bind checks the address before the privileged port, IPv6 the port
+// first; SO_BINDTODEVICE names an interface of the socket's network namespace
+// and needs CAP_NET_RAW over it to rebind; an empty rtnetlink message is done
+// before the CAP_NET_ADMIN check; /proc/sys/net's directories are owned by
+// root of the network namespace's owner.
+func TestNetDevice(t *testing.T) { runC(t, "netdev.c", "ALL OK") }
+
 // A file's mode and explicit times are its owner's or CAP_FOWNER's to change,
 // a touch also anyone's who may write it; chmod and chown drop set-group-ID
 // for a caller outside the group without CAP_FSETID.

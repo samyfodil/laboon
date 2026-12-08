@@ -161,7 +161,16 @@ func (g *dguest) nlReplies(req []byte, netns int32, admin bool) []nlOut {
 		seq := le32(req[off+8:])
 		rq := req[off : off+l] // the request message, which an error echoes
 		body := req[off+nlmsgHdrLen : off+l]
-		if typ >= rtmBase && typ <= rtmMax && (typ-rtmBase)&3 != rtnlKindGet && len(body) > 0 && !admin {
+		if typ >= rtmBase && typ <= rtmMax && len(body) == 0 {
+			// A message without even a family is taken as done, before any
+			// capability check: acked, if asked, with no error.
+			if flags&nlmFAck != 0 {
+				out = append(out, nlOut{dgram: nlErr(seq, pid, 0, rq)})
+			}
+			off += (l + 3) &^ 3
+			continue
+		}
+		if typ >= rtmBase && typ <= rtmMax && (typ-rtmBase)&3 != rtnlKindGet && !admin {
 			out = append(out, nlOut{dgram: nlErr(seq, pid, lxEPERM, rq)})
 			off += (l + 3) &^ 3
 			continue
