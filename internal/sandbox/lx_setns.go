@@ -145,6 +145,7 @@ func (g *dguest) joinNs(kinds int64, ref nsRef, net int32, pid int) lxErrno {
 	fs.nsRelease(left)
 	if kinds&setnsNewIpc != 0 {
 		g.leaveUndo()
+		g.exitShm()
 	}
 	if kinds&setnsNewNs != 0 {
 		fs.dynGen.Add(1)

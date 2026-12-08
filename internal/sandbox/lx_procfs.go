@@ -68,7 +68,7 @@ type pnode struct {
 	put     func(w *dguest, by *opener, b []byte) lxErrno // pFile: applies a write, checked against the file's opener
 	mayOpen func(g *dguest, write bool) lxErrno           // pFile: refuses an open, as the file's own open does
 	owned   bool                                          // its owner and mode checked against the opener (cgroupfs)
-	attr    func() (uid, gid, mode uint32)                // an owned node's owner and permission bits, if not root's and perm
+	attr    func() (uid, gid, mode uint32)                // its owner and permission bits, if not root's and perm
 	chown   func(uid, gid uint32) error                   // gives an owned node another owner and group
 	netns   int32                                         // a "net:[...]" pLink: the network namespace it names
 	pins    bool                                          // a bound network namespace file: any open of it may hold netns
