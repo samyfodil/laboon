@@ -2,7 +2,9 @@ package sandbox
 
 import (
 	"encoding/binary"
+	"fmt"
 	"os"
+	"strconv"
 	"testing"
 	"unsafe"
 )
@@ -55,5 +57,34 @@ func TestIPCPoolShared(t *testing.T) {
 	a.put()
 	if r := b.semget(g, 0, semMsl, ipcCreat|0o600); r < 0 {
 		t.Fatalf("semget after the first namespace was freed: %d", r)
+	}
+}
+
+// A namespace's limits are its own to raise, but not past what the run's
+// namespaces may hold together: SEMMNS raised past that ceiling stops at it
+// with ENOSPC, and a message larger than the run's message pool is ENOMEM.
+func TestIPCCeiling(t *testing.T) {
+	fs := &dfs{nextNsID: 1}
+	g := &dguest{mp: newMemProc(os.Getpid()), dfs: fs, ps: &pstate{cred: rootCreds()}}
+	defer dropIPC(fs)
+	ns := fs.newChildIPC(nil)
+	ns.get()
+	defer ns.put()
+	if e := ns.setSysctl("sem", 4096, fmt.Sprintf("%d %d %d %d", semMsl, 4*semMns, semOpm, semMni)); e != 0 {
+		t.Fatalf("set sem: %d", e)
+	}
+	if e := ns.setSysctl("msgmax", 4096, strconv.Itoa(2*msgPool)); e != 0 {
+		t.Fatalf("set msgmax: %d", e)
+	}
+	n := 0
+	for ns.semget(g, 0, semMsl, ipcCreat|0o600) >= 0 {
+		n++
+	}
+	if r := ns.semget(g, 0, semMsl, ipcCreat|0o600); r != sErr(lxENOSPC) || n != semMns/semMsl {
+		t.Fatalf("semget past the ceiling: %d after %d sets", r, n)
+	}
+	q := ns.msgget(g, 0, ipcCreat|0o600)
+	if r := ns.msgsnd(g, int(q), 0, msgPool, 0); q < 0 || r != sErr(lxENOMEM) {
+		t.Fatalf("msgsnd larger than the pool: queue %d, %d", q, r)
 	}
 }

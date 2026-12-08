@@ -595,6 +595,9 @@ func (g *dguest) unshare(flags int64) int64 {
 		// namespace left are out of reach.
 		g.leaveUndo()
 	}
+	if flags&lxCloneNewIpc != 0 {
+		g.exitShm()
+	}
 	if flags&(lxCloneNewPid|lxCloneNewNet|lxCloneNewUts|lxCloneNewIpc|lxCloneNewNs|lxCloneNewCgroup) != 0 {
 		g.unshareNs(flags)
 	}

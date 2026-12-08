@@ -21,6 +21,12 @@ func TestMountPropagation(t *testing.T) { runC(t, "mntprop.c", "ALL OK") }
 // file of another kind than nstype, is EINVAL and moves the caller nowhere.
 func TestSetnsNotNamespace(t *testing.T) { runC(t, "setnsbad.c", "SETNSBAD-OK") }
 
+// System V IPC limits are each IPC namespace's own: a new one starts from
+// the defaults, /proc/sys/kernel reads and sets the namespace the file was
+// looked up in, only the owning user namespace's root may set them, and
+// shm_rmid_forced destroys what is attached nowhere.
+func TestIPCSysctls(t *testing.T) { runC(t, "ipcsysctl.c", "ALL OK") }
+
 // pivot_root moves the old root's mount to put_old, where a propagation
 // change, a detaching umount and rmdir act on it, and makes the new root's
 // mount the root; its EINVAL, EBUSY and ENOTDIR cases are Linux's.
