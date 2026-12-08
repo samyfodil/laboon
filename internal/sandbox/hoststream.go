@@ -123,6 +123,9 @@ func (g *dguest) specialStat(d *dfile) (lxStat, lxErrno) {
 // PIPE_BUF of it atomically. Where the guest's bytes stop being readable the
 // write goes as far as Linux's would (writeFaulting).
 func (g *dguest) writeHost(d *dfile, v [][2]uint64, n int64) int64 {
+	if n > 0 {
+		g.killPriv(d)
+	}
 	var total int64
 	for total < n || n == 0 {
 		// A vector gathers into a buffer of its own: the window is where a

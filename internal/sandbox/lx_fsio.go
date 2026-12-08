@@ -690,6 +690,10 @@ func (g *dguest) fallocateFile(d *dfile, mode, off, n int64) int64 {
 	if err != nil {
 		return sErr(osErrno(err))
 	}
+	switch mode {
+	case 0, lxFallocKeepSize, lxFallocPunchHole | lxFallocKeepSize, lxFallocZeroRange, lxFallocZeroRange | lxFallocKeepSize:
+		g.killPriv(d)
+	}
 	if a, ok := d.fsFile().(core.Allocator); ok {
 		switch mode {
 		case 0, lxFallocKeepSize:

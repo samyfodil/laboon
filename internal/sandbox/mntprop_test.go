@@ -336,3 +336,8 @@ func TestStatxMount(t *testing.T) { runC(t, "statxmnt.c", "ALL OK") }
 // through the devpts mounted at "pts" beside it (ENOENT with none, ENODEV
 // with another filesystem there), as Linux's drivers find them.
 func TestPtmxPath(t *testing.T) { runC(t, "ptmxpath.c", "ALL OK") }
+
+// A write removes a file's set-user-ID bit before its data reaches the file,
+// so a write whose buffer faults has removed it too; a write of no bytes
+// removes nothing.
+func TestKillPrivWrite(t *testing.T) { runC(t, "killprivw.c", "ALL OK") }

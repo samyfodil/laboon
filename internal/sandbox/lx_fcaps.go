@@ -219,10 +219,11 @@ func noteSetid(u core.AttrUpdate) {
 	}
 }
 
-// killPriv is file_remove_privs for a write to, or truncation of, the file
-// d: its set-user-ID bit, its set-group-ID bit if group-executable or the
-// writer is outside its group, unless the writer holds CAP_FSETID in the
-// initial user namespace, and its capabilities in any case.
+// killPriv is file_remove_privs for a write to, or truncation or fallocate
+// of, the file d, before the data reaches it, as Linux's: its set-user-ID
+// bit, its set-group-ID bit if group-executable or the writer is outside its
+// group, unless the writer holds CAP_FSETID in the initial user namespace,
+// and its capabilities in any case.
 func (g *dguest) killPriv(d *dfile) {
 	gen := privGen.Load() + 1
 	if d.privSeen.Load() == gen || d.ops == nil {

@@ -325,6 +325,10 @@ func (g *dguest) vfFallocate(d *dfile, mode, off, length int64) int64 {
 	}
 	end := off + length
 	switch mode {
+	case 0, lxFallocKeepSize, lxFallocPunchHole | lxFallocKeepSize:
+		g.killPriv(d)
+	}
+	switch mode {
 	case 0:
 		if end <= size {
 			return 0
@@ -467,6 +471,7 @@ func (g *dguest) regWrite(d *dfile, v [][2]uint64, off int64) int64 {
 		if e := d.sealCheckWrite(off, n); e != 0 {
 			return sErr(e)
 		}
+		g.killPriv(d)
 	}
 	// A vector gathers into a buffer of its own (see writeHost).
 	buf := g.ioBuf(min(n, ioChunk))
