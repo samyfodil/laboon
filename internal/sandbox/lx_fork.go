@@ -157,7 +157,7 @@ func (g *dguest) clone(r cloneReq, cfg Config) int {
 	}
 	if f&lxCloneNewUser != 0 {
 		g.dfs.mu.Lock()
-		u, e := g.dfs.newUserNs(g.ps.cred.userns, &g.ps.cred)
+		u, e := g.dfs.newUserNs(g.ps.cred.userns, &g.ps.cred, g.ps.rlim[8].cur)
 		g.dfs.mu.Unlock()
 		if e != 0 {
 			return fail(e)

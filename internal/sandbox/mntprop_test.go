@@ -27,6 +27,12 @@ func TestSetnsNotNamespace(t *testing.T) { runC(t, "setnsbad.c", "SETNSBAD-OK") 
 // shm_rmid_forced destroys what is attached nowhere.
 func TestIPCSysctls(t *testing.T) { runC(t, "ipcsysctl.c", "ALL OK") }
 
+// What System V IPC shows of its users is Linux's: an object's pids in the
+// reader's pid namespace, kept after the task is gone; /proc/sysvipc in the
+// kernel's columns, bound to its opener's namespaces; and SHM_LOCK charged
+// against RLIMIT_MEMLOCK up the user namespaces.
+func TestSysvIPCUsers(t *testing.T) { runC(t, "sysvproc.c", "ALL OK") }
+
 // pivot_root moves the old root's mount to put_old, where a propagation
 // change, a detaching umount and rmdir act on it, and makes the new root's
 // mount the root; its EINVAL, EBUSY and ENOTDIR cases are Linux's.

@@ -118,6 +118,7 @@ func (g *dguest) procGlobals(ns *pidns) []pchild {
 		{"cgroups", pstr("#subsys_name\thierarchy\tnum_cgroups\tenabled\ncpuset\t0\t1\t1\ncpu\t0\t1\t1\nio\t0\t1\t1\nmemory\t0\t1\t1\npids\t0\t1\t1\n")},
 		{"vmstat", pfile(procVmstat)},
 		{"sys", pdir(g.procSysKids)},
+		{"sysvipc", pdir(sysvipcKids)},
 		{"net", procNet()},
 	}
 }
