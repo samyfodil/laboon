@@ -1,7 +1,5 @@
 package sandbox
 
-import "syscall"
-
 // The Windows pipe and socket kinds' readiness, each with its own wait
 // queues: a supervisor pipe's (bufferPipe), a host pipe end's (pipeEnd,
 // woken by its watcher), a socket's (dsock, woken by dnet.changed).
@@ -61,24 +59,8 @@ func (hostStreamOps) fionread(d *dfile) (int, error) {
 	return int(avail), nil
 }
 
-// Linux's pipefs and sockfs device numbers.
-const (
-	pipefsDev = 0xe
-	sockfsDev = 0x8
-)
-
-// pipeStat is fstat of a pipe end with no node: a supervisor pipe's pipefs
-// inode, else its host object's.
-func (g *dguest) pipeStat(d *dfile) (lxStat, lxErrno) {
-	p := d.pipe
-	if p == nil || p.ino == 0 {
-		return g.hostKindStat(d)
-	}
-	t := syscall.NsecToTimespec(p.born)
-	st := lxStat{dev: pipefsDev, ino: p.ino, mode: lxSIFIFO | 0o600, nlink: 1, uid: p.uid, gid: p.gid, blksize: 4096, atime: t, mtime: t, ctime: t}
-	d.attrs().over(&st)
-	return st, 0
-}
+// Linux's sockfs device number.
+const sockfsDev = 0x8
 
 // stat of a socket is its sockfs inode's.
 func (sockOps) stat(g *dguest, d *dfile) (lxStat, lxErrno) {
