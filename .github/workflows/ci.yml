@@ -243,6 +243,8 @@ jobs:
             echo "== $t"
             (cd cmd/laboon     && GOOS=$os GOARCH=$arch go build -o "/tmp/laboon-$os-$arch$ext" .)
             (cd cmd/laboon-mcp && GOOS=$os GOARCH=$arch go build -o "/tmp/laboon-mcp-$os-$arch$ext" .)
+            (cd cmd/laboon-runtime && GOOS=$os GOARCH=$arch go build -o "/tmp/laboon-runtime-$os-$arch$ext" .)
+            (cd cmd/laboond    && GOOS=$os GOARCH=$arch go build -o "/tmp/laboond-$os-$arch$ext" .)
           done
       - name: Vet the command modules
         run: |
