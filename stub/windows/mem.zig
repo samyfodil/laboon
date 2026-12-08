@@ -757,12 +757,14 @@ fn unmapRange(lo: u64, hi: u64) bool {
         const key = regs[i].key;
         const fh = regs[i].fh;
         const name = regs[i].name;
+        const shm = regs[i].shm;
         if (!release(i, s, end)) {
             ok = false;
             break;
         }
         if (drop and !fileMapped(key)) _ = root.request(LC_DROPBACKING, .{ key, 0, 0, 0, 0, 0 });
         nameGone(name);
+        shmGone(shm);
         if (fh != 0) closeFileIfUnused(fh);
         a = end;
     }
@@ -778,6 +780,16 @@ fn nameGone(name: u64) void {
         if (r.kind != .free and r.name == name) return;
     }
     _ = root.request(LC_DROPNAME, .{ name, 0, 0, 0, 0, 0 });
+}
+
+// shmGone tells the supervisor once no region maps the SysV attachment shm
+// names any more: unmapped or mapped over, the attachment is detached.
+fn shmGone(shm: u64) void {
+    if (shm == 0) return;
+    for (regs[0..nreg]) |r| {
+        if (r.kind != .free and r.shm == shm) return;
+    }
+    _ = root.request(LC_SHMGONE, .{ shm, 0, 0, 0, 0, 0 });
 }
 
 fn sweepTramps() void {
@@ -3861,7 +3873,7 @@ fn shmat(shmid: u64, addr_in: u64, flg: u64) u64 {
 fn shmdt(addr: u64) u64 {
     var c: u64 = 0;
     for (regs[0..nreg]) |r| {
-        if (r.shm != 0 and r.lo == addr) c = r.shm;
+        if (r.shm != 0 and r.lo -% r.off == addr) c = r.shm;
     }
     if (c == 0) return neg(EINVAL);
     var i: usize = 0;
