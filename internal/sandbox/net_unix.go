@@ -1097,9 +1097,9 @@ func (g *dguest) sockIO(d *dfile, write, nonblock bool, timeo time.Duration, op 
 	if opErr != unix.EAGAIN || nonblock || timeo < 0 {
 		return opErr
 	}
-	var end time.Time
+	var end deadline
 	if timeo > 0 {
-		end = time.Now().Add(timeo)
+		end = deadlineIn(timeo)
 	}
 	for {
 		// The deadline (the guest's, if any) is set before the file is
@@ -1107,9 +1107,9 @@ func (g *dguest) sockIO(d *dfile, write, nonblock bool, timeo time.Duration, op 
 		// to the past, which this call sees; one before the park is caught
 		// by the checks after it.
 		if write {
-			d.f.SetWriteDeadline(end)
+			d.f.SetWriteDeadline(end.wall())
 		} else {
-			d.f.SetReadDeadline(end)
+			d.f.SetReadDeadline(end.wall())
 		}
 		unpark := g.parkIO(d.f, write)
 		if g.sigIntr() {
@@ -1141,7 +1141,7 @@ func (g *dguest) sockIO(d *dfile, write, nonblock bool, timeo time.Duration, op 
 		if opErr != unix.EAGAIN {
 			return opErr
 		}
-		if !end.IsZero() && !time.Now().Before(end) {
+		if end.passed() {
 			return unix.EAGAIN
 		}
 	}

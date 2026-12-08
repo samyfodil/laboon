@@ -2,7 +2,6 @@ package sandbox
 
 import (
 	"os"
-	"time"
 
 	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/internal/namespace"
@@ -65,11 +64,11 @@ func (g *dguest) fifoDesc(loc namespace.Loc, gp string, flags int64) (*dfile, lx
 	switch {
 	case acc == lxOWronly:
 		for p.readers == 0 && e == 0 {
-			e = g.wait(n, time.Time{})
+			e = g.wait(n, 0)
 		}
 	case acc == lxORdonly && !nonblock:
 		for gen := p.wgen; p.writers == 0 && p.wgen == gen && e == 0; {
-			e = g.wait(n, time.Time{})
+			e = g.wait(n, 0)
 		}
 	}
 	n.mu.Unlock()

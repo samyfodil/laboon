@@ -5,7 +5,6 @@ package sandbox
 import (
 	"os"
 	"sync"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -102,7 +101,7 @@ func (p *ringPipe) touch(rd, wr bool) {
 }
 
 func (p *ringPipe) wait(g *dguest) lxErrno {
-	return g.waitOn(&p.mu, p.bus, time.Time{})
+	return g.waitOn(&p.mu, p.bus, 0)
 }
 
 func (p *ringPipe) open(mode int64) {

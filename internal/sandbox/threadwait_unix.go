@@ -2,11 +2,7 @@
 
 package sandbox
 
-import (
-	"time"
-
-	"golang.org/x/sys/unix"
-)
+import "golang.org/x/sys/unix"
 
 // threadWait is a thread's block in poll, select or epoll_wait: its wake pipe,
 // which a waiter's wake-up, a signal and the guest's teardown make readable.
@@ -29,18 +25,18 @@ func (tw *threadWait) release() { tw.t.putWake() }
 // block waits for a wake-up (0), a signal (errRestart), teardown (lxEINTR) or
 // the deadline (lxEAGAIN; zero is none). A signal or teardown after its checks
 // writes the wake pipe; a signal already pending has none.
-func (g *dguest) block(tw *threadWait, deadline time.Time) lxErrno {
+func (g *dguest) block(tw *threadWait, dl deadline) lxErrno {
 	if g.sigIntr() {
 		return errRestart
 	}
 	if g.ch.dead() {
 		return lxEINTR
 	}
-	if !deadline.IsZero() && !time.Now().Before(deadline) {
+	if dl.passed() {
 		return lxEAGAIN
 	}
 	fds := []unix.PollFd{{Fd: int32(tw.fd), Events: unix.POLLIN}}
-	if _, err := unix.Poll(fds, waitMs(deadline)); err != nil && err != unix.EINTR {
+	if _, err := unix.Poll(fds, waitMs(dl)); err != nil && err != unix.EINTR {
 		return osErrno(err)
 	}
 	if fds[0].Revents != 0 {

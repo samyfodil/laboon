@@ -247,8 +247,8 @@ func (n *dnet) watch() <-chan struct{} {
 
 // wait parks until the next change, a signal, the deadline or teardown. It is
 // called and returns with n.mu held. 0 means look again.
-func (g *dguest) wait(n *dnet, deadline time.Time) lxErrno {
-	return g.waitOn(&n.mu, n.bus, deadline)
+func (g *dguest) wait(n *dnet, dl deadline) lxErrno {
+	return g.waitOn(&n.mu, n.bus, dl)
 }
 
 // waitOn parks, mu (nil: none) held at the call and on return, until ch
@@ -260,7 +260,7 @@ func (g *dguest) wait(n *dnet, deadline time.Time) lxErrno {
 // wait_event_interruptible does, and mu keeps it from changing in between. A
 // signal or teardown after the checks kicks the thread, and the kick channel
 // holds it.
-func (g *dguest) waitOn(mu sync.Locker, ch <-chan struct{}, deadline time.Time) lxErrno {
+func (g *dguest) waitOn(mu sync.Locker, ch <-chan struct{}, dl deadline) lxErrno {
 	var kick chan struct{}
 	if t := g.sigs().thread(g.pid); t != nil {
 		kick = t.kick()
@@ -271,15 +271,12 @@ func (g *dguest) waitOn(mu sync.Locker, ch <-chan struct{}, deadline time.Time) 
 	if g.ch.dead() {
 		return lxEINTR
 	}
-	var expired <-chan time.Time
-	if !deadline.IsZero() {
-		left := time.Until(deadline)
-		if left <= 0 {
-			return lxEAGAIN
-		}
-		tm := time.NewTimer(left)
+	if dl.passed() {
+		return lxEAGAIN
+	}
+	tm, expired := dl.timer()
+	if tm != nil {
 		defer tm.Stop()
-		expired = tm.C
 	}
 	if mu != nil {
 		mu.Unlock()
@@ -300,11 +297,11 @@ func (g *dguest) waitOn(mu sync.Locker, ch <-chan struct{}, deadline time.Time) 
 }
 
 // deadlineOf is the end of a wait bounded by a socket timeout (0: none).
-func deadlineOf(t time.Duration) time.Time {
+func deadlineOf(t time.Duration) deadline {
 	if t <= 0 {
-		return time.Time{}
+		return 0
 	}
-	return time.Now().Add(t)
+	return deadlineIn(t)
 }
 
 func (g *dguest) creds() ucred {

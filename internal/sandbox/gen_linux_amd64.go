@@ -62,11 +62,11 @@ func init() {
 			}
 			timeout = time.Duration(sec)*time.Second + time.Duration(min(usec, 999999))*time.Microsecond
 		}
-		start := time.Now()
+		start := monoNow()
 		r := g.selectFor(int64(int32(a[0])), a[1], a[2], a[3], timeout, 0)
 		if a[4] != 0 && r >= 0 {
 			// Linux's select leaves the time left in the timeval.
-			left := max(timeout-time.Since(start), 0)
+			left := max(timeout-(monoNow()-start), 0)
 			var b [16]byte
 			put64(b[:], uint64(left/time.Second))
 			put64(b[8:], uint64(left%time.Second/time.Microsecond))

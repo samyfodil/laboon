@@ -65,11 +65,11 @@ func (g *dguest) timeoutAt(addr uint64) (time.Duration, lxErrno) {
 
 // writeRemaining stores the time left back in the guest's timespec, as the
 // raw Linux syscalls do.
-func (g *dguest) writeRemaining(tsp uint64, timeout time.Duration, start time.Time) {
+func (g *dguest) writeRemaining(tsp uint64, timeout, start time.Duration) {
 	if tsp == 0 || timeout < 0 {
 		return
 	}
-	left := max(timeout-time.Since(start), 0)
+	left := max(timeout-(monoNow()-start), 0)
 	var b [16]byte
 	put64(b[:], uint64(left/time.Second))
 	put64(b[8:], uint64(left%time.Second))
