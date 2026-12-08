@@ -3,7 +3,7 @@ module github.com/samyfodil/laboon
 go 1.27.1
 
 require (
-	github.com/go-webgpu/goffi v0.5.5
+	github.com/go-webgpu/goffi v0.6.3
 	github.com/google/go-containerregistry v0.22.1
 	golang.org/x/arch v0.32.0
 	golang.org/x/net v0.62.0
