@@ -261,7 +261,7 @@ func (g *dguest) netlinkSend(s *dsock, src sendSrc, total int) int64 {
 	if s.proto == netlinkNetfilter {
 		reply = g.nftReplies
 	}
-	replies := s.nl.queue(reply(req, s.netns), uint32(g.tgid))
+	replies := s.nl.queue(reply(req, s.netns, s.nlAdmin && g.netCapable(s.netns, capNetAdmin)), uint32(g.tgid))
 	n := s.n
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -852,7 +852,7 @@ func (g *dguest) sockIoctl(d *dfile, req, arg uint64) (int64, bool) {
 		}
 		s.n.mu.Unlock()
 	case d.sk != nil:
-		return g.ifIoctl(req, arg)
+		return g.ifIoctl(req, arg, d.sk.netns)
 	default:
 		return 0, false
 	}

@@ -217,9 +217,19 @@ func (n *dnet) nftModel(netns int32) *nftState {
 
 // nftReplies answers the nftables netlink requests in req for the socket's
 // namespace: the reply datagrams, in order. It applies NEW*/DEL* within a batch
-// to the model, answers GETGEN, and acks messages that ask for it.
-func (g *dguest) nftReplies(req []byte, netns int32) []nlOut {
+// to the model, answers GETGEN, and acks messages that ask for it. admin is
+// whether both the sender and the socket's opener hold CAP_NET_ADMIN over the
+// socket's network namespace.
+func (g *dguest) nftReplies(req []byte, netns int32, admin bool) []nlOut {
 	pid := uint32(g.tgid)
+	if !admin {
+		// Every nfnetlink message needs CAP_NET_ADMIN: the first is refused
+		// and the rest dropped, as Linux's nfnetlink_rcv.
+		if len(req) < nlmsgHdrLen || int(le32(req)) < nlmsgHdrLen || int(le32(req)) > len(req) {
+			return nil
+		}
+		return []nlOut{{dgram: nlErr(le32(req[8:]), pid, lxEPERM, req[:le32(req)])}}
+	}
 	n := g.netState()
 	n.mu.Lock()
 	defer n.mu.Unlock()

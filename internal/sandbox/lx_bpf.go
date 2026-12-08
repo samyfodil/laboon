@@ -35,6 +35,11 @@ func init() {
 // it with EINVAL rather than hand back a filter that silently does nothing -- a
 // guest that loads a socket filter, LSM or XDP program, or attaches a packet
 // filter, must see it fail, not believe it is enforcing.
+//
+// Loading a program needs CAP_BPF or CAP_SYS_ADMIN in the initial user
+// namespace, as Linux's bpf_prog_load with unprivileged_bpf_disabled set (its
+// default), a CGROUP_SKB one CAP_NET_ADMIN or CAP_SYS_ADMIN there too, and a
+// query CAP_NET_ADMIN or CAP_SYS_ADMIN there (bpf_prog_query).
 func (g *dguest) bpf(cmd, attrAddr, size uint64) int64 {
 	switch cmd {
 	case bpfProgLoad:
@@ -44,6 +49,9 @@ func (g *dguest) bpf(cmd, attrAddr, size uint64) int64 {
 			return sErr(lxEFAULT)
 		}
 		typ := le32(pt)
+		if !g.initCapable(capBpf, capSysAdmin) || typ == bpfProgTypeCgroupSkb && !g.initCapable(capNetAdmin, capSysAdmin) {
+			return sErr(lxEPERM)
+		}
 		if typ != bpfProgTypeCgroupDevice && typ != bpfProgTypeCgroupSkb {
 			return sErr(lxEINVAL)
 		}
@@ -71,6 +79,9 @@ func (g *dguest) bpf(cmd, attrAddr, size uint64) int64 {
 	case bpfProgDetach:
 		return 0
 	case bpfProgQuery:
+		if !g.initCapable(capNetAdmin, capSysAdmin) {
+			return sErr(lxEPERM)
+		}
 		// Report zero attached programs. prog_cnt is a u32 at offset 24 of the
 		// query attr (after target_fd, attach_type, query_flags, attach_flags
 		// and the prog_ids pointer); the caller reads it to size its results.

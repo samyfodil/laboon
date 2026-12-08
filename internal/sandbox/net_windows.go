@@ -120,6 +120,7 @@ type dsock struct {
 	peerCred ucred
 	dns      bool    // a datagram socket connected to :53, answered here
 	nl       *nlDump // a netlink socket's running dump
+	nlAdmin  bool    // a netlink socket's opener held CAP_NET_ADMIN over netns
 
 	laddr   netip.AddrPort // an inet socket's bound address before it has a host socket
 	raddr   netip.AddrPort // a connected UDP socket's peer
@@ -349,6 +350,9 @@ func (g *dguest) socket(family, typ, proto int) int64 {
 	if flags&^(lxSockNonblock|lxSockCloexec) != 0 {
 		return sErr(lxEINVAL)
 	}
+	if e := g.mayRawSocket(family, typ, proto); e != 0 {
+		return sErr(e)
+	}
 	switch family {
 	case lxAFUnix:
 		if typ != lxSockStream && typ != lxSockDgram && typ != lxSockSeqpacket {
@@ -376,7 +380,7 @@ func (g *dguest) socket(family, typ, proto int) int64 {
 		case typ == lxSockStream || typ == lxSockDgram:
 			return sErr(lxEPROTONOSUPPORT)
 		case typ == lxSockRaw:
-			return sErr(lxEPERM) // as Linux refuses it without CAP_NET_RAW
+			return sErr(lxEPERM) // none is served, even with CAP_NET_RAW (mayRawSocket): Linux's errno without it
 		default:
 			return sErr(lxESOCKTNOSUPPORT)
 		}
@@ -387,6 +391,7 @@ func (g *dguest) socket(family, typ, proto int) int64 {
 	s.nsRef.set(g.dfs, s.netns)
 	if family == lxAFNetlink {
 		s.nl = newNlDump(g.guestPageSize())
+		s.nlAdmin = g.netCapable(s.netns, capNetAdmin)
 	}
 	if s.inet() && !g.hostNet() {
 		s.loop = true
@@ -703,6 +708,11 @@ func (g *dguest) bind(fd int64, addr, addrlen uint64) int64 {
 	n := s.n
 	if s.family == lxAFNetlink {
 		return 0 // the port id is the process's, as unbound
+	}
+	if s.inet() {
+		if e := g.mayBindPort(s.netns, s.family, raw); e != 0 {
+			return sErr(e)
+		}
 	}
 	if s.family == lxAFUnix {
 		var key any

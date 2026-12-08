@@ -252,6 +252,8 @@ func procUptime() []byte {
 func (g *dguest) procSysKids() []pchild {
 	sysFile := func(s string) *pnode { return pwfile(s + "\n") }
 	dir := func(kids ...pchild) *pnode { return pdir(func() []pchild { return kids }) }
+	netns := g.netns()
+	netFile := func(s string) *pnode { return g.netSysctl(netns, sysFile(s)) }
 	// net/ipv{4,6}/conf: a directory per interface (plus all/default), each a set
 	// of writable per-interface sysctls. A created interface (a runtime's bridge
 	// or veth) resolves here so e.g. conf/podman0/rp_filter exists. laboon's
@@ -271,11 +273,11 @@ func (g *dguest) procSysKids() []pchild {
 			kids: func() []pchild {
 				ks := make([]pchild, 0, len(keys))
 				for _, k := range keys {
-					ks = append(ks, pchild{k, sysFile(confDefault(k))})
+					ks = append(ks, pchild{k, netFile(confDefault(k))})
 				}
 				return ks
 			},
-			find: func(key string) *pnode { return sysFile(confDefault(key)) },
+			find: func(key string) *pnode { return netFile(confDefault(key)) },
 		}
 	}
 	confDir := func() *pnode {
@@ -332,13 +334,14 @@ func (g *dguest) procSysKids() []pchild {
 		)},
 		pchild{"net", dir(
 			pchild{"core", dir(
-				pchild{"somaxconn", sysFile("4096")},
+				pchild{"somaxconn", netFile("4096")},
 			)},
 			pchild{"ipv4", dir(
-				pchild{"ip_local_port_range", sysFile("32768\t60999")},
-				pchild{"tcp_fin_timeout", sysFile("60")},
-				pchild{"ping_group_range", sysFile("1\t0")},
-				pchild{"ip_forward", sysFile("0")},
+				pchild{"ip_local_port_range", netFile("32768\t60999")},
+				pchild{"ip_unprivileged_port_start", g.netSysctl(netns, unprivPortFile(netns))},
+				pchild{"tcp_fin_timeout", netFile("60")},
+				pchild{"ping_group_range", netFile("1\t0")},
+				pchild{"ip_forward", netFile("0")},
 				pchild{"conf", confDir()},
 			)},
 			pchild{"ipv6", dir(
