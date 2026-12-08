@@ -6,6 +6,8 @@ import (
 	"os"
 	"sync/atomic"
 	"time"
+
+	"github.com/samyfodil/laboon/core"
 )
 
 var pipeInos atomic.Uint64
@@ -129,12 +131,31 @@ func (pipeOps) reopen(g *dguest, d *dfile, flags int64) (*dfile, lxErrno) {
 	}
 	acc := flags & lxOAccmod
 	if p.io != nil {
+		// A FIFO's new description is of the same guest object: it keeps its
+		// node and a handle of its own on it.
+		nd := &dfile{gp: d.gp, stub: -1, pipe: p, sn: d.sn, nfs: d.nfs, spec: d.spec}
+		if h := d.metaFile(); h != nil && d.sn != nil {
+			var nf core.File
+			var err error
+			if du, ok := h.(interface{ Dup() (core.File, error) }); ok {
+				nf, err = du.Dup()
+			} else {
+				nf, err = d.sn.Open(os.O_RDONLY)
+			}
+			if err != nil {
+				return nil, osErrno(err)
+			}
+			nd.hf = nf
+		}
 		f, e := pipeIOFile(p.io, d, acc)
 		if e != 0 {
+			if nd.hf != nil {
+				nd.hf.Close()
+			}
 			return nil, e
 		}
 		p.io.open(acc)
-		nd := &dfile{f: f, gp: d.gp, stub: -1, pipe: p, spec: d.spec}
+		nd.f = f
 		nd.fx.oflags, nd.fx.hasFlags = acc, true
 		return nd, 0
 	}

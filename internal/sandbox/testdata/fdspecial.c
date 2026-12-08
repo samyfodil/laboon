@@ -159,6 +159,7 @@ static void chrooted(const char *base) {
     fflush(stdout);
     pid_t pid = fork();
     if (pid == 0) {
+        fails = 0;
         int in = open(at(C, "fifo"), O_RDWR), o = open(out, O_RDWR), d = open(nb, O_RDWR);
         CHECK(chroot(C) == 0 && chdir("/") == 0, "chroot");
         expect("chrooted fifo", in, "/fifo", RD);
