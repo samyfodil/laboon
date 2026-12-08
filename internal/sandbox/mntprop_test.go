@@ -258,6 +258,10 @@ func TestNetCapabilities(t *testing.T) { runC(t, "netcaps.c", "ALL OK") }
 // root of the network namespace's owner.
 func TestNetDevice(t *testing.T) { runC(t, "netdev.c", "ALL OK") }
 
+// The interface ioctls answer from the socket's network namespace, and what
+// their setters change is what routing netlink reports.
+func TestIfIoctl(t *testing.T) { runC(t, "ifioctl.c", "ALL OK") }
+
 // A file's mode and explicit times are its owner's or CAP_FOWNER's to change,
 // a touch also anyone's who may write it; chmod and chown drop set-group-ID
 // for a caller outside the group without CAP_FSETID.

@@ -100,7 +100,7 @@ func TestNetModelLinkAttrs(t *testing.T) {
 		t.Fatalf("newlink vethH: errno %d", e)
 	}
 	found := false
-	for _, msg := range g.nlModelLinks(m, 1, 1) {
+	for _, msg := range g.nlModelLinks(&dnet{}, m, 1, 1) {
 		if name, master, link, kind := parseLinkAttrs(msg); name == "vethH" {
 			found = true
 			if master != br.index || link != 42 || kind != "veth" {
@@ -220,7 +220,7 @@ func TestNetModelRTNL(t *testing.T) {
 	}
 
 	// Link dump reflects both interfaces, up.
-	links := parseLinks(g.nlModelLinks(m, 1, 1))
+	links := parseLinks(g.nlModelLinks(&dnet{}, m, 1, 1))
 	if len(links) != 2 || links["lo"]&lxIffUp == 0 || links["eth0"]&lxIffUp == 0 {
 		t.Fatalf("link dump wrong: %v", links)
 	}
@@ -256,7 +256,7 @@ func TestNetModelRTNL(t *testing.T) {
 	if e := g.nlConfigure(m, rtmDellink, ifinfo(eth.index, 0, 0)); e != 0 {
 		t.Fatalf("dellink eth0: errno %d", e)
 	}
-	if len(parseLinks(g.nlModelLinks(m, 1, 1))) != 1 {
+	if len(parseLinks(g.nlModelLinks(&dnet{}, m, 1, 1))) != 1 {
 		t.Fatal("eth0 survived dellink")
 	}
 
