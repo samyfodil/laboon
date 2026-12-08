@@ -578,13 +578,13 @@ func (g *dguest) openVirtualDev(loc namespace.Loc, flags int64) int64 {
 		return sErr(osErrno(err))
 	}
 	if m, ok := memDevOf(a.Rdev); ok {
-		return g.installD(g.openMemDev(m, loc.Node, gp), flags)
+		return g.installD(g.openMemDev(m, loc, gp), flags)
 	}
 	if fd, ok := g.openTermDev(a.Rdev, flags); ok {
 		return fd
 	}
 	d := &dfile{gp: gp, stub: -1}
-	d.holdNode(loc.Node)
+	d.holdNode(loc)
 	if fd, ok := g.openDeviceBacking(d, a.Rdev, flags); ok {
 		return fd
 	}
@@ -593,12 +593,13 @@ func (g *dguest) openVirtualDev(loc namespace.Loc, flags int64) int64 {
 }
 
 // holdNode gives d, whose data plane is another object (a mknod'd device served
-// by a host device), the guest object's own vfs node and handle, so fstat
-// answers from them live: the node's identity, and the attributes of its
+// by a host device), the guest object's own vfs node at loc and handle, so
+// fstat answers from them live: the node's identity, and the attributes of its
 // host-backed handle, which follows the object across rename and sees every
 // metadata change, or for an in-memory backend of the node itself.
-func (d *dfile) holdNode(n core.Node) {
-	d.sn = n
+func (d *dfile) holdNode(loc namespace.Loc) {
+	n := loc.Node
+	d.sn, d.spec = n, loc
 	if h, err := n.Open(os.O_RDONLY); err == nil {
 		if hostBacked(h) {
 			d.hf = h
@@ -663,7 +664,7 @@ func (d *dfile) releaseNode() {
 		d.hf.Close()
 		d.hf = nil
 	}
-	d.sn = nil
+	d.sn, d.spec = nil, namespace.Loc{}
 }
 
 // createFile creates gp (which does not exist) in the upper layer.
@@ -764,7 +765,7 @@ func (g *dguest) reopenPath(d *dfile, flags int64) (*dfile, lxErrno) {
 			return nil, osErrno(err)
 		}
 		if m, ok := memDevOf(a.Rdev); ok {
-			return g.openMemDev(m, loc.Node, d.gp), 0
+			return g.openMemDev(m, loc, d.gp), 0
 		}
 		return nil, lxENXIO
 	}

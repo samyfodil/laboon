@@ -383,7 +383,7 @@ func (epOps) poll(g *dguest, d *dfile, w *waiter) (uint16, pollKind) {
 	return d.ep.poll(g, w), pollQueue
 }
 
-func (epOps) fdinfo(g *dguest, d *dfile) string {
+func (epOps) fdinfo(g *dguest, _ *pidns, d *dfile) string {
 	ep := d.ep
 	ep.mu.Lock()
 	regs := make([]epollInfo, 0, len(ep.interest))

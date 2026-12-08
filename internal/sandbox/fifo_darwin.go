@@ -53,7 +53,7 @@ func (g *dguest) fifoDesc(loc namespace.Loc, gp string, flags int64) (*dfile, lx
 	if e != 0 {
 		return nil, e
 	}
-	d := &dfile{f: of, gp: gp, stub: -1, pipe: po}
+	d := &dfile{f: of, gp: gp, stub: -1, pipe: po, spec: loc}
 	d.fx.oflags, d.fx.hasFlags = acc, true
 	if acc == lxORdonly && nonblock && p.writers == 0 {
 		d.fx.pipeSeen.Store(p.wgen + 1)

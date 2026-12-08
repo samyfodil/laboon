@@ -939,6 +939,7 @@ type dfile struct {
 	pathRel  func()                    // releases path's hold
 	vuse     vnUse                     // what it keeps of vn: followed, pinned once needed, counted as a writer
 	vmnt     *namespace.Mount          // the mount vn was opened through
+	spec     namespace.Loc             // a FIFO or device opened by path: the node its walk found, with its filesystem and mount
 	dirNode  core.Node                 // a directory's node as its open found it, which fchdir enters
 	dirFS    core.FileSystem
 	dirMnt   *namespace.Mount

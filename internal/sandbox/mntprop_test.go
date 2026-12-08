@@ -254,6 +254,10 @@ func TestCoveredMountWalk(t *testing.T) { runC(t, "mntcover.c", "ALL OK") }
 // the ids in its status files.
 func TestProcMountPidNamespace(t *testing.T) { runC(t, "procpidns.c", "ALL OK") }
 
+// A pidfd's fdinfo names its process in the pid namespace of the proc mount
+// read: 0 where it is not there, -1 once reaped, NSpid down to its own.
+func TestPidfdInfoNamespace(t *testing.T) { runC(t, "pidfdinfo.c", "ALL OK") }
+
 // /proc/self/exe, and the maps of the program's code, read as Linux's d_path
 // of the exec'd file once its mount has moved or gone: within a mount
 // umount2(MNT_DETACH) detached (its own or a parent's), at a moved mount's new
@@ -266,3 +270,9 @@ func TestExeLinkDetached(t *testing.T) { runC(t, "exelink.c", "ALL OK") }
 // mount's new place, marked deleted once removed; following the link reaches
 // the object.
 func TestFdLinkDetached(t *testing.T) { runC(t, "fdlink.c", "ALL OK") }
+
+// /proc/self/fd/<n> of a FIFO, a device and an O_PATH socket reads as Linux's
+// d_path of the open object too: within a mount detached by umount2 or by the
+// end of its mount namespace, at its path in a namespace the task left, below
+// the reader's chroot; following the link reaches the object.
+func TestFdLinkSpecial(t *testing.T) { runC(t, "fdspecial.c", "ALL OK") }

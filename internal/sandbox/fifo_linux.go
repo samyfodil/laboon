@@ -92,5 +92,5 @@ func (g *dguest) fifoDesc(loc namespace.Loc, gp string, flags int64) (*dfile, lx
 		}
 	}
 	rv.mu.Unlock()
-	return &dfile{f: of, gp: gp, stub: -1, fifo: rv}, 0
+	return &dfile{f: of, gp: gp, stub: -1, fifo: rv, spec: loc}, 0
 }

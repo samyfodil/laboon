@@ -78,5 +78,5 @@ func (g *dguest) fifoDesc(loc namespace.Loc, gp string, flags int64) (*dfile, lx
 		nf.Close()
 		return nil, e
 	}
-	return &dfile{hf: nf, sn: loc.Node, nfs: loc.FS, gp: gp, stub: -1, pipe: po}, 0
+	return &dfile{hf: nf, sn: loc.Node, nfs: loc.FS, gp: gp, stub: -1, pipe: po, spec: loc}, 0
 }
