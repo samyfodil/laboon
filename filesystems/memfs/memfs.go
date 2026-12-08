@@ -49,6 +49,7 @@ type memNode struct {
 	gid  uint32
 	rdev uint64 // device number for Chardev/Blockdev
 	tgt  string // symlink target
+	caps *Fcaps // its capabilities, if any
 
 	atime, mtime, ctime int64 // unix nanoseconds
 
@@ -317,6 +318,9 @@ func (n *memNode) Stat() (Attr, error) {
 		Target: n.tgt, Blksize: 4096,
 		Atime: n.atime, Mtime: n.mtime, Ctime: n.ctime,
 	}
+	if n.caps != nil {
+		a.Fcaps = *n.caps
+	}
 	switch n.kind {
 	case Reg:
 		a.Size = int64(len(n.data))
@@ -356,6 +360,12 @@ func (n *memNode) SetAttr(u AttrUpdate) error {
 	}
 	if u.Mtime != nil {
 		n.mtime = *u.Mtime
+	}
+	if u.Fcaps != nil {
+		n.caps = nil
+		if c := *u.Fcaps; c.Magic != 0 {
+			n.caps = &c
+		}
 	}
 	n.ctime = memNow()
 	return nil

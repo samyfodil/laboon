@@ -397,7 +397,7 @@ func (l *Layer) recordMode(p string, mode uint32, dir bool) {
 // gc drops an override that no longer records anything. The caller holds l.mu.
 func (l *Layer) gc(p string) {
 	p = clean(p)
-	if o := l.over[p]; o != nil && !o.HasMode && !o.HasOwner && !o.Special {
+	if o := l.over[p]; o != nil && o.Empty() {
 		delete(l.over, p)
 	}
 }
@@ -409,6 +409,14 @@ func (l *Layer) SetOwner(p string, uid, gid uint32) error {
 	o := l.ov(p)
 	o.Uid, o.Gid, o.HasOwner = uid, gid, true
 	return nil
+}
+
+// SetFcaps sets the capabilities of the file at p.
+func (l *Layer) SetFcaps(p string, c core.Fcaps) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ov(p).Fcaps = c
+	l.gc(p)
 }
 
 // SetOwnerAll sets the owner of every path in the layer, for COPY --chown.
@@ -506,6 +514,7 @@ func (l *Layer) attrLocked(r *os.Root, p, name string, fi os.FileInfo) core.Attr
 		if o.HasOwner {
 			a.Uid, a.Gid = o.Uid, o.Gid
 		}
+		a.Fcaps = o.Fcaps
 	}
 	return a
 }

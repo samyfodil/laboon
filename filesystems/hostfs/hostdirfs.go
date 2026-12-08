@@ -840,6 +840,7 @@ func applyMeta(a *core.Attr, meta *core.MetaStore, id core.NodeID) {
 	if o.Special {
 		a.Kind, a.Rdev = o.Kind, o.Rdev
 	}
+	a.Fcaps = o.Fcaps
 }
 
 func (n *HostNode) SetAttr(u core.AttrUpdate) error {
@@ -886,6 +887,12 @@ func (n *HostNode) SetAttr(u core.AttrUpdate) error {
 			}
 			o.HasOwner = o.Uid != 0 || o.Gid != 0
 		})
+	}
+	if u.Fcaps != nil {
+		if n.fs.meta == nil {
+			return core.ErrXattrUnsupported
+		}
+		n.fs.meta.Update(n.id, func(o *core.Override) { o.Fcaps = *u.Fcaps })
 	}
 	if u.Atime != nil || u.Mtime != nil {
 		at, mt := u.Atime, u.Mtime
@@ -1045,6 +1052,12 @@ func (h hostFile) SetAttr(u core.AttrUpdate) error {
 			o.HasOwner = o.Uid != 0 || o.Gid != 0
 		})
 	}
+	if u.Fcaps != nil {
+		if h.meta == nil {
+			return core.ErrXattrUnsupported
+		}
+		h.meta.Update(id, func(o *core.Override) { o.Fcaps = *u.Fcaps })
+	}
 	if u.Atime != nil || u.Mtime != nil {
 		ats, mts := st.Atime(), st.Mtime()
 		if u.Atime != nil {
@@ -1191,7 +1204,7 @@ func (f *HostDirFS) LoadSidecar() {
 				o.Special, o.Kind = false, 0
 			}
 		}
-		if o.HasMode || o.HasOwner || o.Special {
+		if !o.Empty() {
 			f.meta.Update(n, func(d *core.Override) { *d = o })
 		}
 	})
@@ -1321,6 +1334,9 @@ func (l *Layer) Persist(store *core.MetaStore) error {
 		}
 		if ok && o.HasOwner {
 			l.SetOwner(gp, o.Uid, o.Gid)
+		}
+		if ok && o.Fcaps.Magic != 0 {
+			l.SetFcaps(gp, o.Fcaps)
 		}
 		return nil
 	})

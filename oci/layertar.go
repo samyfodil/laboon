@@ -45,6 +45,9 @@ func writeChange(tw *tar.Writer, c hostfs.Change, content io.Reader) error {
 		return tw.WriteHeader(&tar.Header{Name: whName(c.Path), Typeflag: tar.TypeReg})
 	}
 	hdr := &tar.Header{Name: c.Path, Mode: int64(a.Mode & 0o7777), Uid: int(a.Uid), Gid: int(a.Gid)}
+	if a.Fcaps.Magic != 0 {
+		hdr.PAXRecords = map[string]string{core.PaxFcaps: string(a.Fcaps.Bytes())}
+	}
 	switch {
 	case c.LinkTo != "":
 		hdr.Typeflag, hdr.Linkname = tar.TypeLink, c.LinkTo
@@ -111,6 +114,7 @@ func ReadTar(r io.Reader, dir string) (*hostfs.Layer, error) {
 		special, setmod bool
 		rdev            uint64
 		link            string // a symlink's target
+		caps            core.Fcaps
 	}
 	var metas []meta
 	links := map[string]string{} // symlinks made after extraction, by name
@@ -143,6 +147,7 @@ func ReadTar(r io.Reader, dir string) (*hostfs.Layer, error) {
 		}
 		mode, uid, gid := uint32(hdr.Mode)&0o7777, uint32(hdr.Uid), uint32(hdr.Gid)
 		m := meta{name: name, mode: mode, uid: uid, gid: gid}
+		m.caps, _ = core.ParseFcaps([]byte(hdr.PAXRecords[core.PaxFcaps]))
 		switch hdr.Typeflag {
 		case tar.TypeDir:
 			if err := root.MkdirAll(name, core.HostMode(mode, true)); err != nil {
@@ -234,6 +239,9 @@ func ReadTar(r io.Reader, dir string) (*hostfs.Layer, error) {
 		}
 		if m.uid != 0 || m.gid != 0 {
 			l.SetOwner(m.name, m.uid, m.gid)
+		}
+		if m.caps.Magic != 0 {
+			l.SetFcaps(m.name, m.caps)
 		}
 	}
 	return l, nil

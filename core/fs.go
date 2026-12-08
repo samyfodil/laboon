@@ -209,6 +209,7 @@ type AttrUpdate struct {
 	Uid, Gid *uint32
 	Atime    *int64
 	Mtime    *int64
+	Fcaps    *Fcaps // a zero Magic removes them
 }
 
 // A Node is a filesystem object, identified independently of the names that

@@ -40,6 +40,12 @@ type Override struct {
 	Kind     Kind // a special node (Fifo/Chardev/Blockdev/Socket) stored as a placeholder
 	Special  bool
 	Rdev     uint64
+	Fcaps    Fcaps
+}
+
+// Empty is whether o records nothing.
+func (o *Override) Empty() bool {
+	return !o.HasMode && !o.HasOwner && !o.Special && o.Fcaps.Magic == 0
 }
 
 const (
@@ -97,6 +103,8 @@ type Attr struct {
 	Blocks                     int64
 	Blksize                    int64
 	Atime, Mtime, Ctime, Btime int64
+
+	Fcaps Fcaps
 }
 
 // Entry is one directory entry of a layer: a name with its kind, or a whiteout.

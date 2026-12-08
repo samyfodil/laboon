@@ -48,8 +48,9 @@ func Unpack(r io.Reader, dir string, maxSize int64) error {
 		if !ok {
 			continue
 		}
-		if special := h.Mode & 0o7000; h.Uid != 0 || h.Gid != 0 || special != 0 {
-			o := &core.Override{}
+		caps, _ := core.ParseFcaps([]byte(h.PAXRecords[core.PaxFcaps]))
+		if special := h.Mode & 0o7000; h.Uid != 0 || h.Gid != 0 || special != 0 || caps.Magic != 0 {
+			o := &core.Override{Fcaps: caps}
 			if h.Uid != 0 || h.Gid != 0 {
 				o.HasOwner, o.Uid, o.Gid = true, uint32(h.Uid), uint32(h.Gid)
 			}

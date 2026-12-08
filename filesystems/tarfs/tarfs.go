@@ -100,6 +100,7 @@ type tarNode struct {
 	rdev           uint64
 	tgt            string
 	mtime          int64
+	caps           Fcaps
 	off, size      int64               // regular-file data region in fs.ra
 	kids           map[string]*tarNode // directory entries
 	nlink          uint32
@@ -164,6 +165,7 @@ func applyMeta(n *tarNode, hdr *tar.Header) {
 	n.mode = modeOf(hdr)
 	n.uid, n.gid = uint32(hdr.Uid), uint32(hdr.Gid)
 	n.mtime = hdr.ModTime.UnixNano()
+	n.caps, _ = ParseFcaps([]byte(hdr.PAXRecords[PaxFcaps]))
 }
 
 // mkdev encodes a Linux dev_t from major and minor (glibc makedev), so a device
@@ -221,7 +223,7 @@ func (n *tarNode) Kind() Kind { return n.kind }
 func (n *tarNode) Stat() (Attr, error) {
 	a := Attr{
 		Kind: n.kind, Mode: n.mode, Uid: n.uid, Gid: n.gid, Rdev: n.rdev,
-		Target: n.tgt, Blksize: 4096, Mtime: n.mtime, Atime: n.mtime, Ctime: n.mtime,
+		Target: n.tgt, Blksize: 4096, Mtime: n.mtime, Atime: n.mtime, Ctime: n.mtime, Fcaps: n.caps,
 	}
 	switch n.kind {
 	case Reg:
