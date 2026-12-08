@@ -387,8 +387,8 @@ func (g *dguest) cloneVMProc(r cloneReq, cfg Config) int {
 	}
 	child := g.child(cch, idx, gpid, ft)
 	child.pi = g.pi.forked()
-	if g.pfs != nil {
-		child.setPfs(g.pfs.clone())
+	if g.pfs != nil && r.flags&cloneFs == 0 {
+		child.setPfs(g.pfs.clone()) // with CLONE_FS, child() already shares g's
 	}
 	child.mp = g.mp.share()
 
@@ -495,7 +495,7 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 		return fail(lxEAGAIN)
 	}
 	gpid := fs.allocPid()
-	child := g.fork(cch, idx, gpid)
+	child := g.fork(cch, idx, gpid, r.flags)
 	child.mp = newMemProc()
 	g.mp.mu.Lock()
 	child.mp.names, child.mp.nameID = maps.Clone(g.mp.names), maps.Clone(g.mp.nameID)
