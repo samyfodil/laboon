@@ -39,6 +39,7 @@ func TestControlSignal(t *testing.T) {
 	if _, err := io.ReadFull(pr, buf); err != nil || string(buf) != "READY" {
 		t.Fatalf("guest readiness = %q err=%v", buf, err)
 	}
+	<-ctrl.Started()
 	if ctrl.Pid() <= 0 {
 		t.Fatalf("Pid() = %d, want the running host leader", ctrl.Pid())
 	}
