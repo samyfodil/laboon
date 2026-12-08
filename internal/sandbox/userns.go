@@ -4,6 +4,7 @@ package sandbox
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,6 +32,10 @@ type userNs struct {
 	// couldSetfcap is whether its creator held CAP_SETFCAP, which a map of
 	// its parent's root written from inside it needs.
 	couldSetfcap bool
+	// memlock is its creator's RLIMIT_MEMLOCK, bounding the locked segment
+	// pages charged in it to its creator (rlimit_max: Linux compares the
+	// pages to the limit's bytes).
+	memlock uint64
 }
 
 // idExtent is one line of a uid or gid map: count ids from first inside
@@ -47,10 +52,11 @@ const (
 )
 
 // newUserNs makes a user namespace below parent for a process with
-// credentials c, as CLONE_NEWUSER does: its creator's ids must be mapped in
-// parent. The caller holds dfs.mu.
-func (fs *dfs) newUserNs(parent *userNs, c *creds) (*userNs, lxErrno) {
-	u := &userNs{id: fs.nextNsID, parent: parent, level: 1, owner: c.euid, group: c.egid, couldSetfcap: c.capable(capSetfcap)}
+// credentials c and RLIMIT_MEMLOCK memlock, as CLONE_NEWUSER does: its
+// creator's ids must be mapped in parent. The caller holds dfs.mu.
+func (fs *dfs) newUserNs(parent *userNs, c *creds, memlock uint64) (*userNs, lxErrno) {
+	u := &userNs{id: fs.nextNsID, parent: parent, level: 1, owner: c.euid, group: c.egid, couldSetfcap: c.capable(capSetfcap),
+		memlock: min(memlock, math.MaxInt64)}
 	if parent != nil {
 		u.level = parent.level + 1
 		u.noSetgroups = parent.noSetgroups

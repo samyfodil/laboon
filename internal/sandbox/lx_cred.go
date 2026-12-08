@@ -579,7 +579,7 @@ func (g *dguest) unshare(flags int64) int64 {
 	}
 	if flags&cloneNewUser != 0 {
 		if r := g.withCreds(func(c *creds) int64 {
-			u, e := g.dfs.newUserNs(c.userns, c)
+			u, e := g.dfs.newUserNs(c.userns, c, g.ps.rlim[8].cur)
 			if e != 0 {
 				return sErr(e)
 			}

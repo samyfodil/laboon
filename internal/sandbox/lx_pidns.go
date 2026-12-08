@@ -192,6 +192,53 @@ func (g *dguest) pidsIn(ns, own *pidns, globalPid int) string {
 	return s
 }
 
+// taskPid is a task's pid as Linux's struct pid keeps it: its number in its
+// own pid namespace and in each one above, which stay when the task is gone.
+// The zero value is no task, 0 in every namespace.
+type taskPid struct {
+	ns *pidns
+	nr int
+	up []int // its number in ns's parent, that one's parent, and so on
+}
+
+// taskPid is g's process (tgid) or thread (pid) id as a taskPid.
+func (g *dguest) taskPid(id int) taskPid {
+	if ns := g.ps.ns; ns == nil || ns.id == 0 {
+		return taskPid{ns: ns, nr: id}
+	}
+	g.dfs.mu.Lock()
+	defer g.dfs.mu.Unlock()
+	return g.taskPidLocked(id)
+}
+
+// taskPidLocked is taskPid with dfs.mu held.
+func (g *dguest) taskPidLocked(id int) taskPid {
+	ns := g.ps.ns
+	if ns == nil || ns.id == 0 {
+		return taskPid{ns: ns, nr: id}
+	}
+	p := taskPid{ns: ns, nr: ns.localOf(id)}
+	for n := ns.parent; n != nil; n = n.parent {
+		p.up = append(p.up, n.localOf(id))
+	}
+	return p
+}
+
+// in is p's number in ns, 0 when p is not visible there (pid_nr_ns).
+func (p taskPid) in(ns *pidns) int {
+	if p.ns == ns {
+		return p.nr
+	}
+	if p.ns != nil {
+		for i, n := 0, p.ns.parent; n != nil; i, n = i+1, n.parent {
+			if n == ns {
+				return p.up[i]
+			}
+		}
+	}
+	return 0
+}
+
 // toGlobalPid resolves a pid the guest named, in g's namespace, to a global
 // pid; 0 if g's namespace has no such pid. The caller holds dfs.mu.
 func (g *dguest) toGlobalPid(nsPid int) int {

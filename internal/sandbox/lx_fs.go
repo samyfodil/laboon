@@ -126,6 +126,7 @@ type dfs struct {
 	ipcOnce sync.Once       // makes ipcRoot
 	ipcRoot *ipcNS          // the run's IPC namespace
 	ipcPool ipcPool         // what all its IPC namespaces' objects take
+	memLock shmLocks        // the segment pages SHM_LOCK charged to each user
 	ipcCap  uint64          // Config.MaxBytes, which also caps the segments' total
 	netOnce sync.Once
 	net     *dnet // sockets' shared state, set up on first use
