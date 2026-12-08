@@ -236,6 +236,7 @@ type sigProc struct {
 	acts             [64]sigAct // guarded by sigRun.sq
 	dead             bool
 	timers           map[int]*ptimer
+	overrunLast      map[int]int // a POSIX timer's overrun in the signal last taken; guarded by sigRun.sq
 	nextTimer        int
 	itimers          [3]*ptimer
 }
@@ -368,16 +369,6 @@ func (sr *sigRun) queue(q *sigQueue, sig int, si sigInfo) int {
 	return sigQueued
 }
 
-func (sr *sigRun) isPending(p *sigProc, th *sigThread, sig int) bool {
-	q := &p.q
-	if th != nil {
-		q = &th.q
-	}
-	sr.sq.Lock()
-	defer sr.sq.Unlock()
-	return q.bits&sigBit(sig) != 0
-}
-
 // pickLocked dequeues the lowest pending signal in allow from q, the
 // synchronous ones first, as Linux does. The caller holds sr.sq.
 func (sr *sigRun) pickLocked(q *sigQueue, allow uint64) (int, sigInfo) {
@@ -407,10 +398,17 @@ func (sr *sigRun) pickLocked(q *sigQueue, allow uint64) (int, sigInfo) {
 // takeLocked dequeues a pending signal in allow for thread t of process p:
 // its own first, then its process's. The caller holds sr.sq.
 func (sr *sigRun) takeLocked(t *sigThread, p *sigProc, allow uint64) (int, sigInfo) {
-	if s, si := sr.pickLocked(&t.q, allow); s != 0 {
-		return s, si
+	s, si := sr.pickLocked(&t.q, allow)
+	if s == 0 {
+		s, si = sr.pickLocked(&p.q, allow)
 	}
-	return sr.pickLocked(&p.q, allow)
+	if s != 0 && si.code == siTimer {
+		if p.overrunLast == nil {
+			p.overrunLast = map[int]int{}
+		}
+		p.overrunLast[int(int32(si.a))] = int(si.a >> 32)
+	}
+	return s, si
 }
 
 // dequeue takes a pending signal in allow for g: its own first, then its

@@ -65,6 +65,7 @@ func init() { syscalls[lxAlarm] = sysAlarm }
 // seconds that were left, rounded as Linux does: to the nearest, and never 0
 // for a timer still running.
 func sysAlarm(g *dguest, a [6]uint64) int64 {
+	now := g.itimerClock(0).read()
 	sr := g.sigs()
 	sr.mu.Lock()
 	defer sr.mu.Unlock()
@@ -72,8 +73,8 @@ func sysAlarm(g *dguest, a [6]uint64) int64 {
 	if pt == nil {
 		return sErr(lxESRCH)
 	}
-	old := pt.remaining()
-	pt.arm(time.Duration(a[0])*time.Second, 0, a[0] == 0)
+	old := pt.remaining(now)
+	pt.arm(now, time.Duration(a[0])*time.Second, 0, false, a[0] == 0)
 	s := int64(old / time.Second)
 	if old%time.Second >= time.Second/2 {
 		s++

@@ -4,14 +4,15 @@ package sandbox
 
 import (
 	"math"
+	"runtime"
 	"sync"
 	"time"
 )
 
 // Interval timers (setitimer/getitimer, which alarm uses) and POSIX timers
-// (timer_create & co), per process, on Go timers. On expiry they post their
-// signal through the same routing as kill. ITIMER_VIRTUAL and ITIMER_PROF run
-// on wall-clock time: the supervisor cannot see a guest's CPU time.
+// (timer_create & co), per process, on Go timers, each expiring by its clock
+// as the guest reads it (tclock). On expiry they post their signal through
+// the same routing as kill.
 
 const (
 	sigevSignal   = 0
@@ -21,22 +22,20 @@ const (
 )
 
 type ptimer struct {
-	sr       *sigRun
-	p        *sigProc
-	id       int
-	sig      int // 0: no signal (SIGEV_NONE)
-	tid      int // SIGEV_THREAD_ID target
-	value    uint64
-	code     int32
-	clock    int32
-	t        *time.Timer
-	gen      int
-	next     time.Time // zero: disarmed
-	interval time.Duration
-	overrun  int // expiries missed by the signal last sent
-	consumed int // the overrun of the signal before it, already taken
-	sending  int // expiries past their gen check, still sending
-	idle     *sync.Cond
+	sr      *sigRun
+	p       *sigProc
+	id      int
+	sig     int // 0: no signal (SIGEV_NONE)
+	tid     int // SIGEV_THREAD_ID target
+	value   uint64
+	code    int32
+	clock   tclock
+	abs     bool // the setting is absolute, which times a CLOCK_REALTIME one by that clock
+	t       *time.Timer
+	gen     int
+	e       expiry
+	sending int // expiries past their gen check, still sending
+	idle    *sync.Cond
 }
 
 func init() {
@@ -56,7 +55,7 @@ func (pt *ptimer) disarm() {
 		pt.t.Stop()
 		pt.t = nil
 	}
-	pt.next = time.Time{}
+	pt.e.next = 0
 }
 
 // stop disarms pt and waits until no expiry of an earlier setting is still
@@ -84,97 +83,113 @@ func (pt *ptimer) sent() {
 	}
 }
 
-// arm starts pt to fire after d and then every interval (0: once); d <= 0
-// with no interval disarms it. The caller holds sr.mu.
-func (pt *ptimer) arm(d, interval time.Duration, disarm bool) {
+// arm starts pt to expire d after now (at d on its clock if abs) and then
+// every interval (0: once), or disarms it. The caller holds sr.mu.
+func (pt *ptimer) arm(now tnow, d, interval time.Duration, abs, disarm bool) {
 	pt.stop()
-	pt.interval = interval
-	pt.overrun, pt.consumed = 0, 0
-	if disarm {
+	pt.e.interval = interval
+	if pt.code == siTimer {
+		pt.sr.sq.Lock()
+		delete(pt.p.overrunLast, pt.id)
+		pt.sr.sq.Unlock()
+	}
+	if disarm || !now.ok {
 		return
 	}
-	pt.next = time.Now().Add(d)
-	gen := pt.gen
-	pt.t = time.AfterFunc(max(d, 0), func() { pt.fire(gen) })
+	pt.abs = abs
+	pt.e.set(now.on(abs), d, abs)
+	gen, clk := pt.gen, pt.clock.timing(abs)
+	pt.t = time.AfterFunc(clk.wait(pt.e.next-now.on(abs)), func() { pt.fire(gen, clk) })
 }
 
-func (pt *ptimer) remaining() time.Duration {
-	if pt.next.IsZero() {
+// remaining is the time to pt's next expiry by now, its clock read before
+// the caller took sr.mu.
+func (pt *ptimer) remaining(now tnow) time.Duration {
+	if !now.ok {
 		return 0
 	}
-	return max(time.Until(pt.next), time.Nanosecond)
+	return pt.e.left(now.on(pt.abs))
 }
 
-func (pt *ptimer) fire(gen int) {
+// fire sends pt's signal for the expiries due by its clock, then waits for
+// the next; a Go timer that fired before the clock got to it waits again for
+// the rest. One timer's expiries are sent one at a time.
+func (pt *ptimer) fire(gen int, clk tclock) {
+	now, ok := clk.now()
 	sr := pt.sr
 	sr.mu.Lock()
-	if pt.gen != gen || pt.p.dead || sr.closed {
-		sr.mu.Unlock()
+	defer sr.mu.Unlock()
+	if pt.gen != gen || pt.p.dead || sr.closed || !ok {
 		return
 	}
-	sr.bg.Add(1)
-	defer sr.bg.Done()
-	pt.sending++
-	missed := 0
-	if pt.interval > 0 {
-		pt.next = pt.next.Add(pt.interval)
-		if late := time.Since(pt.next); late >= 0 {
-			n := int(late/pt.interval) + 1
-			missed = n
-			pt.next = pt.next.Add(time.Duration(n) * pt.interval)
+	if n := pt.e.due(now); n > 0 {
+		var th *sigThread
+		if pt.tid != 0 {
+			th = sr.threads[pt.tid]
 		}
-		pt.t = time.AfterFunc(time.Until(pt.next), func() { pt.fire(gen) })
-	} else {
-		pt.next = time.Time{}
-		pt.t = nil
-	}
-	var th *sigThread
-	if pt.tid != 0 {
-		th = sr.threads[pt.tid]
-	}
-	sig, p := pt.sig, pt.p
-	si := sigInfo{code: pt.code, b: pt.value}
-	if pt.code == siTimer {
-		si.a = uint64(uint32(pt.id)) | uint64(uint32(missed))<<32
-	}
-	sr.mu.Unlock()
-	defer func() {
+		pt.sending++
+		sr.bg.Add(1)
+		sr.mu.Unlock()
+		if pt.sig != 0 && (pt.tid == 0 || th != nil) {
+			pt.send(th, n-1)
+		}
 		sr.mu.Lock()
+		sr.bg.Done()
 		pt.sent()
-		sr.mu.Unlock()
-	}()
-	if sig == 0 || (pt.tid != 0 && th == nil) {
+		if pt.gen != gen {
+			return
+		}
+	}
+	if pt.e.next == 0 {
+		pt.t = nil
 		return
 	}
-	// A timer has one queued signal: expiries while it is still pending
-	// only count as overruns (even for a real-time signal), which the
-	// queued siginfo's si_overrun follows.
-	if sr.isPending(p, th, sig) || sr.send(p, th, sig, si, nil) != sigQueued {
-		sr.mu.Lock()
-		pt.overrun += missed + 1
-		n := pt.overrun
-		sr.mu.Unlock()
-		if pt.code == siTimer {
-			sr.setOverrun(p, th, sig, pt.id, n)
-		}
-	} else {
-		sr.mu.Lock()
-		pt.consumed, pt.overrun = pt.overrun, missed
-		sr.mu.Unlock()
-	}
+	pt.t = time.AfterFunc(clk.wait(pt.e.next-now), func() { pt.fire(gen, clk) })
 }
 
-// setOverrun updates the overrun count in the pending siginfo of timer id.
-func (sr *sigRun) setOverrun(p *sigProc, th *sigThread, sig, id, n int) {
+// send posts pt's signal for an expiry, missed more having come since the
+// last one. While a POSIX timer's own signal is still queued, they count as
+// its overruns instead, as on Linux (send_sigqueue).
+func (pt *ptimer) send(th *sigThread, missed uint64) {
+	sr := pt.sr
+	si := sigInfo{code: pt.code, b: pt.value}
+	if pt.code == siTimer {
+		if sr.addOverrun(pt.p, th, pt.sig, pt.id, missed+1) {
+			return
+		}
+		si.a = uint64(uint32(pt.id)) | min(missed, math.MaxInt32)<<32
+	}
+	sr.send(pt.p, th, pt.sig, si, nil)
+}
+
+// addOverrun adds n to the overrun count of timer id's signal sig if it is
+// still queued, and reports whether it is.
+func (sr *sigRun) addOverrun(p *sigProc, th *sigThread, sig, id int, n uint64) bool {
 	q := &p.q
 	if th != nil {
 		q = &th.q
 	}
 	sr.sq.Lock()
 	defer sr.sq.Unlock()
-	if si := &q.info[sig-1]; q.bits&sigBit(sig) != 0 && si.code == siTimer && uint32(si.a) == uint32(id) {
-		si.a = uint64(uint32(id)) | uint64(uint32(n))<<32
+	if q.bits&sigBit(sig) == 0 {
+		return false
 	}
+	add := func(si *sigInfo) bool {
+		if si.code != siTimer || uint32(si.a) != uint32(id) {
+			return false
+		}
+		si.a = uint64(uint32(id)) | min(si.a>>32+n, math.MaxInt32)<<32
+		return true
+	}
+	if add(&q.info[sig-1]) {
+		return true
+	}
+	for i := range q.rt {
+		if q.rt[i].sig == sig && add(&q.rt[i].si) {
+			return true
+		}
+	}
+	return false
 }
 
 // durSat is sec seconds plus sub nanoseconds, saturated at the longest
@@ -216,6 +231,25 @@ func putPair(interval, value time.Duration, us bool) []byte {
 	return b
 }
 
+// itimerClock is the clock of interval timer which: CLOCK_MONOTONIC for
+// ITIMER_REAL, the process's user time for ITIMER_VIRTUAL and its CPU time
+// for ITIMER_PROF.
+func (g *dguest) itimerClock(which uint64) tclock {
+	if which == 0 {
+		return tclock{id: 1}
+	}
+	ps := g.ps
+	return tclock{cpus: runtime.NumCPU(), cpu: func() (time.Duration, bool) {
+		user, total := g.procCPU(ps)
+		if which == 1 {
+			return user, true
+		}
+		return total, true
+	}}
+}
+
+// itimer is the calling process's interval timer which; the caller holds
+// sr.mu.
 func (g *dguest) itimer(which uint64) *ptimer {
 	sr := g.sigs()
 	p := sr.procs[g.tgid]
@@ -224,7 +258,7 @@ func (g *dguest) itimer(which uint64) *ptimer {
 	}
 	if p.itimers[which] == nil {
 		sig := [3]int{sigALRM, sigVTALRM, sigPROF}[which]
-		p.itimers[which] = &ptimer{sr: sr, p: p, sig: sig, code: siKernel}
+		p.itimers[which] = &ptimer{sr: sr, p: p, sig: sig, code: siKernel, clock: g.itimerClock(which)}
 	}
 	return p.itimers[which]
 }
@@ -246,6 +280,7 @@ func sysSetitimer(g *dguest, a [6]uint64) int64 {
 			return sErr(lxEINVAL)
 		}
 	}
+	now := g.itimerClock(a[0]).read()
 	sr := g.sigs()
 	sr.mu.Lock()
 	pt := g.itimer(a[0])
@@ -253,8 +288,8 @@ func sysSetitimer(g *dguest, a [6]uint64) int64 {
 		sr.mu.Unlock()
 		return sErr(lxESRCH)
 	}
-	old := putPair(pt.interval, pt.remaining(), true)
-	pt.arm(value, interval, value == 0)
+	old := putPair(pt.e.interval, pt.remaining(now), true)
+	pt.arm(now, value, interval, false, value == 0)
 	sr.mu.Unlock()
 	if a[2] != 0 {
 		if err := g.writeMem(a[2], old); err != nil {
@@ -268,6 +303,7 @@ func sysGetitimer(g *dguest, a [6]uint64) int64 {
 	if a[0] > 2 {
 		return sErr(lxEINVAL)
 	}
+	now := g.itimerClock(a[0]).read()
 	sr := g.sigs()
 	sr.mu.Lock()
 	pt := g.itimer(a[0])
@@ -275,7 +311,7 @@ func sysGetitimer(g *dguest, a [6]uint64) int64 {
 		sr.mu.Unlock()
 		return sErr(lxESRCH)
 	}
-	cur := putPair(pt.interval, pt.remaining(), true)
+	cur := putPair(pt.e.interval, pt.remaining(now), true)
 	sr.mu.Unlock()
 	if err := g.writeMem(a[1], cur); err != nil {
 		return sErr(lxEFAULT)
@@ -283,21 +319,45 @@ func sysGetitimer(g *dguest, a [6]uint64) int64 {
 	return 0
 }
 
-func timerClockOK(clk int32) bool {
+// timerClock is the clock of a POSIX timer on clock id clk that thread g
+// creates: one every process reads alike, or a CPU-time clock as
+// cpuClockTarget names it (CLOCK_THREAD_CPUTIME_ID is g's).
+func (g *dguest) timerClock(clk int32) (tclock, lxErrno) {
 	switch clk {
-	case 0, 1, 2, 3, 7, 8, 9, 11: // REALTIME, MONOTONIC, CPU clocks, BOOTTIME, *_ALARM, TAI
-		return true
+	case 0, 1, 7, 8, 9, 11: // REALTIME, MONOTONIC, BOOTTIME, *_ALARM, TAI
+		return tclock{id: int64(clk)}, 0
 	}
-	return false
+	if !isCPUClock(clk) {
+		return tclock{}, lxEINVAL
+	}
+	which, t, ps, e := g.cpuClockTarget(clk, false)
+	if e != 0 {
+		return tclock{}, e
+	}
+	pick := func(user, total time.Duration) time.Duration {
+		if which == cpuclockVirt {
+			return user
+		}
+		return total
+	}
+	if t != nil {
+		return tclock{cpus: 1, cpu: func() (time.Duration, bool) {
+			user, total, ok := t.threadCPU()
+			return pick(user, total), ok
+		}}, 0
+	}
+	return tclock{cpus: runtime.NumCPU(), cpu: func() (time.Duration, bool) {
+		return pick(g.procCPU(ps)), true
+	}}, 0
 }
 
 func sysTimerCreate(g *dguest, a [6]uint64) int64 {
-	clk := int32(a[0])
-	if !timerClockOK(clk) {
-		return sErr(lxEINVAL)
+	clock, e := g.timerClock(int32(a[0]))
+	if e != 0 {
+		return sErr(e)
 	}
 	sr := g.sigs()
-	pt := &ptimer{sr: sr, sig: sigALRM, code: siTimer, clock: clk}
+	pt := &ptimer{sr: sr, sig: sigALRM, code: siTimer, clock: clock}
 	notify := int32(sigevSignal)
 	valueSet := false
 	if a[1] != 0 {
@@ -364,6 +424,26 @@ func (g *dguest) timer(id uint64) *ptimer {
 	return nil
 }
 
+// timerNow reads the clock of the calling process's POSIX timer id, and
+// returns it with sr.mu held, or nil (and sr.mu not held) if there is no
+// such timer.
+func (g *dguest) timerNow(id uint64) (*ptimer, tnow) {
+	sr := g.sigs()
+	sr.mu.Lock()
+	pt := g.timer(id)
+	sr.mu.Unlock()
+	if pt == nil {
+		return nil, tnow{}
+	}
+	now := pt.clock.read()
+	sr.mu.Lock()
+	if g.timer(id) != pt {
+		sr.mu.Unlock()
+		return nil, tnow{}
+	}
+	return pt, now
+}
+
 func (g *dguest) timerDelete(id int) bool {
 	sr := g.sigs()
 	sr.mu.Lock()
@@ -378,12 +458,12 @@ func (g *dguest) timerDelete(id int) bool {
 // settime re-arms POSIX timer pt, as arm does. It reports false when another
 // thread deleted pt while it waited for an expiry's send. The caller holds
 // sr.mu.
-func (pt *ptimer) settime(d, interval time.Duration, disarm bool) bool {
+func (pt *ptimer) settime(now tnow, d, interval time.Duration, abs, disarm bool) bool {
 	pt.stop()
 	if pt.p.timers[pt.id] != pt {
 		return false
 	}
-	pt.arm(d, interval, disarm)
+	pt.arm(now, d, interval, abs, disarm)
 	return true
 }
 
@@ -395,6 +475,9 @@ func (pt *ptimer) remove() bool {
 		return false
 	}
 	delete(pt.p.timers, pt.id)
+	pt.sr.sq.Lock()
+	delete(pt.p.overrunLast, pt.id)
+	pt.sr.sq.Unlock()
 	return true
 }
 
@@ -411,24 +494,13 @@ func sysTimerSettime(g *dguest, a [6]uint64) int64 {
 	if !ok1 || !ok2 {
 		return sErr(lxEINVAL)
 	}
-	disarm := value == 0
 	sr := g.sigs()
-	sr.mu.Lock()
-	pt := g.timer(a[0])
+	pt, now := g.timerNow(a[0])
 	if pt == nil {
-		sr.mu.Unlock()
 		return sErr(lxEINVAL)
 	}
-	if a[1]&timerAbstime != 0 && !disarm {
-		switch pt.clock {
-		case 0, 8, 11: // REALTIME, REALTIME_ALARM, TAI: the wall clock
-			value = time.Until(time.Unix(0, int64(value)))
-		default:
-			value -= monoNow()
-		}
-	}
-	old := putPair(pt.interval, pt.remaining(), false)
-	if !pt.settime(value, interval, disarm) {
+	old := putPair(pt.e.interval, pt.remaining(now), false)
+	if !pt.settime(now, value, interval, a[1]&timerAbstime != 0, value == 0) {
 		sr.mu.Unlock()
 		return sErr(lxEINVAL)
 	}
@@ -442,15 +514,12 @@ func sysTimerSettime(g *dguest, a [6]uint64) int64 {
 }
 
 func sysTimerGettime(g *dguest, a [6]uint64) int64 {
-	sr := g.sigs()
-	sr.mu.Lock()
-	pt := g.timer(a[0])
+	pt, now := g.timerNow(a[0])
 	if pt == nil {
-		sr.mu.Unlock()
 		return sErr(lxEINVAL)
 	}
-	cur := putPair(pt.interval, pt.remaining(), false)
-	sr.mu.Unlock()
+	cur := putPair(pt.e.interval, pt.remaining(now), false)
+	g.sigs().mu.Unlock()
 	if err := g.writeMem(a[1], cur); err != nil {
 		return sErr(lxEFAULT)
 	}
@@ -465,16 +534,9 @@ func sysTimerGetoverrun(g *dguest, a [6]uint64) int64 {
 	if pt == nil {
 		return sErr(lxEINVAL)
 	}
-	// It reports the signal last delivered: while a newer one waits, that is
-	// the one before it.
-	var th *sigThread
-	if pt.tid != 0 {
-		th = sr.threads[pt.tid]
-	}
-	if pt.sig != 0 && sr.isPending(pt.p, th, pt.sig) {
-		return int64(pt.consumed)
-	}
-	return int64(pt.overrun)
+	sr.sq.Lock()
+	defer sr.sq.Unlock()
+	return int64(pt.p.overrunLast[pt.id])
 }
 
 func sysTimerDelete(g *dguest, a [6]uint64) int64 {
