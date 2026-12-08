@@ -55,6 +55,10 @@ func TestTaskNamespaces(t *testing.T) { runC(t, "taskns.c", "ALL OK") }
 // kinds all or none, and never the caller's own user namespace.
 func TestSetnsAll(t *testing.T) { runC(t, "setnsall.c", "ALL OK") }
 
+// pid_for_children names a namespace unshare made only once it has had an
+// init.
+func TestPidForChildren(t *testing.T) { runC(t, "pidchild.c", "ALL OK") }
+
 // A thread cloned with CLONE_NEW* flags is in new namespaces of its own, one
 // cloned without CLONE_FS has its own working directory, and clone refuses
 // the flag combinations and the unprivileged caller Linux refuses.
@@ -222,6 +226,11 @@ func TestUserNamespaceMapOpener(t *testing.T) { runC(t, "idmapopen.c", "ALL OK")
 // initial one for device nodes and priorities, and only over files whose
 // owner the caller's namespace maps.
 func TestUserNamespaceCapabilities(t *testing.T) { runC(t, "nscaps.c", "ALL OK") }
+
+// A file's mode and explicit times are its owner's or CAP_FOWNER's to change,
+// a touch also anyone's who may write it; chmod and chown drop set-group-ID
+// for a caller outside the group without CAP_FSETID.
+func TestOwnerAttrs(t *testing.T) { runC(t, "ownerattr.c", "ALL OK") }
 
 // A mount covers the mounts below its mount point until it goes, and a root
 // moved onto / hides the old root's mounts from a chroot into it, its

@@ -37,13 +37,66 @@ func dacCredOf(c *creds) (dacCred, bool) {
 // mayChown is whether the caller may give an inode whose ids cur holds the
 // owner uid and group gid (noChange leaves one alone): EPERM if not.
 func (g *dguest) mayChown(cur lxStat, uid, gid uint32) lxErrno {
-	g.dfs.mu.Lock()
-	c, _ := dacCredOf(&g.ps.cred)
-	g.dfs.mu.Unlock()
+	c := g.attrCred()
 	if !dacChownOK(&c, cur.uid, cur.gid, uid, gid) {
 		return lxEPERM
 	}
 	return 0
+}
+
+// attrCred is the caller's file-access credentials for a change of an inode.
+func (g *dguest) attrCred() dacCred {
+	g.dfs.mu.Lock()
+	defer g.dfs.mu.Unlock()
+	c, _ := dacCredOf(&g.ps.cred)
+	return c
+}
+
+// maySetattr is setattr_prepare's check of a new mode (u.Mode) or new times
+// for an inode whose ids and mode cur holds, after a read-only mount's EROFS:
+// the caller must own it or hold CAP_FOWNER over its owner, else EPERM, or
+// for both times set to now (touch) may write it, else EACCES. A new mode
+// drops set-group-ID unless the caller is in the inode's group or holds
+// CAP_FSETID over it.
+func (g *dguest) maySetattr(ro bool, cur lxStat, u *core.AttrUpdate, touch bool) lxErrno {
+	if ro {
+		return lxEROFS
+	}
+	c := g.attrCred()
+	switch {
+	case dacOwnerOK(&c, cur.uid):
+	case !touch:
+		return lxEPERM
+	case !dacPermits(&c, cur.uid, cur.gid, cur.mode&0o7777, cur.mode&lxSIFMT == lxSIFDIR, mayWrite):
+		return lxEACCES
+	}
+	if u.Mode != nil && *u.Mode&0o2000 != 0 && !dacKeepsSgid(&c, cur.uid, cur.gid) {
+		m := *u.Mode &^ 0o2000
+		u.Mode = &m
+	}
+	return 0
+}
+
+// chownMode is the mode a chown leaves an inode whose ids and mode cur holds,
+// as notify_change's ATTR_KILL_SUID and setattr_should_drop_sgid: one not a
+// directory loses set-user-ID, and set-group-ID when group-executable or the
+// caller is neither in its group nor holds CAP_FSETID over it. Changing the
+// mode needs the caller to own the inode or hold CAP_FOWNER over its owner:
+// EPERM.
+func (g *dguest) chownMode(cur lxStat) (uint32, lxErrno) {
+	perm := cur.mode & 0o7777
+	if cur.mode&lxSIFMT == lxSIFDIR || perm&0o6000 == 0 {
+		return perm, 0
+	}
+	c := g.attrCred()
+	perm &^= 0o4000
+	if perm&0o010 != 0 || !dacKeepsSgid(&c, cur.uid, cur.gid) {
+		perm &^= 0o2000
+	}
+	if perm != cur.mode&0o7777 && !dacOwnerOK(&c, cur.uid) {
+		return 0, lxEPERM
+	}
+	return perm, 0
 }
 
 // ownerOf returns a host inode's guest owner and its Linux permission bits
