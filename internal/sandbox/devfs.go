@@ -34,12 +34,12 @@ func memDevOf(rdev uint64) (memDev, bool) {
 	return 0, false
 }
 
-// openMemDev opens a description of memory device m for the guest object node
-// n (a synthetic /dev node or one made by mknod), which answers its fstat and
+// openMemDev opens a description of memory device m for the guest object at
+// loc (a synthetic /dev node or one made by mknod), which answers its fstat and
 // attribute changes.
-func (g *dguest) openMemDev(m memDev, n core.Node, gp string) *dfile {
+func (g *dguest) openMemDev(m memDev, loc namespace.Loc, gp string) *dfile {
 	d := &dfile{gp: gp, stub: -1, ops: devOps{m: m}}
-	d.holdNode(n)
+	d.holdNode(loc)
 	return d
 }
 
@@ -256,7 +256,7 @@ func (g *dguest) openTTY(loc namespace.Loc, flags int64) (int64, bool) {
 // reopen of a device: a new description of the same device and guest object,
 // with a handle of its own on the object, which still reaches it unlinked.
 func (o devOps) reopen(g *dguest, d *dfile, _ int64) (*dfile, lxErrno) {
-	nd := &dfile{gp: d.gp, stub: -1, ops: o, sn: d.sn}
+	nd := &dfile{gp: d.gp, stub: -1, ops: o, sn: d.sn, spec: d.spec}
 	if du, ok := d.metaFile().(interface{ Dup() (core.File, error) }); ok {
 		nf, err := du.Dup()
 		if err != nil {

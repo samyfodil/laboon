@@ -160,7 +160,7 @@ func (inOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 {
 // watched inode and its device (the kernel's dev_t), and the user's mask. No
 // file handle follows, as for a filesystem without export operations, which
 // laboon's are (name_to_handle_at).
-func (inOps) fdinfo(_ *dguest, d *dfile) string {
+func (inOps) fdinfo(_ *dguest, _ *pidns, d *dfile) string {
 	in := d.fx.in
 	in.mu.Lock()
 	ws := make([]iwatch, 0, len(in.watch))
@@ -331,9 +331,10 @@ func epollFdinfo(g *dguest, regs []epollInfo) string {
 }
 
 // fdinfoer is a kind with lines of its own in /proc/<pid>/fdinfo/<fd>, after
-// the common ones, as Linux's show_fdinfo.
+// the common ones, as Linux's show_fdinfo, read through a proc instance of the
+// pid namespace in.
 type fdinfoer interface {
-	fdinfo(g *dguest, d *dfile) string
+	fdinfo(g *dguest, in *pidns, d *dfile) string
 }
 
 // eventfdIDs numbers eventfds, as Linux's eventfd_ida.
@@ -378,11 +379,11 @@ func eventfdInfo(n uint64, id int64, sem bool) string {
 	return fmt.Sprintf("eventfd-count: %16x\neventfd-id: %d\neventfd-semaphore: %d\n", n, id, s)
 }
 
-func (sfOps) fdinfo(_ *dguest, d *dfile) string {
+func (sfOps) fdinfo(_ *dguest, _ *pidns, d *dfile) string {
 	return fmt.Sprintf("sigmask:\t%016x\n", d.sf.mask.Load())
 }
 
-func (tfdOps) fdinfo(_ *dguest, d *dfile) string {
+func (tfdOps) fdinfo(_ *dguest, _ *pidns, d *dfile) string {
 	t := d.tfd
 	t.mu.Lock()
 	b := t.current()
@@ -392,11 +393,16 @@ func (tfdOps) fdinfo(_ *dguest, d *dfile) string {
 		clock, count, flags, le64(b[16:]), le64(b[24:]), le64(b), le64(b[8:]))
 }
 
-// fdinfo names the process in the reader's pid namespace, -1 once it is gone.
-func (pidOps) fdinfo(g *dguest, d *dfile) string {
-	nr := -1
-	if !d.px.ended() {
-		nr = g.nsPid(d.pid)
+// fdinfo names the process in the proc instance's pid namespace, as Linux's
+// pidfd_show_fdinfo: 0 when it is not there, -1 once it is reaped, and its pid
+// in each namespace from there down to its own.
+func (pidOps) fdinfo(g *dguest, in *pidns, d *dfile) string {
+	nr, ids := -1, "-1"
+	g.dfs.mu.Lock()
+	ps := g.dfs.pt[d.pid]
+	g.dfs.mu.Unlock()
+	if ps != nil && ps.exit == d.px {
+		nr, ids = g.pidIn(in, d.pid), g.pidsIn(in, ps.ns, d.pid)
 	}
-	return fmt.Sprintf("Pid:\t%d\nNSpid:\t%d\n", nr, nr)
+	return fmt.Sprintf("Pid:\t%d\nNSpid:\t%s\n", nr, ids)
 }

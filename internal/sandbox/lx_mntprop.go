@@ -322,12 +322,16 @@ func mountByFS(ms []dynMount, ns int, fsys core.FileSystem, p string) int {
 	return best
 }
 
-// hasMount is whether the mount id is attached in some mount namespace, not
-// unmounted.
-func (fs *dfs) hasMount(id int) bool {
+// mountAt is where the mount id is attached, and in which mount namespace;
+// false once it is unmounted.
+func (fs *dfs) mountAt(id int) (at string, ns int, ok bool) {
 	fs.dynMu.Lock()
 	defer fs.dynMu.Unlock()
-	return indexOfID(fs.dynMounts, id) >= 0
+	i := indexOfID(fs.dynMounts, id)
+	if i < 0 {
+		return "", 0, false
+	}
+	return fs.dynMounts[i].at, fs.dynMounts[i].ns, true
 }
 
 func indexOfID(ms []dynMount, id int) int {
