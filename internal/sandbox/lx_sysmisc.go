@@ -211,10 +211,24 @@ func (g *dguest) setUTS(domain bool, addr uint64, n int64) int64 {
 	return 0
 }
 
-// utsFile is /proc/sys/kernel/hostname or domainname: reads the current name,
-// and a write (by root) sets it, up to the first newline.
+// utsFile is /proc/sys/kernel/hostname or domainname: it reads the name of
+// the reader's UTS namespace and a write sets the writer's, up to the first
+// newline. A sysctl of the initial namespace's table, it is the global
+// root's: a write open and a write by any other euid are refused, and no
+// capability counts (sysctl_perm).
 func utsFile(domain bool) *pnode {
+	byRoot := func(g *dguest) bool {
+		g.dfs.mu.Lock()
+		defer g.dfs.mu.Unlock()
+		return g.ps.cred.euid == 0
+	}
 	return &pnode{kind: pFile, perm: 0o644, write: true,
+		mayOpen: func(o *dguest, write bool) lxErrno {
+			if write && !byRoot(o) {
+				return lxEACCES
+			}
+			return 0
+		},
 		gen: func(r *dguest) []byte {
 			node, dom := r.utsNS().get()
 			if domain {
@@ -223,7 +237,7 @@ func utsFile(domain bool) *pnode {
 			return []byte(node + "\n")
 		},
 		put: func(w *dguest, _ *opener, b []byte) lxErrno {
-			if !w.ps.cred.capable(capSysAdmin) {
+			if !byRoot(w) {
 				return lxEPERM
 			}
 			name, _, _ := strings.Cut(string(b), "\n")

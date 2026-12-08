@@ -240,6 +240,10 @@ func TestUserNamespaceCapabilities(t *testing.T) { runC(t, "nscaps.c", "ALL OK")
 // that made it as well as in the caller's own.
 func TestCgroupNamespaceOwner(t *testing.T) { runC(t, "cgnsowner.c", "ALL OK") }
 
+// /proc/sys/kernel/hostname and domainname are the global root's to write,
+// by its euid alone, as sysctls of the initial namespace's table.
+func TestUTSSysctls(t *testing.T) { runC(t, "utssysctl.c", "ALL OK") }
+
 // A file's mode and explicit times are its owner's or CAP_FOWNER's to change,
 // a touch also anyone's who may write it; chmod and chown drop set-group-ID
 // for a caller outside the group without CAP_FSETID.
