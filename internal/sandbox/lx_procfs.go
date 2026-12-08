@@ -127,17 +127,23 @@ func (g *dguest) exeNode(exe string, pin *dfile) *pnode {
 
 // heldPath is the path g reads a link to the held l, reached at name, as, as
 // Linux's d_path: from g's root where a name reaches it now, from its mount's
-// root once umount2 detached that mount, and marked deleted when no name in
-// its mount reaches it.
+// root once umount2 or the end of its mount namespace detached that mount,
+// from the root of another mount namespace its mount is in, and marked
+// deleted when no name in its mount reaches it.
 func (g *dguest) heldPath(name string, l namespace.Loc) string {
-	if m := l.Mnt; m != nil && m.ID != 0 && !g.dfs.hasMount(m.ID) {
-		p := l.Path
-		at, ok := g.vns().LocateIn(m, l)
-		if ok {
-			p = at.Path
+	if m := l.Mnt; m != nil && m.ID != 0 {
+		if at, ns, ok := g.dfs.mountAt(m.ID); !ok || ns != g.mntns() {
+			p := l.Path
+			loc, found := g.vns().LocateIn(m, l)
+			if found {
+				p = loc.Path
+			}
+			rel, _ := below(p, m.Path)
+			if !ok {
+				at = "/"
+			}
+			return joinRel(at, rel) + deleted(!found)
 		}
-		rel, _ := below(p, m.Path)
-		return "/" + strings.TrimPrefix(rel, "/") + deleted(!ok)
 	}
 	p, ok := name, g.reaches(name, l.Node)
 	if !ok {
@@ -662,7 +668,7 @@ func (g *dguest) reopen(d *dfile, flags int64) (*dfile, lxErrno) {
 			if err != nil {
 				return nil, osErrno(err)
 			}
-			return g.openMemDev(devNull, loc.Node, "/dev/null"), 0
+			return g.openMemDev(devNull, loc, "/dev/null"), 0
 		}
 		if f, e := dupMode(h, acc); e == 0 {
 			return &dfile{f: f, stub: -1, ops: hostStreamOps{}}, 0
@@ -763,7 +769,7 @@ func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
 		if !ok {
 			return sErr(lxENXIO), true
 		}
-		d = g.openMemDev(m, loc.Node, gp)
+		d = g.openMemDev(m, loc, gp)
 	case pFdObj:
 		if d, e = g.reopen(n.fd, flags); e != 0 {
 			return sErr(e), true
@@ -1061,6 +1067,12 @@ func (g *dguest) fdNode(d *dfile) *pnode {
 		return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: name}
 	}
 	if (d.held() || d.mem != nil || d.fx.opath) && strings.HasPrefix(name, "/") {
+		if l, ok := d.specLoc(name); ok {
+			if at, ok := g.vns().Locate(l); ok {
+				return jlink(g.heldPath(name, l), at)
+			}
+			return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: g.heldPath(name, l)}
+		}
 		if g.pseudoMount(name) {
 			return plink(name)
 		}

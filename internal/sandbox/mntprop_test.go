@@ -251,3 +251,9 @@ func TestExeLinkDetached(t *testing.T) { runC(t, "exelink.c", "ALL OK") }
 // mount's new place, marked deleted once removed; following the link reaches
 // the object.
 func TestFdLinkDetached(t *testing.T) { runC(t, "fdlink.c", "ALL OK") }
+
+// /proc/self/fd/<n> of a FIFO, a device and an O_PATH socket reads as Linux's
+// d_path of the open object too: within a mount detached by umount2 or by the
+// end of its mount namespace, at its path in a namespace the task left, below
+// the reader's chroot; following the link reaches the object.
+func TestFdLinkSpecial(t *testing.T) { runC(t, "fdspecial.c", "ALL OK") }

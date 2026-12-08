@@ -134,7 +134,7 @@ func (pipeOps) reopen(g *dguest, d *dfile, flags int64) (*dfile, lxErrno) {
 			return nil, e
 		}
 		p.io.open(acc)
-		nd := &dfile{f: f, gp: d.gp, stub: -1, pipe: p}
+		nd := &dfile{f: f, gp: d.gp, stub: -1, pipe: p, spec: d.spec}
 		nd.fx.oflags, nd.fx.hasFlags = acc, true
 		return nd, 0
 	}

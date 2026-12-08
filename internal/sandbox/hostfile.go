@@ -139,6 +139,17 @@ func (d *dfile) fileLoc(name string) (namespace.Loc, bool) {
 	return namespace.Loc{FS: d.nfs, Node: d.vn, Path: name, Mnt: d.vmnt}, true
 }
 
+// specLoc is the node the FIFO or device d was opened through by path, with
+// its filesystem and mount; false for a description with none.
+func (d *dfile) specLoc(name string) (namespace.Loc, bool) {
+	if d.spec.Node == nil {
+		return namespace.Loc{}, false
+	}
+	l := d.spec
+	l.Path = name
+	return l, true
+}
+
 // pinVn pins the node d was opened through, so it reaches d's object once no
 // name does.
 func (d *dfile) pinVn() {
