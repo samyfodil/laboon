@@ -452,6 +452,8 @@ func pseudoNode(n core.Node) (pn *pnode, pure bool) {
 		return n.n, true
 	case *devNodeU:
 		return n.syn, n.ov == nil
+	case *heldNode:
+		return &pnode{kind: pFdObj, perm: 0o777, fd: n.d}, true
 	}
 	return nil, false
 }
@@ -719,6 +721,9 @@ func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
 	if e != 0 {
 		return sErr(e), true
 	}
+	if h, ok := loc.Node.(*heldNode); ok && !h.live() {
+		return sErr(lxENOENT), true
+	}
 	wr := flags&lxOAccmod != lxORdonly
 	if flags&lxOCreat != 0 && flags&lxOExcl != 0 {
 		return sErr(lxEEXIST), true
@@ -764,7 +769,7 @@ func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
 				return sErr(e), true
 			}
 		}
-		d = &dfile{gp: gp, stub: -1, mem: m}
+		d = &dfile{gp: gp, stub: -1, mem: m, spec: loc}
 		if n.open != nil {
 			m.gen = n.open(g, d)
 		}
@@ -801,7 +806,7 @@ func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
 		if !magicTarget(n.target) {
 			return sErr(lxELOOP), true
 		}
-		d = &dfile{gp: gp, stub: -1, mem: &memFile{n: n, id: loc.Node.ID(), name: path.Base(gp), rd: true}}
+		d = &dfile{gp: gp, stub: -1, mem: &memFile{n: n, id: loc.Node.ID(), name: path.Base(gp), rd: true}, spec: loc}
 		if isNsLink(n) && isNetLink(n) && (n.pins || g.mayEnterNetns(n.netns)) && !d.netPin.hold(g.dfs, n.netns) {
 			return sErr(lxENOENT), true // the namespace the walk found has ended
 		}
@@ -1069,22 +1074,33 @@ func darwinRdev(r uint64) uint64 {
 
 // fdNode is the magic link /proc/<pid>/fd/<n> to d as g reads it: one to a
 // path-backed object reads as Linux's d_path of it (heldPath) and leads to the
-// object; a pipe, socket, stdio, or unnamed file is a pFdObj, which open
-// reopens.
+// object; a pipe, socket, stdio, namespace, or unnamed file is a pFdObj, as is
+// a file no name reaches: a walk through it lands on the object (objLoc),
+// whose open reopens it. An O_PATH descriptor of such an object reads as it.
 func (g *dguest) fdNode(d *dfile) *pnode {
+	if h, ok := d.path.Node.(*heldNode); ok {
+		if !h.live() {
+			return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: h.target}
+		}
+		return g.fdNode(h.d)
+	}
+	obj := func(target string) *pnode {
+		l := g.objLoc(d, target)
+		return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: target, jump: &l}
+	}
 	name := d.name()
+	if n := d.nsLink(); n != nil {
+		return obj(n.target)
+	}
 	if d.fx.unnamed && strings.HasPrefix(name, "/") {
-		return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: name}
+		return obj(name)
 	}
 	if (d.held() || d.mem != nil || d.fx.opath) && strings.HasPrefix(name, "/") {
 		if l, ok := d.specLoc(name); ok {
 			if at, ok := g.vns().Locate(l); ok {
 				return jlink(g.heldPath(name, l), at)
 			}
-			return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: g.heldPath(name, l)}
-		}
-		if g.pseudoMount(name) {
-			return plink(name)
+			return obj(g.heldPath(name, l))
 		}
 		if l, ok := d.heldDir(); ok {
 			return jlink(g.heldPath(name, l), l)
@@ -1100,7 +1116,10 @@ func (g *dguest) fdNode(d *dfile) *pnode {
 			// stat(/proc/self/fd/<n>) agree the way a runtime's fifo check expects.
 			l := d.path
 			l.Path = name
-			return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: g.heldPath(name, l)}
+			return obj(g.heldPath(name, l))
+		}
+		if g.pseudoMount(name) {
+			return plink(name)
 		}
 		if !d.held() {
 			return plink(name) // a memfd named by a path: no host object to reopen
@@ -1130,9 +1149,9 @@ func (g *dguest) fdNode(d *dfile) *pnode {
 		}
 		// The name is gone, or names another object now, but the descriptor
 		// still pins the object: reopen it.
-		return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: name + " (deleted)"}
+		return obj(name + " (deleted)")
 	}
-	return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: g.fdTarget(d)}
+	return obj(g.fdTarget(d))
 }
 
 // heldDir is the directory d holds, an opened directory or an O_PATH one.

@@ -390,7 +390,7 @@ func (g *dguest) openOnce(dirfd int64, p string, how *openHow) (fd int64) {
 		if !isDir {
 			return sErr(lxENOTDIR)
 		}
-		return g.openTmpfile(gp, flags, int64(how.mode))
+		return g.openTmpfile(loc, flags, int64(how.mode))
 	}
 	wr := flags&lxOAccmod != lxORdonly
 	if isDir {
@@ -580,7 +580,7 @@ func (g *dguest) openVirtualDev(loc namespace.Loc, flags int64) int64 {
 	if m, ok := memDevOf(a.Rdev); ok {
 		return g.installD(g.openMemDev(m, loc, gp), flags)
 	}
-	if fd, ok := g.openTermDev(a.Rdev, flags); ok {
+	if fd, ok := g.openTermDev(loc, a.Rdev, flags); ok {
 		return fd
 	}
 	d := &dfile{gp: gp, stub: -1}
@@ -696,16 +696,18 @@ func (g *dguest) createFile(at namespace.Loc, flags, mode int64) int64 {
 	return fd
 }
 
-// openTmpfile makes an O_TMPFILE file: a host temp file, unlinked at once, that
-// linkat(AT_EMPTY_PATH) can later give a name (by cloning it).
-func (g *dguest) openTmpfile(dir string, flags, mode int64) int64 {
+// openTmpfile makes an O_TMPFILE file in the directory at dir: a host temp
+// file, unlinked at once, that linkat(AT_EMPTY_PATH) can later give a name (by
+// cloning it).
+func (g *dguest) openTmpfile(dir namespace.Loc, flags, mode int64) int64 {
 	if flags&lxOAccmod == lxORdonly {
 		return sErr(lxEINVAL)
 	}
-	d, e := g.anonDesc(path.Join(dir, "#tmpfile"), g.createPerm(mode))
+	d, e := g.anonDesc(path.Join(dir.Path, "#tmpfile"), g.createPerm(mode))
 	if e != 0 {
 		return sErr(e)
 	}
+	d.vmnt = dir.Mnt
 	return g.installD(d, flags)
 }
 
@@ -747,6 +749,12 @@ func (g *dguest) describe(loc namespace.Loc, nf core.File, gp string) (*dfile, l
 // reopen too.
 func (g *dguest) reopenPath(d *dfile, flags int64) (*dfile, lxErrno) {
 	loc := d.path
+	if h, ok := loc.Node.(*heldNode); ok {
+		if !h.live() {
+			return nil, lxENOENT
+		}
+		return g.reopen(h.d, flags)
+	}
 	switch loc.Node.Kind() {
 	case core.Symlink:
 		return nil, lxELOOP

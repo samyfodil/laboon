@@ -452,6 +452,9 @@ func (ns *Namespace) mountAt(p string) *Mount {
 // mountFor is the mount of this view the location l is in: its own, the one
 // with its mount's id for a location held from another view, else the mount
 // with l's filesystem nearest above its path, else the one a walk is in there.
+// A non-directory whose mount this view does not have (one detached, another
+// namespace's, an embedder's internal mount) stays in that mount, as no walk
+// goes on from it.
 func (ns *Namespace) mountFor(l Loc) *Mount {
 	if m := l.Mnt; m != nil {
 		if m.view == ns.view {
@@ -459,6 +462,9 @@ func (ns *Namespace) mountFor(l Loc) *Mount {
 		}
 		if c := ns.byID[m.ID]; m.ID != 0 && c != nil {
 			return c
+		}
+		if m.ID != 0 && l.Node != nil && l.Node.Kind() != Dir {
+			return m
 		}
 	}
 	p := "/" + clean(l.Path)

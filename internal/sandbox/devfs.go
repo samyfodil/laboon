@@ -4,7 +4,6 @@ package sandbox
 
 import (
 	"crypto/rand"
-	"strconv"
 
 	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/internal/namespace"
@@ -220,24 +219,25 @@ func (devOps) fsync(*dguest, *dfile, bool) int64                    { return sEr
 func (devOps) setFlags(*dguest, *dfile, int64)                      {}
 func (devOps) release(d *dfile)                                     { d.releaseAll() }
 
-// openTermDev opens the terminal device numbered rdev: the pty multiplexor,
-// the controlling terminal, or a pty slave. ok is false for any other device.
-func (g *dguest) openTermDev(rdev uint64, flags int64) (int64, bool) {
+// openTermDev opens the terminal device numbered rdev, through the node at
+// loc: the pty multiplexor, the controlling terminal, or a pty slave. ok is
+// false for any other device.
+func (g *dguest) openTermDev(loc namespace.Loc, rdev uint64, flags int64) (int64, bool) {
 	switch major, minor := lxMajor(rdev), lxMinor(rdev); {
 	case major == 5 && minor == 2:
-		return g.openPtmx(flags), true
+		return g.openPtmx(loc, flags), true
 	case major == 5 && minor == 0:
 		d := g.term.cttyOf(g.mySid())
 		if d == nil {
 			return sErr(lxENXIO), true
 		}
-		return g.openSlave(d, "/dev/tty", flags|lxONoctty), true
+		return g.openSlave(d, loc, flags|lxONoctty), true
 	case major == 136:
 		d := g.term.dev(int(minor))
 		if d == nil {
 			return sErr(lxENOENT), true
 		}
-		return g.openSlave(d, "/dev/pts/"+strconv.Itoa(int(minor)), flags), true
+		return g.openSlave(d, loc, flags), true
 	}
 	return 0, false
 }
@@ -250,7 +250,7 @@ func (g *dguest) openTTY(loc namespace.Loc, flags int64) (int64, bool) {
 	if !ok || e != 0 || n.kind != pDev {
 		return 0, false
 	}
-	return g.openTermDev(n.rdev, flags)
+	return g.openTermDev(loc, n.rdev, flags)
 }
 
 // reopen of a device: a new description of the same device and guest object,

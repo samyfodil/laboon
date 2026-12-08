@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/samyfodil/laboon/core"
+	"github.com/samyfodil/laboon/internal/namespace"
 )
 
 // Guest terminals are supervisor objects: a pty pair (/dev/ptmx, /dev/pts/N)
@@ -212,7 +213,7 @@ func (g *dguest) myGroup() (pgid, sid int) {
 	return g.ps.pgid, g.ps.sid
 }
 
-func (g *dguest) openPtmx(flags int64) int64 {
+func (g *dguest) openPtmx(at namespace.Loc, flags int64) int64 {
 	d, e := g.newTTY()
 	if e != 0 {
 		return sErr(e)
@@ -220,12 +221,13 @@ func (g *dguest) openPtmx(flags int64) int64 {
 	d.mu.Lock()
 	d.locked, d.masters = true, 1
 	d.mu.Unlock()
-	return g.installTTY(&dfile{gp: "/dev/ptmx", stub: -1, pty: &ptmx{dev: d, master: true}}, flags)
+	return g.installTTY(&dfile{gp: at.Path, stub: -1, pty: &ptmx{dev: d, master: true}, spec: at}, flags)
 }
 
-// openSlave opens a slave side of d named gp. Without O_NOCTTY a session
-// leader with no controlling terminal acquires d, as on Linux.
-func (g *dguest) openSlave(d *ttyDev, gp string, flags int64) int64 {
+// openSlave opens a slave side of d through the node at, or by its name for
+// a location without one. Without O_NOCTTY a session leader with no
+// controlling terminal acquires d, as on Linux.
+func (g *dguest) openSlave(d *ttyDev, at namespace.Loc, flags int64) int64 {
 	d.mu.Lock()
 	if d.locked || d.hungup && d.con == nil {
 		d.mu.Unlock()
@@ -235,7 +237,7 @@ func (g *dguest) openSlave(d *ttyDev, gp string, flags int64) int64 {
 	d.slaveSeen = true
 	d.touch()
 	d.mu.Unlock()
-	fd := g.installTTY(&dfile{gp: gp, stub: -1, pty: &ptmx{dev: d}}, flags)
+	fd := g.installTTY(&dfile{gp: at.Path, stub: -1, pty: &ptmx{dev: d}, spec: at}, flags)
 	if fd >= 0 && flags&lxONoctty == 0 {
 		g.acquireCtty(d, false)
 	}
@@ -340,9 +342,13 @@ func (ptyOps) setattr(g *dguest, d *dfile, u core.AttrUpdate) lxErrno {
 
 func (ptyOps) release(d *dfile) { d.releaseAll() }
 
-// ptyStat is fstat of a terminal description: the device its name resolves
-// to, so it matches stat of that name (ttyname compares the two).
+// ptyStat is fstat of a terminal description: the node it was opened
+// through, else the device its name resolves to, so it matches stat of that
+// name (ttyname compares the two).
 func (g *dguest) ptyStat(d *dfile) (lxStat, lxErrno) {
+	if d.spec.Node != nil {
+		return g.statLoc(d.spec)
+	}
 	return g.statGuest(d.gp)
 }
 
@@ -665,7 +671,7 @@ func (g *dguest) ptyIoctl(df *dfile, req, arg uint64) int64 {
 			if locked {
 				return sErr(lxEIO)
 			}
-			return g.openSlave(d, d.name(), int64(arg)|lxONoctty)
+			return g.openSlave(d, namespace.Loc{Path: d.name()}, int64(arg)|lxONoctty)
 		}
 	} else {
 		switch req {
