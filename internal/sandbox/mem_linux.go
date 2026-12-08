@@ -75,8 +75,16 @@ type memProc struct {
 
 	names  map[uint64]fileName       // what /proc/<pid>/maps shows for a mapped file, by mapWhat.id
 	nameID map[fileName]uint64       // names' keys, by name
-	shm    map[uint64]*shmAttach     // SysV segments attached, by address
+	shm    map[uint64]*shmAttach     // SysV segments attached, by cookie
 	semadj map[semKey]map[uint16]int // SEM_UNDO adjustments, by set and semaphore
+
+	// The mappings of the SysV attachments, sorted, and what they did to
+	// their segments' counts, for settleShm to apply once mu is released
+	// (shm_linux.go).
+	shmVmas   []shmVma
+	shmEv     []shmEv
+	shmQueued atomic.Bool
+	shmSettle sync.Mutex
 }
 
 func newMemProc(pid int) *memProc {
@@ -113,7 +121,7 @@ func (m *memProc) release(g *dguest) {
 	m.mu.Lock()
 	m.refs--
 	last := m.refs == 0
-	ipc := len(m.shm) > 0 || len(m.semadj) > 0
+	ipc := len(m.shm) > 0 || len(m.shmEv) > 0 || len(m.semadj) > 0
 	if last {
 		m.dropShMaps(g.dfs)
 	}

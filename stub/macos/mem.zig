@@ -1161,7 +1161,11 @@ fn noforkAt(addr: u64) bool {
     return false;
 }
 
+// vmaMove moves the entries in [lo, hi) to start at to, splitting one that
+// reaches past either end: what lies outside stays.
 fn vmaMove(lo: u64, hi: u64, to: u64) void {
+    vmaSplitAt(lo);
+    vmaSplitAt(hi);
     for (vmas.items) |*e| {
         if (e.lo >= lo and e.hi <= hi) {
             e.lo = e.lo - lo + to;

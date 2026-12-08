@@ -91,6 +91,7 @@ func (g *dguest) advise(nr uintptr, a [6]uint64) int64 {
 
 func (g *dguest) sysBrk(want uint64) int64 {
 	m := g.mp
+	defer g.settleShm()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	g.awaitFork()
@@ -103,6 +104,7 @@ func (g *dguest) sysBrk(want uint64) int64 {
 		if end, cur := alignUp(want), alignUp(m.brk); end < cur {
 			g.host(unix.SYS_MUNMAP, end, cur-end)
 			g.untrack(end, cur-end)
+			m.shmCut(end, cur)
 		}
 		m.brk = want
 		return int64(want)
@@ -133,6 +135,7 @@ func (g *dguest) mmap(a [6]uint64) (r int64) {
 	if prot&unix.PROT_WRITE != 0 && prot&unix.PROT_EXEC != 0 && g.cfg.RejectRWX {
 		return sErr(lxEACCES) // W^X
 	}
+	defer g.settleShm()
 	g.mp.mu.Lock()
 	defer g.mp.mu.Unlock()
 	g.awaitFork()
@@ -149,6 +152,11 @@ func (g *dguest) mmap(a [6]uint64) (r int64) {
 	}
 	if flags&unix.MAP_FIXED != 0 {
 		g.parkSpecial(addr, addr+alignUp(length))
+		defer func() {
+			if r >= 0 {
+				g.mp.shmCut(addr, addr+alignUp(length))
+			}
+		}()
 		// The file mappings a fixed mapping replaces leave the table first and
 		// are released once it took, or come back if it did not.
 		if old := g.mp.takeShMaps(addr, addr+alignUp(length)); !old.empty() {
@@ -200,6 +208,7 @@ func (g *dguest) notReserved(r int64, length uint64) int64 {
 }
 
 func (g *dguest) munmap(addr, length uint64) int64 {
+	defer g.settleShm()
 	g.mp.mu.Lock()
 	defer g.mp.mu.Unlock()
 	g.awaitFork()
@@ -216,6 +225,9 @@ func (g *dguest) munmap(addr, length uint64) int64 {
 		g.unmapOwnStackLocked(g.hostUnmap)
 	}
 	gone := g.untrack(addr, length)
+	if addr%pageSize == 0 {
+		g.mp.shmCut(addr, addr+alignUp(length))
+	}
 	g.mp.removeShMap(addr, addr+alignUp(length), g.dfs) // release any shared backing this unmaps
 	g.dropFileCode(addr, length)
 	g.parkSpecial(addr, addr+alignUp(length))
@@ -275,12 +287,14 @@ func (g *dguest) unmapOwnStackLocked(unmap func(a, n uint64)) {
 // mprotect enforces W^X: memory becomes executable only through
 // installCode, which rewrites its current contents first.
 func (g *dguest) mprotect(addr, length, prot uint64) (r int64) {
+	defer g.settleShm()
 	g.mp.mu.Lock()
 	defer g.mp.mu.Unlock()
 	g.awaitFork()
 	defer func() {
 		if r == 0 {
 			g.notePerm(addr, length, prot)
+			g.mp.shmProt(addr, addr+alignUp(length), prot)
 		}
 	}()
 	if g.isReserved(addr, length) || addr%pageSize != 0 {
@@ -503,6 +517,7 @@ func (pm *stubPages) close() {
 
 func (g *dguest) mremap(a [6]uint64) int64 {
 	old, oldLen, newLen, flags := a[0], a[1], a[2], a[3]
+	defer g.settleShm()
 	g.mp.mu.Lock()
 	defer g.mp.mu.Unlock()
 	g.awaitFork()
@@ -541,6 +556,7 @@ func (g *dguest) mremap(a [6]uint64) int64 {
 		g.untrack(old, oldLen)
 	}
 	g.dropFileCode(old, oldLen)
+	g.mp.shmRemap(old, oldLen, newLen, flags, uint64(r))
 	if g.movedSpecial(old, oldLen, uint64(r)) {
 		return r
 	}
@@ -1107,14 +1123,6 @@ func (g *dguest) installFileCode(addr uint64, fd int, src *codeSource, off, n, i
 	}
 	return g.protectTail(addr, inFile, n, prot)
 }
-
-// The macOS stub's SysV attach requests: the Linux stub makes none, so the
-// table entries for them are never reached.
-const (
-	lcShmat       = 0x4c430003
-	lcShmAttached = 0x4c430004
-	lcShmGone     = 0x4c430005
-)
 
 // stubFiles tracks host fds lent to stubs, which the Linux stub does not
 // cache: a passed fd is closed once mapped.
