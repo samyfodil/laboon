@@ -62,10 +62,16 @@ const (
 	cgroupMagic = 0x63677270
 	tmpfsMagic  = 0x01021994
 	devptsMagic = 0x1cd1
+	mqueueMagic = 0x19800202
 	nsfsMagic   = 0x6e736673
 )
 
 func (f *pnodeFS) fsType() uint64 { return f.magic }
+
+// StatFS is simple_statfs's: the type and the page size, no counts.
+func (f *pnodeFS) StatFS(core.Node) (core.StatFS, error) {
+	return core.StatFS{Bsize: 4096, Type: f.magic}, nil
+}
 
 // cgroupFS is a cgroup2 mount's root cgroup, if f is one.
 func cgroupFS(f core.FileSystem) (string, bool) {
@@ -79,7 +85,7 @@ func cgroupFS(f core.FileSystem) (string, bool) {
 // newCgroupFS is a cgroup2 mount at base showing the hierarchy from the
 // cgroup at cg.
 func newCgroupFS(s *cgStore, cg, base string) *pnodeFS {
-	f := newPnodeFS(s.dirNode(cg), devSys, cgroupMagic, base)
+	f := newPnodeFS(s.dirNode(cg), devCgroup, cgroupMagic, base)
 	f.cg = cg
 	return f
 }
@@ -270,6 +276,19 @@ func (f *devFS) synNode(p string, n *pnode) *devNodeU {
 	return &devNodeU{fs: f, p: p, syn: n, id: pnodeID(f.dev, p, n)}
 }
 
+func (f *devFS) fsType() uint64 { return tmpfsMagic }
+
+// StatFS is devtmpfs's: a tmpfs of half the memory, in pages and in inodes.
+func (f *devFS) StatFS(core.Node) (core.StatFS, error) {
+	n := memStats().total / 2 / 4096
+	ents, err := f.ReadDir(f.Root())
+	if err != nil {
+		return core.StatFS{}, err
+	}
+	used := min(n, uint64(len(ents))+1)
+	return core.StatFS{Bsize: 4096, Blocks: n, Bfree: n, Bavail: n, Files: n, Ffree: n - used, Type: tmpfsMagic}, nil
+}
+
 func (f *devFS) Root() core.Node {
 	return &devNodeU{fs: f, p: "/dev", syn: f.syn, ov: f.ovDev, id: pnodeID(f.dev, "/dev", f.syn)}
 }
@@ -387,7 +406,9 @@ func (n *devNodeU) Kind() core.Kind {
 }
 func (n *devNodeU) Stat() (core.Attr, error) {
 	if n.syn != nil {
-		return pnodeAttr(n.syn, n.fs.born), nil
+		a := pnodeAttr(n.syn, n.fs.born)
+		a.Btime = n.fs.born
+		return a, nil
 	}
 	return n.ov.Stat()
 }

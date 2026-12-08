@@ -369,3 +369,10 @@ func TestOpathHeldObject(t *testing.T) { runC(t, "opathheld.c", "ALL OK") }
 // An O_PATH descriptor of a namespace file reopens through its link as the
 // nsfs file, by its name or through a bind of it.
 func TestNsFileReopen(t *testing.T) { runC(t, "nsreopen.c", "ALL OK") }
+
+// /dev and its submounts are the filesystems Linux mounts there, by statfs,
+// st_dev (mountinfo's, each devpts instance its own) and statx's birth time
+// (only a filesystem keeping one reports it); a bind of /dev without MS_REC
+// leaves /dev/pts's contents behind; every anonymous-inode file is
+// anon_inodefs's one inode.
+func TestDevFS(t *testing.T) { runC(t, "devfs.c", "ALL OK") }

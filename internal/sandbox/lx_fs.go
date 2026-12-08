@@ -381,7 +381,7 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 		case "/dev":
 			return dev
 		case "/dev/pts":
-			return newPnodeFS(g.ptsDir(), devDevtmp, devptsMagic, at)
+			return newPnodeFS(g.ptsDir(), devPts, devptsMagic, at)
 		}
 		return nil
 	}
@@ -2359,8 +2359,9 @@ func (g *dguest) readlinkGuest(gp string) (string, lxErrno) {
 }
 
 // statx fills a linux struct statx (256 bytes). The mask argument is
-// advisory, as Linux's: every basic field and btime is always reported, and the
-// mount's id, its unique one when asked for.
+// advisory, as Linux's: every basic field is always reported, the birth time
+// when the filesystem keeps one, and the mount's id, its unique one when asked
+// for.
 func (g *dguest) statx(dirfd int64, pathAddr uint64, flags int64, mask, bufAddr uint64) int64 {
 	if mask&lxStatxReserved != 0 {
 		return sErr(lxEINVAL)

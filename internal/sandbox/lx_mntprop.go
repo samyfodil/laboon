@@ -841,9 +841,9 @@ func (fs *dfs) baseMounts() {
 		{-1, "/", fs.overlay, mntDesc{fstype: "overlay", source: "overlay", opts: "rw,relatime", super: "rw"}},
 		{0, "/proc", nil, mntDesc{fstype: "proc", source: "proc", opts: pseudo, super: "rw", dev: devProc}},
 		{0, "/sys", nil, mntDesc{fstype: "sysfs", source: "sysfs", opts: "ro,nosuid,nodev,noexec,relatime", super: "ro", dev: devSys}},
-		{2, cgRoot, nil, mntDesc{fstype: "cgroup2", source: "cgroup2", opts: "ro,nosuid,nodev,noexec,relatime", super: "rw,nsdelegate", dev: lxMakedev(0, 26)}},
+		{2, cgRoot, nil, mntDesc{fstype: "cgroup2", source: "cgroup2", opts: "ro,nosuid,nodev,noexec,relatime", super: "rw,nsdelegate", dev: devCgroup}},
 		{0, "/dev", nil, mntDesc{fstype: "devtmpfs", source: "devtmpfs", opts: "rw,nosuid,relatime", super: "rw,mode=755", dev: devDevtmp}},
-		{4, "/dev/pts", nil, mntDesc{fstype: "devpts", source: "devpts", opts: "rw,nosuid,noexec,relatime", super: "rw,gid=5,mode=620,ptmxmode=000", dev: lxMakedev(0, 23)}},
+		{4, "/dev/pts", nil, mntDesc{fstype: "devpts", source: "devpts", opts: "rw,nosuid,noexec,relatime", super: "rw,gid=5,mode=620,ptmxmode=000", dev: devPts}},
 	}
 	if shm := fs.shmFS(); shm != nil {
 		list = append(list, base{4, "/dev/shm", shm, mntDesc{fstype: "tmpfs", source: "shm", opts: "rw,nosuid,nodev", super: "rw"}})
