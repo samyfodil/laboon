@@ -123,16 +123,20 @@ int main(void) {
     int st = in(parentOwned);
     CHECK(st == 0, "the namespaces the parent user namespace owns: step %d", st);
 
-    int p[2];
-    CHECK(pipe(p) == 0, "pipe");
+    int p[2], ready[2];
+    CHECK(pipe(p) == 0 && pipe(ready) == 0, "pipes");
     other = fork();
     if (other == 0) {
         char c;
         if (setresuid(1234, 1234, 1234) != 0) _exit(1);
+        write(ready[1], "r", 1);
         read(p[0], &c, 1);
         _exit(0);
     }
     close(p[0]);
+    close(ready[1]);
+    char r;
+    CHECK(read(ready[0], &r, 1) == 1, "the other uid's process is ready");
     CHECK((st = in(otherUid)) == 0, "a process of another uid outside it: step %d", st);
     CHECK((st = in(noNice)) == 0, "root without CAP_SYS_NICE may not renice it: step %d", st);
     CHECK(kill(other, 0) == 0 && setpriority(PRIO_PROCESS, other, 5) == 0, "root of the parent may");
