@@ -269,7 +269,7 @@ func (g *dguest) procSysKids() []pchild {
 	}
 	confIface := func() *pnode {
 		keys := []string{"forwarding", "rp_filter", "accept_dad", "accept_ra", "route_localnet", "disable_ipv6", "arp_notify", "arp_ignore"}
-		return &pnode{kind: pDir, perm: 0o555,
+		return g.netOwned(netns, &pnode{kind: pDir, perm: 0o555,
 			kids: func() []pchild {
 				ks := make([]pchild, 0, len(keys))
 				for _, k := range keys {
@@ -278,14 +278,15 @@ func (g *dguest) procSysKids() []pchild {
 				return ks
 			},
 			find: func(key string) *pnode { return netFile(confDefault(key)) },
-		}
+		})
 	}
 	confDir := func() *pnode {
-		return &pnode{kind: pDir, perm: 0o555,
+		return g.netOwned(netns, &pnode{kind: pDir, perm: 0o555,
 			kids: func() []pchild { return []pchild{{"all", confIface()}, {"default", confIface()}} },
 			find: func(string) *pnode { return confIface() },
-		}
+		})
 	}
+	netDir := func(kids ...pchild) *pnode { return g.netOwned(netns, dir(kids...)) }
 	return []pchild{
 		pchild{"kernel", dir(append([]pchild{
 			pchild{"ostype", sysFile(utsSysname)},
@@ -333,10 +334,10 @@ func (g *dguest) procSysKids() []pchild {
 			)},
 		)},
 		pchild{"net", dir(
-			pchild{"core", dir(
+			pchild{"core", netDir(
 				pchild{"somaxconn", netFile("4096")},
 			)},
-			pchild{"ipv4", dir(
+			pchild{"ipv4", netDir(
 				pchild{"ip_local_port_range", netFile("32768\t60999")},
 				pchild{"ip_unprivileged_port_start", g.netSysctl(netns, unprivPortFile(netns))},
 				pchild{"tcp_fin_timeout", netFile("60")},
@@ -344,7 +345,7 @@ func (g *dguest) procSysKids() []pchild {
 				pchild{"ip_forward", netFile("0")},
 				pchild{"conf", confDir()},
 			)},
-			pchild{"ipv6", dir(
+			pchild{"ipv6", netDir(
 				pchild{"conf", confDir()},
 			)},
 		)},

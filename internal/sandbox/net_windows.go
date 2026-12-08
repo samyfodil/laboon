@@ -121,6 +121,7 @@ type dsock struct {
 	dns      bool    // a datagram socket connected to :53, answered here
 	nl       *nlDump // a netlink socket's running dump
 	nlAdmin  bool    // a netlink socket's opener held CAP_NET_ADMIN over netns
+	bindDev  int32   // the interface SO_BINDTODEVICE bound it to, 0 for none
 
 	laddr   netip.AddrPort // an inet socket's bound address before it has a host socket
 	raddr   netip.AddrPort // a connected UDP socket's peer
@@ -707,7 +708,10 @@ func (g *dguest) bind(fd int64, addr, addrlen uint64) int64 {
 		return 0 // the port id is the process's, as unbound
 	}
 	if s.inet() {
-		if e := g.mayBindPort(s.netns, s.family, raw); e != 0 {
+		n.mu.Lock()
+		nonlocal := optVal(s, lxSolIP, lxIPFreebind) != 0 || optVal(s, lxSolIP, lxIPTransparent) != 0
+		n.mu.Unlock()
+		if e := g.mayBindPort(s.netns, s.family, raw, nonlocal); e != 0 {
 			return sErr(e)
 		}
 	}

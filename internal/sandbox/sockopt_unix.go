@@ -45,7 +45,6 @@ var sockopts = map[[2]int]optMap{
 	{lxSolSocket, 16}: {0, 0, optNoop}, // SO_PASSCRED
 	{lxSolSocket, 18}: {unix.SOL_SOCKET, unix.SO_RCVLOWAT, optInt},
 	{lxSolSocket, 19}: {unix.SOL_SOCKET, unix.SO_SNDLOWAT, optInt},
-	{lxSolSocket, 25}: {0, 0, optNoop},                           // SO_BINDTODEVICE
 	{lxSolSocket, 29}: {0, 0, optNoop},                           // SO_TIMESTAMP
 	{lxSolSocket, 32}: {unix.SOL_SOCKET, unix.SO_SNDBUF, optInt}, // SO_SNDBUFFORCE
 	{lxSolSocket, 33}: {unix.SOL_SOCKET, unix.SO_RCVBUF, optInt}, // SO_RCVBUFFORCE
@@ -105,6 +104,9 @@ func (g *dguest) setsockopt(fd int64, level, name int, val uint64, vlen int64) i
 	d, e := g.sock(fd)
 	if e != 0 {
 		return sErr(e)
+	}
+	if level == lxSolSocket && (name == lxSoBindtodevice || name == lxSoBindtoifindex) {
+		return g.setBindDev(d.sk, name, val, vlen)
 	}
 	if vlen < 0 || vlen > 256 {
 		return sErr(lxEINVAL)
@@ -261,6 +263,31 @@ func (g *dguest) setsockopt(fd int64, level, name int, val uint64, vlen int64) i
 	return 0
 }
 
+// setBindDev sets SO_BINDTODEVICE or SO_BINDTOIFINDEX of sk from the vlen
+// bytes at val. The binding is kept, not applied: laboon routes no packet by
+// its device.
+func (g *dguest) setBindDev(sk *dsock, name int, val uint64, vlen int64) int64 {
+	if vlen < 0 {
+		return sErr(lxEINVAL)
+	}
+	b, err := g.argRead(val, int(min(vlen, ifNameMax)))
+	if err != nil {
+		return sErr(lxEFAULT)
+	}
+	idx, e := g.bindDevIndex(sk.netns, name, b)
+	if e != 0 {
+		return sErr(e)
+	}
+	rawCap := g.netCapable(sk.netns, capNetRaw)
+	sk.mu.Lock()
+	defer sk.mu.Unlock()
+	if e := rebindDev(sk.bindDev, idx, rawCap); e != 0 {
+		return sErr(e)
+	}
+	sk.bindDev = idx
+	return 0
+}
+
 func (g *dguest) getsockopt(fd int64, level, name int, val, lenAddr uint64) int64 {
 	d, e := g.sock(fd)
 	if e != 0 {
@@ -274,7 +301,15 @@ func (g *dguest) getsockopt(fd int64, level, name int, val, lenAddr uint64) int6
 	if room < 0 {
 		return sErr(lxEINVAL)
 	}
-	out, e := g.sockoptValue(d, level, name)
+	var out []byte
+	if level == lxSolSocket && name == lxSoBindtodevice {
+		d.sk.mu.Lock()
+		idx := d.sk.bindDev
+		d.sk.mu.Unlock()
+		out, e = g.bindDevName(d.sk.netns, idx, room)
+	} else {
+		out, e = g.sockoptValue(d, level, name)
+	}
 	if e != 0 {
 		return sErr(e)
 	}
@@ -306,6 +341,10 @@ func (g *dguest) sockoptValue(d *dfile, level, name int) ([]byte, lxErrno) {
 			return i32bytes(sk.family), 0
 		case lxSoProtocol:
 			return i32bytes(sk.proto), 0
+		case lxSoBindtoifindex:
+			sk.mu.Lock()
+			defer sk.mu.Unlock()
+			return i32bytes(int(sk.bindDev)), 0
 		case lxSoAcceptcon:
 			sk.mu.Lock()
 			defer sk.mu.Unlock()
