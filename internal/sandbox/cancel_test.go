@@ -128,10 +128,11 @@ func TestRunExitBeatsCancel(t *testing.T) {
 // TestStubDeathNotCancel kills the main stub of a waiting program while the
 // run's context is live: the run reports the stub's death.
 func TestStubDeathNotCancel(t *testing.T) {
-	var kill func()
+	prog := guestPath(t, "readywait")
+	kill := make(chan func(), 1)
 	stubStartHook = func(k func()) {
 		stubStartHook = nil
-		kill = k
+		kill <- k
 	}
 	t.Cleanup(func() { stubStartHook = nil })
 	ready := make(chan struct{})
@@ -142,13 +143,13 @@ func TestStubDeathNotCancel(t *testing.T) {
 	}
 	res := make(chan result, 1)
 	go func() {
-		code, err := Run(context.Background(), guestPath(t, "readywait"), Config{Args: []string{"readywait"}, Stdout: w, Stderr: w})
+		code, err := Run(context.Background(), prog, Config{Args: []string{"readywait"}, Stdout: w, Stderr: w})
 		res <- result{code, err}
 	}()
 	var r result
 	select {
 	case <-ready:
-		kill()
+		(<-kill)()
 		r = <-res
 	case r = <-res:
 		t.Fatalf("the run ended before its program was ready: code=%d err=%v", r.code, r.err)
