@@ -852,7 +852,7 @@ func (g *dguest) sockIoctl(d *dfile, req, arg uint64) (int64, bool) {
 		}
 		s.n.mu.Unlock()
 	case d.sk != nil:
-		return g.ifIoctl(req, arg, d.sk.netns)
+		return g.ifIoctl(req, arg, d.sk.netns, d.sk.family)
 	default:
 		return 0, false
 	}

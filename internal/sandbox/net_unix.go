@@ -1177,7 +1177,7 @@ func (g *dguest) sockIoctl(d *dfile, req, arg uint64) (int64, bool) {
 	case lxSiocatmark:
 		v, err = unix.IoctlGetInt(hostFd(d.f), hostSIOCATMARK)
 	default:
-		return g.ifIoctl(req, arg, d.sk.netns)
+		return g.ifIoctl(req, arg, d.sk.netns, d.sk.family)
 	}
 	if err != nil {
 		return sErr(osErrno(err)), true

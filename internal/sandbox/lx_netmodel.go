@@ -5,6 +5,7 @@ package sandbox
 import (
 	"net"
 	"strconv"
+	"strings"
 )
 
 // Per-network-namespace interface/address/route model: the control plane of
@@ -20,20 +21,40 @@ import (
 // unshared netns is modelled. The data plane (vnet) moves the packets and shares
 // the netns id as its key.
 
-// netAddr is one address on an interface.
+// netAddr is one address on an interface. An IPv4 address also has the
+// fields of Linux's in_ifaddr: the address at the other end of a
+// point-to-point link, its broadcast address, label, scope, and whether it is
+// secondary, in the subnet of an earlier address.
 type netAddr struct {
 	family int // lxAFInet / lxAFInet6
 	ip     []byte
 	prefix uint8
+	peer   []byte // nil: ip
+	brd    []byte // nil: none
+	label  string // "": the interface's name
+	scope  uint8
+	sec    bool
 }
+
+// addr4 is IPv4 address a's ifa_address: its peer's, else its own.
+func (a *netAddr) addr4() uint32 {
+	if a.peer != nil {
+		return beIP(a.peer)
+	}
+	return beIP(a.ip)
+}
+
+// beBytes is beIP's inverse.
+func beBytes(v uint32) []byte { return []byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)} }
 
 // netLink is one interface in a netns.
 type netLink struct {
 	index  int32
 	name   string
 	kind   string // "" (device), "veth", "bridge", "dummy", "tun", "tap"
-	flags  uint32 // IFF_* (bit 0 = IFF_UP)
+	flags  uint32 // dev->flags: IFF_*, RUNNING and LOWER_UP derived (devFlags)
 	mtu    uint32
+	txqlen uint32
 	hw     [6]byte
 	master int32 // IFLA_MASTER: the bridge this link is enslaved to (0 = none)
 	peer   int32 // IFLA_LINK: the peer interface index (a veth's other end)
@@ -41,6 +62,7 @@ type netLink struct {
 	loop   bool  // loopback
 	addrs  []netAddr
 	has    map[string]bool // addrKey of each of addrs
+	host   bool            // a snapshot of a real host interface, flags as the host reports them
 }
 
 func addrKey(family int, ip []byte) string { return string(rune(family)) + string(ip) }
@@ -120,7 +142,7 @@ func ipLen(family int) int {
 // address-less, exactly as the kernel presents a newly unshared netns.
 func seedNetns() *netModel {
 	return &netModel{
-		links:   []*netLink{{index: 1, name: "lo", loop: true, mtu: 65536}},
+		links:   []*netLink{{index: 1, name: "lo", loop: true, mtu: 65536, flags: lxIffLoopback, txqlen: 1000}},
 		nextIdx: 2,
 	}
 }
@@ -210,11 +232,40 @@ func (m *netModel) byName(name string) *netLink {
 	return nil
 }
 
-// addAddr adds an address to the link unless it already has it.
-func (m *netModel) addAddr(l *netLink, family int, ip []byte, prefix uint8) lxErrno {
-	k := addrKey(family, ip)
+// addAddr adds address a to link l: EEXIST if it holds a's address. An
+// IPv4 address of 0.0.0.0 is dropped; another is placed as
+// __inet_insert_ifa places it: secondary, last, in the subnet of one l
+// holds (EINVAL if their scopes differ), else after the last primary of no
+// narrower scope.
+func (m *netModel) addAddr(l *netLink, a netAddr) lxErrno {
+	k := addrKey(a.family, a.ip)
 	if l.has[k] {
-		return 0
+		return lxEEXIST
+	}
+	pos := len(l.addrs)
+	if a.family == lxAFInet {
+		if beIP(a.ip) == 0 {
+			return 0
+		}
+		mask, last := prefixMask(a.prefix), -1
+		for i := range l.addrs {
+			b := &l.addrs[i]
+			if b.family != lxAFInet {
+				continue
+			}
+			if !b.sec && a.scope <= b.scope {
+				last = i
+			}
+			if prefixMask(b.prefix) == mask && (b.addr4()^a.addr4())&mask == 0 {
+				if b.scope != a.scope {
+					return lxEINVAL
+				}
+				a.sec = true
+			}
+		}
+		if !a.sec {
+			pos = last + 1
+		}
 	}
 	if !nlCharge(m.used, nlAddrCost) {
 		return lxENOMEM
@@ -223,7 +274,208 @@ func (m *netModel) addAddr(l *netLink, family int, ip []byte, prefix uint8) lxEr
 		l.has = map[string]bool{}
 	}
 	l.has[k] = true
-	l.addrs = append(l.addrs, netAddr{family: family, ip: append([]byte(nil), ip...), prefix: prefix})
+	a.ip = append([]byte(nil), a.ip...)
+	l.addrs = append(l.addrs[:pos], append([]netAddr{a}, l.addrs[pos:]...)...)
+	return 0
+}
+
+// delAddr removes l.addrs[i] and, for an IPv4 primary, the secondaries of
+// its subnet, as __inet_del_ifa without promote_secondaries.
+func (m *netModel) delAddr(l *netLink, i int) {
+	a := l.addrs[i]
+	mask := prefixMask(a.prefix)
+	kept := l.addrs[:0]
+	for j, b := range l.addrs {
+		if j == i || j > i && a.family == lxAFInet && !a.sec && b.family == lxAFInet && b.sec &&
+			prefixMask(b.prefix) == mask && (b.addr4()^a.addr4())&mask == 0 {
+			delete(l.has, addrKey(b.family, b.ip))
+			nlRefund(m.used, nlAddrCost)
+			continue
+		}
+		kept = append(kept, b)
+	}
+	clear(l.addrs[len(kept):])
+	l.addrs = kept
+}
+
+// dropFamily removes every address of family from l.
+func (m *netModel) dropFamily(l *netLink, family int) {
+	for i := len(l.addrs) - 1; i >= 0; i-- {
+		if l.addrs[i].family == family {
+			delete(l.has, addrKey(family, l.addrs[i].ip))
+			nlRefund(m.used, nlAddrCost)
+			l.addrs = append(l.addrs[:i], l.addrs[i+1:]...)
+		}
+	}
+}
+
+// label is IPv4 address a's label on l.
+func (l *netLink) label(a *netAddr) string {
+	if a.label != "" {
+		return a.label
+	}
+	return l.name
+}
+
+// rename names l name and relabels its IPv4 addresses as
+// inetdev_changename: the first takes the name, each other keeps its alias
+// suffix, or is given ":<n>" for the nth address.
+func (l *netLink) rename(name string) {
+	named := 0
+	for i := range l.addrs {
+		a := &l.addrs[i]
+		if a.family != lxAFInet {
+			continue
+		}
+		old := l.label(a)
+		a.label = ""
+		if named++; named == 1 {
+			continue
+		}
+		dot := ":" + strconv.Itoa(named)
+		if k := strings.IndexByte(old, ':'); k >= 0 {
+			dot = old[k:]
+		}
+		if len(dot)+len(name) <= ifNameMax {
+			a.label = name + dot
+		} else {
+			a.label = name[:ifNameMax-len(dot)] + dot
+		}
+	}
+	l.name = name
+}
+
+const (
+	lxIffDebug      = 0x4
+	lxIffNotrailers = 0x20
+	lxIffNoarp      = 0x80
+	lxIffPromisc    = 0x100
+	lxIffAllmulti   = 0x200
+	lxIffPortsel    = 0x2000
+	lxIffAutomedia  = 0x4000
+	lxIffDynamic    = 0x8000
+	lxIffLowerUp    = 0x10000
+	lxIffDormant    = 0x20000
+
+	// iffChangeable is what dev_change_flags takes from its caller; the rest
+	// of dev->flags is the device's own.
+	iffChangeable = lxIffUp | lxIffDebug | lxIffNotrailers | lxIffNoarp | lxIffPromisc | lxIffAllmulti |
+		lxIffMulticast | lxIffPortsel | lxIffAutomedia | lxIffDynamic
+
+	ipv4MinMTU = 68
+	ipv6MinMTU = 1280
+)
+
+// newLink makes a link of kind with m's next index, not yet added to m,
+// with the flags, MTU and queue length a new device of that kind has.
+func (m *netModel) newLink(name, kind string) *netLink {
+	l := &netLink{index: m.nextIdx, name: name, kind: kind, mtu: 1500, txqlen: 1000, flags: lxIffBroadcast | lxIffMulticast}
+	m.nextIdx++
+	switch kind {
+	case "dummy":
+		l.flags = lxIffBroadcast | lxIffNoarp
+	case "tun":
+		l.flags, l.txqlen = lxIffP2P|lxIffNoarp|lxIffMulticast, 500
+	}
+	return l
+}
+
+// arphrd is l's device type, ARPHRD_*.
+func (l *netLink) arphrd() uint16 {
+	switch {
+	case l.loop:
+		return 772 // ARPHRD_LOOPBACK
+	case l.kind == "tun":
+		return 0xfffe // ARPHRD_NONE
+	}
+	return 1 // ARPHRD_ETHER
+}
+
+// carrier is whether up link l has carrier: a veth while its peer is up, a
+// bridge while a port of it has carrier, anything else while it is up.
+func (n *dnet) carrier(m *netModel, l *netLink) bool {
+	if l.flags&lxIffUp == 0 {
+		return false
+	}
+	switch l.kind {
+	case "veth":
+		pm := n.nets[l.peerNs]
+		if pm == nil {
+			return false
+		}
+		p := pm.byIndex(l.peer)
+		return p != nil && p.flags&lxIffUp != 0
+	case "bridge":
+		for _, p := range m.links {
+			if p.master == l.index && p.kind != "bridge" && n.carrier(m, p) {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// devFlags is what Linux reports of l's flags, as dev_get_flags: an up link
+// with carrier is RUNNING and LOWER_UP.
+func (n *dnet) devFlags(m *netModel, l *netLink) uint32 {
+	if l.host {
+		return l.flags
+	}
+	f := l.flags &^ (lxIffRunning | lxIffLowerUp | lxIffDormant)
+	if n.carrier(m, l) {
+		f |= lxIffRunning | lxIffLowerUp
+	}
+	return f
+}
+
+// changeFlags sets l's flags as dev_change_flags: its own flags stay. Brought
+// up, a loopback gains 127.0.0.1/8 and ::1/128; taken down, a link loses its
+// IPv6 addresses.
+func (m *netModel) changeFlags(l *netLink, flags uint32) lxErrno {
+	was := l.flags
+	l.flags = l.flags&^iffChangeable | flags&iffChangeable
+	switch {
+	case was&lxIffUp == 0 && l.flags&lxIffUp != 0 && l.loop:
+		for _, a := range []netAddr{
+			{family: lxAFInet, ip: []byte{127, 0, 0, 1}, prefix: 8, scope: rtScopeHost},
+			{family: lxAFInet6, ip: net.IPv6loopback, prefix: 128},
+		} {
+			if e := m.addAddr(l, a); e != 0 && e != lxEEXIST {
+				return e
+			}
+		}
+	case was&lxIffUp != 0 && l.flags&lxIffUp == 0:
+		m.dropFamily(l, lxAFInet6)
+	}
+	return 0
+}
+
+// mtuRange is the least and most MTU l takes, the most 0 for no bound.
+func (l *netLink) mtuRange() (int64, int64) {
+	if l.loop || l.kind == "dummy" {
+		return 0, 0
+	}
+	return ipv4MinMTU, 65535
+}
+
+// setMTU sets l's MTU as dev_set_mtu: EINVAL out of the device's range. An
+// MTU too small for IPv4 or IPv6 takes that family's addresses.
+func (m *netModel) setMTU(l *netLink, mtu int64) lxErrno {
+	if mtu == int64(l.mtu) {
+		return 0
+	}
+	lo, hi := l.mtuRange()
+	if mtu < 0 || mtu < lo || hi > 0 && mtu > hi {
+		return lxEINVAL
+	}
+	l.mtu = uint32(mtu)
+	if mtu < ipv4MinMTU {
+		m.dropFamily(l, lxAFInet)
+	}
+	if mtu < ipv6MinMTU {
+		m.dropFamily(l, lxAFInet6)
+	}
 	return 0
 }
 
@@ -258,9 +510,12 @@ const (
 	iflaInfoData = 2
 	vethInfoPeer = 1
 
-	ifaAddress = 1
-	ifaLocal   = 2
-	ifaLabel   = 3
+	iflaTxqlen = 13
+
+	ifaAddress   = 1
+	ifaLocal     = 2
+	ifaLabel     = 3
+	ifaBroadcast = 4
 
 	rtaDst      = 1
 	rtaOif      = 4
@@ -309,7 +564,7 @@ func (g *dguest) nlModeled(typ, flags uint16, seq, pid uint32, rq, body []byte, 
 			if host {
 				links = g.nlLinks(seq, pid) // real host interfaces, live
 			}
-			out = dump(append(links, g.nlModelLinks(m, seq, pid)...))
+			out = dump(append(links, g.nlModelLinks(n, m, seq, pid)...))
 		} else {
 			// A non-dump GETLINK is a single lookup by index or IFLA_IFNAME: one
 			// RTM_NEWLINK reply, or ENODEV. The kernel does not terminate it with
@@ -324,7 +579,7 @@ func (g *dguest) nlModeled(typ, flags uint16, seq, pid uint32, rq, body []byte, 
 			}
 			var one []byte
 			if l := m.byIndexOrName(idx, name); l != nil {
-				one = g.nlLinkMsg(l, 0, seq, pid)
+				one = g.nlLinkMsg(n.devFlags(m, l), l, 0, seq, pid)
 			} else if host {
 				one = g.nlHostLink(idx, name, seq, pid)
 			}
@@ -426,8 +681,7 @@ func vethPeerNetns(peerBody []byte) int {
 // attributes. An empty name (the kernel auto-names the primary end) becomes
 // vethN. Caller holds n.mu.
 func newVethEnd(m *netModel, at map[uint16][]byte) *netLink {
-	l := &netLink{index: m.nextIdx, kind: "veth", mtu: 1500, name: cstr(at[iflaIfname])}
-	m.nextIdx++
+	l := m.newLink(cstr(at[iflaIfname]), "veth")
 	if l.name == "" {
 		l.name = "veth" + strconv.Itoa(int(l.index))
 	}
@@ -515,12 +769,16 @@ func (g *dguest) nlConfigure(m *netModel, typ uint16, body []byte) lxErrno {
 			if !nlCharge(m.used, nlLinkCost) {
 				return lxENOMEM
 			}
-			l = &netLink{index: m.nextIdx, name: name, mtu: 1500, kind: kind}
-			m.nextIdx++
+			l = m.newLink(name, kind)
 			m.links = append(m.links, l)
 		}
 		if mtu := at[iflaMtu]; len(mtu) >= 4 {
-			l.mtu = le32(mtu)
+			if e := m.setMTU(l, int64(int32(le32(mtu)))); e != 0 {
+				return e
+			}
+		}
+		if q := at[iflaTxqlen]; len(q) >= 4 {
+			l.txqlen = le32(q)
 		}
 		if mac := at[iflaAddress]; len(mac) >= 6 {
 			copy(l.hw[:], mac)
@@ -531,24 +789,14 @@ func (g *dguest) nlConfigure(m *netModel, typ uint16, body []byte) lxErrno {
 		if lk := at[iflaLink]; len(lk) >= 4 {
 			l.peer = int32(le32(lk))
 		}
-		if index != 0 && name != "" {
-			l.name = name // SETLINK by index carrying IFLA_IFNAME renames
+		if index != 0 && name != "" && name != l.name {
+			l.rename(name) // SETLINK by index carrying IFLA_IFNAME renames
 		}
-		if change != 0 { // apply only the flag bits the caller is changing
-			was := l.flags&lxIffUp != 0
-			l.flags = l.flags&^change | flags&change
-			if l.loop && !was && l.flags&lxIffUp != 0 {
-				// The kernel assigns the loopback its host addresses when it is
-				// brought up (127.0.0.1/8 and ::1/128); a container runtime relies
-				// on that rather than adding them itself. (The kernel also drops
-				// ::1 when lo goes back down; not modelled -- lo is not toggled.)
-				if e := m.addAddr(l, lxAFInet, []byte{127, 0, 0, 1}, 8); e != 0 {
-					return e
-				}
-				if e := m.addAddr(l, lxAFInet6, net.IPv6loopback, 128); e != 0 {
-					return e
-				}
+		if flags != 0 || change != 0 { // rtnl_dev_combine_flags: no change mask changes all
+			if change != 0 {
+				flags = flags&change | l.flags&^change
 			}
+			return m.changeFlags(l, flags)
 		}
 		return 0
 	case rtmDellink:
@@ -583,14 +831,9 @@ func (g *dguest) nlConfigure(m *netModel, typ uint16, body []byte) lxErrno {
 		}
 		ip := append([]byte(nil), raw...)
 		if typ == rtmDeladdr {
-			if !l.has[addrKey(fam, ip)] {
-				return 0
-			}
-			delete(l.has, addrKey(fam, ip))
 			for i, a := range l.addrs {
 				if a.family == fam && string(a.ip) == string(ip) {
-					nlRefund(m.used, nlAddrCost)
-					l.addrs = append(l.addrs[:i], l.addrs[i+1:]...)
+					m.delAddr(l, i)
 					break
 				}
 			}
@@ -599,7 +842,22 @@ func (g *dguest) nlConfigure(m *netModel, typ uint16, body []byte) lxErrno {
 		if len(ip) == 0 || len(ip) != ipLen(fam) {
 			return lxEINVAL
 		}
-		return m.addAddr(l, fam, ip, prefix) // idempotent: a re-added address is not duplicated
+		if l.has[addrKey(fam, ip)] {
+			return 0 // idempotent: a re-added address is not duplicated
+		}
+		a := netAddr{family: fam, ip: ip, prefix: prefix, scope: body[3]}
+		if fam == lxAFInet {
+			if p := at[ifaAddress]; len(p) == 4 && string(p) != string(ip) {
+				a.peer = append([]byte(nil), p...)
+			}
+			if b := at[ifaBroadcast]; len(b) == 4 {
+				a.brd = append([]byte(nil), b...)
+			}
+			if lb := cstr(at[ifaLabel]); lb != "" && lb != l.name {
+				a.label = lb[:min(len(lb), ifNameMax)]
+			}
+		}
+		return m.addAddr(l, a)
 	case rtmNewroute, rtmDelroute:
 		if len(body) < 12 {
 			return lxEINVAL
@@ -654,22 +912,24 @@ func (g *dguest) nlConfigure(m *netModel, typ uint16, body []byte) lxErrno {
 	return lxEOPNOTSUPP
 }
 
-// nlLinkMsg serializes one interface as an RTM_NEWLINK message with the given
-// netlink flags (nlmFMulti in a dump, 0 for a single get).
-func (g *dguest) nlLinkMsg(l *netLink, flags uint16, seq, pid uint32) []byte {
+// nlLinkMsg serializes one interface, whose flags devFlags reports, as an
+// RTM_NEWLINK message with the given netlink flags (nlmFMulti in a dump, 0
+// for a single get).
+func (g *dguest) nlLinkMsg(devFlags uint32, l *netLink, flags uint16, seq, pid uint32) []byte {
 	b := make([]byte, 16) // struct ifinfomsg
-	arphrd := uint16(1)   // ARPHRD_ETHER
-	if l.loop {
-		arphrd = 772 // ARPHRD_LOOPBACK
-	}
+	arphrd := l.arphrd()
 	b[2], b[3] = byte(arphrd), byte(arphrd>>8)
 	put32(b[4:], uint32(l.index))
-	put32(b[8:], l.flags)
+	put32(b[8:], devFlags)
 	b = append(b, rtattr(iflaIfname, append([]byte(l.name), 0))...)
-	b = append(b, rtattr(iflaAddress, l.hw[:])...)
+	if arphrd != 0xfffe {
+		b = append(b, rtattr(iflaAddress, l.hw[:])...)
+	}
 	var mtu [4]byte
 	put32(mtu[:], l.mtu)
 	b = append(b, rtattr(iflaMtu, mtu[:])...)
+	put32(mtu[:], l.txqlen)
+	b = append(b, rtattr(iflaTxqlen, mtu[:])...)
 	if l.master != 0 {
 		var mi [4]byte
 		put32(mi[:], uint32(l.master))
@@ -686,11 +946,12 @@ func (g *dguest) nlLinkMsg(l *netLink, flags uint16, seq, pid uint32) []byte {
 	return nlMsg(rtmNewlink, flags, seq, pid, b)
 }
 
-// nlModelLinks serializes the model's interfaces as RTM_NEWLINK dump messages.
-func (g *dguest) nlModelLinks(m *netModel, seq, pid uint32) [][]byte {
+// nlModelLinks serializes the model's interfaces as RTM_NEWLINK dump
+// messages. n.mu held.
+func (g *dguest) nlModelLinks(n *dnet, m *netModel, seq, pid uint32) [][]byte {
 	var msgs [][]byte
 	for _, l := range m.links {
-		msgs = append(msgs, g.nlLinkMsg(l, nlmFMulti, seq, pid))
+		msgs = append(msgs, g.nlLinkMsg(n.devFlags(m, l), l, nlmFMulti, seq, pid))
 	}
 	return msgs
 }
@@ -703,18 +964,29 @@ func (g *dguest) nlModelAddrs(m *netModel, seq, pid uint32, family int) [][]byte
 			if family != 0 && family != a.family {
 				continue
 			}
-			scope := byte(rtScopeUniv)
-			if ip := net.IP(a.ip); ip.IsLoopback() {
-				scope = rtScopeHost
-			} else if ip.IsLinkLocalUnicast() {
-				scope = rtScopeLink
+			scope, fl := a.scope, byte(0x80) // IFA_F_PERMANENT
+			if a.family == lxAFInet6 {
+				scope = rtScopeUniv
+				if ip := net.IP(a.ip); ip.IsLoopback() {
+					scope = rtScopeHost
+				} else if ip.IsLinkLocalUnicast() {
+					scope = rtScopeLink
+				}
 			}
-			b := []byte{byte(a.family), a.prefix, 0x80, scope, 0, 0, 0, 0} // ifaddrmsg, IFA_F_PERMANENT
+			if a.sec {
+				fl |= 0x01 // IFA_F_SECONDARY
+			}
+			b := []byte{byte(a.family), a.prefix, fl, scope, 0, 0, 0, 0} // struct ifaddrmsg
 			put32(b[4:], uint32(l.index))
-			b = append(b, rtattr(ifaAddress, a.ip)...)
 			if a.family == lxAFInet {
+				b = append(b, rtattr(ifaAddress, beBytes(a.addr4()))...)
 				b = append(b, rtattr(ifaLocal, a.ip)...)
-				b = append(b, rtattr(ifaLabel, append([]byte(l.name), 0))...)
+				if a.brd != nil {
+					b = append(b, rtattr(ifaBroadcast, a.brd)...)
+				}
+				b = append(b, rtattr(ifaLabel, append([]byte(l.label(&a)), 0))...)
+			} else {
+				b = append(b, rtattr(ifaAddress, a.ip)...)
 			}
 			msgs = append(msgs, nlMsg(rtmNewaddr, nlmFMulti, seq, pid, b))
 		}
