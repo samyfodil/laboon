@@ -67,6 +67,7 @@ type pnode struct {
 	write   bool                                          // pFile: writes accepted (and dropped unless put)
 	put     func(w *dguest, by *opener, b []byte) lxErrno // pFile: applies a write, checked against the file's opener
 	mayOpen func(g *dguest, write bool) lxErrno           // pFile: refuses an open, as the file's own open does
+	open    func(*dguest, *dfile) func(*dguest) []byte    // pFile: its content as an opener binds it, as a seq file its namespaces
 	owned   bool                                          // its owner and mode checked against the opener (cgroupfs)
 	attr    func() (uid, gid, mode uint32)                // its owner and permission bits, if not root's and perm
 	chown   func(uid, gid uint32) error                   // gives an owned node another owner and group
@@ -764,6 +765,9 @@ func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
 			}
 		}
 		d = &dfile{gp: gp, stub: -1, mem: m}
+		if n.open != nil {
+			m.gen = n.open(g, d)
+		}
 	case pDev:
 		m, ok := memDevOf(n.rdev)
 		if !ok {
@@ -874,6 +878,8 @@ type memFile struct {
 	data   []byte
 	pos    int64
 	done   bool // data generated
+	// gen is its content as its opener bound it, if not n's.
+	gen func(r *dguest) []byte
 
 	vn core.Node // a non-host directory placeholder's node, for fstat; nil for a synthetic file
 }
@@ -896,7 +902,11 @@ func (m *memFile) nsHandle() bool { return m.n != nil && m.n.kind == pLink }
 // reading from the start; mu held.
 func (m *memFile) readAt(r *dguest, n, off int64) []byte {
 	if !m.done || off == 0 {
-		m.data = m.n.gen(r)
+		if m.gen != nil {
+			m.data = m.gen(r)
+		} else {
+			m.data = m.n.gen(r)
+		}
 		m.done = true
 	}
 	if off >= int64(len(m.data)) {

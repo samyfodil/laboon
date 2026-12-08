@@ -41,11 +41,11 @@ func (g *dguest) shmat(id int, addr uint64, flg int64) int64 {
 	// Attached before it is mapped, as do_shmat counts it, so a concurrent
 	// IPC_RMID leaves it; and before g.mp.mu is taken, which IPC_RMID's and
 	// SETVAL's undo bookkeeping take under ns.mu.
-	at := ns.attach(id, s, g.tgid)
+	at := ns.attach(id, s, c.pid)
 	ns.mu.Unlock()
 	r := g.shmMap(at, addr, flg)
 	if r < 0 {
-		at.detach(g.tgid)
+		at.detach(c.pid)
 	}
 	return r
 }
@@ -102,6 +102,6 @@ func (g *dguest) shmdt(addr uint64) int64 {
 	g.untrack(addr, alignUp(at.seg.size))
 	g.host(unix.SYS_MUNMAP, addr, alignUp(at.seg.size))
 	g.mp.mu.Unlock()
-	at.detach(g.tgid)
+	at.detach(g.taskPid(g.tgid))
 	return 0
 }

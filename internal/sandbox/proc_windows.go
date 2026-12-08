@@ -506,6 +506,7 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 	fs.pc.forkBegin()
 	child.forkWin = sync.OnceFunc(fs.pc.forkEnd)
 	child.mp.forkBacking(g.mp) // the child inherits the shared mappings; keep their backings live
+	g.mp.forkShm(child.mp, g)  // and its SysV attachments
 
 	fs.mu.Lock()
 	ppid, sig := g.ps.tgid, r.exitSignal
@@ -542,6 +543,7 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 		g.writeMem(r.ptid, b[:])
 	}
 	abandon := func() {
+		child.mp.detachAll(child)
 		child.release()
 		fs.forgetProc(ps)
 		fs.sigThreadExit(gpid)

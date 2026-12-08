@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"math/bits"
 	"os"
@@ -15,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/samyfodil/laboon/filesystems/hostfs"
 )
 
 // System V IPC: shared memory, semaphores and message queues, in IPC
@@ -213,6 +216,70 @@ func (p *ipcPool) give(u ipcUse) {
 	p.used.msg -= u.msg
 }
 
+// ucKey is a user of a user namespace, as Linux's struct ucounts: what
+// SHM_LOCK charges.
+type ucKey struct {
+	ns  *userNs
+	uid uint32
+}
+
+// shmLocks counts the locked segment pages charged to each user, and to the
+// creator of each user namespace above that user's, as Linux's
+// UCOUNT_RLIMIT_MEMLOCK counts (user_shm_lock).
+type shmLocks struct {
+	mu sync.Mutex
+	n  map[ucKey]uint64
+}
+
+// charge charges pages to u if it stays within limit pages, and within each
+// user namespace's memlock at the level above it, unless the caller holds
+// CAP_IPC_LOCK in the initial user namespace (any).
+func (l *shmLocks) charge(u ucKey, pages, limit uint64, any bool) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !any {
+		if l.n[u]+pages > limit {
+			return false
+		}
+		for ns := u.ns; ns != nil; ns = ns.parent {
+			if l.n[ucKey{ns.parent, ns.owner}]+pages > ns.memlock {
+				return false
+			}
+		}
+	}
+	if l.n == nil {
+		l.n = map[ucKey]uint64{}
+	}
+	l.n[u] += pages
+	for ns := u.ns; ns != nil; ns = ns.parent {
+		l.n[ucKey{ns.parent, ns.owner}] += pages
+	}
+	return true
+}
+
+func (l *shmLocks) uncharge(u ucKey, pages uint64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.take(u, pages)
+	for ns := u.ns; ns != nil; ns = ns.parent {
+		l.take(ucKey{ns.parent, ns.owner}, pages)
+	}
+}
+
+func (l *shmLocks) take(u ucKey, pages uint64) {
+	if l.n[u] -= pages; l.n[u] == 0 {
+		delete(l.n, u)
+	}
+}
+
+// rlimPages is an RLIMIT_MEMLOCK of b bytes in pages of page bytes.
+func rlimPages(b, page uint64) uint64 {
+	if b == rlimInf {
+		return b
+	}
+	return b / page
+}
+
 func init() {
 	syscalls[lxShmget] = func(g *dguest, a [6]uint64) int64 { return g.ipc().shmget(g, int32(a[0]), a[1], int64(a[2])) }
 	syscalls[lcShmat] = func(g *dguest, a [6]uint64) int64 { return g.ipc().shmat(g, int(int32(a[0])), int64(a[1])) }
@@ -358,6 +425,7 @@ func (ns *ipcNS) free() {
 	ns.give(ipcUse{shm: ns.shmTot, segs: len(ns.shm), sems: ns.semUsed, sets: len(ns.sem), queue: len(ns.msg), msg: ns.msgBytes})
 	for id, s := range ns.shm {
 		delete(ns.shm, id)
+		s.unlockMem(ns.fs)
 		s.disown()
 		s.d.unref()
 	}
@@ -478,14 +546,19 @@ type ipcPerm struct {
 
 // ipcCaller is what System V IPC checks and shows of the calling process:
 // its kernel ids, the capabilities it holds over the IPC namespace's owning
-// user namespace (CAP_SYS_RESOURCE over the initial one, as msgctl's
-// capable()), and a copy of its own user namespace, whose maps are written
-// once.
+// user namespace (CAP_SYS_RESOURCE, and CAP_IPC_LOCK past RLIMIT_MEMLOCK,
+// over the initial one, as capable()), a copy of its own user namespace,
+// whose maps are written once, its pid and pid namespace, and whom SHM_LOCK
+// charges (its real uid in its user namespace) up to its RLIMIT_MEMLOCK.
 type ipcCaller struct {
-	euid, egid, fsgid            uint32
-	groups                       []uint32
-	ns                           *userNs
-	owner, admin, lock, resource bool
+	euid, egid, fsgid                     uint32
+	groups                                []uint32
+	ns                                    *userNs
+	owner, admin, lock, lockAny, resource bool
+	pid                                   taskPid
+	pidns                                 *pidns
+	user                                  ucKey
+	memlock                               uint64
 }
 
 func (g *dguest) ipcCaller(ns *ipcNS) *ipcCaller {
@@ -494,7 +567,8 @@ func (g *dguest) ipcCaller(ns *ipcNS) *ipcCaller {
 	c := &g.ps.cred
 	r := &ipcCaller{euid: c.euid, egid: c.egid, fsgid: c.fsgid, groups: slices.Clone(c.groups),
 		owner: c.nsCapable(ns.owner, capIpcOwner), admin: c.nsCapable(ns.owner, capSysAdmin),
-		lock: c.nsCapable(ns.owner, capIpcLock), resource: c.nsCapable(nil, capSysResource)}
+		lock: c.nsCapable(ns.owner, capIpcLock), lockAny: c.nsCapable(nil, capIpcLock), resource: c.nsCapable(nil, capSysResource),
+		pid: g.taskPidLocked(g.tgid), pidns: g.ps.ns, user: ucKey{c.userns, c.ruid}, memlock: g.ps.rlim[8].cur}
 	if c.userns != nil {
 		u := *c.userns
 		r.ns = &u
@@ -585,10 +659,12 @@ type shmSeg struct {
 	atime   int64
 	dtime   int64
 	ctime   int64
-	cpid    int
-	lpid    int
+	cpid    taskPid
+	lpid    taskPid
 	nattch  int
 	removed bool
+	lockBy  ucKey  // whom SHM_LOCK charged, while SHM_LOCKED
+	locked  uint64 // the pages it charged
 }
 
 // shmAttach is one process's attachment, for shmdt and fork/exit accounting.
@@ -601,7 +677,7 @@ type shmAttach struct {
 }
 
 // attach records one more attachment of segment id; ns.mu is held.
-func (ns *ipcNS) attach(id int, s *shmSeg, pid int) *shmAttach {
+func (ns *ipcNS) attach(id int, s *shmSeg, pid taskPid) *shmAttach {
 	s.nattch++
 	s.atime = now()
 	s.lpid = pid
@@ -656,7 +732,7 @@ func (ns *ipcNS) shmget(g *dguest, key int32, size uint64, flg int64) int64 {
 	d.refs.Add(1)
 	id = ns.newID(kShm, key)
 	ns.shmTot += charge
-	s := &shmSeg{perm: c.newPerm(key, flg), id: id, size: size, charge: charge, d: d, ctime: now(), cpid: g.tgid, creator: g}
+	s := &shmSeg{perm: c.newPerm(key, flg), id: id, size: size, charge: charge, d: d, ctime: now(), cpid: c.pid, creator: g}
 	ns.shm[id] = s
 	g.shmMu.Lock()
 	if g.shmMade == nil {
@@ -726,13 +802,14 @@ func shmatAccess(flg int64) int64 {
 var shmCookies atomic.Uint64
 
 func (ns *ipcNS) attached(g *dguest, id int) int64 {
+	pid := g.taskPid(g.tgid)
 	ns.mu.Lock()
 	s := ns.shm[id]
 	if s == nil {
 		ns.mu.Unlock()
 		return sErr(lxEINVAL)
 	}
-	at := ns.attach(id, s, g.tgid)
+	at := ns.attach(id, s, pid)
 	ns.mu.Unlock()
 	c := shmCookies.Add(1)
 	g.mp.mu.Lock()
@@ -747,14 +824,14 @@ func shmGone(g *dguest, c uint64) int64 {
 	delete(g.mp.shm, c)
 	g.mp.mu.Unlock()
 	if at != nil {
-		at.detach(g.tgid)
+		at.detach(g.taskPid(g.tgid))
 	}
 	return 0
 }
 
 // detach drops the attachment, destroying its segment if it was removed and
 // this was the last, and lets go of its namespace.
-func (at *shmAttach) detach(pid int) {
+func (at *shmAttach) detach(pid taskPid) {
 	ns, s := at.ns, at.seg
 	ns.mu.Lock()
 	s.nattch--
@@ -780,8 +857,17 @@ func (ns *ipcNS) destroyShm(id int, s *shmSeg) {
 		delete(ns.shm, id)
 		ns.shmTot -= s.charge
 		ns.give(ipcUse{shm: s.charge, segs: 1})
+		s.unlockMem(ns.fs)
 		s.disown()
 		s.d.unref()
+	}
+}
+
+// unlockMem undoes SHM_LOCK's charge, if s is locked.
+func (s *shmSeg) unlockMem(fs *dfs) {
+	if s.perm.mode&shmLocked != 0 {
+		s.perm.mode &^= shmLocked
+		fs.memLock.uncharge(s.lockBy, s.locked)
 	}
 }
 
@@ -863,8 +949,8 @@ func (ns *ipcNS) shmctl(g *dguest, id int, cmd int64, buf uint64) int64 {
 		put64(b[56:], uint64(s.atime))
 		put64(b[64:], uint64(s.dtime))
 		put64(b[72:], uint64(s.ctime))
-		put32(b[80:], uint32(s.cpid))
-		put32(b[84:], uint32(s.lpid))
+		put32(b[80:], uint32(s.cpid.in(c.pidns)))
+		put32(b[84:], uint32(s.lpid.in(c.pidns)))
 		put64(b[88:], uint64(s.nattch))
 		ret := int64(0)
 		if cmd != ipcStat {
@@ -894,13 +980,25 @@ func (ns *ipcNS) shmctl(g *dguest, id int, cmd int64, buf uint64) int64 {
 		}
 		return 0
 	case shmLock, shmUnlock:
-		if !c.lock && c.euid != s.perm.uid && c.euid != s.perm.cuid {
-			return sErr(lxEPERM)
+		if !c.lock {
+			if c.euid != s.perm.uid && c.euid != s.perm.cuid {
+				return sErr(lxEPERM)
+			}
+			if cmd == shmLock && c.memlock == 0 {
+				return sErr(lxEPERM)
+			}
 		}
-		if cmd == shmLock {
+		if cmd == shmUnlock {
+			s.unlockMem(ns.fs)
+			return 0
+		}
+		if s.perm.mode&shmLocked == 0 {
+			pages := shmPages(s.size, page)
+			if !ns.fs.memLock.charge(c.user, pages, rlimPages(c.memlock, page), c.lockAny) {
+				return sErr(lxENOMEM)
+			}
 			s.perm.mode |= shmLocked
-		} else {
-			s.perm.mode &^= shmLocked
+			s.lockBy, s.locked = c.user, pages
 		}
 		return 0
 	}
@@ -950,9 +1048,12 @@ func (m *memProc) forkShm(c *memProc, g *dguest) {
 	if len(ats) == 0 {
 		return
 	}
+	pid := g.taskPid(g.tgid)
 	for _, at := range ats {
 		at.ns.mu.Lock()
 		at.seg.nattch++
+		at.seg.atime = now()
+		at.seg.lpid = pid
 		at.ns.mu.Unlock()
 		at.ns.get()
 	}
@@ -968,8 +1069,12 @@ func (m *memProc) detachAll(g *dguest) {
 	ats := m.shm
 	m.shm = map[uint64]*shmAttach{}
 	m.mu.Unlock()
+	if len(ats) == 0 {
+		return
+	}
+	pid := g.taskPid(g.tgid)
 	for _, at := range ats {
-		at.detach(g.tgid)
+		at.detach(pid)
 	}
 }
 
@@ -985,7 +1090,7 @@ type semSet struct {
 
 type semVal struct {
 	val  int
-	pid  int
+	pid  taskPid
 	ncnt int
 	zcnt int
 }
@@ -1092,7 +1197,7 @@ func (ns *ipcNS) semop(g *dguest, id int, sopsAddr, nsops, tsAddr uint64) int64 
 		}
 		if blockOn < 0 {
 			for _, o := range ops {
-				s.vals[o.num].pid = g.tgid
+				s.vals[o.num].pid = c.pid
 				if o.flg&semUndo != 0 && o.op != 0 {
 					g.mp.semAdjust(semKey{ns, id}, o.num, -int(o.op))
 					ns.undo[g.mp] = true
@@ -1234,7 +1339,7 @@ func (ns *ipcNS) semctl(g *dguest, id, num int, cmd int64, arg uint64) int64 {
 		case semGetval:
 			return int64(v.val)
 		case semGetpid:
-			return int64(v.pid)
+			return int64(v.pid.in(c.pidns))
 		case semGetncnt:
 			return int64(v.ncnt)
 		}
@@ -1252,7 +1357,7 @@ func (ns *ipcNS) semctl(g *dguest, id, num int, cmd int64, arg uint64) int64 {
 			return sErr(lxEACCES)
 		}
 		v.val = x
-		v.pid = g.tgid
+		v.pid = c.pid
 		ns.clearUndo(id, num)
 		s.ctime = now()
 		ns.cond.Broadcast()
@@ -1275,7 +1380,7 @@ func (ns *ipcNS) semctl(g *dguest, id, num int, cmd int64, arg uint64) int64 {
 		}
 		for i := range s.vals {
 			s.vals[i].val = int(binary.LittleEndian.Uint16(b[i*2:]))
-			s.vals[i].pid = g.tgid
+			s.vals[i].pid = c.pid
 		}
 		ns.clearUndo(id, -1)
 		s.ctime = now()
@@ -1342,6 +1447,10 @@ func (m *memProc) undoSems(g *dguest) {
 	adj := m.semadj
 	m.semadj = map[semKey]map[uint16]int{}
 	m.mu.Unlock()
+	if len(adj) == 0 {
+		return
+	}
+	pid := g.taskPid(g.tgid)
 	byNs := map[*ipcNS]map[int]map[uint16]int{}
 	for k, nums := range adj {
 		if byNs[k.ns] == nil {
@@ -1360,7 +1469,7 @@ func (m *memProc) undoSems(g *dguest) {
 			for num, by := range nums {
 				v := &s.vals[num]
 				v.val = min(max(v.val+by, 0), semVmx)
-				v.pid = g.tgid
+				v.pid = pid
 			}
 		}
 		ns.cond.Broadcast()
@@ -1420,8 +1529,8 @@ type msgQueue struct {
 	stime   int64
 	rtime   int64
 	ctime   int64
-	lspid   int
-	lrpid   int
+	lspid   taskPid
+	lrpid   taskPid
 	removed bool
 }
 
@@ -1492,7 +1601,7 @@ func (ns *ipcNS) msgsnd(g *dguest, id int, addr uint64, size, flg int64) int64 {
 			q.cbytes += uint64(size)
 			ns.msgBytes += uint64(size) + msgHdr
 			q.stime = now()
-			q.lspid = g.tgid
+			q.lspid = c.pid
 			ns.cond.Broadcast()
 			return 0
 		}
@@ -1513,6 +1622,13 @@ func (ns *ipcNS) msgrcv(g *dguest, id int, addr uint64, size, typ, flg int64) in
 		return sErr(lxENOSYS)
 	}
 	c := g.ipcCaller(ns)
+	// A message sent while the receiver waits is handed to its thread, which
+	// msg_lrpid then names (pipelined_send).
+	waiter := c.pid
+	if g.pid != g.tgid {
+		waiter = g.taskPid(g.pid)
+	}
+	waited := false
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	q := ns.msg[id]
@@ -1546,7 +1662,10 @@ func (ns *ipcNS) msgrcv(g *dguest, id int, addr uint64, size, typ, flg int64) in
 			ns.msgBytes -= uint64(len(m.text)) + msgHdr
 			ns.give(ipcUse{msg: uint64(len(m.text)) + msgHdr})
 			q.rtime = now()
-			q.lrpid = g.tgid
+			q.lrpid = c.pid
+			if waited {
+				q.lrpid = waiter
+			}
 			ns.cond.Broadcast()
 			return int64(len(text))
 		}
@@ -1556,6 +1675,7 @@ func (ns *ipcNS) msgrcv(g *dguest, id int, addr uint64, size, typ, flg int64) in
 		if !ns.wait(g, time.Time{}) {
 			return sErr(lxEINTR)
 		}
+		waited = true
 	}
 }
 
@@ -1614,8 +1734,8 @@ func (ns *ipcNS) msgctl(g *dguest, id int, cmd int64, buf uint64) int64 {
 		put64(b[72:], q.cbytes)
 		put64(b[80:], uint64(len(q.msgs)))
 		put64(b[88:], q.qbytes)
-		put32(b[96:], uint32(q.lspid))
-		put32(b[100:], uint32(q.lrpid))
+		put32(b[96:], uint32(q.lspid.in(c.pidns)))
+		put32(b[100:], uint32(q.lrpid.in(c.pidns)))
 		ret := int64(0)
 		if cmd != ipcStat {
 			ret = int64(id)
@@ -1787,4 +1907,82 @@ func (ns *ipcNS) setSysctl(name string, page uint64, text string) lxErrno {
 		ns.destroyOrphans()
 	}
 	return e
+}
+
+// ---- /proc/sysvipc ---------------------------------------------------------------------
+
+var sysvipcHeads = [...]string{
+	"       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n",
+	"       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n",
+	"       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n",
+}
+
+// sysvipcKids are /proc/sysvipc's files. Each shows the objects of the IPC
+// namespace its opener was in, which the open file holds, their pids in the
+// opener's pid namespace and their ids in the opener's user namespace
+// (sysvipc_proc_open, sysvipc_*_proc_show).
+func sysvipcKids() []pchild {
+	var kids []pchild
+	for k, name := range []string{"shm", "sem", "msg"} {
+		kids = append(kids, pchild{name, &pnode{kind: pFile, perm: 0o444,
+			open: func(g *dguest, d *dfile) func(*dguest) []byte {
+				ns, pidns, users := g.ipc(), g.ps.ns, d.mem.by.ucred.userns
+				d.ipcPin.hold(ns)
+				return func(r *dguest) []byte { return ns.show(ipcKind(k), pidns, users, uint64(r.guestPageSize())) }
+			}}})
+	}
+	return kids
+}
+
+// show is kind k's /proc/sysvipc file, as a reader in pid namespace pidns
+// and user namespace users, of page-byte pages, sees it.
+func (ns *ipcNS) show(k ipcKind, pidns *pidns, users *userNs, page uint64) []byte {
+	var u *userNs
+	if users != nil {
+		ns.fs.mu.Lock()
+		c := *users
+		ns.fs.mu.Unlock()
+		u = &c
+	}
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	b := []byte(sysvipcHeads[k])
+	ids := func(p *ipcPerm) string {
+		return fmt.Sprintf("%5d %5d %5d %5d", u.shown(p.uid, false), u.shown(p.gid, true), u.shown(p.cuid, false), u.shown(p.cgid, true))
+	}
+	switch k {
+	case kShm:
+		for _, id := range slices.Sorted(maps.Keys(ns.shm)) {
+			s := ns.shm[id]
+			rss := min(shmResident(s.d.f), shmPages(s.size, page)*page)
+			b = fmt.Appendf(b, "%10d %10d  %4o %21d %5d %5d  %5d %s %10d %10d %10d %21d %21d\n", s.perm.key, id, s.perm.mode, s.size,
+				s.cpid.in(pidns), s.lpid.in(pidns), s.nattch, ids(&s.perm), s.atime, s.dtime, s.ctime, rss, 0)
+		}
+	case kSem:
+		for _, id := range slices.Sorted(maps.Keys(ns.sem)) {
+			s := ns.sem[id]
+			b = fmt.Appendf(b, "%10d %10d  %4o %10d %s %10d %10d\n", s.perm.key, id, s.perm.mode, len(s.vals), ids(&s.perm), s.otime, s.ctime)
+		}
+	case kMsg:
+		for _, id := range slices.Sorted(maps.Keys(ns.msg)) {
+			q := ns.msg[id]
+			b = fmt.Appendf(b, "%10d %10d  %4o  %10d %10d %5d %5d %s %10d %10d %10d\n", q.perm.key, id, q.perm.mode, q.cbytes, len(q.msgs),
+				q.lspid.in(pidns), q.lrpid.in(pidns), ids(&q.perm), q.stime, q.rtime, q.ctime)
+		}
+	}
+	return b
+}
+
+// shmResident is the bytes of a segment's backing file the host holds, as
+// Linux counts a segment's resident pages.
+func shmResident(f *os.File) uint64 {
+	fi, err := hostfs.FileStat(f)
+	if err != nil {
+		return 0
+	}
+	st, ok := hostfs.StatOf(fi)
+	if !ok {
+		return 0
+	}
+	return uint64(st.Blocks()) * 512
 }

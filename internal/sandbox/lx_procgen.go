@@ -118,6 +118,7 @@ func (g *dguest) procGlobals(ns *pidns) []pchild {
 		{"cgroups", pstr("#subsys_name\thierarchy\tnum_cgroups\tenabled\ncpuset\t0\t1\t1\ncpu\t0\t1\t1\nio\t0\t1\t1\nmemory\t0\t1\t1\npids\t0\t1\t1\n")},
 		{"vmstat", pfile(procVmstat)},
 		{"sys", pdir(g.procSysKids)},
+		{"sysvipc", pdir(sysvipcKids)},
 		{"net", procNet()},
 	}
 }
@@ -523,6 +524,9 @@ func (g *dguest) nsDir(p *dguest) *pnode {
 		n := p.namespaces()
 		g.dfs.mu.Lock()
 		pns, uns := p.ps.ns, p.ps.cred.userns
+		// pid_for_children names nothing until its namespace has had an init,
+		// as Linux's pidns_for_children_get.
+		hasInit := n.pidChild == nil || n.pidChild.next > 1
 		g.dfs.mu.Unlock()
 		user := userNsIno(uns)
 		pidns := uint64(initNs+1) + uint64(pns.id)*0x10000
@@ -540,6 +544,10 @@ func (g *dguest) nsDir(p *dguest) *pnode {
 		if n.pidChild != nil {
 			child.pid = n.pidChild
 		}
+		forChildren := pnone()
+		if hasInit {
+			forChildren = &pnode{kind: pLink, perm: 0o777, target: fmt.Sprintf("pid:[%d]", childns), ns: &child}
+		}
 		link := func(name string, ino uint64, r *nsRef) pchild {
 			return pchild{name, &pnode{kind: pLink, perm: 0o777, target: fmt.Sprintf("%s:[%d]", name, ino), ns: r}}
 		}
@@ -549,7 +557,7 @@ func (g *dguest) nsDir(p *dguest) *pnode {
 			link("mnt", mntns, ref),
 			{"net", &pnode{kind: pLink, perm: 0o777, target: fmt.Sprintf("net:[%d]", netns), netns: n.net, ns: ref}},
 			link("pid", pidns, ref),
-			{"pid_for_children", &pnode{kind: pLink, perm: 0o777, target: fmt.Sprintf("pid:[%d]", childns), ns: &child}},
+			{"pid_for_children", forChildren},
 			link("time", initNs-1, ref),
 			{"time_for_children", &pnode{kind: pLink, perm: 0o777, target: fmt.Sprintf("time:[%d]", initNs-1), ns: ref}},
 			link("user", user, ref),

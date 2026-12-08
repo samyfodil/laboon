@@ -27,6 +27,12 @@ func TestSetnsNotNamespace(t *testing.T) { runC(t, "setnsbad.c", "SETNSBAD-OK") 
 // shm_rmid_forced destroys what is attached nowhere.
 func TestIPCSysctls(t *testing.T) { runC(t, "ipcsysctl.c", "ALL OK") }
 
+// What System V IPC shows of its users is Linux's: an object's pids in the
+// reader's pid namespace, kept after the task is gone; /proc/sysvipc in the
+// kernel's columns, bound to its opener's namespaces; and SHM_LOCK charged
+// against RLIMIT_MEMLOCK up the user namespaces.
+func TestSysvIPCUsers(t *testing.T) { runC(t, "sysvproc.c", "ALL OK") }
+
 // pivot_root moves the old root's mount to put_old, where a propagation
 // change, a detaching umount and rmdir act on it, and makes the new root's
 // mount the root; its EINVAL, EBUSY and ENOTDIR cases are Linux's.
@@ -48,6 +54,10 @@ func TestTaskNamespaces(t *testing.T) { runC(t, "taskns.c", "ALL OK") }
 // refused to a task sharing them), UTS, cgroup, pid_for_children, a pidfd's
 // kinds all or none, and never the caller's own user namespace.
 func TestSetnsAll(t *testing.T) { runC(t, "setnsall.c", "ALL OK") }
+
+// pid_for_children names a namespace unshare made only once it has had an
+// init.
+func TestPidForChildren(t *testing.T) { runC(t, "pidchild.c", "ALL OK") }
 
 // A thread cloned with CLONE_NEW* flags is in new namespaces of its own, one
 // cloned without CLONE_FS has its own working directory, and clone refuses
@@ -216,6 +226,11 @@ func TestUserNamespaceMapOpener(t *testing.T) { runC(t, "idmapopen.c", "ALL OK")
 // initial one for device nodes and priorities, and only over files whose
 // owner the caller's namespace maps.
 func TestUserNamespaceCapabilities(t *testing.T) { runC(t, "nscaps.c", "ALL OK") }
+
+// A file's mode and explicit times are its owner's or CAP_FOWNER's to change,
+// a touch also anyone's who may write it; chmod and chown drop set-group-ID
+// for a caller outside the group without CAP_FSETID.
+func TestOwnerAttrs(t *testing.T) { runC(t, "ownerattr.c", "ALL OK") }
 
 // A mount covers the mounts below its mount point until it goes, and a root
 // moved onto / hides the old root's mounts from a chroot into it, its
