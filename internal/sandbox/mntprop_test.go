@@ -349,3 +349,8 @@ func TestTmpfileLink(t *testing.T) { runC(t, "tmpfilelink.c", "ALL OK") }
 // An O_NOFOLLOW open of /proc/self/fd/<n> fails ELOOP whatever it holds, and
 // the link's mode is the descriptor's access.
 func TestFdLinkNofollow(t *testing.T) { runC(t, "fdnofollow.c", "ALL OK") }
+
+// An O_PATH descriptor of a held object keeps the object once every other
+// descriptor of it is closed, as Linux's keeps the inode: its stat, its
+// link, a file's data, but no open end.
+func TestOpathHeldObject(t *testing.T) { runC(t, "opathheld.c", "ALL OK") }

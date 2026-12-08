@@ -10,6 +10,9 @@ func (d *dfile) unref() {
 	if d.refs.Add(-1) != 0 {
 		return
 	}
+	if h := d.objHold.Load(); h != nil {
+		h.closing(d)
+	}
 	if d.ops != nil {
 		d.ops.release(d)
 		return

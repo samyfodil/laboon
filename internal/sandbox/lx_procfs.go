@@ -721,9 +721,6 @@ func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
 	if e != 0 {
 		return sErr(e), true
 	}
-	if h, ok := loc.Node.(*heldNode); ok && !h.live() {
-		return sErr(lxENOENT), true
-	}
 	wr := flags&lxOAccmod != lxORdonly
 	if flags&lxOCreat != 0 && flags&lxOExcl != 0 {
 		return sErr(lxEEXIST), true
@@ -780,7 +777,12 @@ func (g *dguest) pseudoOpen(loc namespace.Loc, flags int64) (int64, bool) {
 		}
 		d = g.openMemDev(m, loc, gp)
 	case pFdObj:
-		if d, e = g.reopen(n.fd, flags); e != 0 {
+		if h, ok := loc.Node.(*heldNode); ok {
+			d, e = g.reopenHeld(h, flags)
+		} else {
+			d, e = g.reopen(n.fd, flags)
+		}
+		if e != 0 {
 			return sErr(e), true
 		}
 		if wr && flags&lxOTrunc != 0 && d.vf != nil {
@@ -1108,7 +1110,8 @@ func fdLinkPerm(d *dfile) uint32 {
 func (g *dguest) fdLink(d *dfile) *pnode {
 	if h, ok := d.path.Node.(*heldNode); ok {
 		if !h.live() {
-			return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: h.target}
+			l := d.path // the object d's hold keeps
+			return &pnode{kind: pFdObj, perm: 0o777, fd: d, target: h.target, jump: &l}
 		}
 		return g.fdLink(h.d)
 	}

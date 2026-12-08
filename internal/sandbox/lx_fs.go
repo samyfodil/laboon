@@ -934,6 +934,9 @@ type dfile struct {
 	// privSeen is privGen+1 as it was when a write found the file without
 	// set-id bits or capabilities to drop (killPriv).
 	privSeen atomic.Uint64
+	// objHold is what O_PATH descriptors of its object, reached through its
+	// /proc/<pid>/fd link, keep of it past its last close (heldobj.go).
+	objHold atomic.Pointer[objHold]
 
 	nonblock atomic.Bool               // O_NONBLOCK: a status flag of the description, as on Linux
 	ev       *eventfd                  // set for an eventfd (f is its readiness pipe's read end)
@@ -2109,10 +2112,11 @@ func (g *dguest) statLoc(loc namespace.Loc) (lxStat, lxErrno) {
 		}
 	}
 	if h, ok := loc.Node.(*heldNode); ok {
-		if !h.live() {
-			return lxStat{}, lxENOENT
+		s, err := h.stat()
+		if err != nil {
+			return lxStat{}, osErrno(err)
 		}
-		return g.fdStatOf(h.d)
+		return s, 0
 	}
 	a, err := loc.Node.Stat()
 	if err != nil {

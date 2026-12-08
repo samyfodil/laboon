@@ -756,10 +756,7 @@ func (g *dguest) describe(loc namespace.Loc, nf core.File, gp string) (*dfile, l
 func (g *dguest) reopenPath(d *dfile, flags int64) (*dfile, lxErrno) {
 	loc := d.path
 	if h, ok := loc.Node.(*heldNode); ok {
-		if !h.live() {
-			return nil, lxENOENT
-		}
-		return g.reopen(h.d, flags)
+		return g.reopenHeld(h, flags)
 	}
 	switch loc.Node.Kind() {
 	case core.Symlink:
