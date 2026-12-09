@@ -526,7 +526,13 @@ func (ns *ipcNS) newID(k ipcKind, key int32) int {
 // signal (semop, msgsnd and msgrcv then fail with EINTR, never restarted).
 func (ns *ipcNS) wait(g *dguest, dl deadline) bool {
 	if dl != 0 {
-		t := time.AfterFunc(max(dl.left(), 0), ns.cond.Broadcast)
+		// Under ns.mu, which the waiter holds until it waits: a broadcast
+		// before then would wake nobody.
+		t := time.AfterFunc(max(dl.left(), 0), func() {
+			ns.mu.Lock()
+			ns.cond.Broadcast()
+			ns.mu.Unlock()
+		})
 		defer t.Stop()
 	}
 	return g.condWaitIntr(ns.cond)
