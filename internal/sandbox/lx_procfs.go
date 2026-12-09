@@ -45,6 +45,7 @@ const (
 	devDevtmp = 0x05
 	devPts    = 0x17
 	devCgroup = 0x1a
+	devNsfs   = 0x04 // nsfs's one superblock
 )
 
 var anonMinors atomic.Uint64

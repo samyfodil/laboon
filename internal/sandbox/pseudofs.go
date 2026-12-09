@@ -28,6 +28,7 @@ type pnodeFS struct {
 	cg    string   // a cgroup2 mount's root cgroup, its path under cgRoot
 	of    *pnodeFS // a reader's view: the mounted instance it shows (forReader)
 	pidns *pidns   // a proc's: the pid namespace it was mounted in (the run's first for a base mount), which it shows
+	pts   *ptsInst // a devpts's instance
 }
 
 func newPnodeFS(root *pnode, dev, magic uint64, base string) *pnodeFS {
@@ -45,6 +46,29 @@ func forReader(f core.FileSystem, g *dguest) core.FileSystem {
 	v := *p
 	v.root, v.of = g.procRoot(p.pidns), p
 	return &v
+}
+
+// newPtsFS is a mount of the devpts instance in, on device dev, at base.
+func newPtsFS(in *ptsInst, dev uint64, base string) *pnodeFS {
+	f := newPnodeFS(ptsDir(in), dev, devptsMagic, base)
+	f.pts = in
+	return f
+}
+
+// ptsOf is the devpts instance fsys is a mount of, nil for any other
+// filesystem.
+func ptsOf(fsys core.FileSystem) *ptsInst {
+	for fsys != nil {
+		if p, ok := fsys.(*pnodeFS); ok {
+			return p.pts
+		}
+		u, ok := fsys.(interface{ Unwrap() core.FileSystem })
+		if !ok {
+			return nil
+		}
+		fsys = u.Unwrap()
+	}
+	return nil
 }
 
 // mounted is the mounted filesystem f shows: the instance a reader's view is of.
@@ -120,10 +144,14 @@ func (f *pnodeFS) node(p string, n *pnode) *pnodeNode {
 	return &pnodeNode{fs: f, p: p, n: n, id: pnodeID(f.dev, p, n)}
 }
 
-// pnodeID is the identity of n reached at p: a magic link's is its target's.
+// pnodeID is the identity of n reached at p: a magic link's is its target's,
+// a namespace's on nsfs.
 func pnodeID(dev uint64, p string, n *pnode) core.NodeID {
 	if n.kind == pLink && magicTarget(n.target) {
 		p = n.target
+		if isNsLink(n) {
+			dev = devNsfs
+		}
 	}
 	return core.NodeID{Dev: dev, Ino: pino(p)}
 }
@@ -173,11 +201,14 @@ func (n *pnodeNode) ID() core.NodeID { return n.id }
 func (n *pnodeNode) Kind() core.Kind { return pkindToVfs(n.n.kind) }
 
 func (n *pnodeNode) Stat() (core.Attr, error) {
-	var born int64
-	if n.fs != nil {
-		born = n.fs.born
+	if n.fs == nil {
+		return pnodeAttr(n.n, 0), nil
 	}
-	return pnodeAttr(n.n, born), nil
+	a := pnodeAttr(n.n, n.fs.born)
+	if (n.fs.magic == procMagic || n.fs.magic == devptsMagic) && !isNsLink(n.n) {
+		a.Blksize = 1024 // their superblocks' block size
+	}
+	return a, nil
 }
 
 // pnodeAttr is n's attributes; its times are born.

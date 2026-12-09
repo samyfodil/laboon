@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -20,11 +21,11 @@ import (
 // ttyDev is one terminal: /dev/pts/<idx>.
 type ttyDev struct {
 	*ttyHub
-	ts  *termState
-	fs  *dfs
-	mu  *sync.Mutex // the hub's lock, held for everything below
-	idx int
-	ld  *ldisc
+	inst *ptsInst
+	fs   *dfs
+	mu   *sync.Mutex // the hub's lock, held for everything below
+	idx  int
+	ld   *ldisc
 
 	sid, pgrp int // the session it controls (0: none) and its foreground group
 
@@ -53,12 +54,38 @@ const (
 	pollOutSet = lxPollOut | lxPollWrnorm
 )
 
+// termState is a run's terminals; it lives on the dfs so it dies with the
+// run.
+type termState struct {
+	mu   sync.Mutex
+	base *ptsInst             // the run's /dev/pts
+	all  map[*ttyDev]struct{} // every instance's
+}
+
+// ptsInst is one devpts instance: its terminals by index. Every devpts mount
+// is a new one with its own index space, as on Linux since 4.7.
+type ptsInst struct {
+	ts   *termState
+	devs map[int]*ttyDev // ts.mu
+}
+
+func (ts *termState) newInst() *ptsInst { return &ptsInst{ts: ts, devs: map[int]*ttyDev{}} }
+
+func (ts *termState) baseInst() *ptsInst {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if ts.base == nil {
+		ts.base = ts.newInst()
+	}
+	return ts.base
+}
+
 func (ts *termState) close() {
 	ts.mu.Lock()
-	devs := ts.devs
-	ts.devs = nil
+	all := ts.all
+	ts.all = nil
 	ts.mu.Unlock()
-	for _, d := range devs {
+	for d := range all {
 		if d.con != nil {
 			d.con.close()
 		}
@@ -66,27 +93,44 @@ func (ts *termState) close() {
 	}
 }
 
-// newDev registers a terminal on hub at the lowest free index other than
-// skip.
-func (ts *termState) newDev(fs *dfs, hub *ttyHub, skip int) *ttyDev {
+// newDev registers a terminal on hub at the instance's lowest free index
+// other than skip.
+func (in *ptsInst) newDev(fs *dfs, hub *ttyHub, skip int) *ttyDev {
+	ts := in.ts
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	if ts.devs == nil {
-		ts.devs = map[int]*ttyDev{}
+	if ts.all == nil {
+		ts.all = map[*ttyDev]struct{}{}
 	}
 	i := 0
-	for ts.devs[i] != nil || i == skip {
+	for in.devs[i] != nil || i == skip {
 		i++
 	}
-	d := &ttyDev{ttyHub: hub, ts: ts, fs: fs, mu: hub.mutex(), idx: i, ld: newLdisc()}
-	ts.devs[i] = d
+	d := &ttyDev{ttyHub: hub, inst: in, fs: fs, mu: hub.mutex(), idx: i, ld: newLdisc()}
+	in.devs[i] = d
+	ts.all[d] = struct{}{}
 	return d
 }
 
-func (ts *termState) dev(i int) *ttyDev {
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
-	return ts.devs[i]
+func (in *ptsInst) dev(i int) *ttyDev {
+	in.ts.mu.Lock()
+	defer in.ts.mu.Unlock()
+	return in.devs[i]
+}
+
+// drop unregisters d once nothing has it open, reporting whether it was
+// still registered.
+func (in *ptsInst) drop(d *ttyDev) bool {
+	in.ts.mu.Lock()
+	defer in.ts.mu.Unlock()
+	if _, ok := in.ts.all[d]; !ok {
+		return false
+	}
+	delete(in.ts.all, d)
+	if in.devs[d.idx] == d {
+		delete(in.devs, d.idx)
+	}
+	return true
 }
 
 // cttyOf is session sid's controlling terminal, nil if it has none.
@@ -96,7 +140,7 @@ func (ts *termState) cttyOf(sid int) *ttyDev {
 	}
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	for _, d := range ts.devs {
+	for d := range ts.all {
 		d.mu.Lock()
 		s := d.sid
 		d.mu.Unlock()
@@ -105,6 +149,51 @@ func (ts *termState) cttyOf(sid int) *ttyDev {
 		}
 	}
 	return nil
+}
+
+// ptsDir is the devpts instance in's root: its ptmx and its terminals.
+func ptsDir(in *ptsInst) *pnode {
+	node := func(i int) *pnode {
+		return &pnode{kind: pDev, perm: 0o620, rdev: lxMakedev(136, uint64(i))}
+	}
+	return &pnode{
+		kind: pDir, perm: 0o755,
+		kids: func() []pchild {
+			in.ts.mu.Lock()
+			ns := make([]int, 0, len(in.devs))
+			for i := range in.devs {
+				ns = append(ns, i)
+			}
+			in.ts.mu.Unlock()
+			slices.Sort(ns)
+			out := []pchild{{"ptmx", devNode("ptmx")}}
+			for _, i := range ns {
+				out = append(out, pchild{strconv.Itoa(i), node(i)})
+			}
+			return out
+		},
+		look: func(name string) *pnode {
+			if name == "ptmx" {
+				return devNode("ptmx")
+			}
+			if d := in.lookup(name); d != nil {
+				return node(d.idx)
+			}
+			return nil
+		},
+	}
+}
+
+// lookup is the terminal a /dev/pts entry name names.
+func (in *ptsInst) lookup(s string) *ttyDev {
+	if s == "" || len(s) > 6 || len(s) > 1 && s[0] == '0' {
+		return nil
+	}
+	i, err := strconv.Atoi(s)
+	if err != nil || i < 0 {
+		return nil
+	}
+	return in.dev(i)
 }
 
 func (d *ttyDev) name() string { return "/dev/pts/" + strconv.Itoa(d.idx) }
@@ -141,16 +230,8 @@ func (p *ptmx) close() {
 			d.fs.signalPgrp(fg, sigCONT)
 		}
 	}
-	if gone {
-		d.ts.mu.Lock()
-		mine := d.ts.devs[d.idx] == d
-		if mine {
-			delete(d.ts.devs, d.idx)
-		}
-		d.ts.mu.Unlock()
-		if mine {
-			d.free()
-		}
+	if gone && d.inst.drop(d) {
+		d.free()
 	}
 }
 
@@ -189,18 +270,6 @@ func (fs *dfs) endSession(sid int) {
 
 // ---- opening ------------------------------------------------------------------
 
-// ptsDev parses a /dev/pts entry name.
-func (g *dguest) ptsDev(s string) *ttyDev {
-	if s == "" || len(s) > 6 || len(s) > 1 && s[0] == '0' {
-		return nil
-	}
-	i, err := strconv.Atoi(s)
-	if err != nil || i < 0 {
-		return nil
-	}
-	return g.term.dev(i)
-}
-
 func (g *dguest) mySid() int {
 	g.dfs.mu.Lock()
 	defer g.dfs.mu.Unlock()
@@ -213,8 +282,8 @@ func (g *dguest) myGroup() (pgid, sid int) {
 	return g.ps.pgid, g.ps.sid
 }
 
-func (g *dguest) openPtmx(at namespace.Loc, flags int64) int64 {
-	d, e := g.newTTY()
+func (g *dguest) openPtmx(in *ptsInst, at namespace.Loc, flags int64) int64 {
+	d, e := g.newTTY(in)
 	if e != 0 {
 		return sErr(e)
 	}
@@ -671,7 +740,11 @@ func (g *dguest) ptyIoctl(df *dfile, req, arg uint64) int64 {
 			if locked {
 				return sErr(lxEIO)
 			}
-			return g.openSlave(d, namespace.Loc{Path: d.name()}, int64(arg)|lxONoctty)
+			loc, e := g.peerLoc(d, df.spec)
+			if e != 0 {
+				return sErr(e)
+			}
+			return g.openSlave(d, loc, int64(arg)|lxONoctty)
 		}
 	} else {
 		switch req {

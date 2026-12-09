@@ -199,7 +199,7 @@ func (fs *dfs) attachConsole(g *dguest, c *console) {
 	if e != 0 {
 		return
 	}
-	d := fs.term.newDev(fs, h, -1)
+	d := fs.term.baseInst().newDev(fs, h, -1)
 	d.mu.Lock()
 	d.con = c
 	d.sid, d.pgrp = 1, 1

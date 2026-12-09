@@ -5,6 +5,7 @@ package sandbox
 import (
 	"crypto/rand"
 	"path"
+	"strconv"
 
 	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/internal/namespace"
@@ -226,10 +227,11 @@ func (devOps) release(d *dfile)                                     { d.releaseA
 func (g *dguest) openTermDev(loc namespace.Loc, rdev uint64, flags int64) (int64, bool) {
 	switch major, minor := lxMajor(rdev), lxMinor(rdev); {
 	case major == 5 && minor == 2:
-		if e := g.ptmxDevpts(loc); e != 0 {
+		in, e := g.ptmxInst(loc)
+		if e != 0 {
 			return sErr(e), true
 		}
-		return g.openPtmx(loc, flags), true
+		return g.openPtmx(in, loc, flags), true
 	case major == 5 && minor == 0:
 		d := g.term.cttyOf(g.mySid())
 		if d == nil {
@@ -237,10 +239,11 @@ func (g *dguest) openTermDev(loc namespace.Loc, rdev uint64, flags int64) (int64
 		}
 		return g.openSlave(d, loc, flags|lxONoctty), true
 	case major == 136:
-		if !onDevpts(loc) {
+		in := ptsOf(loc.FS)
+		if in == nil {
 			return sErr(lxEIO), true // pts_unix98_lookup finds no pty off devpts
 		}
-		d := g.term.dev(int(minor))
+		d := in.dev(int(minor))
 		if d == nil {
 			return sErr(lxENOENT), true
 		}
@@ -249,27 +252,56 @@ func (g *dguest) openTermDev(loc namespace.Loc, rdev uint64, flags int64) (int64
 	return 0, false
 }
 
-func onDevpts(loc namespace.Loc) bool { return loc.FS != nil && fsMagicOf(loc.FS) == devptsMagic }
+// ptmxInst is the devpts instance Linux's devpts_acquire gives the ptmx at
+// loc: its own on a devpts, else the one mounted at "pts" beside it
+// (ptsBeside).
+func (g *dguest) ptmxInst(loc namespace.Loc) (*ptsInst, lxErrno) {
+	if in := ptsOf(loc.FS); in != nil {
+		return in, 0
+	}
+	if loc.FS == nil || loc.Node == nil || loc.Node.ID() == loc.FS.Root().ID() {
+		return nil, lxENOENT
+	}
+	_, in, e := g.ptsBeside(loc.Path)
+	return in, e
+}
 
-// ptmxDevpts is the error Linux's devpts_acquire gives the ptmx at loc: none
-// on a devpts, else the devpts must be mounted at "pts" beside it in its mount
-// (ENOENT with nothing there or for a ptmx that is its mount's root, ENODEV
-// for any other object there).
-func (g *dguest) ptmxDevpts(loc namespace.Loc) lxErrno {
-	switch {
-	case onDevpts(loc):
-		return 0
-	case loc.FS == nil || loc.Node == nil || loc.Node.ID() == loc.FS.Root().ID():
-		return lxENOENT
+// ptsBeside is the devpts instance mounted at "pts" beside p and where it
+// is, as Linux's devpts_ptmx_path finds it: ENOENT with nothing there,
+// ENODEV for anything but a devpts's root.
+func (g *dguest) ptsBeside(p string) (namespace.Loc, *ptsInst, lxErrno) {
+	pts, err := g.vns().Resolve(path.Join(path.Dir(p), "pts"), false)
+	if err != nil || pts.Node == nil {
+		return pts, nil, lxENOENT
 	}
-	pts, err := g.vns().Resolve(path.Join(path.Dir(loc.Path), "pts"), false)
-	switch {
-	case err != nil || pts.Node == nil:
-		return lxENOENT
-	case !onDevpts(pts) || pts.Node.Kind() != core.Dir || pts.Node.ID() != pts.FS.Root().ID():
-		return lxENODEV
+	in := ptsOf(pts.FS)
+	if in == nil || pts.Node.Kind() != core.Dir || pts.Node.ID() != pts.FS.Root().ID() {
+		return pts, nil, lxENODEV
 	}
-	return 0
+	return pts, in, 0
+}
+
+// peerLoc is the node of d's slave that TIOCGPTPEER opens for the master
+// opened at at, as Linux's devpts_mntget finds its mount: the devpts at is
+// on when that is d's and at is not a bind of the one file, else the devpts
+// beside at, which must be d's (ENODEV).
+func (g *dguest) peerLoc(d *ttyDev, at namespace.Loc) (namespace.Loc, lxErrno) {
+	dir := path.Dir(at.Path)
+	if at.FS == nil || at.Node == nil || ptsOf(at.FS) != d.inst || at.Node.ID() == at.FS.Root().ID() {
+		pts, in, e := g.ptsBeside(at.Path)
+		if e != 0 {
+			return namespace.Loc{}, e
+		}
+		if in != d.inst {
+			return namespace.Loc{}, lxENODEV
+		}
+		dir = pts.Path
+	}
+	loc, err := g.vns().Resolve(path.Join(dir, strconv.Itoa(d.idx)), false)
+	if err != nil {
+		return namespace.Loc{}, osErrno(err)
+	}
+	return loc, 0
 }
 
 // openTTY opens the guest terminal device the walk found, reporting false

@@ -27,6 +27,22 @@ func (m mapFile) WithMapping(write bool, fn func(core.MapObject) error) error {
 
 func (f *file) PinNode() func() { return core.PinNode(f.File) }
 
+func (f *file) Stat() (core.Info, error) {
+	i, err := f.File.Stat()
+	if err != nil || f.q.dev == 0 {
+		return i, err
+	}
+	return shownInfo{i, f.q.shown(i.ID())}, nil
+}
+
+// shownInfo is an Info of the wrapped filesystem with its identity here.
+type shownInfo struct {
+	core.Info
+	id core.NodeID
+}
+
+func (i shownInfo) ID() core.NodeID { return i.id }
+
 type duper interface{ Dup() (core.File, error) }
 
 // dupFile and dupMapFile are a file and a mapFile whose backing gives a second

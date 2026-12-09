@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -381,7 +382,7 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 		case "/dev":
 			return dev
 		case "/dev/pts":
-			return newPnodeFS(g.ptsDir(), devPts, devptsMagic, at)
+			return newPtsFS(fs.term.baseInst(), devPts, at)
 		}
 		return nil
 	}
@@ -1990,6 +1991,7 @@ func (g *dguest) statPathMnt(dirfd int64, pathAddr uint64, flags int64) (lxStat,
 		if dirfd == lxAtFdcwd {
 			loc := g.cwdLoc()
 			s, e := g.statLoc(loc)
+			unborn(&s, loc.FS)
 			return s, g.locMntID(loc), e
 		}
 		d, ok := g.ft.lookup(int(dirfd))
@@ -1997,6 +1999,7 @@ func (g *dguest) statPathMnt(dirfd int64, pathAddr uint64, flags int64) (lxStat,
 			return lxStat{}, 0, lxEBADF
 		}
 		s, e := g.fdStatOf(d)
+		unborn(&s, d.mountLoc().FS)
 		return s, g.mntID(d), e
 	}
 	follow := flags&lxAtSymlinkNofollow == 0
@@ -2007,6 +2010,7 @@ func (g *dguest) statPathMnt(dirfd int64, pathAddr uint64, flags int64) (lxStat,
 	if follow {
 		if d := g.fdLinkObj(loc.Path); d != nil {
 			s, e := g.fdStatOf(d)
+			unborn(&s, d.mountLoc().FS)
 			return s, g.mntID(d), e
 		}
 	}
@@ -2018,7 +2022,16 @@ func (g *dguest) statPathMnt(dirfd int64, pathAddr uint64, flags int64) (lxStat,
 	if g.ov.mk.await(loc.Path) && loc.Node != nil {
 		st, e = g.statLoc(loc)
 	}
+	unborn(&st, loc.FS)
 	return st, g.locMntID(loc), e
+}
+
+// unborn clears s's birth time for an object on a filesystem that keeps
+// none, which a host directory stands in for (mqueue's).
+func unborn(s *lxStat, fsys core.FileSystem) {
+	if fsys != nil && fsMagicOf(fsys) == mqueueMagic {
+		s.btime = syscall.Timespec{}
+	}
 }
 
 // applyInitDir points the init process at cfg.Dir (the image's WorkingDir, or

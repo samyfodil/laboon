@@ -297,9 +297,9 @@ func (g *dguest) mount(srcAddr, tgtAddr, fsAddr, flags, dataAddr uint64) int64 {
 		}
 		return g.mountOn(pt, mqueueFS{backing}, src, nil, nil)
 	case "devpts":
-		return g.mountOn(pt, newPnodeFS(g.ptsDir(), newAnonDev(), devptsMagic, target), src, nil, nil)
+		return g.mountOn(pt, newPtsFS(g.term.newInst(), newAnonDev(), target), src, nil, nil)
 	case "proc":
-		f := newPnodeFS(g.procRoot(g.ps.ns), devProc, procMagic, target)
+		f := newPnodeFS(g.procRoot(g.ps.ns), newAnonDev(), procMagic, target)
 		f.pidns = g.ps.ns
 		return g.mountOn(pt, f, src, nil, nil)
 	case "sysfs":
@@ -847,7 +847,7 @@ func (fs *dfs) newTmpfs(o tmpfsOpts) (tmpfsFS, error) {
 		return tmpfsFS{}, err
 	}
 	half := memStats().total / 2
-	lim := quota.Options{Bytes: half, Inodes: half / quota.PageSize, Shared: fs.disk}
+	lim := quota.Options{Bytes: half, Inodes: half / quota.PageSize, Shared: fs.disk, Dev: newAnonDev()}
 	if o.bytes != nil {
 		lim.Bytes = *o.bytes
 	}
@@ -986,7 +986,7 @@ func (g *dguest) mountNs(at namespace.Loc, n *pnode) int64 {
 		return g.mountIPCNs(at, b)
 	}
 	if !isNetLink(n) {
-		return g.mountOn(at, newPnodeFS(b, devProc, nsfsMagic, at.Path), nsSrc(b), nil, nil)
+		return g.mountOn(at, newPnodeFS(b, devNsfs, nsfsMagic, at.Path), nsSrc(b), nil, nil)
 	}
 	fs := g.dfs
 	if !n.pins && !g.mayEnterNetns(n.netns) {
@@ -1001,7 +1001,7 @@ func (g *dguest) mountNs(at namespace.Loc, n *pnode) int64 {
 		fs.netHold(b.netns)
 		return release
 	}
-	return g.mountOn(at, newPnodeFS(b, devProc, nsfsMagic, at.Path), nsSrc(b), release, keep)
+	return g.mountOn(at, newPnodeFS(b, devNsfs, nsfsMagic, at.Path), nsSrc(b), release, keep)
 }
 
 // mountMntNs binds the mount namespace file b onto the file at, holding the
@@ -1022,7 +1022,7 @@ func (g *dguest) mountMntNs(at namespace.Loc, b *pnode) int64 {
 		k.hold(fs, id)
 		return k.drop
 	}
-	return g.mountOn(at, newPnodeFS(b, devProc, nsfsMagic, at.Path), nsSrc(b), h.drop, keep)
+	return g.mountOn(at, newPnodeFS(b, devNsfs, nsfsMagic, at.Path), nsSrc(b), h.drop, keep)
 }
 
 // mountIPCNs binds the IPC namespace file b onto the file at, holding the
@@ -1038,7 +1038,7 @@ func (g *dguest) mountIPCNs(at namespace.Loc, b *pnode) int64 {
 		k.hold(ns)
 		return k.release
 	}
-	return g.mountOn(at, newPnodeFS(b, devProc, nsfsMagic, at.Path), nsSrc(b), h.release, keep)
+	return g.mountOn(at, newPnodeFS(b, devNsfs, nsfsMagic, at.Path), nsSrc(b), h.release, keep)
 }
 
 // bindSource is the index of the mount a bind of src shows part of, -1 for a
