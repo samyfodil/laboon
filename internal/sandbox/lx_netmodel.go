@@ -781,16 +781,19 @@ const (
 	rtaPriority = 6
 	rtaTable    = 15
 
-	rtTableMain   = 254
-	rtTableLocal  = 255
-	rtScopeHost   = 254
-	rtScopeLink   = 253
-	rtScopeSite   = 200
-	rtScopeUniv   = 0
-	rtnUnicast    = 1
-	rtnLocal      = 2
-	rtnBroadcast  = 3
-	rtProtoStatic = 4
+	rtTableMain    = 254
+	rtTableLocal   = 255
+	rtScopeHost    = 254
+	rtScopeLink    = 253
+	rtScopeSite    = 200
+	rtScopeUniv    = 0
+	rtnUnicast     = 1
+	rtnLocal       = 2
+	rtnBroadcast   = 3
+	rtnMulticast   = 5
+	rtnUnreachable = 7
+	rtnProhibit    = 8
+	rtProtoStatic  = 4
 )
 
 // nlModeled answers one routing-netlink message from the model of netns (the

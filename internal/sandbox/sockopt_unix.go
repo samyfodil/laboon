@@ -353,6 +353,13 @@ func (g *dguest) sockoptValue(d *dfile, level, name int) ([]byte, lxErrno) {
 			}
 			return i32bytes(0), 0
 		case lxSoError:
+			sk.mu.Lock()
+			if s := sk.syn; s != nil && s.failed {
+				e := s.takeErr()
+				sk.mu.Unlock()
+				return i32bytes(int(e)), 0
+			}
+			sk.mu.Unlock()
 			v, err := unix.GetsockoptInt(h, unix.SOL_SOCKET, unix.SO_ERROR)
 			if err != nil {
 				return nil, osErrno(err)

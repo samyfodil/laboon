@@ -601,10 +601,15 @@ func (n *dnet) vlistenOn(k vkey, vp *vport) lxErrno {
 }
 
 // vconnect connects a virtual IPv4 stream socket to a listener reachable from
-// its namespace (same-namespace loopback, or the shared virtual network).
+// its namespace (same-namespace loopback, or the shared virtual network). One
+// whose SYN goes out of a down loopback is left in SYN_SENT (vsynStart).
 func (g *dguest) vconnect(d *dfile, raw []byte) int64 {
 	sk := d.sk
 	sk.mu.Lock()
+	if s := sk.syn; s != nil {
+		defer sk.mu.Unlock()
+		return g.vsynAgain(d, s)
+	}
 	ip, port, v6, e := vaddrOf(raw, sk, true)
 	sk.mu.Unlock()
 	if e != 0 {
@@ -618,8 +623,9 @@ func (g *dguest) vconnect(d *dfile, raw []byte) int64 {
 		return sErr(lxENETUNREACH)
 	}
 	n := g.netState()
+	drop := false
 	if v6 || loopback4(dst) {
-		if _, e := n.loopRoute(sk.netns, dst, v6); e != 0 {
+		if drop, e = n.loopRoute(sk.netns, dst, v6); e != 0 {
 			return sErr(e)
 		}
 	}
@@ -645,35 +651,228 @@ func (g *dguest) vconnect(d *dfile, raw []byte) int64 {
 		}
 	}
 	sk.mu.Lock()
-	k, own := sk.vk, sk.unlink
+	k := sk.vk
 	if k.ip != 0 {
 		src, srcV6 = k.ip, k.v6
 	}
-	sk.mu.Unlock()
-	n.mu.Lock()
-	path, reachable := n.vlistener(scope, keyIP, port, v6, vkey{ip: src, port: k.port, v6: srcV6})
-	if reachable {
-		n.vconns[own] = vconn{src: vkey{ip: src, port: k.port, v6: srcV6}, dst: vkey{ip: dst, port: port, v6: v6}}
+	t := vconnTarget{scope: scope, keyIP: keyIP, dst: dst, port: port, v6: v6, src: vkey{ip: src, port: k.port, v6: srcV6}}
+	if drop {
+		defer sk.mu.Unlock()
+		return g.vsynStart(d, t)
 	}
-	n.mu.Unlock()
+	sk.mu.Unlock()
+	reachable, err := n.vreach(d, t)
 	if !reachable {
 		return sErr(lxECONNREFUSED)
 	}
-	err := n.viaShort(path, func(sa *unix.SockaddrUnix) error { return unix.Connect(hostFd(d.f), sa) })
 	if err == unix.EINPROGRESS || err == unix.EAGAIN {
 		err = g.awaitConnect(d)
 	}
 	if err != nil {
 		n.mu.Lock()
-		delete(n.vconns, own)
+		delete(n.vconns, sk.unlink)
 		n.mu.Unlock()
 		return sErr(osErrno(err))
 	}
 	sk.mu.Lock()
-	sk.peer = vName(sk.family, dst, port, v6)
-	sk.name = vName(sk.family, src, k.port, srcV6) // bound to a wildcard, it is now at the source its route picked
+	t.connected(sk)
 	sk.mu.Unlock()
 	return 0
+}
+
+// vconnTarget is where a connect goes: the listener's scope and address, the
+// destination and the source the route picked.
+type vconnTarget struct {
+	scope      int32
+	keyIP, dst uint32
+	port       uint16
+	v6         bool
+	src        vkey
+}
+
+// vreach connects d's host socket to the listener t reaches, if one does,
+// recording the connection for its accept (vpeer).
+func (n *dnet) vreach(d *dfile, t vconnTarget) (bool, error) {
+	n.mu.Lock()
+	path, reachable := n.vlistener(t.scope, t.keyIP, t.port, t.v6, t.src)
+	if reachable {
+		n.vconns[d.sk.unlink] = vconn{src: t.src, dst: vkey{ip: t.dst, port: t.port, v6: t.v6}}
+	}
+	n.mu.Unlock()
+	if !reachable {
+		return false, nil
+	}
+	return true, n.viaShort(path, func(sa *unix.SockaddrUnix) error { return unix.Connect(hostFd(d.f), sa) })
+}
+
+// connected records the connection's ends. sk.mu held.
+func (t vconnTarget) connected(sk *dsock) {
+	sk.peer = vName(sk.family, t.dst, t.port, t.v6)
+	sk.name = vName(sk.family, t.src.ip, t.src.port, t.src.v6) // bound to a wildcard, it is now at the source its route picked
+}
+
+// vsynStart leaves d's connect to t in SYN_SENT, its SYN dropped by the down
+// loopback: each retransmission that finds the loopback up reaches t, and
+// the connect then ends, connected or refused. A nonblocking connect returns
+// EINPROGRESS; a blocking one waits (vsynWait). sk.mu held.
+func (g *dguest) vsynStart(d *dfile, t vconnTarget) int64 {
+	sk, n := d.sk, g.netState()
+	sk.syn = newSynSent(func() func() { sk.mu.Lock(); return sk.mu.Unlock }, func(s *synSent) bool {
+		if drop, e := n.loopRoute(sk.netns, t.dst, t.v6); drop || e != 0 {
+			return false
+		}
+		reachable, err := n.vreach(d, t)
+		switch {
+		case !reachable:
+			s.end(lxECONNREFUSED)
+		case err == unix.EAGAIN || err == unix.EINPROGRESS:
+			n.mu.Lock()
+			delete(n.vconns, sk.unlink)
+			n.mu.Unlock()
+			return false // the listener's queue is full: the SYN is dropped
+		case err != nil:
+			s.end(osErrno(err))
+		default:
+			t.connected(sk)
+			sk.syn = nil
+			s.end(0)
+		}
+		return true
+	}, func() {})
+	sk.name = vName(sk.family, t.src.ip, t.src.port, t.src.v6)
+	if d.nonblock.Load() {
+		return sErr(lxEINPROGRESS)
+	}
+	return g.vsynWait(d, sk.syn, lxEINPROGRESS)
+}
+
+// vsynAgain is a connect of a socket in or out of SYN_SENT
+// (__inet_stream_connect of SS_CONNECTING): EALREADY while the handshake
+// goes on, a blocking one waiting for it as the first did; once it failed,
+// its error or ECONNABORTED, after which the socket may connect anew.
+// sk.mu held.
+func (g *dguest) vsynAgain(d *dfile, s *synSent) int64 {
+	if s.ended {
+		d.sk.synClear()
+		if e := s.takeErr(); e != 0 {
+			return sErr(e)
+		}
+		return sErr(lxECONNABORTED)
+	}
+	if d.nonblock.Load() {
+		return sErr(lxEALREADY)
+	}
+	return g.vsynWait(d, s, lxEALREADY)
+}
+
+// vsynWait waits for the handshake s to end, up to SO_SNDTIMEO, which leaves
+// it going on (timedOut); a signal ends the wait, restarting the call where
+// no SO_SNDTIMEO is set (sock_intr_errno). sk.mu held.
+func (g *dguest) vsynWait(d *dfile, s *synSent, timedOut lxErrno) int64 {
+	sk := d.sk
+	timeo := sk.sndTimeo
+	dl := deadlineOf(timeo)
+	for !s.ended {
+		switch e := g.waitOn(&sk.mu, s.done, dl); e {
+		case 0:
+		case lxEAGAIN:
+			return sErr(timedOut)
+		case errRestart:
+			if timeo != 0 {
+				return sErr(lxEINTR)
+			}
+			return sErr(errRestart)
+		default:
+			return sErr(e)
+		}
+	}
+	if s.failed {
+		sk.synClear()
+		if e := s.takeErr(); e != 0 {
+			return sErr(e)
+		}
+		return sErr(lxECONNABORTED)
+	}
+	return 0
+}
+
+// synClear takes the socket out of a handshake that ended: its polls look
+// at its host socket again. sk.mu held.
+func (sk *dsock) synClear() {
+	if s := sk.syn; s != nil {
+		sk.syn = nil
+		s.q.wakeAll(^uint16(0))
+	}
+}
+
+// vsynPoll is the poll of a socket in a handshake whose SYN was dropped:
+// nothing while it goes on, and once it failed, a closed socket's.
+func vsynPoll(d *dfile, w *waiter) (uint16, bool) {
+	sk := d.sk
+	if !sk.virt {
+		return 0, false
+	}
+	sk.mu.Lock()
+	defer sk.mu.Unlock()
+	s := sk.syn
+	if s == nil {
+		return 0, false
+	}
+	queue(&s.q, w)
+	if s.failed {
+		return s.closedMask(), true
+	}
+	return 0, true
+}
+
+// vsynIO is what a read or write of d does in a handshake whose SYN was
+// dropped (tcp_recvmsg, sk_stream_wait_connect): a nonblocking one fails
+// EAGAIN and a blocking one waits for it to end; once it failed, a read
+// finds the end (0) and a write EPIPE. ok is false where d is in no such
+// handshake, or its wait ended connected.
+func (g *dguest) vsynIO(d *dfile, write, nonblock bool) (e lxErrno, ok bool) {
+	sk := d.sk
+	if !sk.virt {
+		return 0, false
+	}
+	sk.mu.Lock()
+	defer sk.mu.Unlock()
+	s := sk.syn
+	if s == nil {
+		return 0, false
+	}
+	if !s.ended {
+		if nonblock {
+			return lxEAGAIN, true
+		}
+		timeo := sk.rcvTimeo
+		if write {
+			timeo = sk.sndTimeo
+		}
+		dl := deadlineOf(timeo)
+		for !s.ended {
+			switch e := g.waitOn(&sk.mu, s.done, dl); e {
+			case 0:
+			case errRestart:
+				if timeo != 0 {
+					return lxEINTR, true
+				}
+				return errRestart, true
+			default:
+				return e, true
+			}
+		}
+		if !s.failed {
+			return 0, false
+		}
+	}
+	if e := s.takeErr(); e != 0 {
+		return e, true
+	}
+	if write {
+		return lxEPIPE, true
+	}
+	return 0, true
 }
 
 // virtBind handles bind on a non-stream virtual socket: a datagram socket

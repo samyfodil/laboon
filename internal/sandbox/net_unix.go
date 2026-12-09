@@ -71,6 +71,7 @@ type dsock struct {
 	mcIf       int32            // vnet: IP_MULTICAST_IF's interface, 0 for the route's
 	mcIfAddr   uint32           // vnet: the address IP_MULTICAST_IF named it by
 	mcNet      *dnet            // vnet: the run whose interfaces took its groups in
+	syn        *synSent         // vnet: a connect whose SYN a down loopback dropped (vsynStart); sk.mu
 }
 
 // vsrc is a unix datagram socket a vnet socket bound to a wildcard sends
@@ -81,6 +82,11 @@ type vsrc struct {
 }
 
 func (s *dsock) close() {
+	s.mu.Lock()
+	if s.syn != nil {
+		s.syn.stop()
+	}
+	s.mu.Unlock()
 	s.nsRef.drop()
 	if s.vlo != nil {
 		s.vlo.Close()
@@ -810,6 +816,12 @@ func (g *dguest) connect(fd int64, addr, addrlen uint64) int64 {
 	}
 	if d.sk.virt {
 		if vnetStream(d) && saFamily(raw) == 0 {
+			d.sk.mu.Lock()
+			if s := d.sk.syn; s != nil {
+				s.stop()
+				d.sk.synClear()
+			}
+			d.sk.mu.Unlock()
 			unix.Shutdown(hostFd(d.f), unix.SHUT_RDWR) // AF_UNSPEC disconnects, as on the host path below
 			return 0
 		}

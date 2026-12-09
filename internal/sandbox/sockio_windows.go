@@ -313,6 +313,9 @@ func (g *dguest) send(d *dfile, src sendSrc, total int, dest, ctl []byte, flags 
 	if s.family == lxAFNetlink {
 		return g.netlinkSend(s, src, total)
 	}
+	if e, ok := g.loopSynIO(d, true, nb); ok {
+		return sErr(e)
+	}
 	if !s.local() {
 		if s.typ == lxSockDgram {
 			if dest != nil {
@@ -645,6 +648,9 @@ func (g *dguest) recv(d *dfile, want, oobCap int, flags uint32) (recvResult, lxE
 	peek := flags&lxMsgPeek != 0
 	stream := s.typ == lxSockStream
 	waitall := stream && flags&lxMsgWaitall != 0 && !peek && !nb
+	if e, ok := g.loopSynIO(d, false, nb); ok {
+		return r, e
+	}
 	var rel []*dfile
 	defer func() {
 		for _, f := range rel {
