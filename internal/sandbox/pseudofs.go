@@ -262,7 +262,10 @@ func pnodeAttr(n *pnode, born int64) core.Attr {
 	}
 	if n.kind == pLink || n.kind == pFdObj {
 		a.Target = n.target
-		a.Size = int64(len(n.target))
+		a.Size = n.lsize
+		if n.lsize < 0 {
+			a.Size = int64(len(n.target))
+		}
 	}
 	return a
 }
