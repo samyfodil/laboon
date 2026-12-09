@@ -279,6 +279,22 @@ func TestSetidExec(t *testing.T) { runC(t, "suidexec.c", "ALL OK") }
 // AT_SECURE is set by a set-id exec, as root and as another user.
 func TestAuxIDs(t *testing.T) { runC(t, "auxids.c", "ALL OK") }
 
+// TestExecFn: AT_EXECFN names the filename each exec was given, not argv[0]:
+// the run's program path, a path as passed, an execveat's /dev/fd name, a #!
+// script's path (testdata/execfn.c).
+func TestExecFn(t *testing.T) { runExecFn(t, "execfn") }
+
+func runExecFn(t *testing.T, guest string) {
+	root, exe := guestRoot(t, guest)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	code, err := Run(ctx, exe, Config{Args: []string{"argv-zero"}, RootFS: HostRoot(root), Stdout: &out, Stderr: &out})
+	if err != nil || code != 0 || !strings.Contains(out.String(), "initial execfn="+exe+"\n") || !strings.Contains(out.String(), "ALL OK") {
+		t.Fatalf("code=%d err=%v out=%q", code, err, out.String())
+	}
+}
+
 // A mount covers the mounts below its mount point until it goes, and a root
 // moved onto / hides the old root's mounts from a chroot into it, its
 // mountinfo and a setns into its namespace.

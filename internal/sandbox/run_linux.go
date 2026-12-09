@@ -247,7 +247,7 @@ func runSandbox(prog string, cfg Config, ck *ctxKill) (int, error) {
 	if err := dg.applyInitDir(cfg); err != nil {
 		return 0, err
 	}
-	if err := boot(dg, win, src, argv, cfg.Env); err != nil {
+	if err := boot(dg, win, src, argv, cfg.Env, exe); err != nil {
 		return 0, err
 	}
 	leader := cmd.Process.Pid // every stub of the run is in its process group
@@ -343,8 +343,8 @@ func initProgram(dg *dguest, exe string, argv []string) (execSrc, []string, lxEr
 }
 
 // boot loads the program into the stub that reported ready on dg's slot and
-// starts it.
-func boot(dg *dguest, win *windowHold, src execSrc, argv, env []string) error {
+// starts it, run as execfn.
+func boot(dg *dguest, win *windowHold, src execSrc, argv, env []string, execfn string) error {
 	ch := dg.ch
 	if err := ch.wait(); err != nil {
 		return err
@@ -398,7 +398,7 @@ func boot(dg *dguest, win *windowHold, src execSrc, argv, env []string) error {
 		}
 		defer interp.release()
 	}
-	sp, start, err := dg.setupImages(exe, interp, argv, env, lay, false)
+	sp, start, err := dg.setupImages(exe, interp, argv, env, execfn, lay, false)
 	if err != nil {
 		return err
 	}

@@ -175,7 +175,7 @@ func runSandbox(prog string, cfg Config, ck *ctxKill) (int, error) {
 	if err := dg.applyInitDir(cfg); err != nil {
 		return 0, err
 	}
-	if _, err := r.boot(dg, src, argv, cfg.Env, nil); err != nil {
+	if _, err := r.boot(dg, src, argv, cfg.Env, exe, nil); err != nil {
 		windows.TerminateJobObject(job, 128+9)
 		fs.wg.Wait() // a stub's watcher touches the section
 		return 0, err
@@ -236,11 +236,11 @@ type procRun struct {
 }
 
 // boot starts a fresh stub for dg's process on dg's channel slot and runs the
-// program (data, read from the guest's filesystem) in it with argv and env:
-// the stub's handshake, the images and the initial stack. A fork child is
+// program (data, read from the guest's filesystem) in it as execfn, with argv
+// and env: the stub's handshake, the images and the initial stack. A fork child is
 // the only process that does not start here. An exec's ready runs once the
 // program is in place and before it starts, with its entry and stack.
-func (r *procRun) boot(dg *dguest, src imageSrc, argv, env []string, ready func(entry, sp uint64)) (*wguest, error) {
+func (r *procRun) boot(dg *dguest, src imageSrc, argv, env []string, execfn string, ready func(entry, sp uint64)) (*wguest, error) {
 	w := &wguest{run: r, cfg: r.cfg, cache: r.cache, traps: &codeTraps{}}
 	ch := dg.ch
 	pg := ch.page
@@ -396,7 +396,7 @@ func (r *procRun) boot(dg *dguest, src imageSrc, argv, env []string, ready func(
 		auxv = append(auxv, 16, hwcap, 26, hwcap2) // AT_HWCAP, AT_HWCAP2
 	}
 	top := stack + stackSize
-	gsp, sb := layoutStack(top, argv, env, guestArch, auxv)
+	gsp, sb := layoutStack(top, argv, env, execfn, guestArch, auxv)
 	if err := sp.writeMem(gsp, sb); err != nil {
 		return w, err
 	}

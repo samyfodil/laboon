@@ -4,9 +4,10 @@ import "crypto/rand"
 
 // layoutStack lays out argc, argv, envp and auxv below top, as the kernel
 // does for execve, and returns the stack pointer and the bytes from it to top.
-// auxv holds the caller's entries; AT_PLATFORM, AT_RANDOM and AT_EXECFN,
-// which point into the block, are added here.
-func layoutStack(top uint64, args, env []string, plat string, auxv []uint64) (uint64, []byte) {
+// auxv holds the caller's entries; AT_PLATFORM, AT_RANDOM and AT_EXECFN (the
+// filename execve was given, execfn), which point into the block, are added
+// here.
+func layoutStack(top uint64, args, env []string, execfn, plat string, auxv []uint64) (uint64, []byte) {
 	var strs []byte
 	var argOff, envOff []int
 	for _, a := range args {
@@ -17,6 +18,8 @@ func layoutStack(top uint64, args, env []string, plat string, auxv []uint64) (ui
 		envOff = append(envOff, len(strs))
 		strs = append(append(strs, e...), 0)
 	}
+	execOff := len(strs)
+	strs = append(append(strs, execfn...), 0)
 	platOff := len(strs)
 	strs = append(append(strs, plat...), 0)
 
@@ -37,7 +40,7 @@ func layoutStack(top uint64, args, env []string, plat string, auxv []uint64) (ui
 	vec = append(vec,
 		15, strBase+uint64(platOff), // AT_PLATFORM
 		25, random, // AT_RANDOM
-		31, strBase+uint64(argOff[0]), // AT_EXECFN
+		31, strBase+uint64(execOff), // AT_EXECFN
 		0, 0) // AT_NULL
 
 	sp := (random - uint64(len(vec))*8) &^ 15

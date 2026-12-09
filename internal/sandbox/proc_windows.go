@@ -830,7 +830,7 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	dg.noteExec(t.gp, t.comm, argv, dg.exePin(&t, namespace.Loc{}))
 	// A tracer sees the exec stop and the call's exit with the new image in
 	// place, before its first instruction.
-	w, err := old.run.boot(dg, src, argv, envv, func(entry, sp uint64) { dg.ptraceExec(oldTid, entry, sp) })
+	w, err := old.run.boot(dg, src, argv, envv, t.execfn, func(entry, sp uint64) { dg.ptraceExec(oldTid, entry, sp) })
 	if !shared {
 		old.sp.close()
 	}
