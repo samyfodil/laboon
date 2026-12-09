@@ -316,13 +316,11 @@ static void lockall(void) {
 }
 
 // current locks every mapping there is but the vDSO. MCL_CURRENT asks all
-// a process has mapped to fit RLIMIT_MEMLOCK: raised where it may be (a
-// process of laboon's maps its stack whole), else at its hard limit.
+// a process has mapped to fit RLIMIT_MEMLOCK, which the default 8 MiB does.
 static void current(void) {
     char *old = region(2);
     struct vma v;
-    struct rlimit r = {256 << 20, 256 << 20};
-    if (prlimit(0, RLIMIT_MEMLOCK, &r, 0) != 0) setlimit(-1);
+    setlimit((8 << 20) / page);
     CHECK(mlockall(MCL_CURRENT) == 0, "mlockall current");
     CHECK(vmaAt(old, &v) && has(&v, "lo") && !has(&v, "lf"), "locks what is mapped:%s", v.flags);
     CHECK(vmlck() > 0, "VmLck %ld", vmlck());

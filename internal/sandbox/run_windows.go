@@ -38,7 +38,7 @@ import (
 type trampArea struct{ base, size uint64 }
 
 const (
-	stackSize = 8 << 20
+	stackArea = 128 << 20
 	trampSize = 1 << 20
 	allocGran = 0x10000 // VirtualAlloc reservation granularity
 	pageSize  = 0x1000
@@ -375,7 +375,8 @@ func (r *procRun) boot(dg *dguest, src imageSrc, argv, env []string, execfn stri
 		}
 		w.traps.set([][2]uint64{{interp.lo, interp.hi}}, interp.traps)
 	}
-	stack, err := sp.allocStack(lay.stackTop)
+	size := initialStack(stackStrings(argv, env, execfn), stackNeed(argv, env, execfn, guestArch), lay.rlim, pageSize)
+	top, err := sp.allocStack(lay.stackTop, size, lay.rlim)
 	if err != nil {
 		return w, fmt.Errorf("guest stack: %w", err)
 	}
@@ -396,12 +397,12 @@ func (r *procRun) boot(dg *dguest, src imageSrc, argv, env []string, execfn stri
 		hwcap, hwcap2 := hostHwcap()
 		auxv = append(auxv, 16, hwcap, 26, hwcap2) // AT_HWCAP, AT_HWCAP2
 	}
-	top := stack + stackSize
+	w.stackTop = top
 	gsp, sb := layoutStack(top, argv, env, execfn, guestArch, auxv)
 	if err := sp.writeMem(gsp, sb); err != nil {
 		return w, err
 	}
-	ii := &imgInfo{sp: gsp, mainLo: img.lo, mainHi: img.hi, stackLo: stack, stackHi: top}
+	ii := &imgInfo{sp: gsp, mainLo: img.lo, mainHi: img.hi, stackLo: top - size, stackHi: top}
 	w.segs = img.segs
 	if interp != nil {
 		ii.interpLo, ii.interpHi = interp.lo, interp.hi
@@ -420,15 +421,16 @@ func (r *procRun) boot(dg *dguest, src imageSrc, argv, env []string, execfn stri
 	if interp != nil {
 		regions = append(regions, interp.regions(mapInterp)...)
 	}
-	if img.xstack && !w.cfg.RejectRWX {
-		// The stub's region table takes an executable stack, which then runs
-		// as other code made executable at run time does.
-		regions = append(regions, imgRegion{lo: stack, hi: top, attr: 7 | mapStack<<16})
-	}
 	if err := putImgRegions(dg.scratch(), regions); err != nil {
 		return w, err
 	}
-	pg.args = [6]uint64{entry, gsp, top, edge, w.brkAt, w.brkEnd}
+	// An executable stack runs as other code made executable at run time
+	// does: the low bit of its top tells the stub.
+	stk := top
+	if img.xstack && !w.cfg.RejectRWX {
+		stk |= 1
+	}
+	pg.args = [6]uint64{entry, gsp, stk, edge, w.brkAt, w.brkEnd}
 	ch.reply(repStart)
 	return w, nil
 }
@@ -437,17 +439,18 @@ func (r *procRun) boot(dg *dguest, src imageSrc, argv, env []string, execfn stri
 // it. The threads of a process, and a
 // CLONE_VM child until it execs, share it (through their memProc).
 type wguest struct {
-	run    *procRun
-	cfg    Config
-	cache  *rewrite.Cache
-	sp     *stubProc
-	st     *winStub   // the signal injector's record of this stub
-	segs   []mapEnt   // the images' segments, as hostMaps reports them
-	brkAt  uint64     // the brk area, drawn per execve
-	brkEnd uint64     // its end: brkMax past it, or where the host has something
-	anon   anonCode   // what is known of its code made executable at run time (anoncode.go)
-	link   *winLink   // its stub's service thread, for the shared-code registry (codereg_windows.go)
-	traps  *codeTraps // where the rewriter left traps in its file code (traps_windows.go)
+	run      *procRun
+	cfg      Config
+	cache    *rewrite.Cache
+	sp       *stubProc
+	st       *winStub   // the signal injector's record of this stub
+	segs     []mapEnt   // the images' segments, as hostMaps reports them
+	stackTop uint64     // the top of the main stack's area (allocStack)
+	brkAt    uint64     // the brk area, drawn per execve
+	brkEnd   uint64     // its end: brkMax past it, or where the host has something
+	anon     anonCode   // what is known of its code made executable at run time (anoncode.go)
+	link     *winLink   // its stub's service thread, for the shared-code registry (codereg_windows.go)
+	traps    *codeTraps // where the rewriter left traps in its file code (traps_windows.go)
 }
 
 // imageSrc is an ELF file to rewrite: its bytes, or the open file they are
@@ -643,8 +646,8 @@ func (img *wimage) relocate(d uint64) {
 // An x86-64 guest has its own 47 bits; an arm64 one the 39 of a 4 KiB-page
 // kernel, which fit Windows' 47-bit user space.
 type winLayout struct {
-	exe, stackTop, brkGap, mmapBase uint64
-	legacy                          bool
+	exe, stackTop, brkGap, mmapBase, rlim uint64
+	legacy                                bool
 }
 
 func winTask() (task, etDyn uint64) {
@@ -660,7 +663,7 @@ func drawWinLayout(dg *dguest) winLayout {
 	rlimStack := dg.ps.rlim[rlimitStack].cur
 	dg.dfs.mu.Unlock()
 	task, etDyn := winTask()
-	l := winLayout{exe: etDyn, stackTop: task, brkGap: brkGap,
+	l := winLayout{exe: etDyn, stackTop: task, brkGap: brkGap, rlim: rlimStack,
 		legacy: pers&addrCompatLayout != 0 || unlimitedStackLegacy && rlimStack == rlimInf}
 	var rnd uint64
 	pad := uint64(256 * pageSize)
@@ -780,20 +783,44 @@ func (s *stubProc) freeRuns(f func(lo, hi uint64) bool) {
 	}
 }
 
-// allocStack commits the guest stack with its top at top or, the host having
-// something there (Windows' system DLLs lie in x86-64 Linux's stack band),
-// at the nearest free top below it.
-func (s *stubProc) allocStack(top uint64) (uint64, error) {
-	stack, err := s.alloc(top-stackSize, stackSize, windows.PAGE_READWRITE)
-	if err == nil {
-		return stack, nil
-	}
-	if t := s.freeBelow(top, stackSize); t != 0 {
-		if stack, err = s.alloc(t-stackSize, stackSize, windows.PAGE_READWRITE); err == nil {
-			return stack, nil
+// allocStack places the guest stack's area, stackArea bytes of placeholder
+// ending at top or, the host having something there, below it, and returns
+// its top. The stack's first size bytes are committed, and below them, as
+// far as the limit rlim reaches, guard pages the host commits as the stack
+// grows over them (the stub's mem.adoptStack); the rest stays placeholder,
+// for the stub to map in.
+func (s *stubProc) allocStack(top, size, rlim uint64) (uint64, error) {
+	base, err := s.placeholder(top-stackArea, stackArea)
+	if err != nil {
+		if t := s.freeBelow(top, stackArea); t != 0 {
+			base, err = s.placeholder(t-stackArea, stackArea)
 		}
 	}
-	return s.alloc(0, stackSize, windows.PAGE_READWRITE)
+	if err != nil {
+		if base, err = s.placeholder(0, stackArea); err != nil {
+			return 0, err
+		}
+	}
+	top = base + stackArea
+	v := top - size
+	floor := top - max(size, min(rlim, stackArea)&^(pageSize-1))
+	if err := s.splitPlaceholder(v, size); err != nil {
+		return 0, err
+	}
+	if floor > base && floor < v {
+		if err := s.splitPlaceholder(floor, v-floor); err != nil {
+			return 0, err
+		}
+	}
+	if err := s.replacePlaceholder(v, size, windows.PAGE_READWRITE); err != nil {
+		return 0, err
+	}
+	if floor < v {
+		if err := s.replacePlaceholder(floor, v-floor, windows.PAGE_READWRITE|windows.PAGE_GUARD); err != nil {
+			return 0, err
+		}
+	}
+	return top, nil
 }
 
 // randBelow is a random number below n, a power of two.

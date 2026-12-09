@@ -628,11 +628,17 @@ func (g *dguest) hostMaps() ([]mapEnt, bool) {
 		}
 		out = g.mp.namedEnts(out, lo, hi, off, attr&^(0xff<<8))
 	}
-	// Carve the guest's real stack out of whatever host VMA now contains it
-	// (the kernel may have merged it with neighbours), labelled [stack] at its
-	// true bounds so a stack probe reads the right top. See memProc.stackLo.
+	// Carve the guest's real stack out of whatever host VMA now contains it,
+	// labelled [stack] at its true bounds so a stack probe reads the right
+	// top (see memProc.stackLo), its bottom where the host has grown it to.
 	g.mp.mu.Lock()
 	sLo, sHi := g.mp.stackLo, g.mp.stackHi
+	for _, e := range out {
+		if sLo < sHi && e.lo <= sHi-1 && sHi-1 < e.hi && e.kind() == mapAnon && e.lo != sLo {
+			g.stackGrew(e.lo)
+			sLo = e.lo
+		}
+	}
 	g.mp.mu.Unlock()
 	if sLo < sHi {
 		stackEnt := mapEnt{lo: sLo, hi: sHi, attr: 1 | 2 | uint64(mapStack)<<8}

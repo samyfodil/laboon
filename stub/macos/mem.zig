@@ -1665,7 +1665,7 @@ fn clear(lo: u64, hi: u64) bool {
 // boundary (thp_get_unmapped_area). lock held.
 fn pick(hint: u64, n: u64, anon: bool) ?u64 {
     if (n == 0 or n > TASK_SIZE) return null;
-    if (hint != 0 and hint >= PAGE and hint <= guest_top - n and clear(hint, hint + n)) return hint;
+    if (hint != 0 and hint >= PAGE and hint <= guest_top - n and clear(hint, hint + n) and !stackGap(hint, hint + n)) return hint;
     if (anon and hint == 0 and n % HUGE == 0) {
         if (search(n + HUGE)) |a| {
             const skip = (HUGE - a % HUGE) % HUGE;
@@ -1734,9 +1734,126 @@ pub fn pickFree(n: u64) u64 {
 }
 
 // mapStack maps the initial stack of n bytes, ending at the layout's top of
-// stack when that is free.
-pub fn mapStack(n: u64) u64 {
+// stack when that is free; x makes it executable (PT_GNU_STACK).
+pub fn mapStack(n: u64, x: bool) u64 {
+    stack_x = x;
     return place(stack_top - n, n, PROT_RW, D_PRIVATE | D_ANON, -1, 0, false);
+}
+
+// ---- the initial stack's growth -----------------------------------------------
+//
+// The initial stack is as Linux sets it up (setup_arg_pages): the pages of
+// the program's strings and STACK_EXPAND below them, within RLIMIT_STACK. A
+// fault below it grows it down to the page touched (expand_stack) when the
+// stack then stays within RLIMIT_STACK as the process last set it
+// (stack_rlim) and no accessible mapping lies within GUARD_GAP below that
+// page (stack_guard_gap); a mapping the guest leaves unplaced keeps out of
+// that gap.
+
+pub const LC_STACK_LIMIT: u64 = 0x4c430042; // () -> RLIMIT_STACK's soft limit in bytes (sandbox/stacklimit_stub.go)
+const STACK_EXPAND: u64 = 128 << 10;
+const GUARD_GAP: u64 = 256 * PAGE;
+var stack_x = false;
+// stack_rlim is the limit as asked at the process's start and after the
+// guest's own setrlimit of it.
+pub var stack_rlim: u64 = 8 << 20;
+pub var stack_known = false;
+
+// setsStackLimit reports whether guest call nr, in the guest's own numbers,
+// with frame's arguments sets RLIMIT_STACK: setrlimit or prlimit64.
+pub fn setsStackLimit(nr: u64, frame: [*]const u64) bool {
+    const setrlimit: u64 = if (tstate.arm64) 164 else 160;
+    const prlimit64: u64 = if (tstate.arm64) 261 else 302;
+    if (nr == setrlimit) return frame[0] == 3 and frame[1] != 0;
+    if (nr == prlimit64) return frame[1] == 3 and frame[2] != 0;
+    return false;
+}
+
+// initialStack is how large the initial stack is when the program's strings
+// take strs bytes and its start writes need below its top, under a stack
+// limit of rlim.
+pub fn initialStack(strs: u64, need: u64, rlim: u64) u64 {
+    const n = rdUp(8 + strs);
+    return @max(rdUp(need), @min(n + STACK_EXPAND, @max(n, rlim & ~(PAGE - 1))));
+}
+
+// argLimit is how many bytes execve's strings and their pointers may take
+// under a stack limit of rlim (bprm_stack_limits).
+pub fn argLimit(rlim: u64) u64 {
+    return @max(@min(6 << 20, rlim / 4), 128 << 10);
+}
+
+// stackGap reports whether [lo, hi) reaches into the guard gap below the
+// stack. lock held.
+fn stackGap(lo: u64, hi: u64) bool {
+    const s = procinfo.info.stack_lo;
+    return s != 0 and lo < s and hi > s -| GUARD_GAP;
+}
+
+// belowIndex is the index in taken of the highest range below addr's
+// stack-side free span, or taken.items.len when there is none. lock held.
+fn belowIndex(lo: u64) usize {
+    var a: usize = 0;
+    var b: usize = taken.items.len;
+    while (a < b) {
+        const m = (a + b) / 2;
+        if (taken.items[m].lo < lo) a = m + 1 else b = m;
+    }
+    return if (a == 0) taken.items.len else a - 1;
+}
+
+// belowStack reports whether addr lies in the free span below the stack,
+// where a fault may grow it.
+pub fn belowStack(addr: u64) bool {
+    lock.lock();
+    defer lock.unlock();
+    const lo = procinfo.info.stack_lo;
+    if (lo == 0 or addr >= lo) return false;
+    const i = belowIndex(lo);
+    return i == taken.items.len or taken.items[i].hi <= addr;
+}
+
+// growStack grows the stack down to addr's page, as expand_downwards does
+// under a stack limit of rlim, and reports whether it did.
+pub fn growStack(addr: u64, rlim: u64) bool {
+    const page = addr & ~(PAGE - 1);
+    var lo: u64 = 0;
+    {
+        lock.lock();
+        defer lock.unlock();
+        const pi = &procinfo.info;
+        lo = pi.stack_lo;
+        if (lo == 0 or page >= lo or pi.stack_hi - page > rlim) return false;
+        const i = belowIndex(lo);
+        if (i < taken.items.len) {
+            const prev = taken.items[i];
+            if (prev.hi > page) return false;
+            if (page - prev.hi < GUARD_GAP and accessible(prev.hi - PAGE)) return false;
+        }
+        const r = sys(SYS_mmap, page, lo - page, PROT_RW, D_PRIVATE | D_ANON | D_FIXED, @bitCast(@as(i64, -1)), 0);
+        if (r < 0) return false;
+        takenAdd(page, lo);
+        pi.stack_lo = page;
+    }
+    wroteMaps();
+    if (stack_x) {
+        if (tstate.arm64) {
+            _ = wx.protect(page, lo - page, 7, true, false);
+        } else _ = sys(SYS_mprotect, page, lo - page, 7, 0, 0, 0);
+    }
+    return true;
+}
+
+// accessible reports whether the guest may access the page at a in some
+// way, as vma_is_accessible: a mapping the stub holds closed for the guest
+// (a lazy one) by the guest's protection. lock held.
+fn accessible(a: u64) bool {
+    for (vmas.items) |e| {
+        if (a < e.lo or a >= e.hi) continue;
+        if (e.lazy != 0) return e.lazy & 7 != 0;
+        if (e.fence != 0) return e.fence & 7 != 0;
+    }
+    return (protAt(a) orelse 1) & 7 != 0;
 }
 
 // images are the stub's own loads into the guest's space, each image with the
@@ -2887,12 +3004,12 @@ pub fn forkRegions(out: *std.ArrayList(ForkRegion)) bool {
 }
 
 // ForkState heads the tables a fork child takes over.
-pub const ForkState = extern struct { brk_base: u64, brk_cur: u64, brk_end: u64, brk_hint: u64, hint_exe: u64, stack_top: u64, mmap_base: u64, legacy_base: u64, legacy: u8, rwx: u8, raw_svc: u8, nvma: u32, nanon: u32, nroom: u32, ntaken: u32, nimage: u32 };
+pub const ForkState = extern struct { brk_base: u64, brk_cur: u64, brk_end: u64, brk_hint: u64, hint_exe: u64, stack_top: u64, mmap_base: u64, legacy_base: u64, stack_rlim: u64, legacy: u8, rwx: u8, raw_svc: u8, stack_known: u8, stack_x: u8, nvma: u32, nanon: u32, nroom: u32, ntaken: u32, nimage: u32 };
 
 // forkSave appends the tables to buf, after forkRegions; the child is the
 // same binary, so the entries go as they are.
 pub fn forkSave(buf: *std.ArrayList(u8)) bool {
-    const st = ForkState{ .brk_base = brk_base, .brk_cur = brk_cur, .brk_end = brk_end, .brk_hint = brk_hint, .hint_exe = hint_exe, .stack_top = stack_top, .mmap_base = mmap_base, .legacy_base = legacy_base, .legacy = @intFromBool(legacy), .rwx = rwx_state.load(.monotonic), .raw_svc = @intFromBool(raw_svc), .nvma = @intCast(vmas.items.len), .nanon = @intCast(anons.items.len), .nroom = @intCast(nrooms), .ntaken = @intCast(taken.items.len), .nimage = @intCast(images.items.len) };
+    const st = ForkState{ .brk_base = brk_base, .brk_cur = brk_cur, .brk_end = brk_end, .brk_hint = brk_hint, .hint_exe = hint_exe, .stack_top = stack_top, .mmap_base = mmap_base, .legacy_base = legacy_base, .stack_rlim = stack_rlim, .legacy = @intFromBool(legacy), .rwx = rwx_state.load(.monotonic), .raw_svc = @intFromBool(raw_svc), .stack_known = @intFromBool(stack_known), .stack_x = @intFromBool(stack_x), .nvma = @intCast(vmas.items.len), .nanon = @intCast(anons.items.len), .nroom = @intCast(nrooms), .ntaken = @intCast(taken.items.len), .nimage = @intCast(images.items.len) };
     buf.appendSlice(std.mem.asBytes(&st)) catch return false;
     buf.appendSlice(std.mem.sliceAsBytes(vmas.items)) catch return false;
     buf.appendSlice(std.mem.sliceAsBytes(anons.items)) catch return false;
@@ -2931,6 +3048,9 @@ pub fn forkLoad(b: *[]const u8) bool {
     legacy = st.legacy != 0;
     rwx_state.store(st.rwx, .monotonic);
     raw_svc = st.raw_svc != 0;
+    stack_rlim = st.stack_rlim;
+    stack_known = st.stack_known != 0;
+    stack_x = st.stack_x != 0;
     const nv = st.nvma * @sizeOf(Vma);
     const na = st.nanon * @sizeOf(Anon);
     const nr = st.nroom * @sizeOf(Room);

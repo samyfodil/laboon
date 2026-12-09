@@ -561,6 +561,7 @@ pub fn onException(ep: *win.EXCEPTION_POINTERS) callconv(win.WINAPI) i32 {
 fn faultHandle(ep: *win.EXCEPTION_POINTERS) i32 {
     const c = ep.ContextRecord;
     const code = ep.ExceptionRecord.ExceptionCode;
+    if (stub.mem.stackFault(code, ep.ExceptionRecord)) return -1;
     if (code == STATUS_BREAKPOINT) {
         // The int3 after an instruction run out of line (ool.zig).
         if (ool.exit(stub.curSlot(), c.Rip)) |e| {

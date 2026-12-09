@@ -393,6 +393,9 @@ func (g *dguest) usage(p *dguest) procUsage {
 		u.vsz += (u.img.mainHi - u.img.mainLo) + (u.img.interpHi - u.img.interpLo) + (u.img.stackHi - u.img.stackLo)
 		u.stack = u.img.stackHi - u.img.stackLo
 	}
+	if n, ok := g.stackOf(p); ok {
+		u.stack = n
+	}
 	if u.vsz < u.ti.rss {
 		u.vsz = u.ti.rss
 	}
@@ -779,6 +782,25 @@ func (g *dguest) lockedOf(p *dguest) uint64 {
 		}
 	}
 	return n
+}
+
+// stackOf is the size of process p's initial stack, its VmStk, as its
+// mappings show it now.
+func (g *dguest) stackOf(p *dguest) (uint64, bool) {
+	var es []mapEnt
+	ok := false
+	if p.tgid == g.tgid {
+		es, ok = g.hostMaps()
+	} else {
+		es, ok = g.otherMaps(p)
+	}
+	var n uint64
+	for _, e := range es {
+		if e.kind() == mapStack {
+			n += e.hi - e.lo
+		}
+	}
+	return n, ok && n > 0
 }
 
 // pidMaps renders /proc/<pid>/maps. A process reading its own asks its stub,

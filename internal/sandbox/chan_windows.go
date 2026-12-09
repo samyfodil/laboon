@@ -228,10 +228,15 @@ func (g *dguest) readMem(addr uint64, n int) ([]byte, error) {
 	if n == 0 {
 		return out, nil
 	}
+	opened := false
 	for {
 		var got uintptr
 		if err := windows.ReadProcessMemory(g.ch.proc, uintptr(addr), &out[0], uintptr(n), &got); err == nil && int(got) == n {
 			return out, nil
+		}
+		if !opened && g.openStack(addr, uint64(n)) {
+			opened = true
+			continue
 		}
 		if !g.pageIn(addr, uint64(n), false) {
 			return nil, errFault
@@ -248,6 +253,9 @@ func (g *dguest) readMem(addr uint64, n int) ([]byte, error) {
 func (g *dguest) writeMem(addr uint64, data []byte) error {
 	defer g.unpinFrom(len(g.pins))
 	if len(data) == 0 || ntWrite(g.ch.proc, addr, data) {
+		return nil
+	}
+	if g.openStack(addr, uint64(len(data))) && ntWrite(g.ch.proc, addr, data) {
 		return nil
 	}
 	for g.pageIn(addr, uint64(len(data)), true) {
@@ -330,6 +338,31 @@ func ntWrite(proc windows.Handle, addr uint64, data []byte) bool {
 	return r == 0 && int(put) == len(data)
 }
 
+// openStack opens the guard pages of [addr, addr+n) below the main stack, as
+// Linux grows a stack under the kernel's own access, and reports whether the
+// range reaches the stack's area: a guard page the failed access met is open
+// already, the others are opened here.
+func (g *dguest) openStack(addr, n uint64) bool {
+	w := g.mp.w
+	if w == nil || w.stackTop == 0 || addr >= w.stackTop || addr+n <= w.stackTop-stackArea {
+		return false
+	}
+	a, end := max(addr, w.stackTop-stackArea)&^(pageSize-1), min(addr+n, w.stackTop)
+	for a < end {
+		var mbi windows.MemoryBasicInformation
+		if windows.VirtualQueryEx(g.ch.proc, uintptr(a), &mbi, unsafe.Sizeof(mbi)) != nil {
+			break
+		}
+		next := min(uint64(mbi.BaseAddress)+uint64(mbi.RegionSize), end)
+		if mbi.State == windows.MEM_COMMIT && mbi.Protect&windows.PAGE_GUARD != 0 {
+			var old uint32
+			windows.VirtualProtectEx(g.ch.proc, uintptr(a), uintptr(next-a), mbi.Protect&^windows.PAGE_GUARD, &old)
+		}
+		a = next
+	}
+	return true
+}
+
 var errFault = errors.New("bad guest address")
 
 // ioBuf returns a buffer for up to n bytes on their way to or from guest
@@ -362,10 +395,15 @@ func (g *dguest) getBuf(addr uint64, b []byte) error {
 			return err
 		}
 	}
+	opened := false
 	for {
 		var got uintptr
 		if err := windows.ReadProcessMemory(g.ch.proc, uintptr(addr), &b[0], uintptr(len(b)), &got); err == nil && int(got) == len(b) {
 			return nil
+		}
+		if !opened && g.openStack(addr, uint64(len(b))) {
+			opened = true
+			continue
 		}
 		if !g.pageIn(addr, uint64(len(b)), false) {
 			return errFault

@@ -753,6 +753,7 @@ fn serveSyscall(frame: [*]u64) u64 {
     ch.ret = mem.outPrefix(gen, frame);
     const outs = argarea.prefetch(argArea(ch), ch.stdio & STDIO_TRACED != 0, frame[8], frame[0..6].*);
     const r = serveReplies(ch, frame, outs);
+    if (@as(i64, @bitCast(r)) >= 0 and mem.setsStackLimit(frame[8], frame)) mem.stack_rlim = sig.codeCall(mem.LC_STACK_LIMIT, .{ 0, 0, 0, 0, 0, 0 });
     if (@as(i64, @bitCast(r)) >= 0 and cutsFile(frame)) {
         if (!tstate.arm64) mem.refence();
         mem.relazy();
@@ -1481,8 +1482,8 @@ fn lcExec(ch: *chan.Chan) u64 {
         total += l + 8;
         bytes += l;
     }
-    if (total > ARG_MAX) return neg(E2BIG);
     bytes += std.mem.len(execfn[0]) + 1;
+    if (total + std.mem.len(execfn[0]) + 1 > mem.argLimit(mem.stack_rlim)) return neg(E2BIG);
     const copy = alloc.alloc(u8, @max(bytes, 1)) catch return neg(E2BIG);
     var at: usize = 0;
     for ([3][][*:0]const u8{ argv[0..argc], envp[0..nenv], execfn[0..] }) |list| {
@@ -1547,8 +1548,6 @@ const UC_RESET_ALT_STACK: u64 = 0x80000000;
 
 const E2BIG: i64 = 7;
 const MAX_ARG_STRLEN: usize = 32 * 4096; // Linux's per-string limit
-const ARG_MAX: usize = 2 << 20; // RLIMIT_STACK/4 for the 8 MiB default stack
-const GUEST_STACK: u64 = 8 << 20; // the main thread's stack, as RLIMIT_STACK says
 
 // g_auxids is the uid, euid, gid, egid and AT_SECURE the next image's auxv
 // reports.
@@ -2356,19 +2355,30 @@ fn loadAndEnter(path: [*:0]const u8, interpPath: ?[*:0]const u8, mainSites: [*:0
         vdso = img.lo;
     }
 
-    const stk_at = mem.mapStack(GUEST_STACK);
+    // The initial stack as Linux's setup_arg_pages leaves it, which a fault
+    // below grows (mem.growStack).
+    var strs: u64 = std.mem.len(execfn) + 1;
+    for (argv) |a| strs += std.mem.len(a) + 1;
+    for (envp) |e| strs += std.mem.len(e) + 1;
+    if (!mem.stack_known) {
+        mem.stack_rlim = sig.codeCall(mem.LC_STACK_LIMIT, .{ 0, 0, 0, 0, 0, 0 });
+        mem.stack_known = true;
+    }
+    const stk_len = mem.initialStack(strs, strs + 8 * (argv.len + envp.len + 3) + 512, mem.stack_rlim);
+    const xstack = main_img.xstack and mem.imageRwx();
+    const stk_at = mem.mapStack(stk_len, xstack);
     if (stk_at >= std.math.maxInt(u64) - 4095) _exit(7);
-    if (main_img.xstack and mem.imageRwx()) {
+    if (xstack) {
         // An executable stack is writable code, as an image's RWX segment is.
         if (tstate.arm64) {
-            if (wx.protect(stk_at, GUEST_STACK, 7, true, false) != 0) _exit(7);
-        } else if (mprotect(@ptrFromInt(stk_at), GUEST_STACK, 7) != 0) _exit(7);
+            if (wx.protect(stk_at, stk_len, 7, true, false) != 0) _exit(7);
+        } else if (mprotect(@ptrFromInt(stk_at), stk_len, 7) != 0) _exit(7);
     }
     const stk: *anyopaque = @ptrFromInt(stk_at);
-    const sp = buildInitStack(@intFromPtr(stk), GUEST_STACK, argv, envp, execfn, main_img.phdr, main_img.phent, main_img.phnum, main_img.entry, atBase, vdso);
+    const sp = buildInitStack(@intFromPtr(stk), stk_len, argv, envp, execfn, main_img.phdr, main_img.phent, main_img.phnum, main_img.entry, atBase, vdso);
     procinfo.info.sp = sp;
     procinfo.info.stack_lo = @intFromPtr(stk);
-    procinfo.info.stack_hi = @intFromPtr(stk) + GUEST_STACK;
+    procinfo.info.stack_hi = @intFromPtr(stk) + stk_len;
     mem.account(slotIndex(g_chan));
     if (g_chan.stdio & STDIO_TRACED != 0) {
         // A traced exec stops at the new image before its first instruction

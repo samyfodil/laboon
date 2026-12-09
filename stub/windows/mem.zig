@@ -189,6 +189,7 @@ const Region = struct {
     paged: bool = false, // a lazy shared view made executable (protect): while writable, the supervisor holds its pages writable (holdPaged)
     stack: bool = false, // anon: a thread ran its code with its stack here, so its pages stay writable when they run (rewritePage)
     noexec: bool = false, // a file mapping of a file on a noexec mount: mprotect may not make it executable (Linux's VM_MAYEXEC clear)
+    stk: bool = false, // anon: of the main stack, or guard pages it grows over (adoptStack)
 };
 
 var regs: [MAXREG]Region = undefined;
@@ -457,6 +458,7 @@ fn spanIn(len: u64, al: u64, lim_lo: u64, lim_hi: u64, down: bool) ?u64 {
         var b = regs[i].hi;
         i += 1;
         while (i < nreg and regs[i].kind == .free and regs[i].lo == b and !areaStart(b)) : (i += 1) b = regs[i].hi;
+        if (a >= stk_lo and a < stk_top) continue;
         const lo = @max(a, lim_lo);
         const hi = @min(b, lim_hi);
         if (hi <= lo or hi - lo < len) continue;
@@ -823,7 +825,7 @@ fn spanWithin(lo: u64, hi: u64, len: u64, reach: u64) ?u64 {
         var b = regs[i].hi;
         i += 1;
         while (i < nreg and regs[i].kind == .free and regs[i].lo == b and !areaStart(b)) : (i += 1) b = regs[i].hi;
-        if (b - a < len) continue;
+        if (b - a < len or (a >= stk_lo and a < stk_top)) continue;
         const t = if (b <= lo) b - len else if (a >= hi) a else continue;
         const span = @max(hi, t + len) - @min(lo, t);
         if (span < dist) {
@@ -1015,7 +1017,7 @@ fn sweepAreas() void {
         while (i < nreg and regs[i].hi <= a.lo) : (i += 1) {}
         var j = i;
         while (j < nreg and regs[j].lo < a.hi and regs[j].kind == .free) : (j += 1) {}
-        if (a.lo == first_area or (j < nreg and regs[j].lo < a.hi) or !releaseArea(a, j - i)) {
+        if (a.lo == first_area or a.lo == stk_lo or (j < nreg and regs[j].lo < a.hi) or !releaseArea(a, j - i)) {
             k += 1;
             continue;
         }
@@ -1067,9 +1069,11 @@ fn reserveAt(lo: u64, hi: u64) bool {
 }
 
 fn anyMapped(lo: u64, hi: u64) bool {
+    const v = if (stackGuarded(lo, hi)) stackFrom() else 0;
     var i: usize = 0;
     while (i < nreg) : (i += 1) {
-        if (regs[i].kind != .free and regs[i].lo < hi and lo < regs[i].hi) return true;
+        const from = if (regs[i].stk) @max(regs[i].lo, v) else regs[i].lo;
+        if (regs[i].kind != .free and from < hi and lo < regs[i].hi) return true;
     }
     return false;
 }
@@ -1114,6 +1118,7 @@ fn newArea(len: u64) ?u64 {
 fn hinted(addr: u64, len: u64) ?u64 {
     if (addr == 0) return null;
     const hi = addr +% len;
+    if (stackGuarded(addr, hi) and hi > stackFrom() -| GUARD_GAP) return null;
     if (inArea(addr, hi)) return if (anyMapped(addr, hi)) null else addr;
     return if (reserveAt(addr, hi)) addr else null;
 }
@@ -1165,6 +1170,7 @@ fn mmap(hint: u64, len0: u64, prot: u64, flags: u64, fd: u64, off: u64) u64 {
         const g = guard(len);
         lo = hinted(addr, len) orelse freeSpan(len + g, al) orelse newArea(len + g) orelse return neg(ENOMEM);
     }
+    dropGuards(lo, lo + len);
     const i = carve(lo, lo + len) orelse return neg(ENOMEM);
     // Shared anonymous memory is a view of a section the supervisor makes,
     // so it stays shared with a fork child.
@@ -1811,24 +1817,14 @@ fn mapsLocked(out: [*]MapEnt, cap: usize, from: u64, next: *u64, split: bool) u6
         xs[0] = .{ .lo = brk_base, .hi = up(brk_cur), .off = 0, .aux = 0, .attr = 4 << 8 | PROT_READ | PROT_WRITE };
         nx = 1;
     }
-    if (stack_hi > stack_lo and !anyReg(stack_lo, stack_hi)) {
-        var a = stack_lo;
-        while (a < stack_hi and nx < xs.len) {
-            var mi: MemInfo = undefined;
-            if (NtQueryVirtualMemory(SELF, a, 0, &mi, @sizeOf(MemInfo), null) < 0) break;
-            const end = @min(mi.base + mi.size, stack_hi);
-            if (mi.state != MEM_FREE_STATE) {
-                const prot = if (mi.state == MEM_COMMIT_STATE) linuxProt(mi.protect) else 0;
-                xs[nx] = .{ .lo = a, .hi = end, .off = 0, .aux = 0, .attr = 7 << 8 | prot };
-                nx += 1;
-            }
-            a = end;
-        }
+    if (stackSpan()) |st| {
+        xs[nx] = .{ .lo = st[0], .hi = st[1], .off = 0, .aux = 0, .attr = 7 << 8 | stk_prot };
+        nx += 1;
     }
     std.sort.insertion(MapEnt, xs[0..nx], {}, entLess);
     var x: usize = 0;
     for (regs[0..nreg]) |r| {
-        if (r.kind == .free or r.pinned) continue;
+        if (r.kind == .free or r.pinned or r.stk) continue;
         if (r.image and r.mkind == 0) continue;
         while (x < nx and xs[x].lo < r.lo) : (x += 1) {
             if (!l.put(xs[x])) return l.n;
@@ -1849,13 +1845,6 @@ fn mapsLocked(out: [*]MapEnt, cap: usize, from: u64, next: *u64, split: bool) u6
 
 fn entLess(_: void, a: MapEnt, b: MapEnt) bool {
     return a.lo < b.lo;
-}
-
-fn anyReg(lo: u64, hi: u64) bool {
-    for (regs[0..nreg]) |r| {
-        if (r.kind != .free and r.lo < hi and lo < r.hi) return true;
-    }
-    return false;
 }
 
 // Lister writes maps' entries, those that end above from.
@@ -1906,13 +1895,202 @@ fn linuxProt(p: u32) u64 {
     };
 }
 
-// The main stack, which the supervisor allocated outside the areas.
-var stack_lo: u64 = 0;
-var stack_hi: u64 = 0;
+// ---- the main stack ----------------------------------------------------------
+//
+// The main stack is as Linux sets it up (setup_arg_pages) and grows it
+// (expand_stack): the supervisor commits its first pages at the top of an
+// area of its own (sandbox's allocStack), and below them guard pages as far
+// as RLIMIT_STACK reaches. A touch of one, by the guest or the stub, opens
+// it: the host grows a thread's stack so within the range its TEB gives
+// (DeallocationStack up), and the fault handler opens any other
+// (stackFault). The stack reaches down to its lowest open page. The guard
+// pages are kept to the limit as it is at the guest's last setrlimit and out
+// of stack_guard_gap above an accessible mapping below (restack); the rest of
+// the area is free for the guest to map in, but by a hint: mmap leaves the
+// gap and the stack alone, and goes elsewhere unasked.
 
-pub fn noteStack(lo: u64, hi: u64) void {
-    stack_lo = lo;
-    stack_hi = hi;
+pub const LC_STACK_LIMIT: u64 = 0x4c430042; // () -> RLIMIT_STACK's soft limit in bytes (sandbox/stacklimit_stub.go)
+const STACK_AREA: u64 = 128 << 20; // sandbox's stackArea
+const GUARD_GAP: u64 = 256 * PAGE;
+var stk_lo: u64 = 0;
+var stk_top: u64 = 0;
+var stk_prot: u64 = PROT_READ | PROT_WRITE;
+var stk_rlim: u64 = 8 << 20;
+var stk_teb: u64 = 0; // the main thread's TEB, whose DeallocationStack bounds the host's growing
+
+// adoptStack takes the stack's area, which ends at top, into the table, the
+// stack executable when x, and gives the main thread's TEB at teb the
+// stack's range.
+pub fn adoptStack(top: u64, x: bool, teb: u64) bool {
+    var mi: MemInfo = undefined;
+    if (NtQueryVirtualMemory(SELF, top - 1, 0, &mi, @sizeOf(MemInfo), null) < 0) return false;
+    const v = mi.alloc_base;
+    var floor = v;
+    if (NtQueryVirtualMemory(SELF, v - 1, 0, &mi, @sizeOf(MemInfo), null) >= 0 and mi.state == MEM_COMMIT_STATE and mi.protect & PAGE_GUARD != 0) floor = mi.alloc_base;
+    stk_lo = top - STACK_AREA;
+    stk_top = top;
+    if (x) stk_prot |= PROT_EXEC;
+    stk_teb = teb;
+    var i: usize = 0;
+    while (i < nreg and regs[i].lo < stk_lo) : (i += 1) {}
+    if (stk_lo < floor) {
+        if (!insertAt(i, .{ .lo = stk_lo, .hi = floor, .kind = .free, .prot = 0, .sec = 0, .off = 0 })) return false;
+        i += 1;
+    }
+    if (floor < v) {
+        if (!insertAt(i, .{ .lo = floor, .hi = v, .kind = .anon, .prot = stk_prot, .sec = 0, .off = 0, .stk = true })) return false;
+        i += 1;
+    }
+    if (!insertAt(i, .{ .lo = v, .hi = top, .kind = .anon, .prot = stk_prot, .sec = 0, .off = 0, .stk = true })) return false;
+    addArea(stk_lo, top);
+    stk_rlim = root.request(LC_STACK_LIMIT, .{ 0, 0, 0, 0, 0, 0 });
+    tebSet(0x08, top);
+    tebSet(0x10, v);
+    tebSet(0x1478, floor);
+    return true;
+}
+
+fn tebSet(off: u64, v: u64) void {
+    if (stk_teb != 0) @as(*volatile u64, @ptrFromInt(stk_teb + off)).* = v;
+}
+
+// stackFrom is the stack's lowest open page: its bottom. The lock is held.
+fn stackFrom() u64 {
+    var a = stk_lo;
+    while (a < stk_top) {
+        const i = find(a);
+        if (i == nreg) return stk_top;
+        if (!regs[i].stk) {
+            a = regs[i].hi;
+            continue;
+        }
+        var mi: MemInfo = undefined;
+        if (NtQueryVirtualMemory(SELF, a, 0, &mi, @sizeOf(MemInfo), null) < 0) return stk_top;
+        if (mi.state == MEM_COMMIT_STATE and mi.protect & PAGE_GUARD == 0) return a;
+        a = @min(mi.base + mi.size, regs[i].hi);
+    }
+    return stk_top;
+}
+
+// stackSpan is the stack, from its bottom up through the regions of it
+// above; null when it is gone. The lock is held.
+noinline fn stackSpan() ?[2]u64 {
+    if (stk_top == 0) return null;
+    const lo = stackFrom();
+    var hi = lo;
+    while (hi < stk_top) {
+        const i = find(hi);
+        if (i == nreg or !regs[i].stk) break;
+        hi = regs[i].hi;
+    }
+    return if (hi > lo) .{ lo, hi } else null;
+}
+
+// stackGuarded reports whether [lo, hi) holds guard pages below the stack,
+// which a mapping there takes over. The lock is held.
+fn stackGuarded(lo: u64, hi: u64) bool {
+    return stk_top != 0 and lo < stk_top and hi > stk_lo;
+}
+
+// dropGuards gives the guard pages below the stack in [lo, hi) back to the
+// area. The lock is held.
+fn dropGuards(lo: u64, hi: u64) void {
+    if (!stackGuarded(lo, hi)) return;
+    const end = @min(hi, stackFrom());
+    var a = @max(lo, stk_lo);
+    while (a < end) {
+        const i = find(a);
+        if (i == nreg) return;
+        const e = @min(regs[i].hi, end);
+        if (regs[i].stk) _ = release(i, a, e);
+        a = e;
+    }
+}
+
+// nearStack reports whether a change to [lo, hi) may move how low the stack
+// may grow.
+fn nearStack(lo: u64, hi: u64) bool {
+    return stk_top != 0 and lo < stk_top and hi > stk_lo -| GUARD_GAP;
+}
+
+// restack keeps the guard pages below the stack to how low it may grow now
+// (acct_stack_growth, and expand_downwards' stack_guard_gap), with the
+// limit asked again when again. The lock is held.
+fn restack(again: bool) void {
+    if (stk_top == 0) return;
+    if (again) stk_rlim = root.request(LC_STACK_LIMIT, .{ 0, 0, 0, 0, 0, 0 });
+    const v = stackFrom();
+    var floor = @max(stk_lo, stk_top -| (stk_rlim & ~(PAGE - 1)));
+    for (regs[0..nreg]) |r| {
+        if (r.kind == .free or r.stk or r.hi > v) continue;
+        floor = @max(floor, if (r.prot & 7 != 0) r.hi +| GUARD_GAP else r.hi);
+    }
+    floor = @min(floor, v);
+    var a = stk_lo;
+    while (a < floor) {
+        const i = find(a);
+        if (i == nreg) break;
+        const e = @min(regs[i].hi, floor);
+        if (regs[i].stk) _ = release(i, a, e);
+        a = e;
+    }
+    a = floor;
+    while (a < v) {
+        const i = find(a);
+        if (i == nreg) break;
+        const e = @min(regs[i].hi, v);
+        if (regs[i].kind == .free) {
+            if (carve(a, e)) |k| {
+                if (allocAnon(k, stk_prot)) {
+                    regs[k].stk = true;
+                    var b: usize = a;
+                    var n: usize = e - a;
+                    var old: u32 = 0;
+                    _ = NtProtectVirtualMemory(SELF, &b, &n, 0x04 | PAGE_GUARD, &old);
+                }
+            }
+        }
+        a = e;
+    }
+    tebSet(0x1478, floor);
+}
+
+// stackFault opens the guard page below the stack that exception code says
+// was touched, rec's address, and reports whether it did: the host opened
+// it already, but for a thread whose TEB does not hold the stack's range.
+pub fn stackFault(code: u32, rec: *const win.EXCEPTION_RECORD) bool {
+    const STATUS_GUARD_PAGE_VIOLATION: u32 = 0x80000001;
+    const STATUS_STACK_OVERFLOW: u32 = 0xC00000FD;
+    if (code != STATUS_GUARD_PAGE_VIOLATION and code != STATUS_STACK_OVERFLOW) return false;
+    if (rec.NumberParameters < 2) return code == STATUS_STACK_OVERFLOW;
+    const a = rec.ExceptionInformation[1];
+    return stk_top != 0 and a >= stk_lo and a < stk_top;
+}
+
+// mappedAt reports whether the guest has a mapping at a, for a fault there:
+// SEGV_ACCERR if so, else SEGV_MAPERR. It reads the table unlocked, as the
+// faulting thread may hold the lock.
+pub fn mappedAt(a: u64) bool {
+    var mi: MemInfo = undefined;
+    if (NtQueryVirtualMemory(SELF, a, 0, &mi, @sizeOf(MemInfo), null) < 0) return false;
+    if (mi.state == MEM_COMMIT_STATE) return true;
+    if (mi.state == MEM_FREE_STATE) return false;
+    const i = find(a);
+    return i < nreg and regs[i].kind != .free;
+}
+
+// limitCall restacks after the guest's own successful setrlimit or
+// prlimit64 of RLIMIT_STACK: the stack may grow as far as the new limit.
+pub fn limitCall(nr: u64, a: [6]u64, r: u64) void {
+    const set = switch (nr) {
+        NR.setrlimit => a[0] == 3 and a[1] != 0,
+        NR.prlimit64 => a[1] == 3 and a[2] != 0,
+        else => false,
+    };
+    if (!set or @as(i64, @bitCast(r)) < 0) return;
+    acquire();
+    defer releaseLock();
+    restack(true);
 }
 
 // ---- locked memory and the flags madvise sets, kept as vmflags.zig keeps
@@ -2897,7 +3075,9 @@ fn heat(i: usize, page: u64, pc: u64) bool {
     }
     if (ta) |a| _ = applyStolen(a, page, aside, sc, nsites, null);
     const nx = placeExcl(aside, r.key, soff);
-    const m = splitView(i, page, page + PAGE) orelse {
+    // An island page the traps took (jitSiteWord) may have moved the view's
+    // index in the table.
+    const m = splitView(find(page), page, page + PAGE) orelse {
         dropOwn(page, page + PAGE, false);
         return false;
     };
@@ -3628,6 +3808,7 @@ fn rewritePage(page: u64, pc: u64) bool {
     const j = find(page);
     if (j == nreg or !emulated(j)) return false;
     const stack = regs[j].stack;
+    const prot = regs[j].prot; // j may move as trapSite takes island pages
     while (true) {
         if (!stack and !setProt(page, PAGE_READONLY)) return false;
         const src: [*]const u8 = @ptrFromInt(page);
@@ -3636,7 +3817,7 @@ fn rewritePage(page: u64, pc: u64) bool {
         const aa = areaArgs(ta);
         const rr = root.request(LC_ANON_SITES, .{ page, pc, 0, aa[0], aa[1], 0 });
         if (@as(i64, @bitCast(rr)) < 0) {
-            _ = setProt(page, winProt(regs[j].prot & ~PROT_EXEC));
+            _ = setProt(page, winProt(prot & ~PROT_EXEC));
             return false;
         }
         const r: usize = @intCast(rr & (ANON_STACK - 1));
@@ -3872,8 +4053,8 @@ pub fn cloned() void {
 
 // The memory syscalls' numbers: x86-64's own, or asm-generic on arm64.
 const NR = switch (@import("builtin").cpu.arch) {
-    .aarch64 => .{ .mmap = 222, .mprotect = 226, .munmap = 215, .brk = 214, .mremap = 216, .msync = 227, .madvise = 233, .shmat = 196, .shmdt = 197, .mlock = 228, .munlock = 229, .mlockall = 230, .munlockall = 231, .mlock2 = 284 },
-    else => .{ .mmap = 9, .mprotect = 10, .munmap = 11, .brk = 12, .mremap = 25, .msync = 26, .madvise = 28, .shmat = 30, .shmdt = 67, .mlock = 149, .munlock = 150, .mlockall = 151, .munlockall = 152, .mlock2 = 325 },
+    .aarch64 => .{ .mmap = 222, .mprotect = 226, .munmap = 215, .brk = 214, .mremap = 216, .msync = 227, .madvise = 233, .shmat = 196, .shmdt = 197, .mlock = 228, .munlock = 229, .mlockall = 230, .munlockall = 231, .mlock2 = 284, .setrlimit = 164, .prlimit64 = 261 },
+    else => .{ .mmap = 9, .mprotect = 10, .munmap = 11, .brk = 12, .mremap = 25, .msync = 26, .madvise = 28, .shmat = 30, .shmdt = 67, .mlock = 149, .munlock = 150, .mlockall = 151, .munlockall = 152, .mlock2 = 325, .setrlimit = 160, .prlimit64 = 302 },
 };
 
 // The reads the supervisor serves into guest memory, and the size of the
@@ -4005,6 +4186,12 @@ pub fn serve(nr: u64, a: [6]u64) ?u64 {
         NR.brk => if (up(brk_cur) > brk_was) {
             _ = vmflags.mapped(brk_was, up(brk_cur), 0);
         } else if (up(brk_cur) < brk_was) vmflags.cut(up(brk_cur), brk_was),
+        else => {},
+    };
+    if (@as(i64, @bitCast(r)) >= 0) switch (nr) {
+        NR.mmap, NR.shmat => if (nearStack(r, r +% up(a[1]))) restack(false),
+        NR.munmap, NR.shmdt => if (nearStack(a[0], a[0] +% up(a[1])) or nr == NR.shmdt) restack(false),
+        NR.mremap => if (nearStack(a[0], a[0] +% up(a[1])) or nearStack(r, r +% up(a[2]))) restack(false),
         else => {},
     };
     switch (nr) {

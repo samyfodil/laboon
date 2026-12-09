@@ -1964,7 +1964,9 @@ fn onFault(dsig_in: c_int, si: *std.c.siginfo_t, ctx: ?*anyopaque) callconv(.C) 
         }
     }
     if ((dsig_in == DW_SIGSEGV or dsig_in == DW_SIGBUS) and (tstate.arm64 or mc.es.trapno == 14)) {
-        if (mem.unfence(if (tstate.arm64) mc.es.far else mc.es.faultvaddr)) return;
+        const far = if (tstate.arm64) mc.es.far else mc.es.faultvaddr;
+        if (mem.unfence(far)) return;
+        if (mem.belowStack(far) and mem.growStack(far, mem.stack_rlim)) return;
     }
     // A touch of a lazy mapping's page not filled yet: the supervisor fills
     // it and the access is tried again, or it lies past the file's end.

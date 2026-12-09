@@ -297,6 +297,36 @@ func (s *stubProc) alloc(addr, size uint64, prot uint32) (uint64, error) {
 	return uint64(r), nil
 }
 
+// placeholder reserves size bytes at addr (anywhere when 0) as a placeholder.
+func (s *stubProc) placeholder(addr, size uint64) (uint64, error) {
+	base, sz := uintptr(addr), uintptr(size)
+	if st, _, _ := procNtAllocateVirtualMemoryEx.Call(uintptr(s.proc), uintptr(unsafe.Pointer(&base)), uintptr(unsafe.Pointer(&sz)),
+		windows.MEM_RESERVE|memReservePlaceholder, windows.PAGE_NOACCESS, 0, 0); st != 0 {
+		return 0, ntErr("reserve stack", st)
+	}
+	return uint64(base), nil
+}
+
+// splitPlaceholder makes [addr, addr+size), within a placeholder, one of its own.
+func (s *stubProc) splitPlaceholder(addr, size uint64) error {
+	base, sz := uintptr(addr), uintptr(size)
+	if st, _, _ := procNtFreeVirtualMemory.Call(uintptr(s.proc), uintptr(unsafe.Pointer(&base)), uintptr(unsafe.Pointer(&sz)),
+		windows.MEM_RELEASE|memPreservePlaceholder); st != 0 {
+		return ntErr("split stack", st)
+	}
+	return nil
+}
+
+// replacePlaceholder commits the placeholder [addr, addr+size) with prot.
+func (s *stubProc) replacePlaceholder(addr, size uint64, prot uint32) error {
+	base, sz := uintptr(addr), uintptr(size)
+	if st, _, _ := procNtAllocateVirtualMemoryEx.Call(uintptr(s.proc), uintptr(unsafe.Pointer(&base)), uintptr(unsafe.Pointer(&sz)),
+		windows.MEM_RESERVE|windows.MEM_COMMIT|memReplacePlaceholder, uintptr(prot), 0, 0); st != 0 {
+		return ntErr("commit stack", st)
+	}
+	return nil
+}
+
 func (s *stubProc) reserve(addr, size uint64) (uint64, error) {
 	r, _, err := procVirtualAllocEx.Call(uintptr(s.proc), uintptr(addr), uintptr(size),
 		windows.MEM_RESERVE, windows.PAGE_NOACCESS)

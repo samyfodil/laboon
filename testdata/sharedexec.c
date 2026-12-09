@@ -1,7 +1,8 @@
 // sharedexec: code in shared memory makes syscalls as code from a file does,
 // and runs what was last written to it: a raw syscall (lseek, whose result is
 // the offset it is given, so no other call passes for it) written to a memfd
-// with write(2) and mapped shared and executable; the same memfd mapped
+// with write(2) and mapped shared and executable, also amid free space a
+// reservation left, far from other code; the same memfd mapped
 // writable at one address and executable at another, rewritten while the
 // executable page runs, a syscall added to that page later, a writable
 // mapping made after it runs, and read(2) into the writable one; shared
@@ -112,6 +113,19 @@ int main(void) {
 	ftruncate(m, page);
 	void *x = mmap(NULL, page, PROT_READ | PROT_EXEC, MAP_SHARED, m, 0);
 	CHECK(x != MAP_FAILED && seeks(x), "a syscall in a shared executable mapping did not seek");
+
+	// The same, amid what a reservation far from other code left free: the
+	// syscall's way in is made beside it.
+	size_t span = 384UL << 20;
+	unsigned char *rsv = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	CHECK(rsv != MAP_FAILED, "reserve");
+	if (rsv != MAP_FAILED) {
+		unsigned char *mid = rsv + span / 2;
+		void *xm = mmap(mid, page, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_FIXED, m, 0);
+		munmap(rsv, mid - rsv);
+		munmap(mid + page, span / 2 - page);
+		CHECK(xm == mid && seeks(xm), "a syscall in a shared executable mapping amid free space did not seek");
+	}
 
 	// A shared mapping made executable by mprotect runs its code, and the
 	// file keeps the bytes written to it.

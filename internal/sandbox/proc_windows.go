@@ -501,7 +501,7 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 	g.mp.mu.Lock()
 	child.mp.names, child.mp.nameID = maps.Clone(g.mp.names), maps.Clone(g.mp.nameID)
 	g.mp.mu.Unlock()
-	cw := &wguest{run: w.run, cfg: w.cfg, cache: w.cache, segs: w.segs, traps: w.traps.clone()}
+	cw := &wguest{run: w.run, cfg: w.cfg, cache: w.cache, segs: w.segs, traps: w.traps.clone(), stackTop: w.stackTop}
 	w.anon.cloneInto(&cw.anon)
 	child.mp.w = cw
 	fs.pc.forkBegin()
@@ -731,10 +731,6 @@ func (g *dguest) readImage(s *execSrc) (imageSrc, lxErrno) {
 	return imageSrc{data: b, id: id, hasID: ok, stable: po.stable}, 0
 }
 
-// winArgMax bounds what an execve's argv and envp may hold together: the
-// initial stack is 8 MiB.
-const winArgMax = 2 << 20
-
 // execve runs an execve for dg. It returns true once the new program runs in
 // a fresh stub on dg's slot (its first syscall is the next message), false
 // with the errno in page.ret when it fails before the point of no return. An
@@ -750,7 +746,7 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 		return fail(e)
 	}
 	defer t.drop()
-	room := winArgMax
+	room := argLimit(t.b.stack)
 	argv, e := dg.readArgv(argvAddr, &room)
 	if e != 0 {
 		return fail(e)
@@ -763,15 +759,8 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	if len(argv) == 0 {
 		argv = []string{""} // Linux runs an argv-less exec with argv = { "" }
 	}
-	total := 0
-	for _, a := range append(argv, envv...) {
-		if len(a) >= maxArgStrlen {
-			return fail(lxE2BIG)
-		}
-		total += len(a) + 1 + 8
-	}
-	if total > winArgMax {
-		return fail(lxE2BIG)
+	if e := checkArgs(argv, envv, t.execfn, argLimit(t.b.stack)); e != 0 {
+		return fail(e)
 	}
 	src, e := dg.readImage(&t.src)
 	if e != 0 {

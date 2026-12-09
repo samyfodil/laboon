@@ -275,15 +275,8 @@ func (g *dguest) execRespawn(t *execTarget, main, interp *execSrc, mainSites, in
 	if len(argv) == 0 {
 		argv = []string{""} // Linux runs an argv-less exec with argv = { "" }
 	}
-	total := 0
-	for _, a := range append(argv, envv...) {
-		if len(a) >= maxArgStrlen {
-			return fail(lxE2BIG)
-		}
-		total += len(a) + 1 + 8
-	}
-	if total > darwinArgMax {
-		return fail(lxE2BIG)
+	if e := checkArgs(argv, envv, t.execfn, min(argLimit(t.b.stack), darwinArgMax)); e != 0 {
+		return fail(e)
 	}
 
 	// Past the point of no return.

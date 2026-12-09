@@ -863,7 +863,7 @@ fn faultSignal(code: u32, rec: *const win.EXCEPTION_RECORD, ip: u64, info: *Info
         STATUS_ACCESS_VIOLATION => {
             sig = SIGSEGV;
             addr = if (rec.NumberParameters >= 2) rec.ExceptionInformation[1] else 0;
-            si = if (rec.NumberParameters >= 1 and rec.ExceptionInformation[0] != 0) SEGV_ACCERR else SEGV_MAPERR;
+            si = if (stub.mem.mappedAt(addr)) SEGV_ACCERR else SEGV_MAPERR;
             if (stub.mem.pastEof(addr, accessKind(rec))) {
                 sig = SIGBUS;
                 si = BUS_ADRERR;

@@ -13,10 +13,6 @@ import (
 // execve in place: the stub stays, the supervisor loads the new program into
 // its address space and has it jump there (REP_EXEC).
 
-// execArgMax bounds what an execve's argv and envp may hold together, as the
-// initial stack (stackSize) must hold them.
-const execArgMax = 2 << 20
-
 // execve runs an execve for dg. It returns true once the new program runs
 // (its first syscall is the next message), false with the errno in page.ret
 // when it fails before the point of no return. An error means the process
@@ -32,7 +28,7 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 		return fail(e)
 	}
 	defer t.drop()
-	room := execArgMax
+	room := argLimit(t.b.stack)
 	argv, e := dg.readArgv(argvAddr, &room)
 	if e != 0 {
 		return fail(e)
@@ -45,15 +41,8 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	if len(argv) == 0 {
 		argv = []string{""} // Linux runs an argv-less exec with argv = { "" }
 	}
-	total := 0
-	for _, a := range append(argv, envv...) {
-		if len(a) >= maxArgStrlen {
-			return fail(lxE2BIG)
-		}
-		total += len(a) + 1 + 8
-	}
-	if total > execArgMax {
-		return fail(lxE2BIG)
+	if e := checkArgs(argv, envv, t.execfn, argLimit(t.b.stack)); e != 0 {
+		return fail(e)
 	}
 	// The images load before the point of no return, so a program that
 	// cannot run (or a missing interpreter) fails the call instead.
@@ -126,6 +115,7 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	dg.mp.detachAll(dg) // exec detaches every SysV segment
 	m := dg.mp
 	m.mu.Lock()
+	dg.syncStack()
 	old := make([][2]uint64, 0, len(m.vm.r))
 	for _, v := range m.vm.r { // sorted: touching runs of either kind go in one munmap
 		if n := len(old); n > 0 && old[n-1][0]+old[n-1][1] == v.lo {
@@ -251,16 +241,21 @@ func (dg *dguest) setupImages(exe, interp *image, argv, env []string, execfn str
 	// mappings up there (its host stack, the vDSO) is taken space, and the top
 	// is drawn again, as get_unmapped_area passes over a mapping. It is
 	// executable when the program asks (PT_GNU_STACK) and the run allows it.
+	// The host grows it down on a fault (MAP_GROWSDOWN), within the stub
+	// process's RLIMIT_STACK, the guest's, and the guard gap, as Linux grows
+	// a process's stack.
 	prot := uint64(unix.PROT_READ | unix.PROT_WRITE)
 	if exe.xstack && !dg.cfg.RejectRWX {
 		prot |= unix.PROT_EXEC
 	}
+	dg.hostStackLimit(lay.rlim)
+	size := initialStack(stackStrings(argv, env, execfn), stackNeed(argv, env, execfn, platform), lay.rlim, pageSize)
+	const stackFlags = unix.MAP_PRIVATE | unix.MAP_ANONYMOUS | unix.MAP_GROWSDOWN
 	var r int64
 	for top, tries := lay.stack, 0; ; tries++ {
-		r = dg.host(unix.SYS_MMAP, top-stackSize, stackSize, prot,
-			unix.MAP_PRIVATE|unix.MAP_ANONYMOUS|unix.MAP_FIXED_NOREPLACE, ^uint64(0), 0)
-		if r >= 0 && uint64(r) != top-stackSize { // a host that took NOREPLACE as a hint
-			dg.host(unix.SYS_MUNMAP, uint64(r), stackSize)
+		r = dg.host(unix.SYS_MMAP, top-size, size, prot, stackFlags|unix.MAP_FIXED_NOREPLACE, ^uint64(0), 0)
+		if r >= 0 && uint64(r) != top-size { // a host that took NOREPLACE as a hint
+			dg.host(unix.SYS_MUNMAP, uint64(r), size)
 			r = -int64(unix.EEXIST)
 		}
 		if r != -int64(unix.EEXIST) || lay.mm.norand || tries == 64 {
@@ -269,12 +264,11 @@ func (dg *dguest) setupImages(exe, interp *image, argv, env []string, execfn str
 		top = vmTaskSize - randPages(1<<stackRndBits)
 	}
 	if r < 0 { // the band is taken (a nested run's outer holds it): the host chooses
-		r = dg.host(unix.SYS_MMAP, 0, stackSize, prot,
-			unix.MAP_PRIVATE|unix.MAP_ANONYMOUS, ^uint64(0), 0)
+		r = dg.host(unix.SYS_MMAP, 0, size, prot, stackFlags, ^uint64(0), 0)
 	}
 	if r >= 0 {
-		dg.trackAs(uint64(r), stackSize, true)
-		dg.mp.stackLo, dg.mp.stackHi = uint64(r), uint64(r)+stackSize
+		dg.trackAs(uint64(r), size, true)
+		dg.mp.stackLo, dg.mp.stackHi = uint64(r), uint64(r)+size
 	}
 	dg.mp.mu.Unlock()
 	if r < 0 {
@@ -308,7 +302,7 @@ func (dg *dguest) setupImages(exe, interp *image, argv, env []string, execfn str
 		auxv = append(auxv, 33, v) // AT_SYSINFO_EHDR
 	}
 	auxv = append(auxv, rseqAuxv()...)
-	sp, stack := layoutStack(uint64(r)+stackSize, argv, env, execfn, platform, append(auxv, archAuxv()...))
+	sp, stack := layoutStack(uint64(r)+size, argv, env, execfn, platform, append(auxv, archAuxv()...))
 	if err := dg.writeMem(sp, stack); err != nil {
 		return 0, 0, err
 	}

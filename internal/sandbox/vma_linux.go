@@ -486,6 +486,9 @@ func (g *dguest) mapAt(addr, n, flags uint64, anon bool, do func(at, fixed uint6
 			r = -int64(unix.EEXIST)
 		}
 		if r == -int64(unix.EEXIST) {
+			if g.syncStack() { // the stack grew there
+				continue
+			}
 			m.vm.addForeign(at, at+n) // the host's own: place again
 			addr = 0
 			continue
