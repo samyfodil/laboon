@@ -2,12 +2,14 @@
 
 package sandbox
 
+import "math"
+
 // Advisory and informational calls whose Linux result the supervisor must
 // serve on every host, so the same guest program is not served on one OS and
 // ENOSYS on another. The macOS and Windows stubs answer the memory ones
-// (mlock, mincore) in-guest because they own the address space; these
-// registrations are the fallback for a host that forwards them. Behaviour need
-// not be bit-identical across hosts, only a plausible Linux result.
+// (mlock, mincore) in-guest because they own the address space, asking here
+// for what the caller may lock (lcMemlock); on Linux the supervisor serves
+// them (vmlock_linux.go).
 
 // Shared asm-generic numbers for these calls. They live here, not in a
 // per-OS file, so the cross-platform handlers below (and their Windows and
@@ -31,40 +33,20 @@ const (
 )
 
 func init() {
-	// Locking is not honoured (the sandbox never pins guest pages); the calls
-	// validate their arguments and report success, the compatibility behaviour
-	// Linux programs expect when RLIMIT_MEMLOCK is generous.
-	regSys(lxMlock, func(g *dguest, a [6]uint64) int64 { return mlockRange(a[0], a[1]) })
-	regSys(lxMunlock, func(g *dguest, a [6]uint64) int64 { return mlockRange(a[0], a[1]) })
-	regSys(lxMlock2, func(g *dguest, a [6]uint64) int64 {
-		if a[2]&^uint64(lxMlockOnfaul) != 0 {
-			return sErr(lxEINVAL)
-		}
-		return mlockRange(a[0], a[1])
-	})
-	regSys(lxMlockall, func(g *dguest, a [6]uint64) int64 { return mlockAll(a[0]) })
-	regSys(lxMunlockall, func(g *dguest, a [6]uint64) int64 { return 0 })
-
 	// getcpu reports the CPU and node the thread runs on, as the vDSO the
 	// guest has does.
 	regSys(lxGetcpu, func(g *dguest, a [6]uint64) int64 { return g.getcpu(a[0], a[1]) })
 }
 
-// mlockRange validates a lock range and succeeds without pinning. A range that
-// wraps the address space is EINVAL, as on Linux.
-func mlockRange(addr, length uint64) int64 {
-	if addr+length < addr {
-		return sErr(lxEINVAL)
+// memlock is what g may lock (can_do_mlock, mlock's limit): its
+// RLIMIT_MEMLOCK in bytes, or all of memory with CAP_IPC_LOCK, and whether it
+// may lock at all.
+func (g *dguest) memlock() (limit uint64, may bool) {
+	g.dfs.mu.Lock()
+	defer g.dfs.mu.Unlock()
+	if g.ps.cred.nsCapable(nil, capIpcLock) {
+		return math.MaxUint64, true
 	}
-	return 0
-}
-
-// mlockAll validates mlockall flags and succeeds. At least one of
-// MCL_CURRENT/MCL_FUTURE must be set, MCL_ONFAULT needs one of them, and no
-// other bit is allowed.
-func mlockAll(flags uint64) int64 {
-	if flags == 0 || flags&^uint64(lxMclCurrent|lxMclFuture|lxMclOnfault) != 0 || flags == lxMclOnfault {
-		return sErr(lxEINVAL)
-	}
-	return 0
+	limit = g.ps.rlim[rlimitMemlock].cur
+	return limit, limit != 0
 }

@@ -58,6 +58,9 @@ type memProc struct {
 	used       int64
 	brk, brkLo uint64
 
+	defLock atomic.Uint64 // the lock flags mlockall(MCL_FUTURE) gives later mappings (mm->def_flags)
+	locks   atomic.Bool   // a mapping has been locked: an mremap may have to check RLIMIT_MEMLOCK
+
 	stackChunks map[int]bool // the slot stack chunks the stub process has mapped (stacks_linux.go)
 
 	// The initial stack's true bounds (exec sets them). The host kernel may
@@ -635,7 +638,7 @@ func (g *dguest) hostMaps() ([]mapEnt, bool) {
 		stackEnt := mapEnt{lo: sLo, hi: sHi, attr: 1 | 2 | uint64(mapStack)<<8}
 		var split []mapEnt
 		for _, e := range out {
-			if e.lo <= sLo && sHi <= e.hi && e.attr>>8 == mapAnon {
+			if e.lo <= sLo && sHi <= e.hi && e.kind() == mapAnon {
 				if e.lo < sLo {
 					split = append(split, mapEnt{lo: e.lo, hi: sLo, off: e.off, attr: e.attr})
 				}
@@ -649,5 +652,5 @@ func (g *dguest) hostMaps() ([]mapEnt, bool) {
 		}
 		out = split
 	}
-	return g.lazyView(out), true
+	return g.mp.flagEnts(g.lazyView(out)), true
 }

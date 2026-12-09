@@ -139,6 +139,7 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	m.dropShMaps(dg.dfs) // execve clears the address space: release its shared backings
 	m.vmMu.Lock()
 	m.vm.r = nil // the foreign ranges are the stub process's and stay
+	m.defLock.Store(0)
 	m.noWrite = vmaSet{}
 	m.vmMu.Unlock()
 	clear(m.ownStack)

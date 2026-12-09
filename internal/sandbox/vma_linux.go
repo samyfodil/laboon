@@ -25,12 +25,14 @@ import (
 
 // vmaRun is a mapped range; anon marks private anonymous memory, which mremap
 // places with the huge-page rule too. what is what /proc/<pid>/maps shows it
-// as, and off the offset in that file of lo.
+// as, and off the offset in that file of lo. fl is its VMA flags the
+// supervisor keeps (vmfLocked, vmfOnfault, vmfDontcopy; vmlock_linux.go).
 type vmaRun struct {
 	lo, hi uint64
 	anon   bool
 	what   mapWhat
 	off    uint64
+	fl     uint64
 }
 
 // mapWhat is a mapping's kind (mapEnt's) and, for a file, its key in
@@ -49,7 +51,7 @@ func (w mapWhat) filed() bool {
 
 // joins reports whether b, starting where a ends, is the same mapping run on.
 func (a vmaRun) joins(b vmaRun) bool {
-	return a.anon == b.anon && a.what == b.what && (!a.what.filed() || a.off+(a.hi-a.lo) == b.off)
+	return a.anon == b.anon && a.what == b.what && a.fl == b.fl && (!a.what.filed() || a.off+(a.hi-a.lo) == b.off)
 }
 
 // vmaSet is the guest's mappings, sorted and disjoint, adjacent ones of a
@@ -199,13 +201,44 @@ func (s *vmaSet) name(lo, hi uint64, w mapWhat, off uint64) {
 		v := s.r[i]
 		at = max(at, v.lo)
 		end := min(v.hi, hi)
-		nr := vmaRun{lo: at, hi: end, anon: v.anon, what: w}
+		nr := vmaRun{lo: at, hi: end, anon: v.anon, what: w, fl: v.fl}
 		if w.filed() {
 			nr.off = off + (at - lo)
 		}
 		s.addAs(nr)
 		at = end
 	}
+}
+
+// setFl gives the mapped parts of [lo, hi) the flags (fl &^ clear) | set,
+// splitting a run across an end and merging runs that come to agree.
+func (s *vmaSet) setFl(lo, hi, clear, set uint64) {
+	for at := lo; at < hi; {
+		i := sort.Search(len(s.r), func(i int) bool { return s.r[i].hi > at })
+		if i == len(s.r) || s.r[i].lo >= hi {
+			return
+		}
+		v := s.r[i]
+		at = max(at, v.lo)
+		end := min(v.hi, hi)
+		if fl := v.fl&^clear | set; fl != v.fl {
+			nr := v.from(at)
+			nr.hi, nr.fl = end, fl
+			s.addAs(nr)
+		}
+		at = end
+	}
+}
+
+// flagged is the bytes of [lo, hi) mapped with any of flags fl.
+func (s *vmaSet) flagged(lo, hi, fl uint64) uint64 {
+	var n uint64
+	for i := sort.Search(len(s.r), func(i int) bool { return s.r[i].hi > lo }); i < len(s.r) && s.r[i].lo < hi; i++ {
+		if s.r[i].fl&fl != 0 {
+			n += min(s.r[i].hi, hi) - max(s.r[i].lo, lo)
+		}
+	}
+	return n
 }
 
 // at is the run that holds addr, if one does.

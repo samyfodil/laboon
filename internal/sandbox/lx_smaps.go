@@ -5,6 +5,7 @@ package sandbox
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -22,7 +23,8 @@ type vmaStat struct {
 	sharedClean, sharedDirty               uint64
 	privateClean, privateDirty, referenced uint64
 	anon, swap, swapPss, locked            uint64
-	host                                   string // the host kernel's own lines for it (Linux), used as they are
+	host                                   string // the host kernel's own lines for it (Linux), used as they are but for what the guest's model adds (hostBody)
+	flags                                  string // the host kernel's VmFlags of the mapping holding it (Linux), when host is not its own
 }
 
 // smapsFields are the counts of a Linux smaps entry, as named there.
@@ -101,11 +103,18 @@ func (g *dguest) pidSmaps(p *dguest, rollup bool) []byte {
 			es = append(es, e)
 		}
 	}
+	for i, e := range es {
+		if e.vmf()&vmfLocked != 0 {
+			st[i].locked = st[i].pss
+		} else {
+			st[i].locked = 0
+		}
+	}
 	var b bytes.Buffer
 	if rollup {
 		// Linux sums the process's mappings, not the gate page (vsyscall),
 		// which maps and smaps list after them.
-		for len(es) > 0 && es[len(es)-1].attr>>8 == mapVsyscall {
+		for len(es) > 0 && es[len(es)-1].kind() == mapVsyscall {
 			es, st = es[:len(es)-1], st[:len(st)-1]
 		}
 		var sum vmaStat
@@ -116,7 +125,7 @@ func (g *dguest) pidSmaps(p *dguest, rollup bool) []byte {
 					*d += *st[i].field(f)
 				}
 			}
-			switch k := e.attr >> 8; {
+			switch k := e.kind(); {
 			case e.attr&8 != 0 || k == mapShm:
 				pssShmem += st[i].pss
 			case k == mapFile || k == mapMain || k == mapInterp:
@@ -151,7 +160,7 @@ func (g *dguest) pidSmaps(p *dguest, rollup bool) []byte {
 	for i, e := range es {
 		b.WriteString(lines[i] + "\n")
 		if st[i].host != "" {
-			b.WriteString(st[i].host)
+			b.WriteString(hostBody(st[i].host, e, st[i]))
 			continue
 		}
 		smapsKB(&b, "Size", e.hi-e.lo)
@@ -165,7 +174,11 @@ func (g *dguest) pidSmaps(p *dguest, rollup bool) []byte {
 			}
 		}
 		b.WriteString("THPeligible:           0\n")
-		b.WriteString("VmFlags: " + vmFlags(e) + "\n")
+		if st[i].flags != "" {
+			b.WriteString("VmFlags: " + withVmf(strings.Fields(st[i].flags), e) + "\n")
+		} else {
+			b.WriteString("VmFlags: " + vmFlags(e) + "\n")
+		}
 	}
 	return b.Bytes()
 }
@@ -181,7 +194,7 @@ func smapsKB(b *bytes.Buffer, name string, v uint64) {
 func vmFlags(e mapEnt) string {
 	var f []string
 	r, w, x, shared := e.attr&1 != 0, e.attr&2 != 0, e.attr&4 != 0, e.attr&8 != 0
-	k := e.attr >> 8
+	k := e.kind()
 	for _, c := range []struct {
 		on   bool
 		name string
@@ -193,5 +206,57 @@ func vmFlags(e mapEnt) string {
 			f = append(f, c.name)
 		}
 	}
+	return withVmf(f, e)
+}
+
+// vmFlagOrder is the VmFlags mnemonics in Linux's order, their VM_* bits'.
+var vmFlagOrder = []string{"rd", "wr", "ex", "sh", "mr", "mw", "me", "ms", "gd", "um", "pf", "uw", "lo", "io", "sr", "rr",
+	"dc", "de", "lf", "ac", "nr", "ht", "sf", "ar", "bt", "wf", "dd", "sd", "mm", "hg", "nh", "mg"}
+
+// vmfNames names the vmf bits, in their order.
+var vmfNames = []string{"lo", "lf", "dc", "wf", "dd", "hg", "nh", "mg", "sr", "rr"}
+
+// withVmf is the VmFlags line of mnemonics f with e's VMA flags set in it
+// and those of vmfOwned it lacks taken out, each in its place.
+func withVmf(f []string, e mapEnt) string {
+	rank := func(n string) int {
+		if i := slices.Index(vmFlagOrder, n); i >= 0 {
+			return i
+		}
+		return len(vmFlagOrder)
+	}
+	for bit, n := range vmfNames {
+		i := slices.Index(f, n)
+		switch on := e.vmf()&(1<<bit) != 0; {
+		case on && i < 0:
+			r := rank(n)
+			at := slices.IndexFunc(f, func(m string) bool { return rank(m) > r })
+			if at < 0 {
+				at = len(f)
+			}
+			f = slices.Insert(f, at, n)
+		case !on && i >= 0 && vmfOwned&(1<<bit) != 0:
+			f = slices.Delete(f, i, i+1)
+		}
+	}
 	return strings.Join(f, " ") + " "
+}
+
+// hostBody is a host smaps entry's lines with what the guest's mapping e has
+// beyond the host's: its Locked count and VmFlags.
+func hostBody(lines string, e mapEnt, st vmaStat) string {
+	var b strings.Builder
+	for l := range strings.Lines(lines) {
+		switch {
+		case strings.HasPrefix(l, "Locked:"):
+			var kb bytes.Buffer
+			smapsKB(&kb, "Locked", st.locked)
+			b.Write(kb.Bytes())
+		case strings.HasPrefix(l, "VmFlags:"):
+			b.WriteString("VmFlags: " + withVmf(strings.Fields(strings.TrimPrefix(l, "VmFlags:")), e) + "\n")
+		default:
+			b.WriteString(l)
+		}
+	}
+	return b.String()
 }
