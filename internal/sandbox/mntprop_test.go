@@ -285,6 +285,10 @@ func TestNetAddr(t *testing.T) { runC(t, "netaddr.c", "ALL OK") }
 // holds, and the address dumps list IPv4's then IPv6's in the kernel's order.
 func TestLoDown(t *testing.T) { runC(t, "lodown.c", "ALL OK") }
 
+// Closing a descriptor of a file in any way (close, dup2 and dup3 over it,
+// close_range, exec's close-on-exec) drops the process's POSIX locks on it.
+func TestCloseLocks(t *testing.T) { runC(t, "closelocks.c", "ALL OK") }
+
 // A file's mode and explicit times are its owner's or CAP_FOWNER's to change,
 // a touch also anyone's who may write it; chmod and chown drop set-group-ID
 // for a caller outside the group without CAP_FSETID.

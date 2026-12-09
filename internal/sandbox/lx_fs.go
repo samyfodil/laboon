@@ -1301,7 +1301,7 @@ func (g *dguest) closeExec() {
 	g.ft.mu.Unlock()
 	for _, fd := range toDrop {
 		if d, ok := g.ft.get(fd); ok {
-			g.mqFlush(d)
+			g.filpClose(d)
 		}
 		g.ft.remove(fd)
 	}
@@ -1726,10 +1726,7 @@ func (g *dguest) closeFd(fd int64) int64 {
 	if !ok {
 		return sErr(lxEBADF)
 	}
-	if d.held() {
-		g.dropPosixLocks(d)
-	}
-	g.mqFlush(d)
+	g.filpClose(d)
 	last := d.refs.Load() == 1
 	if !g.ft.remove(int(fd)) {
 		return sErr(lxEBADF)
@@ -1792,7 +1789,18 @@ func (g *dguest) dup3(oldfd, newfd, flags int64) int64 {
 	if newfd < 3 {
 		defer syncStdio()
 	}
-	return g.ft.dupTo(int(oldfd), int(newfd), flags&lxOCloexec != 0, g.mqFlush) // do_dup2's filp_close flushes
+	return g.ft.dupTo(int(oldfd), int(newfd), flags&lxOCloexec != 0, g.filpClose)
+}
+
+// filpClose is what the calling process's closing of a descriptor of d does
+// (filp_close): its POSIX locks on the file go (locks_remove_posix), and its
+// queue notification (mqueue_flush_file). close, dup2 and dup3 over a
+// descriptor, close_range and exec's close-on-exec all do it.
+func (g *dguest) filpClose(d *dfile) {
+	if d.held() {
+		g.dropPosixLocks(d)
+	}
+	g.mqFlush(d)
 }
 
 // Linux fcntl commands.
