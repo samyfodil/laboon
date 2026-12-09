@@ -117,7 +117,20 @@ func (g *dguest) prlimit(pid int, res uint64, newAddr, oldAddr uint64) int64 {
 			p.ft.setMax(nl.cur)
 		}
 	}
+	var tg *dguest
+	if newAddr != 0 && res == rlimitStack {
+		tg = g
+		if pid != 0 && pid != g.tgid {
+			tg = nil
+			if d := fs.procs[pid]; d != nil {
+				tg = d.g
+			}
+		}
+	}
 	fs.mu.Unlock()
+	if tg != nil {
+		tg.setStackLimit(nl.cur)
+	}
 	if oldAddr != 0 {
 		var b [16]byte
 		put64(b[0:], old.cur)

@@ -88,6 +88,7 @@ func init() {
 // and MADV_DONTFORK and MADV_DOFORK are kept for a fork child's record too.
 func (g *dguest) advise(nr uintptr, a [6]uint64) int64 {
 	g.mp.mu.Lock()
+	g.syncStackIn(a[0], a[0]+alignUp(a[1]))
 	if g.isReserved(a[0], a[1]) {
 		g.mp.mu.Unlock()
 		return sErr(lxENOMEM)
@@ -185,6 +186,9 @@ func (g *dguest) mmap(a [6]uint64) (r int64) {
 	g.mp.mu.Lock()
 	defer g.mp.mu.Unlock()
 	g.awaitFork()
+	if addr != 0 {
+		g.syncStackIn(addr, addr+alignUp(length))
+	}
 	defer func() {
 		if r >= 0 {
 			g.notePerm(uint64(r), length, prot)
@@ -258,6 +262,7 @@ func (g *dguest) munmap(addr, length uint64) int64 {
 	g.mp.mu.Lock()
 	defer g.mp.mu.Unlock()
 	g.awaitFork()
+	g.syncStackIn(addr, addr+alignUp(length))
 	if g.isReserved(addr, length) {
 		return sErr(lxEINVAL)
 	}
@@ -337,6 +342,7 @@ func (g *dguest) mprotect(addr, length, prot uint64) (r int64) {
 	g.mp.mu.Lock()
 	defer g.mp.mu.Unlock()
 	g.awaitFork()
+	g.syncStackIn(addr, addr+alignUp(length))
 	defer func() {
 		if r == 0 {
 			g.notePerm(addr, length, prot)
@@ -570,6 +576,7 @@ func (g *dguest) mremap(a [6]uint64, limit uint64) int64 {
 	g.mp.mu.Lock()
 	defer g.mp.mu.Unlock()
 	g.awaitFork()
+	g.syncStackIn(old, old+alignUp(oldLen))
 	if g.isReserved(old, oldLen) || flags&unix.MREMAP_FIXED != 0 && g.isReserved(a[4], newLen) {
 		return sErr(lxEINVAL)
 	}

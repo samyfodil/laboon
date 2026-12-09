@@ -19,7 +19,6 @@ import (
 // What both Linux backends (the guest one and the shared layer's) use.
 
 const (
-	stackSize = 8 << 20
 	trampSize = 1 << 20
 	minAddr   = 0x10000 // vm.mmap_min_addr
 )
@@ -38,6 +37,7 @@ func alignUp(v uint64) uint64 { return (v + pageSize - 1) &^ (pageSize - 1) }
 // ADDR_NO_RANDOMIZE leaves them all at their bases.
 type layout struct {
 	exe, stack, brkRnd uint64
+	rlim               uint64     // RLIMIT_STACK's soft limit
 	mm                 mmapLayout // where mmap places what the guest leaves unplaced
 }
 
@@ -72,12 +72,13 @@ func drawLayout(pers uint32, rlimStack uint64) layout {
 	stackBase := uint64(vmTaskSize)
 	mm := drawMmapLayout(stackBase, rlimStack, pers)
 	if pers&addrNoRandomize != 0 {
-		return layout{exe: etDynBase, stack: stackBase, mm: mm}
+		return layout{exe: etDynBase, stack: stackBase, rlim: rlimStack, mm: mm}
 	}
 	return layout{
 		exe:    etDynBase + randPages(1<<rndBits()),
 		stack:  stackBase - randPages(1<<stackRndBits),
 		brkRnd: randPages(1 << 30 / pageSize),
+		rlim:   rlimStack,
 		mm:     mm,
 	}
 }

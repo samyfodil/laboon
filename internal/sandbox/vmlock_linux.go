@@ -52,6 +52,7 @@ func (g *dguest) mlock(start, length, fl uint64) int64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	g.awaitFork()
+	g.syncStackIn(start, start+length)
 	if limit != math.MaxUint64 {
 		locked := length/pageSize + m.vm.flagged(0, math.MaxUint64, vmfLocked)/pageSize
 		if locked > limit/pageSize {
@@ -73,6 +74,7 @@ func (g *dguest) munlock(start, length uint64) int64 {
 	g.mp.mu.Lock()
 	defer g.mp.mu.Unlock()
 	g.awaitFork()
+	g.syncStackIn(start, start+length)
 	return g.lockRange(start, length, 0)
 }
 
@@ -131,6 +133,7 @@ func (g *dguest) mlockall(flags uint64) int64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	g.awaitFork()
+	g.syncStack()
 	if flags&lxMclCurrent != 0 && limit != math.MaxUint64 && m.vm.total()/pageSize > limit/pageSize {
 		return sErr(lxENOMEM)
 	}

@@ -65,6 +65,7 @@ func (m *memProc) forkCopy(fs *dfs, g *dguest) *memProc {
 	c.lay = m.lay
 	c.used = m.used - int64(m.forkedVm(c))
 	c.brk, c.brkLo = m.brk, m.brkLo
+	c.stackLo, c.stackHi = m.stackLo, m.stackHi
 	c.stackChunks = maps.Clone(m.stackChunks) // a fork inherits the stub's mappings
 	c.forkShMaps(m, fs)                       // the child inherits the shared mappings; keep their backings live
 	c.shmVmas = slices.Clone(m.shmVmas)       // and its SysV attachments' (forkShm)
