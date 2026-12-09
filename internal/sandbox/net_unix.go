@@ -72,6 +72,7 @@ type dsock struct {
 	mcIfAddr   uint32           // vnet: the address IP_MULTICAST_IF named it by
 	mcNet      *dnet            // vnet: the run whose interfaces took its groups in
 	syn        *synSent         // vnet: a connect whose SYN a down loopback dropped (vsynStart); sk.mu
+	pending    bool             // vnet: a nonblocking connect returned EINPROGRESS and the handshake is done; the next connect returns 0
 }
 
 // vsrc is a unix datagram socket a vnet socket bound to a wildcard sends
@@ -821,6 +822,7 @@ func (g *dguest) connect(fd int64, addr, addrlen uint64) int64 {
 				s.stop()
 				d.sk.synClear()
 			}
+			d.sk.pending = false
 			d.sk.mu.Unlock()
 			unix.Shutdown(hostFd(d.f), unix.SHUT_RDWR) // AF_UNSPEC disconnects, as on the host path below
 			return 0
