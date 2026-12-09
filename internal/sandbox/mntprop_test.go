@@ -262,6 +262,12 @@ func TestNetDevice(t *testing.T) { runC(t, "netdev.c", "ALL OK") }
 // their setters change is what routing netlink reports.
 func TestIfIoctl(t *testing.T) { runC(t, "ifioctl.c", "ALL OK") }
 
+// Routing netlink adds and deletes addresses with Linux's duplicate and
+// matching rules per family, a link up with carrier gains its IPv6
+// link-local address as addrconf gives it, and an IPv4 bind takes what the
+// namespace's local table holds.
+func TestNetAddr(t *testing.T) { runC(t, "netaddr.c", "ALL OK") }
+
 // A file's mode and explicit times are its owner's or CAP_FOWNER's to change,
 // a touch also anyone's who may write it; chmod and chown drop set-group-ID
 // for a caller outside the group without CAP_FSETID.

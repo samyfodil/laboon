@@ -218,14 +218,64 @@ func unprivPortFile(netns int32) *pnode {
 		}}
 }
 
+// disableIPv6File is /proc/sys/net/ipv6/conf/<dev>/disable_ipv6 of network
+// namespace netns: all's, default's or a modelled link's, set as
+// addrconf_disable_ipv6 sets it; another interface's reads 0 and takes a
+// write without effect.
+func disableIPv6File(netns int32, dev string) *pnode {
+	return &pnode{kind: pFile, perm: 0o644, write: true,
+		gen: func(r *dguest) []byte {
+			n := r.netState()
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			m, v := n.linkModel(netns), 0
+			switch l := m.byName(dev); {
+			case dev == "all":
+				v = m.v6all
+			case dev == "default":
+				v = m.v6dflt
+			case l != nil:
+				v = l.v6off
+			}
+			return []byte(strconv.Itoa(v) + "\n")
+		},
+		put: func(w *dguest, _ *opener, b []byte) lxErrno {
+			f := strings.Fields(string(b))
+			if len(f) == 0 {
+				return lxEINVAL
+			}
+			v, err := strconv.ParseInt(f[0], 10, 32)
+			if err != nil {
+				return lxEINVAL
+			}
+			n := w.netState()
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			m := n.linkModel(netns)
+			switch l := m.byName(dev); {
+			case dev == "all":
+				m.v6all, m.v6dflt = int(v), int(v)
+				for _, l := range m.links {
+					n.setV6Off(m, l, int(v))
+				}
+			case dev == "default":
+				m.v6dflt = int(v)
+			case l != nil:
+				n.setV6Off(m, l, int(v))
+			}
+			return 0
+		}}
+}
+
 // mayBindPort refuses a bind of an INET socket of network namespace netns to
-// the address raw, whose port is below the namespace's
-// ip_unprivileged_port_start, without CAP_NET_BIND_SERVICE over it, as
-// Linux's inet_bind and inet6_bind. IPv4 checks the address first: one the
-// namespace does not have is EADDRNOTAVAIL unless nonlocal (IP_FREEBIND or
-// IP_TRANSPARENT); IPv6 checks the port first. An address of the wrong
-// length or family (but AF_UNSPEC of INADDR_ANY, which IPv4 takes as AF_INET)
-// is left to the bind to refuse.
+// the address raw as Linux's inet_bind and inet6_bind: an IPv4 address, or an
+// IPv6 socket's v4-mapped one, the namespace does not have is EADDRNOTAVAIL
+// unless nonlocal (IP_FREEBIND or IP_TRANSPARENT), and a port below the
+// namespace's ip_unprivileged_port_start without CAP_NET_BIND_SERVICE over
+// it is EACCES, which IPv4 checks after the address and IPv6 before. The host
+// namespace's addresses are the host's to check but for a privileged port.
+// An address of the wrong length or family (but AF_UNSPEC of INADDR_ANY,
+// which IPv4 takes as AF_INET) is left to the bind to refuse.
 func (g *dguest) mayBindPort(netns int32, family int, raw []byte, nonlocal bool) lxErrno {
 	want := 16
 	if family == lxAFInet6 {
@@ -238,33 +288,41 @@ func (g *dguest) mayBindPort(netns int32, family int, raw []byte, nonlocal bool)
 		return 0
 	}
 	port := int(raw[2])<<8 | int(raw[3])
-	if port == 0 || port >= g.dfs.unprivPort(netns) || g.netCapable(netns, capNetBindService) {
-		return 0
+	priv := port != 0 && port < g.dfs.unprivPort(netns) && !g.netCapable(netns, capNetBindService)
+	if priv && family == lxAFInet6 {
+		return lxEACCES
 	}
-	if family == lxAFInet && !nonlocal && !g.localAddr4(netns, netip.AddrFrom4([4]byte(raw[4:8]))) {
-		return lxEADDRNOTAVAIL
+	a := netip.AddrFrom4([4]byte(raw[4:8]))
+	if family == lxAFInet6 {
+		a = netip.AddrFrom16([16]byte(raw[8:24]))
 	}
-	return lxEACCES
+	if a.Is4In6() || a.Is4() {
+		if !nonlocal && (priv || netns != 0) && !g.localAddr4(netns, a.Unmap()) {
+			return lxEADDRNOTAVAIL
+		}
+	}
+	if priv {
+		return lxEACCES
+	}
+	return 0
 }
 
 // localAddr4 is whether IPv4 address a may be bound in network namespace
 // netns without IP_FREEBIND, as inet_addr_valid_or_nonlocal: the wildcard, a
-// broadcast or multicast address, or an address of one of its interfaces.
+// broadcast or multicast address, a loopback one, or one local by the
+// namespace's local table; in the host namespace also an address of one of
+// the host's interfaces.
 func (g *dguest) localAddr4(netns int32, a netip.Addr) bool {
-	if a.As4()[0] == 0 || a == netip.AddrFrom4([4]byte{255, 255, 255, 255}) || a.IsMulticast() || a.IsLoopback() {
+	b := a.As4()
+	if b[0] == 0 || a == netip.AddrFrom4([4]byte{255, 255, 255, 255}) || a.IsMulticast() || a.IsLoopback() {
 		return true
 	}
 	n := g.netState()
 	n.mu.Lock()
-	for _, l := range n.linkModel(netns).links {
-		if l.has[addrKey(lxAFInet, a.AsSlice())] {
-			n.mu.Unlock()
-			return true
-		}
-	}
+	ok := n.linkModel(netns).addrType4(beIP(b[:])) != rtnUnicast
 	n.mu.Unlock()
-	if netns != 0 {
-		return false
+	if ok || netns != 0 {
+		return ok
 	}
 	for _, ifc := range g.guestIfaces() {
 		addrs, err := ifc.Addrs()

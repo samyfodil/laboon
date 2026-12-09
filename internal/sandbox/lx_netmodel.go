@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"crypto/rand"
 	"net"
 	"strconv"
 	"strings"
@@ -34,6 +35,7 @@ type netAddr struct {
 	label  string // "": the interface's name
 	scope  uint8
 	sec    bool
+	lpfx   bool // a loopback's primary whose prefix is a local route (fib_add_ifaddr)
 }
 
 // addr4 is IPv4 address a's ifa_address: its peer's, else its own.
@@ -61,8 +63,10 @@ type netLink struct {
 	peerNs int32 // a veth pair's end: the namespace its other end is in
 	loop   bool  // loopback
 	addrs  []netAddr
-	has    map[string]bool // addrKey of each of addrs
-	host   bool            // a snapshot of a real host interface, flags as the host reports them
+	has    map[string]int // how many of addrs hold each addrKey
+	host   bool           // a snapshot of a real host interface, flags as the host reports them
+	ready  bool           // addrconf configured it since it came up (IF_READY)
+	v6off  int            // its disable_ipv6
 }
 
 func addrKey(family int, ip []byte) string { return string(rune(family)) + string(ip) }
@@ -87,6 +91,8 @@ type netModel struct {
 	routes  []netRoute
 	nextIdx int32
 	used    *int // the run's netlink model bytes (nlBudget)
+	v6all   int  // conf/all/disable_ipv6
+	v6dflt  int  // conf/default/disable_ipv6, a new link's
 }
 
 // A run's netlink models (interfaces, addresses and routes, and the nftables
@@ -232,18 +238,26 @@ func (m *netModel) byName(name string) *netLink {
 	return nil
 }
 
-// addAddr adds address a to link l: EEXIST if it holds a's address. An
-// IPv4 address of 0.0.0.0 is dropped; another is placed as
-// __inet_insert_ifa places it: secondary, last, in the subnet of one l
-// holds (EINVAL if their scopes differ), else after the last primary of no
-// narrower scope.
+// addAddr adds address a to link l. An IPv6 address needs the link's IPv6
+// (EINVAL below its minimum MTU, EACCES with disable_ipv6) and is EEXIST if
+// l holds it. An IPv4 address of 0.0.0.0 is dropped; another is placed as
+// __inet_insert_ifa places it: EEXIST if l holds it with a's mask in its
+// subnet, secondary, last, in the subnet of one l holds (EINVAL if their
+// scopes differ), else after the last primary of no narrower scope.
 func (m *netModel) addAddr(l *netLink, a netAddr) lxErrno {
 	k := addrKey(a.family, a.ip)
-	if l.has[k] {
-		return lxEEXIST
-	}
 	pos := len(l.addrs)
-	if a.family == lxAFInet {
+	switch a.family {
+	case lxAFInet6:
+		switch {
+		case !l.loop && l.mtu < ipv6MinMTU:
+			return lxEINVAL
+		case l.has[k] > 0:
+			return lxEEXIST
+		case l.v6off != 0:
+			return lxEACCES
+		}
+	case lxAFInet:
 		if beIP(a.ip) == 0 {
 			return 0
 		}
@@ -257,6 +271,9 @@ func (m *netModel) addAddr(l *netLink, a netAddr) lxErrno {
 				last = i
 			}
 			if prefixMask(b.prefix) == mask && (b.addr4()^a.addr4())&mask == 0 {
+				if beIP(b.ip) == beIP(a.ip) {
+					return lxEEXIST
+				}
 				if b.scope != a.scope {
 					return lxEINVAL
 				}
@@ -265,18 +282,46 @@ func (m *netModel) addAddr(l *netLink, a netAddr) lxErrno {
 		}
 		if !a.sec {
 			pos = last + 1
+			a.lpfx = l.loop && l.flags&lxIffUp != 0
 		}
 	}
 	if !nlCharge(m.used, nlAddrCost) {
 		return lxENOMEM
 	}
 	if l.has == nil {
-		l.has = map[string]bool{}
+		l.has = map[string]int{}
 	}
-	l.has[k] = true
+	l.has[k]++
 	a.ip = append([]byte(nil), a.ip...)
 	l.addrs = append(l.addrs[:pos], append([]netAddr{a}, l.addrs[pos:]...)...)
 	return 0
+}
+
+// unhas drops one count of address a from l.has.
+func (l *netLink) unhas(a *netAddr) {
+	k := addrKey(a.family, a.ip)
+	if l.has[k]--; l.has[k] <= 0 {
+		delete(l.has, k)
+	}
+}
+
+// find is the index of the address of l that a RTM_NEWADDR of a updates, -1
+// for none: for IPv6 the same address (ipv6_get_ifaddr), for IPv4 the same
+// local address with the same mask in its subnet (find_matching_ifa).
+func (l *netLink) find(a *netAddr) int {
+	if l.has[addrKey(a.family, a.ip)] == 0 {
+		return -1
+	}
+	for i := range l.addrs {
+		b := &l.addrs[i]
+		if b.family != a.family || string(b.ip) != string(a.ip) {
+			continue
+		}
+		if a.family == lxAFInet6 || b.prefix == a.prefix && (b.addr4()^a.addr4())&prefixMask(a.prefix) == 0 {
+			return i
+		}
+	}
+	return -1
 }
 
 // delAddr removes l.addrs[i] and, for an IPv4 primary, the secondaries of
@@ -288,7 +333,7 @@ func (m *netModel) delAddr(l *netLink, i int) {
 	for j, b := range l.addrs {
 		if j == i || j > i && a.family == lxAFInet && !a.sec && b.family == lxAFInet && b.sec &&
 			prefixMask(b.prefix) == mask && (b.addr4()^a.addr4())&mask == 0 {
-			delete(l.has, addrKey(b.family, b.ip))
+			l.unhas(&b)
 			nlRefund(m.used, nlAddrCost)
 			continue
 		}
@@ -302,7 +347,7 @@ func (m *netModel) delAddr(l *netLink, i int) {
 func (m *netModel) dropFamily(l *netLink, family int) {
 	for i := len(l.addrs) - 1; i >= 0; i-- {
 		if l.addrs[i].family == family {
-			delete(l.has, addrKey(family, l.addrs[i].ip))
+			l.unhas(&l.addrs[i])
 			nlRefund(m.used, nlAddrCost)
 			l.addrs = append(l.addrs[:i], l.addrs[i+1:]...)
 		}
@@ -367,15 +412,20 @@ const (
 )
 
 // newLink makes a link of kind with m's next index, not yet added to m,
-// with the flags, MTU and queue length a new device of that kind has.
+// with the flags, MTU, queue length, disable_ipv6 and hardware address a new
+// device of that kind has: an Ethernet one a random one (eth_hw_addr_random).
 func (m *netModel) newLink(name, kind string) *netLink {
-	l := &netLink{index: m.nextIdx, name: name, kind: kind, mtu: 1500, txqlen: 1000, flags: lxIffBroadcast | lxIffMulticast}
+	l := &netLink{index: m.nextIdx, name: name, kind: kind, mtu: 1500, txqlen: 1000, flags: lxIffBroadcast | lxIffMulticast, v6off: m.v6dflt}
 	m.nextIdx++
 	switch kind {
 	case "dummy":
 		l.flags = lxIffBroadcast | lxIffNoarp
 	case "tun":
 		l.flags, l.txqlen = lxIffP2P|lxIffNoarp|lxIffMulticast, 500
+	}
+	if l.arphrd() == 1 {
+		rand.Read(l.hw[:])
+		l.hw[0] = l.hw[0]&^1 | 2
 	}
 	return l
 }
@@ -430,25 +480,136 @@ func (n *dnet) devFlags(m *netModel, l *netLink) uint32 {
 }
 
 // changeFlags sets l's flags as dev_change_flags: its own flags stay. Brought
-// up, a loopback gains 127.0.0.1/8 and ::1/128; taken down, a link loses its
-// IPv6 addresses.
+// up, a loopback's primary IPv4 prefixes become local routes and it gains
+// 127.0.0.1/8 (its IPv6 is addrconf's); taken down, a link loses its IPv6
+// addresses.
 func (m *netModel) changeFlags(l *netLink, flags uint32) lxErrno {
 	was := l.flags
 	l.flags = l.flags&^iffChangeable | flags&iffChangeable
 	switch {
 	case was&lxIffUp == 0 && l.flags&lxIffUp != 0 && l.loop:
-		for _, a := range []netAddr{
-			{family: lxAFInet, ip: []byte{127, 0, 0, 1}, prefix: 8, scope: rtScopeHost},
-			{family: lxAFInet6, ip: net.IPv6loopback, prefix: 128},
-		} {
-			if e := m.addAddr(l, a); e != 0 && e != lxEEXIST {
-				return e
+		for i := range l.addrs {
+			if a := &l.addrs[i]; a.family == lxAFInet && !a.sec {
+				a.lpfx = true
 			}
+		}
+		if e := m.addAddr(l, netAddr{family: lxAFInet, ip: []byte{127, 0, 0, 1}, prefix: 8, scope: rtScopeHost}); e != 0 && e != lxEEXIST {
+			return e
 		}
 	case was&lxIffUp != 0 && l.flags&lxIffUp == 0:
 		m.dropFamily(l, lxAFInet6)
+		l.ready = false
 	}
 	return 0
+}
+
+// addrconf configures IPv6 on link l once it is up with carrier, as
+// addrconf_notify's NETDEV_UP and NETDEV_CHANGE do once per up: a loopback
+// gains ::1 (init_loopback), another link the link-local address
+// addrconf_addr_gen makes, EUI-64 from its MAC, or a random interface
+// identifier on a link without one (ARPHRD_NONE). A link with disable_ipv6,
+// or without IPv6 for an MTU below 1280, gains none. n.mu held.
+func (n *dnet) addrconf(m *netModel, l *netLink) {
+	if l.ready || l.host || l.flags&lxIffUp == 0 || l.v6off != 0 || !l.loop && l.mtu < ipv6MinMTU || !n.carrier(m, l) {
+		return
+	}
+	l.ready = true
+	a := netAddr{family: lxAFInet6, ip: make([]byte, 16), prefix: 64}
+	switch {
+	case l.loop:
+		a.ip, a.prefix = net.IPv6loopback, 128
+	case l.arphrd() == 0xfffe:
+		a.ip[0], a.ip[1] = 0xfe, 0x80
+		rand.Read(a.ip[8:])
+	default:
+		a.ip[0], a.ip[1] = 0xfe, 0x80
+		copy(a.ip[8:11], l.hw[:3])
+		a.ip[11], a.ip[12] = 0xff, 0xfe
+		copy(a.ip[13:], l.hw[3:])
+		a.ip[8] ^= 2
+	}
+	m.addAddr(l, a) // EEXIST: assigned by hand already
+}
+
+// linkChanged runs addrconf for link l of m and for the links whose carrier
+// follows l's: its veth peer, and their bridges. n.mu held.
+func (n *dnet) linkChanged(m *netModel, l *netLink) {
+	for range 2 {
+		n.addrconf(m, l)
+		if b := m.byIndex(l.master); l.master != 0 && b != nil {
+			n.addrconf(m, b)
+		}
+		if l.kind != "veth" || n.nets[l.peerNs] == nil {
+			return
+		}
+		m = n.nets[l.peerNs]
+		if l = m.byIndex(l.peer); l == nil {
+			return
+		}
+	}
+}
+
+// setV6Off sets link l's disable_ipv6 to v, as addrconf_disable_ipv6: one
+// that turns IPv6 off takes its IPv6 addresses (NETDEV_DOWN), one that turns
+// it on configures it again (NETDEV_UP). n.mu held.
+func (n *dnet) setV6Off(m *netModel, l *netLink, v int) {
+	old := l.v6off
+	l.v6off = v
+	switch {
+	case old == 0 && v != 0:
+		m.dropFamily(l, lxAFInet6)
+		l.ready = false
+	case old != 0 && v == 0:
+		l.ready = false
+		n.linkChanged(m, l)
+	}
+}
+
+// addrType4 is IPv4 address ip's type in m's local table (inet_addr_type) as
+// fib_add_ifaddr and the guest's routes fill it: rtnLocal for an address a
+// link holds, up or down, one in a loopback primary's prefix routed while it
+// was up, or one in a local route; rtnBroadcast for an up link's broadcast
+// address or one in a broadcast route; else rtnUnicast.
+func (m *netModel) addrType4(ip uint32) uint8 {
+	k := addrKey(lxAFInet, beBytes(ip))
+	t := uint8(rtnUnicast)
+	for _, l := range m.links {
+		if l.has[k] > 0 {
+			return rtnLocal
+		}
+		if !l.loop && l.flags&lxIffUp == 0 {
+			continue
+		}
+		for i := range l.addrs {
+			a := &l.addrs[i]
+			if a.family != lxAFInet {
+				continue
+			}
+			mask := prefixMask(a.prefix)
+			if a.lpfx && (a.addr4()&mask)>>24 != 0 && (ip^a.addr4())&mask == 0 {
+				return rtnLocal
+			}
+			if a.brd != nil && l.flags&lxIffUp != 0 && beIP(a.brd) == ip && ip != 0xffffffff {
+				t = rtnBroadcast
+			}
+		}
+	}
+	for _, r := range m.routes {
+		dst := uint32(0)
+		if r.family != lxAFInet || r.table != rtTableLocal || r.rtype != rtnLocal && r.rtype != rtnBroadcast {
+			continue
+		}
+		if r.dst != nil {
+			dst = beIP(r.dst)
+		}
+		if (dst^ip)&prefixMask(r.dstLen) == 0 {
+			if r.rtype == rtnLocal {
+				return rtnLocal
+			}
+			t = rtnBroadcast
+		}
+	}
+	return t
 }
 
 // mtuRange is the least and most MTU l takes, the most 0 for no bound.
@@ -460,7 +621,9 @@ func (l *netLink) mtuRange() (int64, int64) {
 }
 
 // setMTU sets l's MTU as dev_set_mtu: EINVAL out of the device's range. An
-// MTU too small for IPv4 or IPv6 takes that family's addresses.
+// MTU too small for IPv4 or IPv6 takes that family's addresses; a link other
+// than a loopback loses its IPv6 with them, and an MTU raised back gives it
+// IPv6 anew, with the default disable_ipv6 (ipv6_add_dev).
 func (m *netModel) setMTU(l *netLink, mtu int64) lxErrno {
 	if mtu == int64(l.mtu) {
 		return 0
@@ -469,12 +632,19 @@ func (m *netModel) setMTU(l *netLink, mtu int64) lxErrno {
 	if mtu < 0 || mtu < lo || hi > 0 && mtu > hi {
 		return lxEINVAL
 	}
+	old := l.mtu
 	l.mtu = uint32(mtu)
 	if mtu < ipv4MinMTU {
 		m.dropFamily(l, lxAFInet)
 	}
-	if mtu < ipv6MinMTU {
+	switch {
+	case mtu < ipv6MinMTU:
 		m.dropFamily(l, lxAFInet6)
+		if !l.loop {
+			l.ready = false
+		}
+	case old < ipv6MinMTU && !l.loop:
+		l.v6off = m.v6dflt
 	}
 	return 0
 }
@@ -497,7 +667,9 @@ func parseNlAttrs(b []byte) map[uint16][]byte {
 
 // RTNL attribute and constant values used below.
 const (
-	nlmFDump = 0x300 // NLM_F_ROOT | NLM_F_MATCH: a dump rather than a single get
+	nlmFDump    = 0x300 // NLM_F_ROOT | NLM_F_MATCH: a dump rather than a single get
+	nlmFReplace = 0x100
+	nlmFExcl    = 0x200
 
 	iflaAddress  = 1
 	iflaIfname   = 3
@@ -524,10 +696,13 @@ const (
 	rtaTable    = 15
 
 	rtTableMain   = 254
+	rtTableLocal  = 255
 	rtScopeHost   = 254
 	rtScopeLink   = 253
 	rtScopeUniv   = 0
 	rtnUnicast    = 1
+	rtnLocal      = 2
+	rtnBroadcast  = 3
 	rtProtoStatic = 4
 )
 
@@ -619,7 +794,7 @@ func (g *dguest) nlModeled(typ, flags uint16, seq, pid uint32, rq, body []byte, 
 				out = append(out, nlOut{dgram: nlErr(seq, pid, 0, rq)})
 			}
 		} else {
-			e := g.nlConfigure(m, typ, body)
+			e := n.nlConfigure(m, typ, flags, body)
 			if e != 0 { // the kernel always reports an error, ack or not
 				out = append(out, nlOut{dgram: nlErr(seq, pid, e, rq)})
 			} else {
@@ -731,9 +906,9 @@ func (g *dguest) resolveNetnsFd(fd int, fallback int32) int32 {
 	return fallback
 }
 
-// nlConfigure applies a mutating RTNL message to the model m. body is the
-// message after the netlink header. Caller holds n.mu.
-func (g *dguest) nlConfigure(m *netModel, typ uint16, body []byte) lxErrno {
+// nlConfigure applies a mutating RTNL message of netlink flags nlFlags to the
+// model m. body is the message after the netlink header. Caller holds n.mu.
+func (n *dnet) nlConfigure(m *netModel, typ, nlFlags uint16, body []byte) lxErrno {
 	switch typ {
 	case rtmNewlink, rtmSetlink:
 		if len(body) < 16 {
@@ -792,13 +967,15 @@ func (g *dguest) nlConfigure(m *netModel, typ uint16, body []byte) lxErrno {
 		if index != 0 && name != "" && name != l.name {
 			l.rename(name) // SETLINK by index carrying IFLA_IFNAME renames
 		}
+		var e lxErrno
 		if flags != 0 || change != 0 { // rtnl_dev_combine_flags: no change mask changes all
 			if change != 0 {
 				flags = flags&change | l.flags&^change
 			}
-			return m.changeFlags(l, flags)
+			e = m.changeFlags(l, flags)
 		}
-		return 0
+		n.linkChanged(m, l)
+		return e
 	case rtmDellink:
 		if len(body) < 16 {
 			return lxEINVAL
@@ -825,25 +1002,20 @@ func (g *dguest) nlConfigure(m *netModel, typ uint16, body []byte) lxErrno {
 			return lxENODEV
 		}
 		at := parseNlAttrs(body[8:])
+		if typ == rtmDeladdr {
+			i, e := l.delMatch(fam, prefix, at)
+			if e == 0 {
+				m.delAddr(l, i)
+			}
+			return e
+		}
 		raw := at[ifaLocal]
 		if raw == nil {
 			raw = at[ifaAddress]
 		}
 		ip := append([]byte(nil), raw...)
-		if typ == rtmDeladdr {
-			for i, a := range l.addrs {
-				if a.family == fam && string(a.ip) == string(ip) {
-					m.delAddr(l, i)
-					break
-				}
-			}
-			return 0
-		}
 		if len(ip) == 0 || len(ip) != ipLen(fam) {
 			return lxEINVAL
-		}
-		if l.has[addrKey(fam, ip)] {
-			return 0 // idempotent: a re-added address is not duplicated
 		}
 		a := netAddr{family: fam, ip: ip, prefix: prefix, scope: body[3]}
 		if fam == lxAFInet {
@@ -856,6 +1028,12 @@ func (g *dguest) nlConfigure(m *netModel, typ uint16, body []byte) lxErrno {
 			if lb := cstr(at[ifaLabel]); lb != "" && lb != l.name {
 				a.label = lb[:min(len(lb), ifNameMax)]
 			}
+		}
+		if l.find(&a) >= 0 { // inet_rtm_newaddr, inet6_rtm_newaddr
+			if nlFlags&nlmFExcl != 0 || nlFlags&nlmFReplace == 0 {
+				return lxEEXIST
+			}
+			return 0
 		}
 		return m.addAddr(l, a)
 	case rtmNewroute, rtmDelroute:
@@ -910,6 +1088,50 @@ func (g *dguest) nlConfigure(m *netModel, typ uint16, body []byte) lxErrno {
 		return 0
 	}
 	return lxEOPNOTSUPP
+}
+
+// delMatch is the index of the address of l a RTM_DELADDR of family fam,
+// prefix length prefix and attributes at deletes. IPv4's is the first that
+// matches each of IFA_LOCAL, IFA_LABEL and IFA_ADDRESS the message carries,
+// IFA_ADDRESS in its subnet with its prefix length (inet_rtm_deladdr);
+// IPv6's the address of that prefix length (inet6_addr_del). None is
+// EADDRNOTAVAIL.
+func (l *netLink) delMatch(fam int, prefix uint8, at map[uint16][]byte) (int, lxErrno) {
+	switch fam {
+	case lxAFInet:
+		local, address, label := at[ifaLocal], at[ifaAddress], at[ifaLabel]
+		if local != nil && len(local) != 4 || address != nil && len(address) != 4 {
+			return -1, lxEINVAL
+		}
+		for i := range l.addrs {
+			a := &l.addrs[i]
+			if a.family != lxAFInet || local != nil && string(a.ip) != string(local) ||
+				label != nil && cstr(label) != l.label(a) ||
+				address != nil && (a.prefix != prefix || (beIP(address)^a.addr4())&prefixMask(a.prefix) != 0) {
+				continue
+			}
+			return i, 0
+		}
+	case lxAFInet6:
+		ip := at[ifaLocal]
+		if ip == nil {
+			ip = at[ifaAddress]
+		}
+		switch {
+		case len(ip) != 16 || prefix > 128:
+			return -1, lxEINVAL
+		case !l.loop && l.mtu < ipv6MinMTU:
+			return -1, lxENXIO
+		}
+		for i := range l.addrs {
+			if a := &l.addrs[i]; a.family == lxAFInet6 && a.prefix == prefix && string(a.ip) == string(ip) {
+				return i, 0
+			}
+		}
+	default:
+		return -1, lxEOPNOTSUPP
+	}
+	return -1, lxEADDRNOTAVAIL
 }
 
 // nlLinkMsg serializes one interface, whose flags devFlags reports, as an

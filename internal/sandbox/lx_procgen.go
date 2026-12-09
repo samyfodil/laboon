@@ -257,9 +257,9 @@ func (g *dguest) procSysKids() []pchild {
 	// net/ipv{4,6}/conf: a directory per interface (plus all/default), each a set
 	// of writable per-interface sysctls. A created interface (a runtime's bridge
 	// or veth) resolves here so e.g. conf/podman0/rp_filter exists. laboon's
-	// socket-level network does not act on these, so writes are accepted and
-	// dropped. find serves any interface or key name, as the kernel presents one
-	// for every interface.
+	// socket-level network does not act on these but IPv6's disable_ipv6, so
+	// other writes are accepted and dropped. find serves any interface or key
+	// name, as the kernel presents one for every interface.
 	confDefault := func(key string) string {
 		switch key {
 		case "rp_filter", "accept_ra", "accept_dad", "arp_notify":
@@ -267,23 +267,29 @@ func (g *dguest) procSysKids() []pchild {
 		}
 		return "0"
 	}
-	confIface := func() *pnode {
+	confIface := func(dev string, v6 bool) *pnode {
 		keys := []string{"forwarding", "rp_filter", "accept_dad", "accept_ra", "route_localnet", "disable_ipv6", "arp_notify", "arp_ignore"}
+		file := func(key string) *pnode {
+			if v6 && key == "disable_ipv6" {
+				return g.netSysctl(netns, disableIPv6File(netns, dev))
+			}
+			return netFile(confDefault(key))
+		}
 		return g.netOwned(netns, &pnode{kind: pDir, perm: 0o555,
 			kids: func() []pchild {
 				ks := make([]pchild, 0, len(keys))
 				for _, k := range keys {
-					ks = append(ks, pchild{k, netFile(confDefault(k))})
+					ks = append(ks, pchild{k, file(k)})
 				}
 				return ks
 			},
-			find: func(key string) *pnode { return netFile(confDefault(key)) },
+			find: file,
 		})
 	}
-	confDir := func() *pnode {
+	confDir := func(v6 bool) *pnode {
 		return g.netOwned(netns, &pnode{kind: pDir, perm: 0o555,
-			kids: func() []pchild { return []pchild{{"all", confIface()}, {"default", confIface()}} },
-			find: func(string) *pnode { return confIface() },
+			kids: func() []pchild { return []pchild{{"all", confIface("all", v6)}, {"default", confIface("default", v6)}} },
+			find: func(dev string) *pnode { return confIface(dev, v6) },
 		})
 	}
 	netDir := func(kids ...pchild) *pnode { return g.netOwned(netns, dir(kids...)) }
@@ -343,10 +349,10 @@ func (g *dguest) procSysKids() []pchild {
 				pchild{"tcp_fin_timeout", netFile("60")},
 				pchild{"ping_group_range", netFile("1\t0")},
 				pchild{"ip_forward", netFile("0")},
-				pchild{"conf", confDir()},
+				pchild{"conf", confDir(false)},
 			)},
 			pchild{"ipv6", netDir(
-				pchild{"conf", confDir()},
+				pchild{"conf", confDir(true)},
 			)},
 		)},
 		pchild{"debug", dir()},

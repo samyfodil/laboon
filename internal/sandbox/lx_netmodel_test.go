@@ -80,9 +80,9 @@ func parseLinkAttrs(msg []byte) (name string, master, link int32, kind string) {
 // with a kind, a veth host end enslaved to it (IFLA_MASTER) with a peer index
 // (IFLA_LINK), and a rename (SETLINK by index carrying IFLA_IFNAME).
 func TestNetModelLinkAttrs(t *testing.T) {
-	g := &dguest{}
+	g, n := &dguest{}, &dnet{}
 	m := seedNetns()
-	if e := g.nlConfigure(m, rtmNewlink, ifinfo(0, 0, 0,
+	if e := n.nlConfigure(m, rtmNewlink, 0, ifinfo(0, 0, 0,
 		rtattr(iflaIfname, append([]byte("br0"), 0)),
 		rtattr(iflaLinkinfo, rtattr(iflaInfoKind, append([]byte("bridge"), 0))))); e != 0 {
 		t.Fatalf("newlink br0: errno %d", e)
@@ -91,7 +91,7 @@ func TestNetModelLinkAttrs(t *testing.T) {
 	if br == nil || br.kind != "bridge" {
 		t.Fatalf("br0 not a bridge: %+v", br)
 	}
-	if e := g.nlConfigure(m, rtmNewlink, ifinfo(0, 0, 0,
+	if e := n.nlConfigure(m, rtmNewlink, 0, ifinfo(0, 0, 0,
 		rtattr(iflaIfname, append([]byte("vethH"), 0)),
 		rtattr(iflaAddress, []byte{2, 0, 0, 0, 0, 9}),
 		rtattr(iflaMaster, nlU32(uint32(br.index))),
@@ -113,7 +113,7 @@ func TestNetModelLinkAttrs(t *testing.T) {
 	}
 	// Rename vethH -> eth0.
 	vh := m.byName("vethH")
-	if e := g.nlConfigure(m, rtmSetlink, ifinfo(vh.index, 0, 0, rtattr(iflaIfname, append([]byte("eth0"), 0)))); e != 0 {
+	if e := n.nlConfigure(m, rtmSetlink, 0, ifinfo(vh.index, 0, 0, rtattr(iflaIfname, append([]byte("eth0"), 0)))); e != 0 {
 		t.Fatalf("rename: errno %d", e)
 	}
 	if m.byName("eth0") == nil || m.byName("vethH") != nil {
@@ -176,15 +176,59 @@ func TestNetModelVethPair(t *testing.T) {
 	}
 }
 
+// A veth end up gains its link-local address once its carrier comes with the
+// other end up, in another namespace too, and keeps it as that end goes down.
+func TestNetModelVethLinkLocal(t *testing.T) {
+	n := &dnet{}
+	m := n.linkModel(0)
+	const container int32 = 7
+	peer := ifinfoPeer("eth0", []byte{2, 0, 0, 0, 0, 1})
+	body := ifinfo(0, 0, 0, rtattr(iflaLinkinfo, append(
+		rtattr(iflaInfoKind, append([]byte("veth"), 0)),
+		rtattr(iflaInfoData, rtattr(vethInfoPeer, peer))...)))
+	pb, _ := vethPeer(body)
+	n.createVeth(m, 0, body, pb, container)
+	cm := n.linkModel(container)
+	host, eth := m.links[0], cm.byName("eth0")
+	if host.hw[0]&3 != 2 {
+		t.Fatalf("host end's MAC %x is not a random unicast one", host.hw)
+	}
+	lls := func(l *netLink) (out []string) {
+		for _, a := range l.addrs {
+			if a.family == lxAFInet6 && net.IP(a.ip).IsLinkLocalUnicast() {
+				out = append(out, net.IP(a.ip).String())
+			}
+		}
+		return out
+	}
+	set := func(m *netModel, l *netLink, f uint32) {
+		if e := n.nlConfigure(m, rtmSetlink, 0, ifinfo(l.index, f, lxIffUp)); e != 0 {
+			t.Fatalf("setlink %s: errno %d", l.name, e)
+		}
+	}
+	set(m, host, lxIffUp)
+	if len(lls(host)) != 0 {
+		t.Fatalf("host end without carrier has %v", lls(host))
+	}
+	set(cm, eth, lxIffUp)
+	if got := lls(eth); len(got) != 1 || got[0] != "fe80::ff:fe00:1" || len(lls(host)) != 1 {
+		t.Fatalf("both ends up: eth0 %v, host end %v", got, lls(host))
+	}
+	set(cm, eth, 0)
+	if len(lls(eth)) != 0 || len(lls(host)) != 1 {
+		t.Fatalf("eth0 down: eth0 %v, host end %v", lls(eth), lls(host))
+	}
+}
+
 func TestNetModelRTNL(t *testing.T) {
-	g := &dguest{}
+	g, n := &dguest{}, &dnet{}
 	m := seedNetns()
 	if len(m.links) != 1 || m.links[0].name != "lo" || m.links[0].flags&lxIffUp != 0 {
 		t.Fatalf("fresh netns should be lo-down-no-addr, got %+v", m.links[0])
 	}
 
 	// Bring lo up: the kernel then auto-assigns 127.0.0.1/8 and ::1/128.
-	if e := g.nlConfigure(m, rtmSetlink, ifinfo(1, lxIffUp, lxIffUp)); e != 0 {
+	if e := n.nlConfigure(m, rtmSetlink, 0, ifinfo(1, lxIffUp, lxIffUp)); e != 0 {
 		t.Fatalf("setlink lo up: errno %d", e)
 	}
 	lo := m.byName("lo")
@@ -195,27 +239,30 @@ func TestNetModelRTNL(t *testing.T) {
 	if loAddrs["127.0.0.1"] != 8 || loAddrs["::1"] != 128 {
 		t.Fatalf("lo up should auto-add loopback addrs, got %v", loAddrs)
 	}
-	// Re-adding 127.0.0.1 is idempotent, not a duplicate.
-	if e := g.nlConfigure(m, rtmNewaddr, ifaddr(lxAFInet, 8, 1, rtattr(ifaAddress, net.IPv4(127, 0, 0, 1).To4()))); e != 0 {
+	// Re-adding 127.0.0.1 is EEXIST but with NLM_F_REPLACE, and no duplicate.
+	if e := n.nlConfigure(m, rtmNewaddr, 0, ifaddr(lxAFInet, 8, 1, rtattr(ifaAddress, net.IPv4(127, 0, 0, 1).To4()))); e != lxEEXIST {
 		t.Fatalf("newaddr lo: errno %d", e)
+	}
+	if e := n.nlConfigure(m, rtmNewaddr, nlmFReplace, ifaddr(lxAFInet, 8, 1, rtattr(ifaAddress, net.IPv4(127, 0, 0, 1).To4()))); e != 0 {
+		t.Fatalf("newaddr lo replace: errno %d", e)
 	}
 	if n := len(lo.addrs); n != 2 {
 		t.Fatalf("lo should have exactly 127.0.0.1 and ::1, got %d addrs", n)
 	}
 	// Create eth0 (veth), up, with 10.0.0.2/24.
 	linkinfo := rtattr(iflaLinkinfo, rtattr(iflaInfoKind, append([]byte("veth"), 0)))
-	if e := g.nlConfigure(m, rtmNewlink, ifinfo(0, lxIffUp, lxIffUp, rtattr(iflaIfname, append([]byte("eth0"), 0)), linkinfo)); e != 0 {
+	if e := n.nlConfigure(m, rtmNewlink, 0, ifinfo(0, lxIffUp, lxIffUp, rtattr(iflaIfname, append([]byte("eth0"), 0)), linkinfo)); e != 0 {
 		t.Fatalf("newlink eth0: errno %d", e)
 	}
 	eth := m.byName("eth0")
 	if eth == nil || eth.index != 2 || eth.kind != "veth" || eth.flags&lxIffUp == 0 {
 		t.Fatalf("eth0 not created as expected: %+v", eth)
 	}
-	if e := g.nlConfigure(m, rtmNewaddr, ifaddr(lxAFInet, 24, eth.index, rtattr(ifaAddress, net.IPv4(10, 0, 0, 2).To4()))); e != 0 {
+	if e := n.nlConfigure(m, rtmNewaddr, 0, ifaddr(lxAFInet, 24, eth.index, rtattr(ifaAddress, net.IPv4(10, 0, 0, 2).To4()))); e != 0 {
 		t.Fatalf("newaddr eth0: errno %d", e)
 	}
 	// Default route via 10.0.0.1 dev eth0.
-	if e := g.nlConfigure(m, rtmNewroute, rtmsgBody(lxAFInet, 0, rtattr(rtaGateway, net.IPv4(10, 0, 0, 1).To4()), rtattr(rtaOif, nlU32(uint32(eth.index))))); e != 0 {
+	if e := n.nlConfigure(m, rtmNewroute, 0, rtmsgBody(lxAFInet, 0, rtattr(rtaGateway, net.IPv4(10, 0, 0, 1).To4()), rtattr(rtaOif, nlU32(uint32(eth.index))))); e != 0 {
 		t.Fatalf("newroute default: errno %d", e)
 	}
 
@@ -247,13 +294,13 @@ func TestNetModelRTNL(t *testing.T) {
 	}
 
 	// Deletions take effect.
-	if e := g.nlConfigure(m, rtmDeladdr, ifaddr(lxAFInet, 8, 1, rtattr(ifaAddress, net.IPv4(127, 0, 0, 1).To4()))); e != 0 {
+	if e := n.nlConfigure(m, rtmDeladdr, 0, ifaddr(lxAFInet, 8, 1, rtattr(ifaAddress, net.IPv4(127, 0, 0, 1).To4()))); e != 0 {
 		t.Fatalf("deladdr lo: errno %d", e)
 	}
 	if _, ok := parseAddrs(g.nlModelAddrs(m, 1, 1, 0))["127.0.0.1"]; ok {
 		t.Fatal("127.0.0.1 survived deladdr")
 	}
-	if e := g.nlConfigure(m, rtmDellink, ifinfo(eth.index, 0, 0)); e != 0 {
+	if e := n.nlConfigure(m, rtmDellink, 0, ifinfo(eth.index, 0, 0)); e != 0 {
 		t.Fatalf("dellink eth0: errno %d", e)
 	}
 	if len(parseLinks(g.nlModelLinks(&dnet{}, m, 1, 1))) != 1 {
@@ -261,10 +308,10 @@ func TestNetModelRTNL(t *testing.T) {
 	}
 
 	// SETLINK of a missing interface and NEWADDR on a missing index fail.
-	if e := g.nlConfigure(m, rtmSetlink, ifinfo(99, lxIffUp, lxIffUp)); e != lxENODEV {
+	if e := n.nlConfigure(m, rtmSetlink, 0, ifinfo(99, lxIffUp, lxIffUp)); e != lxENODEV {
 		t.Fatalf("setlink missing: want ENODEV, got %d", e)
 	}
-	if e := g.nlConfigure(m, rtmNewaddr, ifaddr(lxAFInet, 24, 99, rtattr(ifaAddress, net.IPv4(1, 2, 3, 4).To4()))); e != lxENODEV {
+	if e := n.nlConfigure(m, rtmNewaddr, 0, ifaddr(lxAFInet, 24, 99, rtattr(ifaAddress, net.IPv4(1, 2, 3, 4).To4()))); e != lxENODEV {
 		t.Fatalf("newaddr missing link: want ENODEV, got %d", e)
 	}
 }
@@ -279,7 +326,6 @@ func TestNetModelHostOverlay(t *testing.T) {
 	if len(m.links) != 0 || m.nextIdx != virtBase {
 		t.Fatalf("host overlay should start empty at virtBase, got %d links nextIdx=%d", len(m.links), m.nextIdx)
 	}
-	g := &dguest{}
 	if m.owns(rtmSetlink, ifinfo(0, lxIffUp, lxIffUp, rtattr(iflaIfname, append([]byte("eth0"), 0)))) {
 		t.Fatal("SETLINK of an unmodelled host interface must not be owned")
 	}
@@ -289,7 +335,7 @@ func TestNetModelHostOverlay(t *testing.T) {
 	if !m.owns(rtmNewlink, br) {
 		t.Fatal("a typed bridge create must be owned by the model")
 	}
-	if e := g.nlConfigure(m, rtmNewlink, br); e != 0 {
+	if e := n.nlConfigure(m, rtmNewlink, 0, br); e != 0 {
 		t.Fatalf("create bridge: errno %d", e)
 	}
 	b := m.byName("cni0")

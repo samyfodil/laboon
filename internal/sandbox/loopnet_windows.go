@@ -114,6 +114,17 @@ func (n *dnet) vnetOwner(a netip.Addr) (int32, bool) {
 	return ns, ok
 }
 
+// inLocalTable is whether a is the limited broadcast address or local or a
+// broadcast address by netns's local table. n.mu is held.
+func (n *dnet) inLocalTable(netns int32, a netip.Addr) bool {
+	if !a.Is4() {
+		return false
+	}
+	b := a.As4()
+	m := n.nets[netns]
+	return beIP(b[:]) == 0xffffffff || m != nil && m.addrType4(beIP(b[:])) != rtnUnicast
+}
+
 // vnetDest reports whether a socket of netns reaches a on the virtual network.
 // n.mu is held.
 func (n *dnet) vnetDest(netns int32, a netip.Addr) bool {
@@ -380,8 +391,8 @@ func (g *dguest) loopBind(s *dsock, raw []byte) int64 {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if a := ap.Addr().Unmap(); !a.IsLoopback() && !a.IsUnspecified() && !(a.Is4() && a.IsMulticast()) {
-		if ns, ok := n.vnetOwner(a); !ok || ns != s.netns {
-			return sErr(lxEADDRNOTAVAIL) // no interface of its namespace has it, and it is no group
+		if ns, ok := n.vnetOwner(a); ok && ns != s.netns || !ok && !n.inLocalTable(s.netns, a) {
+			return sErr(lxEADDRNOTAVAIL) // its namespace's local table has it not, and it is no group
 		}
 	}
 	if s.laddr.IsValid() {
