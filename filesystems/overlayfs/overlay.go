@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -662,6 +663,23 @@ func (f *overlay) Create(dir Node, name string, spec CreateSpec) (Node, error) {
 	}
 	l.Unlock()
 	return f.child(d, name)
+}
+
+// Tmpfile makes an unnamed file in the top layer, with dir copied up there,
+// as Linux's ovl_tmpfile.
+func (f *overlay) Tmpfile(dir Node, spec CreateSpec) (Node, File, error) {
+	d := dir.(*overlayNode)
+	topDir, err := f.dirTop(d)
+	if err != nil {
+		return nil, nil, err
+	}
+	tn, tf, err := Tmpfile(f.top(), topDir, spec)
+	if err != nil {
+		return nil, nil, err
+	}
+	nodes := make([]Node, len(f.layers))
+	nodes[len(nodes)-1] = tn
+	return f.node(join(d.path(), "#"+strconv.FormatUint(tn.ID().Ino, 10)), nodes, len(nodes)-1, Reg), tf, nil
 }
 
 func (f *overlay) WriteFile(dir Node, name string, spec CreateSpec, data []byte) (Node, error) {

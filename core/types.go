@@ -55,14 +55,17 @@ const (
 	// the guest owner/mode/special-node metadata the host files cannot. It is
 	// never part of the image layer (WriteTar, Entries and ApplyTo skip it).
 	MetaFileName = ".lc-vfsmeta"
+	// TmpfilePrefix starts the name a backend stages an unnamed file under,
+	// in its root, where the host cannot make one with no name.
+	TmpfilePrefix = ".lc-tmpfile-"
 )
 
 // Internal reports whether a directory entry name is a vfs artifact — a whiteout
-// or opaque marker, or the metadata sidecar — and so is part of neither the
+// or opaque marker, the metadata sidecar, or a staged unnamed file — and so is part of neither the
 // guest-visible filesystem nor the image. A directory listing over a layer
 // directory filters these out.
 func Internal(name string) bool {
-	return name == MetaFileName || strings.HasPrefix(name, WhiteoutPrefix)
+	return name == MetaFileName || strings.HasPrefix(name, WhiteoutPrefix) || strings.HasPrefix(name, TmpfilePrefix)
 }
 
 // ErrLoop is returned when a path meets too many symlinks, or a symlink the

@@ -94,6 +94,10 @@ func (h *hardenFS) Link(dir Node, name string, target Node) (Node, error) {
 	return h.FileSystem.Link(dir, name, target)
 }
 
+func (h *hardenFS) Tmpfile(dir Node, spec CreateSpec) (Node, File, error) {
+	return Tmpfile(h.FileSystem, dir, spec)
+}
+
 // Confined reports whether the resolver should treat this filesystem as a
 // symlink boundary: a symlink read from it resolves relative to the filesystem's
 // own mount point, so an absolute target restarts at that root (not the

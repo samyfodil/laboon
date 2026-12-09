@@ -47,6 +47,7 @@ type HostDirFS struct {
 	held   heldPins // set where nodes reach their objects by path
 	ir     idRooted // set where the host reaches a directory by its identity
 	opens  openRegs // the regular files open on each object, where removing a name pins it
+	tmps   tmpObjs  // the unnamed files made here still open
 }
 
 // dirGens versions an owned tree's names: one counter per directory path hash,
@@ -359,6 +360,9 @@ type beneathStater interface {
 // LookupPath looks up rel, plain names below dir, with one host lstat that
 // refuses a symlink on the way.
 func (f *HostDirFS) LookupPath(dir core.Node, rel string) (core.Node, error) {
+	if first, _, _ := strings.Cut(rel, "/"); hiddenAt(dir.(*HostNode), first) {
+		return nil, core.ErrStepwise
+	}
 	if dn := dir.(*HostNode); dn.ref != nil {
 		return f.lookupPathH(dn, rel)
 	}
@@ -441,6 +445,9 @@ func (f *HostDirFS) StatFS(n core.Node) (core.StatFS, error) {
 func (f *HostDirFS) Lookup(dir core.Node, name string) (core.Node, error) {
 	dn := dir.(*HostNode)
 	p := path.Join(dn.p, name)
+	if hiddenAt(dn, name) {
+		return nil, core.NotExist("lookup", p)
+	}
 	if dn.ref != nil {
 		n, err := f.childNode(dn, name)
 		if err != nil {
@@ -476,6 +483,9 @@ func (f *HostDirFS) ReadDir(dir core.Node) ([]core.Dirent, error) {
 	}
 	out := make([]core.Dirent, 0, len(infos))
 	for _, fi := range infos {
+		if hiddenAt(dir.(*HostNode), fi.Name()) {
+			continue
+		}
 		_, ino := HostDevIno(fi)
 		out = append(out, core.Dirent{Name: fi.Name(), Kind: HostKind(fi), Ino: ino})
 	}
@@ -587,15 +597,24 @@ func (f *HostDirFS) record(id core.NodeID, spec core.CreateSpec) {
 func (f *HostDirFS) Link(dir core.Node, name string, target core.Node) (core.Node, error) {
 	defer f.changing(dir.(*HostNode))()
 	dn, tn := dir.(*HostNode), target.(*HostNode)
-	p := path.Join(dn.p, name)
-	if dn.ref != nil && tn.ref != nil {
-		return f.linkH(dn, tn, name, p)
-	}
-	hp, r := f.cpath(dn, name)
-	if err := f.h.hLink(f.npath(tn), hp); err != nil {
+	linked, err := f.tmps.link(tn)
+	if err != nil {
 		return nil, err
 	}
-	return f.nodeVia(p, r)
+	p := path.Join(dn.p, name)
+	var n core.Node
+	if dn.ref != nil && tn.ref != nil {
+		n, err = f.linkH(dn, tn, name, p)
+	} else {
+		hp, r := f.cpath(dn, name)
+		if err = f.h.hLink(f.npath(tn), hp); err == nil {
+			n, err = f.nodeVia(p, r)
+		}
+	}
+	if err == nil {
+		linked()
+	}
+	return n, err
 }
 
 func (f *HostDirFS) linkH(dir, target *HostNode, name, p string) (core.Node, error) {
@@ -619,6 +638,13 @@ func (f *HostDirFS) linkH(dir, target *HostNode, name, p string) (core.Node, err
 
 func (f *HostDirFS) Remove(dir core.Node, name string, isDir bool) error {
 	dn := dir.(*HostNode)
+	if hiddenAt(dn, name) {
+		return core.NotExist("remove", name)
+	}
+	return f.remove(dn, name, isDir)
+}
+
+func (f *HostDirFS) remove(dn *HostNode, name string, isDir bool) error {
 	if !isDir {
 		f.pinOpen(dn, name)
 	}
@@ -657,6 +683,9 @@ func (f *HostDirFS) RenameExchange(fromDir core.Node, from string, toDir core.No
 }
 
 func (f *HostDirFS) rename(fd *HostNode, from string, td *HostNode, to string, exchange bool) error {
+	if hiddenAt(fd, from) || hiddenAt(td, to) && exchange {
+		return core.NotExist("rename", from)
+	}
 	if !exchange {
 		f.pinOpen(td, to)
 	}
@@ -733,6 +762,7 @@ func (n *HostNode) Stat() (core.Attr, error) {
 		a.Target, _ = n.fs.h.hReadlink(hp)
 	}
 	applyMeta(&a, n.fs.meta, n.id)
+	n.fs.tmps.nlink(&a, n.id)
 	if n.fs.ir != nil && n.kind == core.Dir {
 		n.fs.held.seen(n.id, a)
 	}
@@ -767,6 +797,7 @@ func (n *HostNode) statH() (core.Attr, error) {
 		a.Nlink = 0 // a host may keep counting a removed directory's own names
 	}
 	applyMeta(&a, n.fs.meta, n.id)
+	n.fs.tmps.nlink(&a, n.id)
 	return a, nil
 }
 
@@ -961,7 +992,7 @@ func (n *HostNode) Open(flags int) (core.File, error) {
 	hf := hostFile{File: f, meta: n.fs.meta, name: n.p}
 	if n.kind == core.Reg {
 		hf.node, hf.write = n, flags&(os.O_WRONLY|os.O_RDWR) != 0
-		if n.fs.pinsByID() {
+		if n.fs.pinsByID() || n.fs.tmps.get(n.id) != nil {
 			hf.reg = n.fs.opens.add(n.id)
 		}
 	}
@@ -1010,6 +1041,9 @@ func (h hostFile) Stat() (core.Info, error) {
 	}
 	id := core.NodeID{Dev: st.dev, Ino: st.ino}
 	applyMeta(&a, h.meta, id)
+	if h.node != nil {
+		h.node.fs.tmps.nlink(&a, id)
+	}
 	return core.FileInfo(h.name, a, id), nil
 }
 

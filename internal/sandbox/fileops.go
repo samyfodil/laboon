@@ -474,7 +474,7 @@ func (regOps) reopen(g *dguest, d *dfile, flags int64) (*dfile, lxErrno) {
 		return nil, osErrno(err)
 	}
 	nd := &dfile{gp: d.gp, stub: -1, vf: nf, vn: d.vn, nfs: d.nfs, fs: d.fs, vmnt: d.vmnt}
-	nd.fx.unnamed, nd.fx.memfd, nd.fx.seals = d.fx.unnamed, d.fx.memfd, d.fx.seals
+	nd.fx.unnamed, nd.fx.memfd, nd.fx.seals, nd.fx.tmpExcl = d.fx.unnamed, d.fx.memfd, d.fx.seals, d.fx.tmpExcl
 	if d.hf != nil {
 		nd.hf = nf
 	}

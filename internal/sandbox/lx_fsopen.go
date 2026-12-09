@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"errors"
 	"os"
 	"path"
 	"strconv"
@@ -69,6 +70,7 @@ type fileX struct {
 	opath    bool // O_PATH: names a file, no I/O (f is nil)
 	unnamed  bool // O_TMPFILE or memfd: no name in the guest namespace
 	memfd    bool
+	tmpExcl  bool           // O_TMPFILE|O_EXCL: never given a name
 	pseudo   bool           // made by memfd_create, which Linux does not count as a writer
 	seals    *atomic.Uint32 // a memfd's seals, shared by every description of it
 	pipeSz   atomic.Int32
@@ -700,17 +702,22 @@ func (g *dguest) createFile(at namespace.Loc, flags, mode int64) int64 {
 	return fd
 }
 
-// openTmpfile makes an O_TMPFILE file in the directory at dir: a host temp
-// file, unlinked at once, that linkat(AT_EMPTY_PATH) can later give a name (by
-// cloning it).
+// openTmpfile makes an O_TMPFILE file in the directory at dir: an object of
+// the directory's filesystem with no name, which linkat can give names, where
+// the filesystem makes one (core.Tmpfiler), else a file of the run's private
+// layer, whose data linkat copies.
 func (g *dguest) openTmpfile(dir namespace.Loc, flags, mode int64) int64 {
 	if flags&lxOAccmod == lxORdonly {
 		return sErr(lxEINVAL)
 	}
-	d, e := g.anonDesc("", g.createPerm(mode))
+	d, e := g.tmpfileDesc(dir, g.createPerm(mode))
+	if e == lxEOPNOTSUPP {
+		d, e = g.anonDesc("", g.createPerm(mode))
+	}
 	if e != 0 {
 		return sErr(e)
 	}
+	d.fx.tmpExcl = flags&lxOExcl != 0
 	// Linux names it #<ino> in dir, a name no lookup finds (d_tmpfile).
 	d.gp = path.Join(dir.Path, "#"+strconv.FormatUint(d.vn.ID().Ino, 10)) + " (deleted)"
 	d.vmnt = dir.Mnt
@@ -840,6 +847,31 @@ func (g *dguest) anonDesc(gp string, perm uint32) (*dfile, lxErrno) {
 		return nil, osErrno(err)
 	}
 	d := &dfile{vf: nf, vn: n, hf: nf, gp: gp, stub: -1, fs: g.dfs}
+	d.fx.unnamed = true
+	return d, 0
+}
+
+// tmpfileDesc is a description of a new unnamed regular file with mode perm
+// made by dir's filesystem; EOPNOTSUPP where it makes none.
+func (g *dguest) tmpfileDesc(dir namespace.Loc, perm uint32) (*dfile, lxErrno) {
+	g.dfs.mu.Lock()
+	spec := core.CreateSpec{Kind: core.Reg, Mode: perm, Uid: g.ps.cred.fsuid, Gid: g.ps.cred.fsgid}
+	g.dfs.mu.Unlock()
+	if dfi, e := g.lstatLoc(dir); e == 0 && dfi.Mode()&os.ModeSetgid != 0 {
+		_, spec.Gid, _ = g.ownerOf(dfi)
+	}
+	n, nf, err := core.Tmpfile(dir.FS, dir.Node, spec)
+	if errors.Is(err, errors.ErrUnsupported) {
+		return nil, lxEOPNOTSUPP
+	}
+	if err != nil {
+		return nil, osErrno(err)
+	}
+	g.dacOwn(n.ID(), spec.Uid, spec.Gid)
+	d := &dfile{vf: nf, vn: n, gp: "", stub: -1, fs: g.dfs, nfs: dir.FS}
+	if hostBacked(nf) {
+		d.hf = nf
+	}
 	d.fx.unnamed = true
 	return d, 0
 }

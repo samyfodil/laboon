@@ -17,13 +17,15 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
 )
 
 // On Windows a rootfs is laid out for the sandbox's NTFS host filesystem
 // (hostfs hostfs.go): names NTFS forbids are escaped, directories are
 // case-sensitive where the volume allows it, a symlink is a file holding its
-// target, and modes, owners and file types go to <dir>.lcmeta.
+// target, and modes, owners and file types go to <dir>.lcmeta. File
+// capabilities go to the rootfs's sidecar, as on the other hosts.
 
 const (
 	sIFDIR = 0o040000
@@ -60,9 +62,10 @@ func Unpack(r io.Reader, dir string, maxSize int64) error {
 	defer root.Close()
 
 	meta := map[string]hostfs.Entry{}
+	caps := map[string]*core.Override{}
 	g, ctx := errgroup.WithContext(context.Background())
 	g.SetLimit(unpackWriters)
-	links, err := unpackEntries(ctx, g, tar.NewReader(r), root, meta, maxSize)
+	links, err := unpackEntries(ctx, g, tar.NewReader(r), root, meta, caps, maxSize)
 	// A writer's failure is what stopped the reading, so it is the one told.
 	if werr := g.Wait(); werr != nil {
 		err = werr
@@ -82,12 +85,15 @@ func Unpack(r io.Reader, dir string, maxSize int64) error {
 			}
 		}
 	}
-	return writeMeta(dir+hostfs.MetaSuffix, meta)
+	if err := writeMeta(dir+hostfs.MetaSuffix, meta); err != nil {
+		return err
+	}
+	return hostfs.SaveOverrides(dir, caps)
 }
 
 // unpackEntries creates what the tar holds, handing the files it buffers to g,
 // and returns the hard links, which wait for every file.
-func unpackEntries(ctx context.Context, g *errgroup.Group, tr *tar.Reader, root *os.Root, meta map[string]hostfs.Entry, maxSize int64) ([]unpackLink, error) {
+func unpackEntries(ctx context.Context, g *errgroup.Group, tr *tar.Reader, root *os.Root, meta map[string]hostfs.Entry, caps map[string]*core.Override, maxSize int64) ([]unpackLink, error) {
 	var links []unpackLink
 	var total int64
 	made := map[string]bool{}
@@ -120,6 +126,9 @@ func unpackEntries(ctx context.Context, g *errgroup.Group, tr *tar.Reader, root 
 		name, ok := clean(h.Name)
 		if !ok {
 			continue
+		}
+		if c, _ := core.ParseFcaps([]byte(h.PAXRecords[core.PaxFcaps])); c.Magic != 0 {
+			caps[name] = &core.Override{Fcaps: c}
 		}
 		host := hostRel(name)
 		if d := filepath.Dir(host); d != "." {

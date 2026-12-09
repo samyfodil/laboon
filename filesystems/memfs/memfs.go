@@ -58,6 +58,9 @@ type memNode struct {
 	name  string              // a directory's name in up
 	data  []byte              // regular-file content
 	nlink uint32              // names pointing here (a directory's one name)
+	// linkable is set on an unnamed file until its first name (O_TMPFILE's
+	// I_LINKABLE).
+	linkable bool
 }
 
 func memNow() int64 { return time.Now().UnixNano() }
@@ -151,6 +154,24 @@ func (f *memFS) WriteFile(dir Node, name string, spec CreateSpec, data []byte) (
 	return n, nil
 }
 
+// Tmpfile makes a regular file no directory names, opened read-write.
+func (f *memFS) Tmpfile(dir Node, spec CreateSpec) (Node, File, error) {
+	f.mu.Lock()
+	if dir.(*memNode).kind != Dir {
+		f.mu.Unlock()
+		return nil, nil, ErrNotDir
+	}
+	n := f.newNode(Reg, spec.Mode)
+	n.uid, n.gid = spec.Uid, spec.Gid
+	n.nlink, n.linkable = 0, true
+	f.mu.Unlock()
+	nf, err := n.Open(os.O_RDWR)
+	if err != nil {
+		return nil, nil, err
+	}
+	return n, nf, nil
+}
+
 func (f *memFS) Link(dir Node, name string, target Node) (Node, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -168,6 +189,10 @@ func (f *memFS) Link(dir Node, name string, target Node) (Node, error) {
 	if _, ok := d.kids[name]; ok {
 		return nil, syscall.EEXIST
 	}
+	if t.nlink == 0 && !t.linkable {
+		return nil, NotExist("link", name)
+	}
+	t.linkable = false
 	t.nlink++
 	t.ctime = memNow()
 	d.kids[name] = t
