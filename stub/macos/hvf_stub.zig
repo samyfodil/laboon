@@ -620,6 +620,8 @@ fn forkChildMain(argv: [][*:0]u8) noreturn {
         heap.free(st);
     }
     readAll(rfd, std.mem.asBytes(&@import("shmvma").t));
+    readAll(rfd, std.mem.asBytes(&@import("vmflags").t));
+    @import("vmflags").forked();
     service.start(serviceMaps, serviceSmaps, &lazy_code);
     _ = close(rfd);
     _ = unlink(vram_path); // the mmap keeps the RAM; the snapshot files are done

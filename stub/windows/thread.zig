@@ -326,6 +326,7 @@ fn doFork(t: *sig.Trap, ch: *stub.Chan) u64 {
         cch.args[0] = arch.tebLoad(0x40);
         cch.args[1] = arch.tebLoad(0x48);
         stub.exchangePub(cch);
+        stub.mem.forkDone();
         if (service_on) startService(); // the clone has only this thread; its parent had a service
         return 0;
     }

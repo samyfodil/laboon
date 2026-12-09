@@ -18,6 +18,7 @@ const sig = @import("sig.zig");
 const wx = @import("wx.zig");
 const tstate = @import("tstate.zig");
 const shmvma = @import("shmvma");
+const vmflags = @import("vmflags");
 
 pub const PAGE: u64 = tstate.page;
 
@@ -158,6 +159,7 @@ pub const LC_REWRITE: u64 = 0x4c430002; // (base, len, file off, guest fd, count
 const REWRITE_ASK_IMAGE: u64 = 2; // LC_REWRITE's 5th argument: 1 if the file is an image (sandbox/run_darwin.go rewriteAskImage)
 pub const LC_FS_PATCH: u64 = 0x4c430039; // (text, len, file off, guest fd, area, area len | tp << 32): move x86-64 %fs sites to islands in area
 const LC_SHMAT: u64 = 0x4c430003; // (shmid, shmflg) -> stub fd | pages << 32
+const LC_MEMLOCK: u64 = 0x4c430041; // () -> RLIMIT_MEMLOCK bytes the caller may lock, vmflags.UNLIMITED, or -EPERM
 const LC_SHMATTACHED: u64 = 0x4c430004; // (shmid) -> attachment cookie
 const LC_SHMGONE: u64 = 0x4c430005; // (cookie, n): the attachment has n mappings now (shmvma)
 const LC_RWX: u64 = 0x4c430030; // -> 0, or -EACCES when the run refuses W+X memory
@@ -338,18 +340,57 @@ pub fn init() void {
 
 pub fn handle(nr: u64, a: [*]const u64) ?u64 {
     if (overCap(growth(nr, a))) return if (nr == NR_BRK) brk_cur else neg(ENOMEM);
+    switch (nr) {
+        NR_MLOCK, NR_MUNLOCK, NR_MLOCK2, NR_MLOCKALL, NR_MUNLOCKALL => return lockCall(nr, a),
+        NR_MMAP, NR_MUNMAP, NR_MPROTECT, NR_MREMAP, NR_BRK, NR_MADVISE, NR_MSYNC, NR_MINCORE, NR_SHMAT, NR_SHMDT => {},
+        else => return null,
+    }
+    var lk: u64 = 0;
+    var brk_was: u64 = 0;
+    if (nr == NR_MMAP or nr == NR_MREMAP or nr == NR_BRK) {
+        if (prelock(nr, a, &lk)) |e| return e;
+        lock.lock();
+        brk_was = brk_end;
+        lock.unlock();
+    }
     const r = serve(nr, a);
+    var fill_lo: u64 = 0;
+    var fill_hi: u64 = 0;
     if (r) |x| if (!isErr(x)) {
         lock.lock();
         switch (nr) {
-            NR_MMAP => if (a[3] & L_FIXED != 0) shmvma.cut(x, x + rdUp(a[1])),
-            NR_MUNMAP => shmvma.cut(a[0], a[0] +% rdUp(a[1])),
+            NR_MMAP => {
+                if (a[3] & L_FIXED != 0) shmvma.cut(x, x + rdUp(a[1]));
+                _ = vmflags.mapped(x, x + rdUp(a[1]), lk);
+                fill_lo = x;
+                fill_hi = x + rdUp(a[1]);
+            },
+            NR_MUNMAP => {
+                shmvma.cut(a[0], a[0] +% rdUp(a[1]));
+                vmflags.cut(a[0], a[0] +% rdUp(a[1]));
+            },
             NR_MPROTECT => shmvma.protect(a[0], a[0] +% rdUp(a[1]), a[2]),
-            NR_MREMAP => shmvma.remap(a[0], a[1], a[2], a[3], x, PAGE),
+            NR_MREMAP => {
+                shmvma.remap(a[0], a[1], a[2], a[3], x, PAGE);
+                vmflags.remap(a[0], a[1], a[2], a[3], x, PAGE);
+                if (rdUp(a[2]) > rdUp(a[1])) {
+                    fill_lo = x + rdUp(a[1]);
+                    fill_hi = x + rdUp(a[2]);
+                }
+            },
+            NR_BRK => if (brk_was != 0 and brk_end > brk_was) {
+                _ = vmflags.mapped(brk_was, brk_end, 0);
+                fill_lo = brk_was;
+                fill_hi = brk_end;
+            } else if (brk_end < brk_was) vmflags.cut(brk_end, brk_was),
             else => {},
         }
+        // Memory mapped locked is faulted in, as mlock's populate does,
+        // unless it locks on fault.
+        if (fill_hi > fill_lo and vmflags.at(fill_lo) & vmflags.LOCKS != vmflags.LOCKED) fill_hi = fill_lo;
         lock.unlock();
     };
+    if (fill_hi > fill_lo) _ = sys(SYS_madvise, fill_lo, fill_hi - fill_lo, D_MADV_WILLNEED, 0, 0, 0);
     switch (nr) {
         NR_MMAP, NR_MUNMAP, NR_MPROTECT, NR_MREMAP, NR_BRK, NR_SHMAT, NR_SHMDT => flushGone(),
         else => {},
@@ -364,6 +405,117 @@ pub fn handle(nr: u64, a: [*]const u64) ?u64 {
         else => {},
     }
     return r;
+}
+
+// ---- locked memory -------------------------------------------------------------
+
+// The flags Linux keeps on a VMA (vmflags.zig), against the mappings maps
+// lists. What the caller may lock is the supervisor's to say (LC_MEMLOCK);
+// pages are not pinned, the host deciding residency, but locking faults
+// them in as mlock does.
+
+fn memlock() i64 {
+    return @bitCast(root.hostCall(LC_MEMLOCK, .{ 0, 0, 0, 0, 0, 0 }));
+}
+
+// vmasIn lists the guest's mappings that end above lo and start below hi,
+// in address order, the first from lo on; null when out of memory. lock
+// held.
+fn vmasIn(lo: u64, hi: u64) ?[]vmflags.Ent {
+    var list: std.ArrayListUnmanaged(vmflags.Ent) = .{};
+    var buf: [64]MapEnt = undefined;
+    var from = lo;
+    outer: while (true) {
+        var next: u64 = 0;
+        const k = mapsLocked(&buf, buf.len, from, &next);
+        for (buf[0..k]) |e| {
+            if (e.lo >= hi) break :outer;
+            list.append(gpa, .{ .lo = e.lo, .hi = e.hi, .off = e.off, .aux = e.aux, .attr = e.attr }) catch {
+                list.deinit(gpa);
+                return null;
+            };
+        }
+        if (next == 0) break;
+        from = next;
+    }
+    return list.toOwnedSlice(gpa) catch null;
+}
+
+// prelock checks what a call that maps memory may lock, as do_mmap does
+// MAP_LOCKED and mlockall(MCL_FUTURE)'s lock (mlock_future_ok), brk its
+// growth and mremap a locked mapping's (vma_to_resize), and sets lk to the
+// lock flags a new mapping takes. Non-null is the call's answer.
+fn prelock(nr: u64, a: [*]const u64, lk: *u64) ?u64 {
+    lock.lock();
+    const def = vmflags.t.def;
+    const f = if (nr == NR_MREMAP) vmflags.at(a[0]) else 0;
+    const grow = if (nr == NR_BRK and brk_base != 0 and rdUp(a[0]) > brk_end) rdUp(a[0]) - brk_end else 0;
+    lock.unlock();
+    switch (nr) {
+        NR_MMAP => {
+            const explicit = a[3] & L_LOCKED != 0;
+            if (!vmflags.needLimit(explicit)) return null;
+            const limit = memlock();
+            lock.lock();
+            const r = vmflags.mapLock(explicit, a[1], limit, PAGE);
+            lock.unlock();
+            if (r < 0) return @bitCast(r);
+            lk.* = @intCast(r);
+        },
+        NR_BRK => if (def & vmflags.LOCKED != 0 and grow > 0) {
+            const limit = memlock();
+            lock.lock();
+            defer lock.unlock();
+            if (!vmflags.fits(grow, limit, PAGE)) return brk_cur;
+        },
+        NR_MREMAP => if (f & vmflags.LOCKED != 0 and rdUp(a[2]) > rdUp(a[1])) {
+            const limit = memlock();
+            lock.lock();
+            defer lock.unlock();
+            if (!vmflags.fits(rdUp(a[2]) - rdUp(a[1]), limit, PAGE)) return neg(EAGAIN);
+        },
+        else => {},
+    }
+    return null;
+}
+
+// lockCall serves mlock, munlock, mlock2, mlockall and munlockall.
+fn lockCall(nr: u64, a: [*]const u64) u64 {
+    if (nr == NR_MLOCK2 and a[2] & ~@as(u64, 1) != 0) return neg(EINVAL);
+    const limit: i64 = if (nr == NR_MUNLOCK or nr == NR_MUNLOCKALL) 0 else memlock();
+    var lo: u64 = 0;
+    var hi: u64 = std.math.maxInt(u64);
+    if (nr == NR_MLOCK or nr == NR_MUNLOCK or nr == NR_MLOCK2) {
+        lo = a[0] & ~(PAGE - 1);
+        const end = lo +% rdUp(a[1] +% (a[0] & (PAGE - 1)));
+        if (end >= lo) hi = end;
+    }
+    const onfault = (nr == NR_MLOCK2 and a[2] != 0) or (nr == NR_MLOCKALL and a[0] & 4 != 0);
+    wx.hold();
+    defer wx.release();
+    lock.lock();
+    defer lock.unlock();
+    const es = vmasIn(lo, hi) orelse return neg(ENOMEM);
+    defer gpa.free(es);
+    const r: i64 = switch (nr) {
+        NR_MLOCK => vmflags.mlock(es, a[0], a[1], vmflags.LOCKED, limit, PAGE),
+        NR_MLOCK2 => vmflags.mlock(es, a[0], a[1], vmflags.LOCKED | (if (onfault) vmflags.ONFAULT else 0), limit, PAGE),
+        NR_MUNLOCK => vmflags.munlock(es, a[0], a[1], PAGE),
+        NR_MLOCKALL => vmflags.mlockall(es, a[0], limit, PAGE),
+        else => blk: {
+            vmflags.munlockall();
+            break :blk 0;
+        },
+    };
+    const populate = r == 0 and !onfault and (nr == NR_MLOCK or nr == NR_MLOCK2 or (nr == NR_MLOCKALL and a[0] & 1 != 0));
+    if (populate) {
+        for (es) |e| {
+            const s = @max(e.lo, lo);
+            const t = @min(e.hi, hi);
+            if (t > s and vmflags.at(s) & vmflags.LOCKED != 0) _ = sys(SYS_madvise, s, t - s, D_MADV_WILLNEED, 0, 0, 0);
+        }
+    }
+    return @bitCast(r);
 }
 
 // ---- memory cap ---------------------------------------------------------------
@@ -470,10 +622,6 @@ fn serve(nr: u64, a: [*]const u64) ?u64 {
         NR_MADVISE => madvise(a[0], a[1], a[2]),
         NR_MSYNC => msync(a[0], a[1], a[2]),
         NR_MINCORE => mincore(a[0], a[1], a[2]),
-        NR_MLOCK, NR_MUNLOCK => lockRange(a[0], a[1]),
-        NR_MUNLOCKALL => 0,
-        NR_MLOCKALL => if (a[0] == 0 or a[0] & ~@as(u64, 7) != 0 or a[0] == 4) neg(EINVAL) else 0,
-        NR_MLOCK2 => if (a[2] & ~@as(u64, 1) != 0) neg(EINVAL) else lockRange(a[0], a[1]),
         NR_SHMAT => shmat(a[0], a[1], a[2]),
         NR_SHMDT => shmdt(a[0]),
         else => null,
@@ -1270,11 +1418,17 @@ fn entLess(_: void, a: MapEnt, b: MapEnt) bool {
 // returns the count and sets next to where the following call resumes (0 when
 // done).
 pub fn maps(out: [*]MapEnt, cap: usize, from: u64, next: *u64) u64 {
-    next.* = 0;
     wx.hold();
     defer wx.release();
     lock.lock();
     defer lock.unlock();
+    return mapsLocked(out, cap, from, next);
+}
+
+// mapsLocked is maps with wx and lock held, each mapping split where its
+// VMA flags change (vmflags.zig) and carrying them.
+fn mapsLocked(out: [*]MapEnt, cap: usize, from: u64, next: *u64) u64 {
+    next.* = 0;
     const all = gpa.alloc(MapEnt, anons.items.len + vmas.items.len + 4) catch return 0;
     defer gpa.free(all);
     var n: usize = 0;
@@ -1331,8 +1485,9 @@ pub fn maps(out: [*]MapEnt, cap: usize, from: u64, next: *u64) u64 {
                     prot = v.lazy & 7;
                 }
             }
+            hi = vmflags.edge(lo, hi);
             // Host regions split where Linux would keep one mapping.
-            const pa = prot | e.attr;
+            const pa = prot | e.attr | vmflags.at(lo) << vmflags.SHIFT;
             const k = e.attr >> 8;
             const filed = k == M_FILE or k == M_SHM or k == M_MAIN or k == M_INTERP;
             const off = if (filed) e.off + (lo - e.lo) else 0;
@@ -1393,6 +1548,7 @@ pub fn reset() void {
     lazy_any.store(false, .monotonic);
     anons.clearRetainingCapacity();
     shmvma.reset();
+    vmflags.reset();
     if (brk_base != 0) _ = sys(SYS_munmap, brk_base, BRK_RESERVE, 0, 0, 0, 0);
     brk_base = 0;
     wroteMaps();
@@ -2661,7 +2817,8 @@ fn rangeLess(_: void, a: Range, b: Range) bool {
 // forkRegions lists the guest's memory into out and leaves the tables locked
 // for forkSave (forkUnlock releases them): every host region in
 // [GUEST_BASE, GUEST_TOP) and in any mapping the guest fixed outside it, but
-// not one MADV_DONTFORK took out of inheritance. A region never written
+// not one MADV_DONTFORK took out of inheritance, and as fresh memory one
+// MADV_WIPEONFORK marked. A region never written
 // (empty) carries no memory, only its place and protections.
 pub fn forkRegions(out: *std.ArrayList(ForkRegion)) bool {
     wx.forkLock();
@@ -2709,7 +2866,18 @@ pub fn forkRegions(out: *std.ArrayList(ForkRegion)) bool {
                     .jit
                 else
                     .copy;
-                out.append(.{ .addr = lo, .size = hi - lo, .cur = info.prot, .max = info.maxprot, .inherit = info.inherit, .kind = kind }) catch return false;
+                // MADV_DONTFORK leaves a range out; MADV_WIPEONFORK gives the
+                // child fresh memory there.
+                var s = lo;
+                while (s < hi) {
+                    const e = vmflags.edge(s, hi);
+                    const f = vmflags.at(s);
+                    if (f & vmflags.DONTCOPY == 0) {
+                        const k = if (f & vmflags.WIPE != 0 and kind != .share) RegionKind.empty else kind;
+                        out.append(.{ .addr = s, .size = e - s, .cur = info.prot, .max = info.maxprot, .inherit = info.inherit, .kind = k }) catch return false;
+                    }
+                    s = e;
+                }
             }
             a = hi;
             done = hi;
@@ -2735,7 +2903,7 @@ pub fn forkSave(buf: *std.ArrayList(u8)) bool {
     }
     buf.appendSlice(std.mem.sliceAsBytes(taken.items)) catch return false;
     buf.appendSlice(std.mem.sliceAsBytes(images.items)) catch return false;
-    if (!shmvma.save(buf)) return false;
+    if (!shmvma.save(buf) or !vmflags.save(buf)) return false;
     return wx.forkSave(buf);
 }
 
@@ -2783,7 +2951,19 @@ pub fn forkLoad(b: *[]const u8) bool {
     for (std.mem.bytesAsSlice(Run, @as([]align(1) const u8, b.*[nv + na + nr + nt .. nv + na + nr + nt + ni]))) |e| images.append(gpa, e) catch return false;
     takeHost();
     b.* = b.*[nv + na + nr + nt + ni ..];
-    return shmvma.load(b);
+    if (!shmvma.load(b) or !vmflags.load(b)) return false;
+    // The parent's MADV_DONTFORK ranges are not the child's (dup_mmap).
+    for (vmflags.t.r[0..@intCast(vmflags.t.n)]) |r| {
+        if (r.f & vmflags.DONTCOPY == 0) continue;
+        anonPunch(r.lo, r.hi);
+        for (vmas.items) |*e| {
+            if (e.lo < r.hi and r.lo < e.hi) e.held = false;
+        }
+        vmaPunch(r.lo, r.hi, null);
+        takenDel(r.lo, r.hi);
+    }
+    vmflags.forked();
+    return true;
 }
 
 // The break lives in a reservation made on first use; it grows by making pages
@@ -2838,64 +3018,81 @@ fn madvise(addr: u64, len: u64, advice: u64) u64 {
     if (advice == 4 or advice == 8 or advice == 9 or advice == 24) wx.reset(addr, addr + n);
     defer if (advice == 4 or advice == 8 or advice == 9 or advice == 24) wx.settle(addr, addr + n);
     return switch (advice) {
-        0, 1, 2, 3 => if (mapped(addr, addr + n)) lx(sys(SYS_madvise, addr, n, advice, 0, 0, 0)) else neg(ENOMEM), // NORMAL RANDOM SEQUENTIAL WILLNEED
+        // NORMAL RANDOM SEQUENTIAL DONTFORK DOFORK MERGEABLE UNMERGEABLE
+        // HUGEPAGE NOHUGEPAGE DONTDUMP DODUMP WIPEONFORK KEEPONFORK: a
+        // mapping's flags.
+        0, 1, 2, 10...19 => adviseFlags(addr, n, advice),
+        3 => if (mapped(addr, addr + n)) lx(sys(SYS_madvise, addr, n, advice, 0, 0, 0)) else neg(ENOMEM), // WILLNEED
         4, 9, 24 => discard(addr, n), // DONTNEED REMOVE DONTNEED_LOCKED
         8 => blk: { // FREE: private anonymous memory only
             const r = regionAt(addr) orelse break :blk neg(ENOMEM);
             if (r.info.inherit == VM_INHERIT_SHARE or r.info.prot & 7 == 7) break :blk neg(EINVAL);
             break :blk lx(sys(SYS_madvise, addr, n, D_MADV_FREE, 0, 0, 0));
         },
-        10 => dontfork(addr, n),
-        11 => dofork(addr, n),
-        // WIPEONFORK has no Darwin counterpart; refusing it lets a caller (an
-        // RNG guarding against fork) fall back to its own fork detection.
-        18 => neg(EINVAL),
-        // MERGEABLE UNMERGEABLE HUGEPAGE NOHUGEPAGE DONTDUMP DODUMP KEEPONFORK
         // COLD PAGEOUT POPULATE_READ POPULATE_WRITE COLLAPSE: hints with no
         // effect the guest can observe.
-        12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 25 => if (mapped(addr, addr + n)) 0 else neg(ENOMEM),
+        20, 21, 22, 23, 25 => if (mapped(addr, addr + n)) 0 else neg(ENOMEM),
         100, 101 => neg(EPERM), // HWPOISON SOFT_OFFLINE
         else => neg(EINVAL),
     };
 }
 
-// dontfork keeps [addr, addr+n) out of forked children. Shared parts are
-// remembered, so DOFORK can make them shared again rather than copied.
-fn dontfork(addr: u64, n: u64) u64 {
-    if (!mapped(addr, addr + n)) return neg(ENOMEM);
+// adviseFlags gives the mappings of [addr, addr+n) the advice's flags
+// (vmflags.advise), and the host what it acts on: the access pattern as a
+// hint, and fork inheritance (MADV_DONTFORK, MADV_DOFORK).
+fn adviseFlags(addr: u64, n: u64, advice: u64) u64 {
+    wx.hold();
+    defer wx.release();
     lock.lock();
     defer lock.unlock();
-    var a = addr;
-    while (a < addr + n) {
-        const r = regionAt(a) orelse return neg(ENOMEM);
-        const hi = @min(r.hi, addr + n);
-        if (r.info.inherit == VM_INHERIT_SHARE) {
-            vmaPunch(a, hi, .nofork);
-            if (!vmaAdd(.{ .lo = a, .hi = hi, .kind = .nofork })) return neg(ENOMEM);
+    const es = vmasIn(addr, addr + n) orelse return neg(ENOMEM);
+    defer gpa.free(es);
+    const r = vmflags.advise(es, addr, addr + n, advice).?;
+    for (es) |e| {
+        const lo = @max(e.lo, addr);
+        const hi = @min(e.hi, addr + n);
+        if (hi <= lo) continue;
+        switch (advice) {
+            0, 1, 2 => _ = sys(SYS_madvise, lo, hi - lo, advice, 0, 0, 0),
+            10 => dontfork(lo, hi),
+            11 => dofork(lo, hi),
+            else => {},
         }
-        a = hi;
     }
-    return lx(sys(SYS_minherit, addr, n, VM_INHERIT_NONE, 0, 0, 0));
+    return @bitCast(r);
 }
 
-fn dofork(addr: u64, n: u64) u64 {
-    if (!mapped(addr, addr + n)) return neg(ENOMEM);
-    lock.lock();
-    defer lock.unlock();
-    var a = addr;
-    while (a < addr + n) {
-        const r = regionAt(a) orelse return neg(ENOMEM);
-        const hi = @min(r.hi, addr + n);
-        if (r.info.inherit == VM_INHERIT_NONE) _ = sys(SYS_minherit, a, hi - a, VM_INHERIT_COPY, 0, 0, 0);
-        a = hi;
+// dontfork keeps the mapped [lo, hi) out of forked children. Shared parts
+// are remembered, so DOFORK can make them shared again rather than copied.
+// lock held.
+fn dontfork(lo: u64, hi: u64) void {
+    var a = lo;
+    while (a < hi) {
+        const r = regionAt(a) orelse return;
+        const end = @min(r.hi, hi);
+        if (r.info.inherit == VM_INHERIT_SHARE) {
+            vmaPunch(a, end, .nofork);
+            _ = vmaAdd(.{ .lo = a, .hi = end, .kind = .nofork });
+        }
+        _ = sys(SYS_minherit, a, end - a, VM_INHERIT_NONE, 0, 0, 0);
+        a = end;
+    }
+}
+
+fn dofork(lo: u64, hi: u64) void {
+    var a = lo;
+    while (a < hi) {
+        const r = regionAt(a) orelse break;
+        const end = @min(r.hi, hi);
+        if (r.info.inherit == VM_INHERIT_NONE) _ = sys(SYS_minherit, a, end - a, VM_INHERIT_COPY, 0, 0, 0);
+        a = end;
     }
     for (vmas.items) |e| {
-        if (e.kind != .nofork or e.hi <= addr or e.lo >= addr + n) continue;
-        const lo = @max(e.lo, addr);
-        _ = sys(SYS_minherit, lo, @min(e.hi, addr + n) - lo, VM_INHERIT_SHARE, 0, 0, 0);
+        if (e.kind != .nofork or e.hi <= lo or e.lo >= hi) continue;
+        const s = @max(e.lo, lo);
+        _ = sys(SYS_minherit, s, @min(e.hi, hi) - s, VM_INHERIT_SHARE, 0, 0, 0);
     }
-    vmaPunch(addr, addr + n, .nofork);
-    return 0;
+    vmaPunch(lo, hi, .nofork);
 }
 
 // discard gives MADV_DONTNEED its Linux meaning per mapping: private anonymous
@@ -3001,16 +3198,6 @@ fn mincore(addr: u64, len: u64, vec: u64) u64 {
     return 0;
 }
 
-// lockRange checks an mlock/munlock range. Pages are not pinned (the host
-// decides residency), but an unmapped range fails as on Linux.
-fn lockRange(addr: u64, len: u64) u64 {
-    const lo = addr & ~(PAGE - 1);
-    const hi = rdUp(addr +% len);
-    if (hi < lo) return neg(EINVAL);
-    if (hi == lo) return 0;
-    return if (mapped(lo, hi)) 0 else neg(ENOMEM);
-}
-
 // ---- SysV shared memory ------------------------------------------------------------
 
 // The supervisor owns segments and their accounting (sandbox/sysvipc_darwin.go);
@@ -3056,6 +3243,7 @@ fn shmat(shmid: u64, addr_in: u64, flg: u64) u64 {
         }
         shmvma.cut(r, r + n);
         shmvma.attach(r, r + n, prot, c, n);
+        _ = vmflags.mapped(r, r + n, 0);
     }
     lock.unlock();
     if (!isErr(c)) wx.mapped(r, n, prot, prot & PROT_EXEC != 0, true);
@@ -3076,6 +3264,7 @@ fn shmdt(addr: u64) u64 {
         vmaPunch(e.lo, e.hi, null);
         wx.unmapped(e.lo, e.hi); // held already, so taken here without waiting
     }
+    for (rs) |e| vmflags.cut(e.lo, e.hi);
     for (rs) |e| shmvma.cut(e.lo, e.hi);
     return 0;
 }

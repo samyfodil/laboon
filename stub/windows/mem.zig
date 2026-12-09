@@ -53,6 +53,7 @@
 //   supervisor (sandbox/codereg.go).
 const std = @import("std");
 const shmvma = @import("shmvma");
+const vmflags = @import("vmflags");
 const win = std.os.windows;
 const root = @import("root");
 const ool = @import("ool.zig");
@@ -105,7 +106,9 @@ const MREMAP_MAYMOVE: u64 = 1;
 const MREMAP_FIXED: u64 = 2;
 const MREMAP_DONTUNMAP: u64 = 4;
 const MADV_DONTNEED: u64 = 4;
+const MAP_LOCKED: u64 = 0x2000;
 
+const EAGAIN: u64 = 11;
 const ENOMEM: u64 = 12;
 const EACCES: u64 = 13;
 const EFAULT: u64 = 14;
@@ -1613,8 +1616,25 @@ fn aliasView(old: u64, newlen: u64, flags: u64, newaddr: u64) u64 {
 
 fn madvise(addr: u64, len0: u64, advice: u64) u64 {
     if (addr & (PAGE - 1) != 0) return neg(EINVAL);
-    if (advice != MADV_DONTNEED) return 0;
-    const hi = addr + up(len0);
+    switch (advice) {
+        // NORMAL RANDOM SEQUENTIAL DONTFORK DOFORK MERGEABLE UNMERGEABLE
+        // HUGEPAGE NOHUGEPAGE DONTDUMP DODUMP WIPEONFORK KEEPONFORK: a
+        // mapping's flags.
+        0, 1, 2, 10...19 => {
+            const n = len0 +% PAGE -% 1 & ~(PAGE - 1);
+            if (n < len0 or addr +% n < addr) return neg(EINVAL);
+            if (n == 0) return 0;
+            return @bitCast(vmflags.advise(ents(), addr, addr + n, advice).?);
+        },
+        MADV_DONTNEED => {},
+        else => return 0,
+    }
+    discard(addr, addr + up(len0));
+    return 0;
+}
+
+// discard gives the private anonymous memory of [addr, hi) fresh pages.
+fn discard(addr: u64, hi: u64) void {
     var a = addr;
     while (a < hi) {
         const i = find(a);
@@ -1633,7 +1653,6 @@ fn madvise(addr: u64, len0: u64, advice: u64) u64 {
         }
         a = end;
     }
-    return 0;
 }
 
 // msync writes a shared mapping's dirty pages to its file. As on Linux, an
@@ -1773,37 +1792,215 @@ pub fn sharedKey(addr: u64) ?[2]u64 {
 // the images and the main stack, which it placed.
 pub const MapEnt = extern struct { lo: u64, hi: u64, off: u64, aux: u64, attr: u64 };
 
-// maps writes the regions that end above from, in address order, as up to
-// cap entries into out, and sets next to where the following call resumes
-// (0 when done).
+// maps writes the mappings that end above from, in address order, each split
+// where its VMA flags change (vmflags.zig) and carrying them, as up to cap
+// entries into out, and sets next to where the following call resumes (0
+// when done). Besides the regions, they are the heap and the main stack.
 pub fn maps(out: [*]MapEnt, cap: usize, from: u64, next: *u64) u64 {
     acquire();
     defer releaseLock();
+    return mapsLocked(out, cap, from, next, true);
+}
+
+fn mapsLocked(out: [*]MapEnt, cap: usize, from: u64, next: *u64, split: bool) u64 {
     next.* = 0;
-    var n: usize = 0;
-    if (brk_cur > brk_base and brk_base >= from) {
-        out[n] = .{ .lo = brk_base, .hi = up(brk_cur), .off = 0, .aux = 0, .attr = 4 << 8 | PROT_READ | PROT_WRITE };
-        n += 1;
+    var l = Lister{ .out = out, .cap = cap, .from = from, .next = next, .split = split };
+    var xs: [33]MapEnt = undefined;
+    var nx: usize = 0;
+    if (brk_cur > brk_base) {
+        xs[0] = .{ .lo = brk_base, .hi = up(brk_cur), .off = 0, .aux = 0, .attr = 4 << 8 | PROT_READ | PROT_WRITE };
+        nx = 1;
     }
+    if (stack_hi > stack_lo and !anyReg(stack_lo, stack_hi)) {
+        var a = stack_lo;
+        while (a < stack_hi and nx < xs.len) {
+            var mi: MemInfo = undefined;
+            if (NtQueryVirtualMemory(SELF, a, 0, &mi, @sizeOf(MemInfo), null) < 0) break;
+            const end = @min(mi.base + mi.size, stack_hi);
+            if (mi.state != MEM_FREE_STATE) {
+                const prot = if (mi.state == MEM_COMMIT_STATE) linuxProt(mi.protect) else 0;
+                xs[nx] = .{ .lo = a, .hi = end, .off = 0, .aux = 0, .attr = 7 << 8 | prot };
+                nx += 1;
+            }
+            a = end;
+        }
+    }
+    std.sort.insertion(MapEnt, xs[0..nx], {}, entLess);
+    var x: usize = 0;
     for (regs[0..nreg]) |r| {
-        if (r.kind == .free or r.pinned or r.hi <= from) continue;
+        if (r.kind == .free or r.pinned) continue;
         if (r.image and r.mkind == 0) continue;
-        if (n == cap) {
-            next.* = r.lo;
-            break;
+        while (x < nx and xs[x].lo < r.lo) : (x += 1) {
+            if (!l.put(xs[x])) return l.n;
         }
-        if (r.image) {
-            out[n] = .{ .lo = r.lo, .hi = r.hi, .off = r.off, .aux = 0, .attr = @as(u64, r.mkind) << 8 | (r.prot & 7) };
-            n += 1;
-            continue;
-        }
-        const view = r.kind == .view or r.kind == .eof or r.hot;
-        const shared: u64 = if (view and !r.cow and (r.prot & PROT_WRITE != 0 or !r.file)) 8 else 0;
-        const kind: u64 = if (r.vdso) 8 else if (r.file or r.name != 0) 2 else 1;
-        out[n] = .{ .lo = r.lo, .hi = r.hi, .off = if (view or r.name != 0) r.off else 0, .aux = r.name, .attr = kind << 8 | shared | (r.prot & 7) };
-        n += 1;
+        const e: MapEnt = if (r.image) .{ .lo = r.lo, .hi = r.hi, .off = r.off, .aux = 0, .attr = @as(u64, r.mkind) << 8 | (r.prot & 7) } else blk: {
+            const view = r.kind == .view or r.kind == .eof or r.hot;
+            const shared: u64 = if (view and !r.cow and (r.prot & PROT_WRITE != 0 or !r.file)) 8 else 0;
+            const kind: u64 = if (r.vdso) 8 else if (r.file or r.name != 0) 2 else 1;
+            break :blk .{ .lo = r.lo, .hi = r.hi, .off = if (view or r.name != 0) r.off else 0, .aux = r.name, .attr = kind << 8 | shared | (r.prot & 7) };
+        };
+        if (!l.put(e)) return l.n;
     }
-    return n;
+    while (x < nx) : (x += 1) {
+        if (!l.put(xs[x])) return l.n;
+    }
+    return l.n;
+}
+
+fn entLess(_: void, a: MapEnt, b: MapEnt) bool {
+    return a.lo < b.lo;
+}
+
+fn anyReg(lo: u64, hi: u64) bool {
+    for (regs[0..nreg]) |r| {
+        if (r.kind != .free and r.lo < hi and lo < r.hi) return true;
+    }
+    return false;
+}
+
+// Lister writes maps' entries, those that end above from.
+const Lister = struct {
+    out: [*]MapEnt,
+    cap: usize,
+    from: u64,
+    next: *u64,
+    split: bool,
+    n: usize = 0,
+
+    // put writes e, split where its flags change when l.split; false once
+    // out is full.
+    fn put(l: *Lister, e: MapEnt) bool {
+        const k = e.attr >> 8;
+        const filed = k == 2 or k == 5 or k == 6;
+        var a = e.lo;
+        while (a < e.hi) {
+            const b = if (l.split) vmflags.edge(a, e.hi) else e.hi;
+            if (b > l.from) {
+                if (l.n == l.cap) {
+                    l.next.* = a;
+                    return false;
+                }
+                var p = e;
+                p.lo = a;
+                p.hi = b;
+                if (filed) p.off = e.off + (a - e.lo);
+                if (l.split) p.attr |= vmflags.at(a) << vmflags.SHIFT;
+                l.out[l.n] = p;
+                l.n += 1;
+            }
+            a = b;
+        }
+        return true;
+    }
+};
+
+// linuxProt is the Linux PROT_* form of a host page protection.
+fn linuxProt(p: u32) u64 {
+    return switch (p & 0xff) {
+        0x02 => PROT_READ,
+        0x04, 0x08 => PROT_READ | PROT_WRITE,
+        0x10 => PROT_EXEC,
+        0x20 => PROT_READ | PROT_EXEC,
+        0x40, 0x80 => PROT_READ | PROT_WRITE | PROT_EXEC,
+        else => 0,
+    };
+}
+
+// The main stack, which the supervisor allocated outside the areas.
+var stack_lo: u64 = 0;
+var stack_hi: u64 = 0;
+
+pub fn noteStack(lo: u64, hi: u64) void {
+    stack_lo = lo;
+    stack_hi = hi;
+}
+
+// ---- locked memory and the flags madvise sets, kept as vmflags.zig keeps
+// them under the lock. What the caller may lock is the supervisor's to say
+// (LC_MEMLOCK). Committed memory has its backing already, so locking faults
+// nothing in.
+
+const LC_MEMLOCK: u64 = 0x4c430041; // () -> RLIMIT_MEMLOCK bytes the caller may lock, vmflags.UNLIMITED, or -EPERM
+
+var ent_buf: [MAXREG + 64]MapEnt = undefined;
+
+// ents lists every mapping in address order. lock held.
+fn ents() []const vmflags.Ent {
+    var next: u64 = 0;
+    const n = mapsLocked(&ent_buf, ent_buf.len, 0, &next, false);
+    return @ptrCast(ent_buf[0..n]);
+}
+
+fn memlock() i64 {
+    return @bitCast(root.request(LC_MEMLOCK, .{ 0, 0, 0, 0, 0, 0 }));
+}
+
+fn lockCall(nr: u64, a: [6]u64) u64 {
+    if (nr == NR.mlock2 and a[2] & ~@as(u64, 1) != 0) return neg(EINVAL);
+    const limit: i64 = if (nr == NR.munlock or nr == NR.munlockall) 0 else memlock();
+    acquire();
+    defer releaseLock();
+    const r: i64 = switch (nr) {
+        NR.mlock => vmflags.mlock(ents(), a[0], a[1], vmflags.LOCKED, limit, PAGE),
+        NR.mlock2 => vmflags.mlock(ents(), a[0], a[1], vmflags.LOCKED | (if (a[2] != 0) vmflags.ONFAULT else 0), limit, PAGE),
+        NR.munlock => vmflags.munlock(ents(), a[0], a[1], PAGE),
+        NR.mlockall => vmflags.mlockall(ents(), a[0], limit, PAGE),
+        else => blk: {
+            vmflags.munlockall();
+            break :blk 0;
+        },
+    };
+    return @bitCast(r);
+}
+
+// prelock checks what a call that maps memory may lock, as do_mmap does
+// MAP_LOCKED and mlockall(MCL_FUTURE)'s lock (mlock_future_ok), brk its
+// growth and mremap a locked mapping's (vma_to_resize), and sets lk to the
+// lock flags a new mapping takes. Non-null is the call's answer.
+fn prelock(nr: u64, a: [6]u64, lk: *u64) ?u64 {
+    if (nr != NR.mmap and nr != NR.brk and nr != NR.mremap) return null;
+    acquire();
+    const def = vmflags.t.def;
+    const f = if (nr == NR.mremap) vmflags.at(a[0]) else 0;
+    const cur = brk_cur;
+    releaseLock();
+    const explicit = nr == NR.mmap and a[3] & MAP_LOCKED != 0;
+    var grow: u64 = 0;
+    if (nr == NR.mmap) {
+        if (!explicit and def & vmflags.LOCKED == 0) return null;
+    } else if (nr == NR.brk) {
+        if (def & vmflags.LOCKED == 0 or a[0] < brk_base or a[0] > brk_limit) return null;
+        grow = up(a[0]) -| up(cur);
+    } else {
+        if (f & vmflags.LOCKED == 0) return null;
+        grow = (a[2] +% PAGE -% 1 & ~(PAGE - 1)) -| up(a[1]);
+    }
+    if (nr != NR.mmap and grow == 0) return null;
+    const limit = memlock();
+    acquire();
+    defer releaseLock();
+    if (nr == NR.mmap) {
+        const r = vmflags.mapLock(explicit, a[1], limit, PAGE);
+        if (r < 0) return @bitCast(r);
+        lk.* = @intCast(r);
+    } else if (!vmflags.fits(grow, limit, PAGE)) return if (nr == NR.brk) brk_cur else neg(EAGAIN);
+    return null;
+}
+
+// forkDone takes a fork child's MADV_DONTFORK ranges away and gives its
+// MADV_WIPEONFORK ranges fresh memory, as dup_mmap does, once it has checked
+// in; the rest of its flags it keeps, but the locks.
+pub fn forkDone() void {
+    acquire();
+    defer releaseLock();
+    var i: usize = 0;
+    while (i < vmflags.t.n) : (i += 1) {
+        const r = vmflags.t.r[i];
+        if (r.f & vmflags.DONTCOPY != 0) {
+            _ = unmapRange(r.lo, r.hi);
+        } else if (r.f & vmflags.WIPE != 0) discard(r.lo, r.hi);
+    }
+    vmflags.forked();
 }
 
 // lockAll and unlockAll hold the region table across a fork, so the child's
@@ -3675,8 +3872,8 @@ pub fn cloned() void {
 
 // The memory syscalls' numbers: x86-64's own, or asm-generic on arm64.
 const NR = switch (@import("builtin").cpu.arch) {
-    .aarch64 => .{ .mmap = 222, .mprotect = 226, .munmap = 215, .brk = 214, .mremap = 216, .msync = 227, .madvise = 233, .shmat = 196, .shmdt = 197 },
-    else => .{ .mmap = 9, .mprotect = 10, .munmap = 11, .brk = 12, .mremap = 25, .msync = 26, .madvise = 28, .shmat = 30, .shmdt = 67 },
+    .aarch64 => .{ .mmap = 222, .mprotect = 226, .munmap = 215, .brk = 214, .mremap = 216, .msync = 227, .madvise = 233, .shmat = 196, .shmdt = 197, .mlock = 228, .munlock = 229, .mlockall = 230, .munlockall = 231, .mlock2 = 284 },
+    else => .{ .mmap = 9, .mprotect = 10, .munmap = 11, .brk = 12, .mremap = 25, .msync = 26, .madvise = 28, .shmat = 30, .shmdt = 67, .mlock = 149, .munlock = 150, .mlockall = 151, .munlockall = 152, .mlock2 = 325 },
 };
 
 // The reads the supervisor serves into guest memory, and the size of the
@@ -3782,16 +3979,32 @@ fn writablePrefix(a: u64, n: u64) u64 {
 // serve answers the memory syscalls; null for any other.
 pub fn serve(nr: u64, a: [6]u64) ?u64 {
     switch (nr) {
+        NR.mlock, NR.munlock, NR.mlock2, NR.mlockall, NR.munlockall => return lockCall(nr, a),
         NR.mmap, NR.mprotect, NR.munmap, NR.brk, NR.mremap, NR.msync, NR.madvise, NR.shmat, NR.shmdt => {},
         else => return null,
     }
+    var lk: u64 = 0;
+    if (prelock(nr, a, &lk)) |e| return e;
     acquire();
+    const brk_was = up(brk_cur);
     const r = serveLocked(nr, a);
     if (@as(i64, @bitCast(r)) >= 0) switch (nr) {
-        NR.mmap => if (a[3] & MAP_FIXED != 0) shmvma.cut(r, r + up(a[1])),
-        NR.munmap => shmvma.cut(a[0], a[0] +% up(a[1])),
+        NR.mmap => {
+            if (a[3] & MAP_FIXED != 0) shmvma.cut(r, r + up(a[1]));
+            _ = vmflags.mapped(r, r + up(a[1]), lk);
+        },
+        NR.munmap => {
+            shmvma.cut(a[0], a[0] +% up(a[1]));
+            vmflags.cut(a[0], a[0] +% up(a[1]));
+        },
         NR.mprotect => shmvma.protect(a[0], a[0] +% up(a[1]), a[2]),
-        NR.mremap => shmvma.remap(a[0], a[1], a[2], a[3], r, PAGE),
+        NR.mremap => {
+            shmvma.remap(a[0], a[1], a[2], a[3], r, PAGE);
+            vmflags.remap(a[0], a[1], a[2], a[3], r, PAGE);
+        },
+        NR.brk => if (up(brk_cur) > brk_was) {
+            _ = vmflags.mapped(brk_was, up(brk_cur), 0);
+        } else if (up(brk_cur) < brk_was) vmflags.cut(up(brk_cur), brk_was),
         else => {},
     };
     switch (nr) {
@@ -3897,6 +4110,7 @@ fn shmat(shmid: u64, addr_in: u64, flg: u64) u64 {
     regs[find(lo)].shm = c;
     shmvma.cut(lo, lo + n);
     shmvma.attach(lo, lo + n, prot, c, n);
+    _ = vmflags.mapped(lo, lo + n, 0);
     return lo;
 }
 
@@ -3905,6 +4119,7 @@ fn shmat(shmid: u64, addr_in: u64, flg: u64) u64 {
 fn shmdt(addr: u64) u64 {
     const rs = shmvma.detach(addr) orelse return neg(EINVAL);
     for (rs) |e| _ = unmapRange(e.lo, e.hi);
+    for (rs) |e| vmflags.cut(e.lo, e.hi);
     for (rs) |e| shmvma.cut(e.lo, e.hi);
     return 0;
 }
