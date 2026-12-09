@@ -554,7 +554,8 @@ func (g *dguest) sigFork(child *dguest) {
 	sr.dropMem(child.slot)
 	o := tOff(g.slot)
 	ss := [3]uint64{sr.ld(o + stSsSp), sr.ld(o + stSsSize), uint64(atomic.LoadUint32(sr.p32(o + stSsFlags)))}
-	sr.initThread(child.slot, child.slot, child.pid, child.pid, sr.ld(o+stMask), ss)
+	own := child.nsPid(child.pid)
+	sr.initThread(child.slot, child.slot, own, own, sr.ld(o+stMask), ss)
 	t := newSigThread(child.pid, child.pid, child.slot)
 	cp := newSigProc(child.pid, child.slot, g.tgid, t)
 	sr.sq.Lock()
@@ -587,7 +588,7 @@ func (g *dguest) sigClone(child *dguest) {
 	if p == nil {
 		return
 	}
-	sr.initThread(child.slot, p.slot, child.pid, g.tgid, sr.ld(tOff(g.slot)+stMask), [3]uint64{})
+	sr.initThread(child.slot, p.slot, child.nsPid(child.pid), g.nsPid(g.tgid), sr.ld(tOff(g.slot)+stMask), [3]uint64{})
 	t := newSigThread(child.pid, g.tgid, child.slot)
 	sr.mu.Lock()
 	p.threads = append(p.threads, t)
@@ -626,8 +627,8 @@ func (g *dguest) sigExec() {
 
 // sigTakeOver follows takeOverGroup in the signal registry: thread tid execs,
 // the process's other threads are gone, and it goes on as the leader, its tid
-// the process's. Its pending set goes with it.
-func (fs *dfs) sigTakeOver(tid, tgid int) {
+// the process's (shown, in its pid namespace). Its pending set goes with it.
+func (fs *dfs) sigTakeOver(tid, tgid, shown int) {
 	sr := fs.sigs()
 	sr.mu.Lock()
 	defer sr.mu.Unlock()
@@ -655,8 +656,8 @@ func (fs *dfs) sigTakeOver(tid, tgid int) {
 	sr.sq.Unlock()
 	o := tOff(me.slot)
 	atomic.StoreUint32(sr.p32(o+stProc), uint32(me.slot))
-	atomic.StoreUint32(sr.p32(o+stTid), uint32(tgid))
-	atomic.StoreUint32(sr.p32(o+stTgid), uint32(tgid))
+	atomic.StoreUint32(sr.p32(o+stTid), uint32(shown))
+	atomic.StoreUint32(sr.p32(o+stTgid), uint32(shown))
 	p.threads = []*sigThread{nt}
 	sr.threads[tgid] = nt
 }

@@ -255,6 +255,7 @@ func (g *dguest) takeOverGroup() []retiree {
 	if fs.tracing != nil {
 		fs.tracing.takeOver(g, old)
 	}
+	shown := ps.ns.seen(ps)
 	fs.mu.Unlock()
 	var held []retiree
 	for _, w := range wakes {
@@ -263,7 +264,7 @@ func (g *dguest) takeOverGroup() []retiree {
 			held = append(held, retiree{w.ch, w.slot})
 		}
 	}
-	fs.sigTakeOver(old, ps.tgid)
+	fs.sigTakeOver(old, ps.tgid, shown)
 	sendDeaths(fs, deaths)
 	return held
 }
