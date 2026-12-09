@@ -35,7 +35,8 @@ type netAddr struct {
 	label  string // "": the interface's name
 	scope  uint8
 	sec    bool
-	lpfx   bool // a loopback's primary whose prefix is a local route (fib_add_ifaddr)
+	lpfx   bool   // a loopback's primary whose prefix is a local route (fib_add_ifaddr)
+	seq    uint64 // when it was added (netModel.seq)
 }
 
 // addr4 is IPv4 address a's ifa_address: its peer's, else its own.
@@ -67,6 +68,9 @@ type netLink struct {
 	host   bool           // a snapshot of a real host interface, flags as the host reports them
 	ready  bool           // addrconf configured it since it came up (IF_READY)
 	v6off  int            // its disable_ipv6
+	upSeq  uint64         // when it last came up (netModel.seq)
+	llSeq  uint64         // when addrconf gave it fe80::/64 (ready)
+	mSeq   uint64         // when it gained IPv6's multicast route, 0 for none (addrconf_add_mroute)
 }
 
 func addrKey(family int, ip []byte) string { return string(rune(family)) + string(ip) }
@@ -83,6 +87,8 @@ type netRoute struct {
 	scope    uint8
 	proto    uint8
 	rtype    uint8
+	prefsrc  []byte
+	seq      uint64 // when it was added (netModel.seq)
 }
 
 // netModel is one netns's interfaces and routes.
@@ -90,10 +96,11 @@ type netModel struct {
 	links   []*netLink
 	routes  []netRoute
 	nextIdx int32
-	used    *int // the run's netlink model bytes (nlBudget)
-	v6all   int  // conf/all/disable_ipv6
-	v6dflt  int  // conf/default/disable_ipv6, a new link's
-	local   bool // its IPv4 local table exists (fib_new_table): it was given an IPv4 address or local route
+	used    *int   // the run's netlink model bytes (nlBudget)
+	v6all   int    // conf/all/disable_ipv6
+	v6dflt  int    // conf/default/disable_ipv6, a new link's
+	local   bool   // its IPv4 local table exists (fib_new_table): it was given an IPv4 address or local route
+	seq     uint64 // counts changes, so routes that share a prefix keep the order they were added in
 }
 
 // A run's netlink models (interfaces, addresses and routes, and the nftables
@@ -304,6 +311,11 @@ func (m *netModel) addAddr(l *netLink, a netAddr) lxErrno {
 		l.has = map[string]int{}
 	}
 	m.local = m.local || a.family == lxAFInet
+	m.seq++
+	a.seq = m.seq
+	if a.family == lxAFInet6 && !l.loop && l.mSeq == 0 {
+		l.mSeq = m.seq // inet6_addr_add's addrconf_add_dev
+	}
 	l.has[k]++
 	a.ip = append([]byte(nil), a.ip...)
 	l.addrs = append(l.addrs[:pos], append([]netAddr{a}, l.addrs[pos:]...)...)
@@ -429,8 +441,12 @@ func (m *netModel) delAddr(l *netLink, i int) {
 	l.addrs = kept
 }
 
-// dropFamily removes every address of family from l.
+// dropFamily removes every address of family from l, and with IPv6's its
+// routes (addrconf_ifdown).
 func (m *netModel) dropFamily(l *netLink, family int) {
+	if family == lxAFInet6 {
+		l.mSeq = 0
+	}
 	for i := len(l.addrs) - 1; i >= 0; i-- {
 		if l.addrs[i].family == family {
 			l.unhas(&l.addrs[i])
@@ -572,6 +588,10 @@ func (n *dnet) devFlags(m *netModel, l *netLink) uint32 {
 func (m *netModel) changeFlags(l *netLink, flags uint32) lxErrno {
 	was := l.flags
 	l.flags = l.flags&^iffChangeable | flags&iffChangeable
+	if was&lxIffUp == 0 && l.flags&lxIffUp != 0 {
+		m.seq++
+		l.upSeq = m.seq
+	}
 	switch {
 	case was&lxIffUp == 0 && l.flags&lxIffUp != 0 && l.loop:
 		for i := range l.addrs {
@@ -600,6 +620,11 @@ func (n *dnet) addrconf(m *netModel, l *netLink) {
 		return
 	}
 	l.ready = true
+	m.seq++
+	l.llSeq = m.seq
+	if !l.loop && l.mSeq == 0 {
+		l.mSeq = m.seq
+	}
 	a := netAddr{family: lxAFInet6, ip: make([]byte, 16), prefix: 64}
 	switch {
 	case l.loop:
@@ -779,7 +804,9 @@ const (
 	rtaOif      = 4
 	rtaGateway  = 5
 	rtaPriority = 6
+	rtaPrefsrc  = 7
 	rtaTable    = 15
+	rtaPref     = 20
 
 	rtTableMain    = 254
 	rtTableLocal   = 255
@@ -793,7 +820,9 @@ const (
 	rtnMulticast   = 5
 	rtnUnreachable = 7
 	rtnProhibit    = 8
+	rtProtoKernel  = 2
 	rtProtoStatic  = 4
+	rtTableCompat  = 252
 )
 
 // nlModeled answers one routing-netlink message from the model of netns (the
@@ -1175,6 +1204,8 @@ func (n *dnet) nlConfigure(m *netModel, typ, nlFlags uint16, body []byte) lxErrn
 		if !nlCharge(m.used, nlRouteCost) {
 			return lxENOMEM
 		}
+		m.seq++
+		r.seq = m.seq
 		m.routes = append(m.routes, r)
 		return 0
 	}
@@ -1307,48 +1338,23 @@ func (g *dguest) nlModelAddrs(m *netModel, seq, pid uint32, family int) [][]byte
 	return msgs
 }
 
-// nlModelRoutes serializes the model's routes as RTM_NEWROUTE dump messages.
+// nlModelRoutes serializes the model's routes as RTM_NEWROUTE dump messages,
+// as inet_dump_fib and inet6_dump_fib do: IPv4's, then IPv6's, for a family
+// with no routes of its own (rtnl_dump_all).
 func (g *dguest) nlModelRoutes(m *netModel, seq, pid uint32, family int) [][]byte {
+	var fams []int
+	switch family {
+	case lxAFInet, lxAFInet6:
+		fams = []int{family}
+	case rtnlFamilyIPMR, rtnlFamilyIP6MR:
+	default:
+		fams = []int{lxAFInet, lxAFInet6}
+	}
 	var msgs [][]byte
-	for _, r := range m.routes {
-		if family != 0 && family != r.family {
-			continue
+	for _, f := range fams {
+		for _, r := range m.fibRoutes(f) {
+			msgs = append(msgs, nlMsg(rtmNewroute, nlmFMulti, seq, pid, r.rtmsg()))
 		}
-		table := byte(r.table)
-		if r.table > 255 {
-			table = rtTableMain
-		}
-		proto := r.proto
-		if proto == 0 {
-			proto = rtProtoStatic
-		}
-		rtype := r.rtype
-		if rtype == 0 {
-			rtype = rtnUnicast
-		}
-		b := []byte{byte(r.family), r.dstLen, 0, 0, table, proto, r.scope, rtype, 0, 0, 0, 0} // struct rtmsg
-		if r.dst != nil {
-			b = append(b, rtattr(rtaDst, r.dst)...)
-		}
-		if r.gateway != nil {
-			b = append(b, rtattr(rtaGateway, r.gateway)...)
-		}
-		if r.oif != 0 {
-			var o [4]byte
-			put32(o[:], uint32(r.oif))
-			b = append(b, rtattr(rtaOif, o[:])...)
-		}
-		if r.priority != 0 {
-			var p [4]byte
-			put32(p[:], r.priority)
-			b = append(b, rtattr(rtaPriority, p[:])...)
-		}
-		if r.table > 255 {
-			var t [4]byte
-			put32(t[:], r.table)
-			b = append(b, rtattr(rtaTable, t[:])...)
-		}
-		msgs = append(msgs, nlMsg(rtmNewroute, nlmFMulti, seq, pid, b))
 	}
 	return msgs
 }

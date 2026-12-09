@@ -709,6 +709,9 @@ func (g *dguest) reopen(d *dfile, flags int64) (*dfile, lxErrno) {
 
 // openNsFile is the nsfs file the magic link n at loc opens, reached at gp.
 func (g *dguest) openNsFile(loc namespace.Loc, n *pnode, gp string) (*dfile, lxErrno) {
+	if ol, ok := loc.Node.(core.ObjectLinker); ok {
+		loc.Node = ol.LinkedObject()
+	}
 	d := &dfile{gp: gp, stub: -1, mem: &memFile{n: n, id: loc.Node.ID(), name: path.Base(gp), rd: true}, spec: loc}
 	if isNsLink(n) && isNetLink(n) && (n.pins || g.mayEnterNetns(n.netns)) && !d.netPin.hold(g.dfs, n.netns) {
 		return nil, lxENOENT // the namespace the walk found has ended

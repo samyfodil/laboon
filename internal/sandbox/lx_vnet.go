@@ -610,6 +610,15 @@ func (g *dguest) vconnect(d *dfile, raw []byte) int64 {
 		defer sk.mu.Unlock()
 		return g.vsynAgain(d, s)
 	}
+	if sk.pending {
+		sk.pending = false // __inet_stream_connect: SS_CONNECTING, now established
+		sk.mu.Unlock()
+		return 0
+	}
+	if sk.peer != nil {
+		sk.mu.Unlock()
+		return sErr(lxEISCONN)
+	}
 	ip, port, v6, e := vaddrOf(raw, sk, true)
 	sk.mu.Unlock()
 	if e != 0 {
@@ -661,11 +670,29 @@ func (g *dguest) vconnect(d *dfile, raw []byte) int64 {
 		return g.vsynStart(d, t)
 	}
 	sk.mu.Unlock()
+	// A nonblocking connect returns before the handshake, which the SYN's
+	// delivery ends: EINPROGRESS, then the socket is connected or refused.
+	nonblock := d.nonblock.Load()
 	reachable, err := n.vreach(d, t)
 	if !reachable {
+		if nonblock {
+			sk.mu.Lock()
+			defer sk.mu.Unlock()
+			sk.syn = endedSyn(lxECONNREFUSED)
+			sk.name = vName(sk.family, t.src.ip, t.src.port, t.src.v6)
+			return sErr(lxEINPROGRESS)
+		}
 		return sErr(lxECONNREFUSED)
 	}
 	if err == unix.EINPROGRESS || err == unix.EAGAIN {
+		if nonblock { // the listener's queue is full: the SYN is dropped
+			n.mu.Lock()
+			delete(n.vconns, sk.unlink)
+			n.mu.Unlock()
+			sk.mu.Lock()
+			defer sk.mu.Unlock()
+			return g.vsynStart(d, t)
+		}
 		err = g.awaitConnect(d)
 	}
 	if err != nil {
@@ -676,7 +703,11 @@ func (g *dguest) vconnect(d *dfile, raw []byte) int64 {
 	}
 	sk.mu.Lock()
 	t.connected(sk)
+	sk.pending = nonblock
 	sk.mu.Unlock()
+	if nonblock {
+		return sErr(lxEINPROGRESS)
+	}
 	return 0
 }
 
@@ -711,15 +742,18 @@ func (t vconnTarget) connected(sk *dsock) {
 	sk.name = vName(sk.family, t.src.ip, t.src.port, t.src.v6) // bound to a wildcard, it is now at the source its route picked
 }
 
-// vsynStart leaves d's connect to t in SYN_SENT, its SYN dropped by the down
-// loopback: each retransmission that finds the loopback up reaches t, and
-// the connect then ends, connected or refused. A nonblocking connect returns
-// EINPROGRESS; a blocking one waits (vsynWait). sk.mu held.
+// vsynStart leaves d's connect to t in SYN_SENT, its SYN dropped by a down
+// loopback or a listener's full queue: each retransmission that finds the
+// loopback up reaches t, and the connect then ends, connected or refused. A
+// nonblocking connect returns EINPROGRESS; a blocking one waits (vsynWait).
+// sk.mu held.
 func (g *dguest) vsynStart(d *dfile, t vconnTarget) int64 {
 	sk, n := d.sk, g.netState()
 	sk.syn = newSynSent(func() func() { sk.mu.Lock(); return sk.mu.Unlock }, func(s *synSent) bool {
-		if drop, e := n.loopRoute(sk.netns, t.dst, t.v6); drop || e != 0 {
-			return false
+		if t.v6 || loopback4(t.dst) {
+			if drop, e := n.loopRoute(sk.netns, t.dst, t.v6); drop || e != 0 {
+				return false
+			}
 		}
 		reachable, err := n.vreach(d, t)
 		switch {
@@ -734,7 +768,7 @@ func (g *dguest) vsynStart(d *dfile, t vconnTarget) int64 {
 			s.end(osErrno(err))
 		default:
 			t.connected(sk)
-			sk.syn = nil
+			sk.syn, sk.pending = nil, true
 			s.end(0)
 		}
 		return true
@@ -793,6 +827,7 @@ func (g *dguest) vsynWait(d *dfile, s *synSent, timedOut lxErrno) int64 {
 		}
 		return sErr(lxECONNABORTED)
 	}
+	sk.pending = false
 	return 0
 }
 

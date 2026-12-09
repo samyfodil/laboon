@@ -119,7 +119,7 @@ func (g *dguest) procGlobals(ns *pidns) []pchild {
 		{"vmstat", pfile(procVmstat)},
 		{"sys", pdir(g.procSysKids)},
 		{"sysvipc", pdir(sysvipcKids)},
-		{"net", procNet()},
+		{"net", plink("self/net")},
 	}
 }
 
@@ -454,6 +454,7 @@ func (g *dguest) pidDir(ns *pidns, t *dguest, task bool) *pnode {
 			{"gid_map", g.idMapNode(t, true)},
 			{"setgroups", g.setgroupsNode(t)},
 			{"ns", goneWith(g.nsDir(t), gone)},
+			{"net", goneWith(procNet(t), gone)},
 			{"personality", pstr("00000000\n")},
 			{"wchan", pstr("0")},
 			{"io", pstr("rchar: 0\nwchar: 0\nsyscr: 0\nsyscw: 0\nread_bytes: 0\nwrite_bytes: 0\ncancelled_write_bytes: 0\n")},

@@ -52,6 +52,14 @@ func newSynSent(lock func() func(), retransmit func(s *synSent) bool, timedOut f
 	return s
 }
 
+// endedSyn is a handshake that already failed with e: its SYN was answered
+// with a reset before the connect returned.
+func endedSyn(e lxErrno) *synSent {
+	s := &synSent{done: make(chan struct{}), ended: true, failed: true, err: e}
+	close(s.done)
+	return s
+}
+
 // end ends the connect, connected for e 0, else failed with e. Lock held.
 func (s *synSent) end(e lxErrno) {
 	if s.ended {

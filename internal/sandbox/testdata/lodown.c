@@ -20,13 +20,25 @@
 //   until a retransmission (1 s after it) finds lo up and connects, or is
 //   refused, which closes the socket: its poll has ERR until SO_ERROR takes
 //   ECONNREFUSED, a read ends, a write is EPIPE, and a connect ECONNABORTED;
+// - a nonblocking TCP connect over an up lo returns before the handshake:
+//   EINPROGRESS, then poll has OUT and SO_ERROR nothing, a second connect
+//   returns 0 and a third EISCONN; one to a port no one listens on is
+//   refused: poll has ERR until SO_ERROR takes ECONNREFUSED, or a connect
+//   does, and the next connect tries again;
 // - /proc/net/if_inet6 lists the namespace's IPv6 addresses (in no promised
 //   order), /proc/net/route the main table's IPv4 routes, among them each up
 //   link's prefix routes, and /proc/net/dev its links;
 // - RTM_GETADDR dumps IPv4's addresses (ifa_list order: primaries by scope,
 //   widest last, secondaries after) before IPv6's (each link's addr_list:
 //   by source scope, widest first, newest first within one), and a family
-//   without addresses of its own dumps both.
+//   without addresses of its own dumps both;
+// - RTM_GETROUTE dumps the routes the addresses give (fib_add_ifaddr: a local
+//   route per IPv4 address, and an up link's prefix and broadcast routes;
+//   addrconf: a local route per IPv6 address, its prefix route, fe80::/64 and
+//   ff00::/8 per configured link), main table before local, each in its
+//   tree's order, IPv4's before IPv6's for a family with no routes of its own;
+// - /proc/<pid>/net and /proc/<pid>/task/<tid>/net show that task's network
+//   namespace, and /proc/net is self/net.
 // Run natively as a user who may make user namespaces (it makes its own
 // network namespaces); laboon runs it as the global root.
 #include "t.h"
@@ -37,10 +49,12 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sched.h>
 #include <stdint.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 
 static int wrf(const char *p, const char *s) {
     int fd = open(p, O_WRONLY);
@@ -401,6 +415,38 @@ static void synSent(void) {
     close(a1), close(a2), close(c), close(c2), close(c3), close(ls);
 }
 
+// nonblock: lo is up.
+static void nonblock(void) {
+    socklen_t l, l6;
+    struct sockaddr_storage s = sa("127.0.0.1", 7021, &l), closed = sa("127.0.0.1", 9, &l), s6 = sa("::1", 7022, &l6);
+    int ls = sock("127.0.0.1", SOCK_STREAM), ls6 = sock("::1", SOCK_STREAM);
+    CHECK(bind(ls, (void *)&s, l) == 0 && listen(ls, 4) == 0 && bind(ls6, (void *)&s6, l6) == 0 && listen(ls6, 4) == 0, "listen");
+    int c = sock("127.0.0.1", SOCK_STREAM | SOCK_NONBLOCK), c6 = sock("::1", SOCK_STREAM | SOCK_NONBLOCK);
+    CHECK(res(connect(c, (void *)&s, l)) == EINPROGRESS, "nonblocking connect");
+    CHECK(res(connect(c6, (void *)&s6, l6)) == EINPROGRESS, "nonblocking connect to ::1");
+    CHECK(pollNow(c, POLLIN | POLLOUT | POLLRDHUP, 5000) == POLLOUT && soError(c) == 0, "connected poll %#x", pollNow(c, POLLIN | POLLOUT, 0));
+    CHECK(pollNow(c6, POLLOUT, 5000) == POLLOUT && soError(c6) == 0, "connected to ::1");
+    CHECK(res(connect(c, (void *)&s, l)) == 0, "connect once connected");
+    CHECK(res(connect(c, (void *)&s, l)) == EISCONN, "connect again");
+    int a = accept(ls, 0, 0);
+    char b[4];
+    CHECK(a >= 0 && send(c, "ping", 4, 0) == 4 && read(a, b, 4) == 4 && !memcmp(b, "ping", 4), "connection");
+    close(a), close(c), close(c6), close(ls), close(ls6);
+
+    int want = POLLIN | POLLOUT | POLLERR | POLLHUP | POLLRDHUP;
+    c = sock("127.0.0.1", SOCK_STREAM | SOCK_NONBLOCK);
+    CHECK(res(connect(c, (void *)&closed, l)) == EINPROGRESS, "nonblocking connect to a closed port");
+    CHECK(pollNow(c, POLLIN | POLLOUT | POLLRDHUP, 5000) == want, "refused poll %#x", pollNow(c, POLLIN | POLLOUT | POLLRDHUP, 0));
+    CHECK(res(connect(c, (void *)&closed, l)) == ECONNREFUSED, "connect takes the refusal");
+    CHECK(soError(c) == 0, "SO_ERROR after the connect took it");
+    CHECK(res(connect(c, (void *)&closed, l)) == EINPROGRESS, "connect tries again");
+    CHECK(pollNow(c, POLLIN | POLLOUT | POLLRDHUP, 5000) == want, "refused again poll %#x", pollNow(c, POLLIN | POLLOUT | POLLRDHUP, 0));
+    CHECK(soError(c) == ECONNREFUSED, "refused SO_ERROR");
+    CHECK(pollNow(c, POLLIN | POLLOUT | POLLRDHUP, 0) == (want & ~POLLERR), "refused poll after SO_ERROR");
+    CHECK(read(c, b, 1) == 0, "refused read");
+    close(c);
+}
+
 // localTable: in another new namespace, an IPv4 address on lo, down, makes
 // the local table, which holds that address but not 127/8.
 static void localTable(void) {
@@ -491,6 +537,173 @@ static void procNet(int d1) {
     CHECK(!strcmp(got, "lo d0 d1 "), "dev: %s", got);
 }
 
+static const char *rtype(int t) {
+    static const char *n[] = {"unspec", "unicast", "local", "broadcast", "anycast", "multicast"};
+    return t >= 0 && t < 6 ? n[t] : "other";
+}
+
+// routes lists the routes RTM_GETROUTE of family dumps, a line each:
+// type table dst/len oif scope protocol, its source and metric where it has
+// them; a link-local address reads ll.
+static void routes(int family, char *out, size_t len) {
+    struct {
+        struct nlmsghdr h;
+        struct rtmsg m;
+    } q = {{sizeof q, RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, ++seq}, {.rtm_family = family}};
+    out[0] = 0;
+    if (send(nl, &q, sizeof q, 0) < 0) return;
+    char buf[16384];
+    for (;;) {
+        int n = recv(nl, buf, sizeof buf, 0);
+        if (n < 0) return;
+        for (struct nlmsghdr *h = (void *)buf; NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
+            if (h->nlmsg_type != RTM_NEWROUTE) return;
+            struct rtmsg *m = NLMSG_DATA(h);
+            int al = RTM_PAYLOAD(h), oif = 0, hasm = 0;
+            unsigned metric = 0, table = 0;
+            char dst[INET6_ADDRSTRLEN] = "", src[INET6_ADDRSTRLEN] = "";
+            for (struct rtattr *a = RTM_RTA(m); RTA_OK(a, al); a = RTA_NEXT(a, al)) {
+                switch (a->rta_type) {
+                case RTA_DST: inet_ntop(m->rtm_family, RTA_DATA(a), dst, sizeof dst); break;
+                case RTA_PREFSRC: inet_ntop(m->rtm_family, RTA_DATA(a), src, sizeof src); break;
+                case RTA_OIF: oif = *(int *)RTA_DATA(a); break;
+                case RTA_TABLE: table = *(unsigned *)RTA_DATA(a); break;
+                case RTA_PRIORITY: metric = *(unsigned *)RTA_DATA(a), hasm = 1; break;
+                }
+            }
+            if (!strncmp(dst, "fe80:", 5) && m->rtm_dst_len == 128) strcpy(dst, "ll");
+            char *o = out + strlen(out);
+            size_t left = len - strlen(out);
+            int k = snprintf(o, left, "%s %u/%u %s/%d %d %d %d", rtype(m->rtm_type), m->rtm_table, table, dst, m->rtm_dst_len, oif,
+                             m->rtm_scope, m->rtm_protocol);
+            if (*src) k += snprintf(o + k, left - k, " src %s", src);
+            if (hasm) k += snprintf(o + k, left - k, " metric %u", metric);
+            snprintf(o + k, left - k, "\n");
+        }
+    }
+}
+
+// fib checks the route dumps after order: lo (1) and d1 up, d0 down.
+static void fib(int d1) {
+    static char b[8192], want4[4096], want6[4096], all[8192];
+    snprintf(want4, sizeof want4,
+             "unicast 254/254 10.0.0.0/24 %d 253 2 src 10.0.0.1\n"
+             "unicast 254/254 10.1.0.0/16 %d 253 2 src 10.1.0.1\n"
+             "unicast 254/254 10.2.0.0/16 %d 253 2 src 10.2.0.1\n"
+             "local 255/255 10.0.0.1/32 %d 254 2 src 10.0.0.1\n"
+             "local 255/255 10.0.0.2/32 %d 254 2 src 10.0.0.1\n"
+             "broadcast 255/255 10.0.0.255/32 %d 253 2 src 10.0.0.1\n"
+             "local 255/255 10.1.0.1/32 %d 254 2 src 10.1.0.1\n"
+             "broadcast 255/255 10.1.255.255/32 %d 253 2 src 10.1.0.1\n"
+             "local 255/255 10.2.0.1/32 %d 254 2 src 10.2.0.1\n"
+             "broadcast 255/255 10.2.255.255/32 %d 253 2 src 10.2.0.1\n"
+             "local 255/255 127.0.0.0/8 1 254 2 src 127.0.0.1\n"
+             "local 255/255 127.0.0.1/32 1 254 2 src 127.0.0.1\n"
+             "broadcast 255/255 127.255.255.255/32 1 253 2 src 127.0.0.1\n",
+             d1, d1, d1, d1, d1, d1, d1, d1, d1, d1);
+    routes(AF_INET, b, sizeof b);
+    CHECK(!strcmp(b, want4), "IPv4 routes:\n%swant\n%s", b, want4);
+    snprintf(want6, sizeof want6,
+             "unicast 254/254 2001:db8::/64 1 0 2 metric 256\n"
+             "unicast 254/254 2001:db8::/64 %d 0 2 metric 256\n"
+             "unicast 254/254 fd00::/64 %d 0 2 metric 256\n"
+             "unicast 254/254 fe80::/64 %d 0 2 metric 256\n"
+             "unicast 254/254 fec0::/64 %d 0 2 metric 256\n"
+             "local 255/255 ::1/128 1 0 2 metric 0\n"
+             "local 255/255 2001:db8::1/128 %d 0 2 metric 0\n"
+             "local 255/255 2001:db8::2/128 %d 0 2 metric 0\n"
+             "local 255/255 2001:db8::5/128 1 0 2 metric 0\n"
+             "local 255/255 fd00::1/128 %d 0 2 metric 0\n"
+             "local 255/255 ll/128 %d 0 2 metric 0\n"
+             "local 255/255 fec0::1/128 %d 0 2 metric 0\n"
+             "multicast 255/255 ff00::/8 %d 0 2 metric 256\n",
+             d1, d1, d1, d1, d1, d1, d1, d1, d1, d1);
+    routes(AF_INET6, b, sizeof b);
+    CHECK(!strcmp(b, want6), "IPv6 routes:\n%swant\n%s", b, want6);
+    snprintf(all, sizeof all, "%s%s", want4, want6);
+    routes(AF_UNSPEC, b, sizeof b);
+    CHECK(!strcmp(b, all), "AF_UNSPEC routes:\n%swant\n%s", b, all);
+    routes(AF_PACKET, b, sizeof b);
+    CHECK(!strcmp(b, all), "AF_PACKET routes:\n%swant\n%s", b, all);
+}
+
+// devs is the links /proc/<p>/net/dev lists.
+static void devs(const char *p, char *got) {
+    char b[4096], path[128];
+    snprintf(path, sizeof path, "%s/net/dev", p);
+    slurp(path, b, sizeof b);
+    got[0] = 0;
+    int n = 0;
+    for (char *t = strtok(b, "\n"); t; t = strtok(NULL, "\n")) {
+        char name[32];
+        if (n++ >= 2 && sscanf(t, " %31[^:]:", name) == 1) strcat(got, name), strcat(got, " ");
+    }
+}
+
+static int tpipe[2], tdone[2];
+static pid_t ttid;
+
+static void *netThread(void *arg) {
+    char c;
+    ttid = gettid();
+    c = unshare(CLONE_NEWNET) == 0 ? 'r' : 'x';
+    if (write(tpipe[1], &c, 1) != 1 || read(tdone[0], &c, 1) != 1) return arg;
+    return 0;
+}
+
+// pidNet: /proc/<pid>/net is the namespace of the task it names, not the
+// reader's, for a process and for a thread that left its process's.
+static void pidNet(void) {
+    char got[256], p[64], t[64] = "";
+    struct stat st;
+    CHECK(lstat("/proc/net", &st) == 0 && S_ISLNK(st.st_mode) && readlink("/proc/net", t, sizeof t - 1) == 8 && !strcmp(t, "self/net"),
+          "/proc/net reads %s", t);
+    devs("/proc", got);
+    CHECK(!strcmp(got, "lo d0 d1 "), "/proc/net/dev: %s", got);
+    devs("/proc/self", got);
+    CHECK(!strcmp(got, "lo d0 d1 "), "/proc/self/net/dev: %s", got);
+    int up[2], down[2];
+    CHECK(pipe(up) == 0 && pipe(down) == 0, "pipes");
+    pid_t c = fork();
+    if (c == 0) {
+        close(down[1]);
+        char x = unshare(CLONE_NEWNET) == 0 && setFlags("lo", 1) == 0 ? 'r' : 'x';
+        if (write(up[1], &x, 1) != 1 || read(down[0], &x, 1) < 0) _exit(1);
+        _exit(0);
+    }
+    char x = 0;
+    CHECK(read(up[0], &x, 1) == 1 && x == 'r', "child");
+    snprintf(p, sizeof p, "/proc/%d", c);
+    devs(p, got);
+    CHECK(!strcmp(got, "lo "), "%s/net/dev: %s", p, got);
+    snprintf(p, sizeof p, "/proc/%d/task/%d", c, c);
+    devs(p, got);
+    CHECK(!strcmp(got, "lo "), "%s/net/dev: %s", p, got);
+    static char b[4096];
+    snprintf(p, sizeof p, "/proc/%d/net/if_inet6", c);
+    slurp(p, b, sizeof b);
+    CHECK(!strncmp(b, "00000000000000000000000000000001 01 80 10 80       lo\n", 54) && strlen(b) == 54, "%s:\n%s", p, b);
+    snprintf(p, sizeof p, "/proc/%d/net/route", c);
+    slurp(p, b, sizeof b);
+    CHECK(strlen(b) == 128 && !strncmp(b, "Iface\t", 6), "%s:\n%s", p, b);
+    close(down[1]);
+    waitpid(c, 0, 0);
+
+    pthread_t th;
+    CHECK(pipe(tpipe) == 0 && pipe(tdone) == 0 && pthread_create(&th, 0, netThread, 0) == 0, "thread");
+    CHECK(read(tpipe[0], &x, 1) == 1 && x == 'r', "thread unshare");
+    snprintf(p, sizeof p, "/proc/self/task/%d", ttid);
+    devs(p, got);
+    CHECK(!strcmp(got, "lo "), "%s/net/dev: %s", p, got);
+    snprintf(p, sizeof p, "/proc/self/task/%d", getpid());
+    devs(p, got);
+    CHECK(!strcmp(got, "lo d0 d1 "), "%s/net/dev: %s", p, got);
+    devs("/proc/self", got);
+    CHECK(!strcmp(got, "lo d0 d1 "), "/proc/self/net/dev with a thread elsewhere: %s", got);
+    close(tdone[1]);
+    pthread_join(th, 0);
+}
+
 static void order(int d1) {
     char b[1024], want[512];
     CHECK(add4(d1, "10.0.0.1", 24, RT_SCOPE_UNIVERSE) == 0, "add 10.0.0.1");
@@ -516,6 +729,7 @@ static void order(int d1) {
     dump(AF_PACKET, b, sizeof b);
     CHECK(!strcmp(b, all), "AF_PACKET dump %s, want %s", b, all);
     procNet(d1);
+    fib(d1);
 }
 
 int main(void) {
@@ -529,6 +743,7 @@ int main(void) {
     localTable();
     upAndDown();
     synSent();
+    nonblock();
     nl = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
     CHECK(nl >= 0, "netlink socket");
     CHECK(dummy("d0") == 0 && dummy("d1") == 0, "dummies");
@@ -536,5 +751,6 @@ int main(void) {
     CHECK(d0 > 0 && d1 > 0, "dummy indices");
     ioctl6(d0);
     order(d1);
+    pidNet();
     DONE();
 }

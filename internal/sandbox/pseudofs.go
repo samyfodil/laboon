@@ -5,6 +5,8 @@ package sandbox
 import (
 	"io/fs"
 	"path"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/samyfodil/laboon/core"
@@ -118,10 +120,11 @@ func newCgroupFS(s *cgStore, cg, base string) *pnodeFS {
 // here: one pnode can be reached by several paths (a shared cgroup directory
 // under each cgroup2 mount) and from several threads at once.
 type pnodeNode struct {
-	fs *pnodeFS
-	p  string // guest path
-	n  *pnode
-	id core.NodeID
+	fs  *pnodeFS
+	p   string // guest path
+	n   *pnode
+	id  core.NodeID
+	obj bool // a namespace link followed: the nsfs file it names
 }
 
 // errPseudoOpen marks a pseudo node whose open the sandbox must perform (its
@@ -140,20 +143,43 @@ func pkindToVfs(k pkind) core.Kind {
 	return core.Reg
 }
 
+// node is n reached at p; on nsfs (a bind of a namespace file) a namespace
+// link is the file it names.
 func (f *pnodeFS) node(p string, n *pnode) *pnodeNode {
+	if f.magic == nsfsMagic && isNsLink(n) {
+		return nsObject(f, p, n)
+	}
 	return &pnodeNode{fs: f, p: p, n: n, id: pnodeID(f.dev, p, n)}
 }
 
-// pnodeID is the identity of n reached at p: a magic link's is its target's,
-// a namespace's on nsfs.
+// nsObject is the nsfs file the namespace link n names: its inode is the
+// namespace's, the number its link reads.
+func nsObject(f *pnodeFS, p string, n *pnode) *pnodeNode {
+	_, num, _ := strings.Cut(strings.TrimSuffix(n.target, "]"), ":[")
+	ino, err := strconv.ParseUint(num, 10, 64)
+	if err != nil {
+		ino = pino(n.target)
+	}
+	return &pnodeNode{fs: f, p: p, n: n, id: core.NodeID{Dev: devNsfs, Ino: ino}, obj: true}
+}
+
+// pnodeID is the identity of n reached at p: a magic link to an open object's
+// is its target's; a namespace link is a proc inode like any other, the file
+// it names nsfs's (nsObject).
 func pnodeID(dev uint64, p string, n *pnode) core.NodeID {
-	if n.kind == pLink && magicTarget(n.target) {
+	if n.kind == pLink && magicTarget(n.target) && !isNsLink(n) {
 		p = n.target
-		if isNsLink(n) {
-			dev = devNsfs
-		}
 	}
 	return core.NodeID{Dev: dev, Ino: pino(p)}
+}
+
+// LinkedObject is where a walk following a namespace link ends: the nsfs
+// file it names.
+func (n *pnodeNode) LinkedObject() core.Node {
+	if n.obj || !isNsLink(n.n) {
+		return n
+	}
+	return nsObject(n.fs, n.p, n.n)
 }
 
 func (f *pnodeFS) Root() core.Node { return f.node(f.base, f.root) }
@@ -198,14 +224,22 @@ func (f *pnodeFS) Remove(core.Node, string, bool) error              { return ps
 func (f *pnodeFS) Rename(core.Node, string, core.Node, string) error { return pseudoROFS("rename") }
 
 func (n *pnodeNode) ID() core.NodeID { return n.id }
-func (n *pnodeNode) Kind() core.Kind { return pkindToVfs(n.n.kind) }
+func (n *pnodeNode) Kind() core.Kind {
+	if n.obj {
+		return core.Reg
+	}
+	return pkindToVfs(n.n.kind)
+}
 
 func (n *pnodeNode) Stat() (core.Attr, error) {
 	if n.fs == nil {
 		return pnodeAttr(n.n, 0), nil
 	}
+	if n.obj {
+		return core.Attr{Kind: core.Reg, Mode: 0o444, Nlink: 1, Atime: n.fs.born, Mtime: n.fs.born, Ctime: n.fs.born}, nil
+	}
 	a := pnodeAttr(n.n, n.fs.born)
-	if (n.fs.magic == procMagic || n.fs.magic == devptsMagic) && !isNsLink(n.n) {
+	if n.fs.magic == procMagic || n.fs.magic == devptsMagic {
 		a.Blksize = 1024 // their superblocks' block size
 	}
 	return a, nil

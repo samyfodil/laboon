@@ -3,7 +3,9 @@
 package sandbox
 
 import (
+	"fmt"
 	"net"
+	"slices"
 	"testing"
 )
 
@@ -280,17 +282,19 @@ func TestNetModelRTNL(t *testing.T) {
 	if n := len(g.nlModelAddrs(m, 1, 1, lxAFInet6)); n != 1 {
 		t.Fatalf("v6 filter: want 1 (::1), got %d", n)
 	}
-	// Route dump has the one default route with the right gateway.
-	routes := g.nlModelRoutes(m, 1, 1, 0)
-	if len(routes) != 1 {
-		t.Fatalf("want 1 route, got %d", len(routes))
+	// Route dump has the default route with the right gateway, beside the
+	// kernel's routes of the addresses: main's 10.0.0.0/24 first, by
+	// destination, then the local table's.
+	var got []string
+	for _, r := range g.nlModelRoutes(m, 1, 1, lxAFInet) {
+		rb := r[nlmsgHdrLen:]
+		at := parseNlAttrs(rb[12:])
+		got = append(got, fmt.Sprintf("%d %d %s/%d %s", rb[4], rb[7], net.IP(at[rtaDst]), rb[1], net.IP(at[rtaGateway])))
 	}
-	rbody := routes[0][nlmsgHdrLen:]
-	if rbody[1] != 0 { // dst_len 0 == default
-		t.Fatalf("route not default: dst_len %d", rbody[1])
-	}
-	if gw := net.IP(parseNlAttrs(rbody[12:])[rtaGateway]).String(); gw != "10.0.0.1" {
-		t.Fatalf("route gateway %s", gw)
+	want := []string{"254 1 <nil>/0 10.0.0.1", "254 1 10.0.0.0/24 <nil>", "255 2 10.0.0.2/32 <nil>", "255 3 10.0.0.255/32 <nil>",
+		"255 2 127.0.0.0/8 <nil>", "255 2 127.0.0.1/32 <nil>", "255 3 127.255.255.255/32 <nil>"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("route dump %q, want %q", got, want)
 	}
 
 	// Deletions take effect.

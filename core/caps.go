@@ -132,9 +132,16 @@ func WritableInPlace(n Node) bool { p, ok := n.(InPlacer); return !ok || p.InPla
 // path under the reader's root, as procfs's fd, cwd and exe links do. When
 // isPath, the target is a path in the namespace and resolves there whatever
 // root the reader has; otherwise (a "net:[4026531840]" token) the link resolves
-// to itself.
+// to itself, or to its LinkedObject.
 type MagicLinker interface {
 	MagicLink() (target string, isPath bool)
+}
+
+// An ObjectLinker is a MagicLinker whose token names an object with a node of
+// its own, as a namespace link names its nsfs file: a walk following the link
+// ends at that node, while one that does not follow it stays on the link.
+type ObjectLinker interface {
+	LinkedObject() Node
 }
 
 // A Tmpfiler is a FileSystem that makes a regular file with no name, as

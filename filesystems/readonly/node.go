@@ -65,6 +65,13 @@ func (n roNode) MagicLink() (string, bool) {
 	return "", false
 }
 
+func (n roNode) LinkedObject() Node {
+	if o, ok := n.Node.(ObjectLinker); ok {
+		return wrap(o.LinkedObject())
+	}
+	return n
+}
+
 func (n roNode) Getxattr(name string) ([]byte, error) {
 	if x, ok := n.Node.(XattrNode); ok {
 		return x.Getxattr(name)

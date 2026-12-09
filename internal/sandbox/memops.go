@@ -172,6 +172,16 @@ func (memOps) poll(*dguest, *dfile, *waiter) (uint16, pollKind) {
 }
 
 func (memOps) stat(g *dguest, d *dfile) (lxStat, lxErrno) {
+	if n := d.spec.Node; n != nil && d.isNsFile() {
+		if ol, ok := n.(core.ObjectLinker); ok {
+			n = ol.LinkedObject()
+		}
+		a, err := n.Stat()
+		if err != nil {
+			return lxStat{}, osErrno(err)
+		}
+		return nodeStat(a, n.ID()), 0
+	}
 	st := g.linuxStat(pfi{name: d.mem.name, n: d.mem.n, id: d.mem.id})
 	if d.spec.Node != nil {
 		if a, err := d.spec.Node.Stat(); err == nil && a.Blksize > 0 {

@@ -1383,6 +1383,9 @@ func (ns *Namespace) walkIn(cur Loc, p string, followLast bool, hops int, st *wa
 						return Loc{}, &fs.PathError{Op: "resolve", Path: p, Err: ErrNotDir}
 					}
 					st.lastLink = true
+					if ol, ok := child.(ObjectLinker); ok {
+						child = ol.LinkedObject()
+					}
 					cur = Loc{FS: cur.FS, Node: child, Path: childPath, Mnt: cur.Mnt}
 					continue
 				}

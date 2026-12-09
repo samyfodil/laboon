@@ -110,6 +110,7 @@ type dsock struct {
 	shutWr   bool
 	soErr    lxErrno
 	syn      *synSent // a loopback connect whose SYN the down loopback dropped (loopConnect)
+	pending  bool     // a nonblocking connect returned EINPROGRESS and the handshake is done: the next connect returns 0
 	backlog  []*dsock
 	maxBack  int
 	acceptE  lxErrno   // the host's accept failed: the guest's next accept takes the error
