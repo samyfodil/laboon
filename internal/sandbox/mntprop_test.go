@@ -48,6 +48,11 @@ func TestShmUnmap(t *testing.T) { runC(t, "shmunmap.c", "ALL OK") }
 // lie where the segment mapped from its address would.
 func TestShmVmas(t *testing.T) { runC(t, "shmvma.c", "ALL OK") }
 
+// A fork carries a large process whole, fork after fork: thousands of
+// mappings, SysV attachments and aliases mremap made of shared memory, which
+// the child reads and writes through as its parent does.
+func TestForkBig(t *testing.T) { runC(t, "forkbig.c", "ALL OK") }
+
 // pivot_root moves the old root's mount to put_old, where a propagation
 // change, a detaching umount and rmdir act on it, and makes the new root's
 // mount the root; its EINVAL, EBUSY and ENOTDIR cases are Linux's.
