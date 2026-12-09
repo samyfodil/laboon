@@ -1,8 +1,8 @@
 // sbdev.c -- each superblock has its own anonymous device, as on Linux:
 // every tmpfs mount, every proc mount (since 5.8) and every devpts mount is a
-// superblock of its own and nsfs is one; stat, fstat, statx and mountinfo agree
-// on a mount's device. proc and devpts have 1024-byte blocks, the others the
-// page size; mqueue keeps no birth time.
+// superblock of its own and nsfs is one; stat, fstat, statx and mountinfo
+// agree on a mount's device, a FIFO's fstat too. proc and devpts have
+// 1024-byte blocks, the others the page size; mqueue keeps no birth time.
 #include "t.h"
 #include <sched.h>
 #include <sys/mount.h>
@@ -95,6 +95,11 @@ static void tmpfses(void) {
     agree(at("t1"), at("t1"), t1);
     agree(at("t1/f"), at("t1"), t1);
     agree(at("t1/d"), at("t1"), t1);
+    struct stat f;
+    CHECK(mkfifo(at("t1/p"), 0644) == 0 && (fd = open(at("t1/p"), O_RDWR)) >= 0, "fifo");
+    CHECK(fstat(fd, &f) == 0 && stat(at("t1/p"), &st) == 0 && f.st_dev == t1 && f.st_ino == st.st_ino, "fifo: fstat %u:%u/%lu, stat %u:%u/%lu",
+          major(f.st_dev), minor(f.st_dev), (unsigned long)f.st_ino, major(st.st_dev), minor(st.st_dev), (unsigned long)st.st_ino);
+    close(fd);
     agree(at("t2"), at("t2"), t2);
 }
 

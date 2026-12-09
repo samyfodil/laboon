@@ -98,12 +98,17 @@ func (pipeOps) write(g *dguest, d *dfile, v [][2]uint64) int64 {
 	return n
 }
 
-// stat is a FIFO end's node, through the handle its open took, else the
-// pipe's own inode.
+// stat is a FIFO end's node, through the handle its open took or with the
+// identity of the node it was opened at, else the pipe's own inode.
 func (pipeOps) stat(g *dguest, d *dfile) (lxStat, lxErrno) {
 	h := d.metaFile()
 	if h == nil {
-		return g.pipeStat(d)
+		st, e := g.pipeStat(d)
+		if n := d.spec.Node; e == 0 && n != nil && n.Kind() == core.Fifo {
+			id := n.ID()
+			st.dev, st.ino = id.Dev, id.Ino
+		}
+		return st, e
 	}
 	info, err := h.Stat()
 	if err != nil {
