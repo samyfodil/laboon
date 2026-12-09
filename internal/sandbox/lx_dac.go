@@ -24,7 +24,7 @@ func (g *dguest) fsCred() (dacCred, bool) {
 	fs := g.dfs
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	return dacCredOf(&g.ps.cred)
+	return dacCredOf(g.cred)
 }
 
 // dacCredOf is fsCred of c. The caller holds dfs.mu.
@@ -48,7 +48,7 @@ func (g *dguest) mayChown(cur lxStat, uid, gid uint32) lxErrno {
 func (g *dguest) attrCred() dacCred {
 	g.dfs.mu.Lock()
 	defer g.dfs.mu.Unlock()
-	c, _ := dacCredOf(&g.ps.cred)
+	c, _ := dacCredOf(g.cred)
 	return c
 }
 
@@ -244,7 +244,7 @@ func (g *dguest) dacUnlinkIn(dir, loc namespace.Loc) lxErrno {
 func (g *dguest) create(ploc namespace.Loc, gp string, spec core.CreateSpec) (core.Node, error) {
 	fs := g.dfs
 	fs.mu.Lock()
-	spec.Uid, spec.Gid = g.ps.cred.fsuid, g.ps.cred.fsgid
+	spec.Uid, spec.Gid = g.cred.fsuid, g.cred.fsgid
 	fs.mu.Unlock()
 	if m := mqOf(ploc.FS); m != nil {
 		return g.mqCreate(m, ploc, path.Base(gp), spec)
@@ -338,7 +338,7 @@ func (g *dguest) dacAccessInfo(fi os.FileInfo, mode, flags int64) lxErrno {
 	var c dacCred
 	fs := g.dfs
 	fs.mu.Lock()
-	cr := &g.ps.cred
+	cr := g.cred
 	if flags&atEaccess != 0 {
 		c = dacCred{uid: cr.fsuid, gid: cr.fsgid, groups: slices.Clone(cr.groups), caps: cr.capEff, ns: cr.userns}
 	} else {

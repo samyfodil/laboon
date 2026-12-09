@@ -383,7 +383,7 @@ func (g *dguest) sockoptValue(d *dfile, level, name int) ([]byte, lxErrno) {
 			}
 			// struct ucred of the connected peer: tracked for socketpairs and
 			// connected pairs, else the caller stands in.
-			c := ucred{pid: uint32(g.tgid), uid: g.ps.cred.euid, gid: g.ps.cred.egid}
+			c := ucred{pid: uint32(g.tgid), uid: g.cred.euid, gid: g.cred.egid}
 			if sk.cl != nil {
 				c = sk.cl.peer(sk.side)
 			}

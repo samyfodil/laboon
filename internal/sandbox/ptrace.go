@@ -124,7 +124,7 @@ func init() {
 	openProcMem = func(r, target *dguest) (procMemIO, lxErrno) {
 		r.dfs.mu.Lock()
 		defer r.dfs.mu.Unlock()
-		if target.ps.zombie || !ptraceMayAccess(r.ps, target.ps) {
+		if target.ps.zombie || !ptraceMayAccess(r, target.ps, target.cred) {
 			return nil, lxEACCES
 		}
 		return func(addr uint64, b []byte, write bool) error {
@@ -175,14 +175,14 @@ func (g *dguest) ptrace(a [6]uint64) int64 {
 	pr := fs.ptraceRun()
 	if a[0] == ptraceTraceme {
 		parent := fs.pt[g.ps.ppid]
-		if parent == nil || parent.zombie || parent == g.ps || !ptraceTracemeOK(parent, g.ps) || pr != nil && pr.traced(g.pid) {
+		if parent == nil || parent.zombie || parent == g.ps || !ptraceTracemeOK(parent, g.cred) || pr != nil && pr.traced(g.pid) {
 			return sErr(lxEPERM)
 		}
 		if pr == nil {
 			pr = &ptraceRun{fs: fs, tasks: map[int]*tracee{}}
 			fs.tracing = pr
 		}
-		pr.tasks[g.pid] = &tracee{ps: g.ps, g: g, tracer: parent.tgid, attached: true, cred: g.ps.cred.clone()}
+		pr.tasks[g.pid] = &tracee{ps: g.ps, g: g, tracer: parent.tgid, attached: true, cred: g.cred.clone()}
 		g.ptraceAttach()
 		return 0
 	}
@@ -546,6 +546,14 @@ func (t *tracee) setRegisters(b []byte) bool {
 func (pr *ptraceRun) traced(tid int) bool {
 	t := pr.tasks[tid]
 	return t != nil && t.attached
+}
+
+// uid is the tracee task's real uid. The caller holds dfs.mu.
+func (t *tracee) uid() uint32 {
+	if t.g != nil {
+		return t.g.cred.ruid
+	}
+	return t.ps.cred.ruid
 }
 
 // linkCred is the ptracer_cred of tid, nil when it is not traced. The caller
@@ -961,7 +969,7 @@ func (pr *ptraceRun) wait(g *dguest, w waitSel, exited bool) (waitEvent, bool, b
 		if t.final && tid == t.ps.tgid && pr.othersLeft(t.ps, tid) {
 			continue // as Linux delays a group leader's exit until its other threads are reaped
 		}
-		ev := waitEvent{pid: g.ps.ns.localOf(tid), uid: t.ps.cred.ruid, status: t.status, code: cldTrapped, sistat: t.status >> 8}
+		ev := waitEvent{pid: g.ps.ns.localOf(tid), uid: t.uid(), status: t.status, code: cldTrapped, sistat: t.status >> 8}
 		if t.final {
 			ev.code, ev.sistat = cldExited, (t.status>>8)&0xff
 			if t.status&0x7f != 0 {
@@ -1032,7 +1040,7 @@ func (pr *ptraceRun) notify(tid int, t *tracee, code, status int) {
 		return
 	}
 	pid, tracer := parent.ns.localOf(tid), t.tracer
-	uid := t.ps.cred.ruid
+	uid := t.uid()
 	pr.fs.mu.Unlock()
 	sr := pr.fs.sigs()
 	if p := sr.proc(tracer); p != nil {
@@ -1105,7 +1113,7 @@ func (g *dguest) ptraceAttachTo(tid int, seize bool, options uint64) int64 {
 	}
 	target := dp.g
 	pr := fs.ptraceRun()
-	if dp.ps == g.ps || pr != nil && pr.traced(tid) || !ptraceMayAccess(g.ps, dp.ps) {
+	if dp.ps == g.ps || pr != nil && pr.traced(tid) || !ptraceMayAccess(g, dp.ps, dp.g.cred) {
 		fs.mu.Unlock()
 		return sErr(lxEPERM)
 	}
@@ -1113,7 +1121,7 @@ func (g *dguest) ptraceAttachTo(tid int, seize bool, options uint64) int64 {
 		pr = &ptraceRun{fs: fs, tasks: map[int]*tracee{}}
 		fs.tracing = pr
 	}
-	pr.tasks[tid] = &tracee{ps: dp.ps, g: target, tracer: g.tgid, attached: true, seized: seize, options: options, cred: g.ps.cred.clone()}
+	pr.tasks[tid] = &tracee{ps: dp.ps, g: target, tracer: g.tgid, attached: true, seized: seize, options: options, cred: g.cred.clone()}
 	target.ptraceAttach()
 	fs.mu.Unlock()
 	sr := g.sigs()

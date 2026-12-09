@@ -172,7 +172,7 @@ func (g *dguest) idMapNode(p *dguest, gid bool) *pnode {
 // nothing until it is written for another.
 func (fs *dfs) idMapText(p, r *dguest, gid bool) []byte {
 	fs.mu.Lock()
-	u, lns := p.ps.cred.userns, r.ps.cred.userns
+	u, lns := p.cred.userns, r.cred.userns
 	if lns == u && u != nil {
 		lns = u.parent
 	}
@@ -270,7 +270,7 @@ func idMapPut(p *dguest, gid bool) func(w *dguest, by *opener, b []byte) lxErrno
 		fs := w.dfs
 		fs.mu.Lock()
 		defer fs.mu.Unlock()
-		u, f := p.ps.cred.userns, &by.ucred
+		u, f := p.cred.userns, &by.ucred
 		if u == nil || f.userns != u && f.userns != u.parent {
 			return lxEPERM
 		}
@@ -285,7 +285,7 @@ func idMapPut(p *dguest, gid bool) func(w *dguest, by *opener, b []byte) lxErrno
 		if e != 0 {
 			return e
 		}
-		if !idMapPermitted(&w.ps.cred, f, u, m, gid) {
+		if !idMapPermitted(w.cred, f, u, m, gid) {
 			return lxEPERM
 		}
 		k, ok := u.down(m, gid)
@@ -338,7 +338,7 @@ func (g *dguest) setgroupsNode(p *dguest) *pnode {
 		fs := w.dfs
 		fs.mu.Lock()
 		defer fs.mu.Unlock()
-		u := p.ps.cred.userns
+		u := p.cred.userns
 		switch {
 		case u == nil:
 			if deny {
@@ -356,7 +356,7 @@ func (g *dguest) setgroupsNode(p *dguest) *pnode {
 	mayOpen := func(o *dguest, wr bool) lxErrno {
 		o.dfs.mu.Lock()
 		defer o.dfs.mu.Unlock()
-		if wr && !o.ps.cred.nsCapable(p.ps.cred.userns, capSysAdmin) {
+		if wr && !o.cred.nsCapable(p.cred.userns, capSysAdmin) {
 			return lxEACCES
 		}
 		return 0
@@ -364,7 +364,7 @@ func (g *dguest) setgroupsNode(p *dguest) *pnode {
 	return &pnode{kind: pFile, perm: 0o644, write: true, put: put, mayOpen: mayOpen, gen: func(*dguest) []byte {
 		g.dfs.mu.Lock()
 		defer g.dfs.mu.Unlock()
-		if u := p.ps.cred.userns; u != nil && u.noSetgroups {
+		if u := p.cred.userns; u != nil && u.noSetgroups {
 			return []byte("deny\n")
 		}
 		return []byte("allow\n")

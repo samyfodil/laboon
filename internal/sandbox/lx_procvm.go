@@ -49,7 +49,7 @@ func (g *dguest) processVM(a [6]uint64, write bool) int64 {
 		// process_vm_readv/writev reach another process's memory, so they take
 		// the same ptrace-attach credential check ptrace and pidfd_getfd do; a
 		// guest process must not read or write an unrelated one's memory.
-		may := dp != nil && dp.g != nil && ptraceMayAccess(g.ps, dp.g.ps)
+		may := dp != nil && dp.g != nil && ptraceMayAccess(g, dp.g.ps, dp.g.cred)
 		g.dfs.mu.Unlock()
 		if dp == nil || dp.g == nil {
 			return sErr(lxESRCH)

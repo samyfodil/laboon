@@ -1541,16 +1541,23 @@ func (sr *sigRun) killTargets(g *dguest, pid int) []*sigProc {
 	return out
 }
 
-// killOK reports whether g may send sig to process tgid, per kill(2): CAP_KILL
-// over the target's user namespace, or the sender's real or effective uid
-// equals the target's real or saved uid, or SIGCONT within the same session.
-// The caller holds dfs.mu.
-func (g *dguest) killOK(tgid, sig int) bool {
+// killOK reports whether g may send sig to thread tid of process tgid (its
+// leader for 0), per Linux's check_kill_permission: the target is in g's own
+// process, or g has CAP_KILL over the target's user namespace, or g's real
+// or effective uid equals the target's real or saved uid, or it is SIGCONT
+// within the same session. The caller holds dfs.mu.
+func (g *dguest) killOK(tgid, tid, sig int) bool {
 	t := g.dfs.pt[tgid]
 	if t == nil {
 		return true // gone/zombie: let send resolve it, no creds to judge
 	}
-	c, tc := &g.ps.cred, &t.cred
+	if t == g.ps {
+		return true
+	}
+	c, tc := g.cred, &t.cred
+	if d := g.dfs.procs[tid]; tid != 0 && d != nil && d.g != nil && d.ps == t {
+		tc = d.g.cred
+	}
 	if c.nsCapable(tc.userns, capKill) {
 		return true
 	}
@@ -1606,7 +1613,7 @@ func sysKill(g *dguest, a [6]uint64) int64 {
 		if pid == -1 && !g.nsSees(p.tgid) {
 			continue
 		}
-		if !g.killOK(p.tgid, sig) {
+		if !g.killOK(p.tgid, 0, sig) {
 			denied = true
 			continue
 		}
@@ -1640,6 +1647,12 @@ func (g *dguest) sendProc(tgid, sig int, si sigInfo) int64 {
 		}
 		return sErr(lxESRCH)
 	}
+	g.dfs.mu.Lock()
+	ok := g.killOK(tgid, 0, sig)
+	g.dfs.mu.Unlock()
+	if !ok {
+		return sErr(lxEPERM)
+	}
 	if sig != 0 {
 		return sendErr(sr.send(p, nil, sig, si, g), si)
 	}
@@ -1670,7 +1683,7 @@ func (g *dguest) sendThread(tgid, tid, sig int, si sigInfo) int64 {
 		return sErr(lxESRCH)
 	}
 	g.dfs.mu.Lock()
-	ok := g.killOK(t.tgid, sig)
+	ok := g.killOK(t.tgid, tid, sig)
 	g.dfs.mu.Unlock()
 	if !ok {
 		return sErr(lxEPERM)

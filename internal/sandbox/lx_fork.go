@@ -152,12 +152,12 @@ func (g *dguest) clone(r cloneReq, cfg Config) int {
 		return fail(lxEINVAL) // a thread is in its creator's pid namespace, which unshare left
 	case f&lxCloneNewIpc != 0 && f&lxCloneSysvsem != 0:
 		return fail(lxEINVAL) // a new ipc namespace cannot share the caller's semaphore undo list
-	case f&lxCloneNewMask != 0 && f&lxCloneNewUser == 0 && !g.ps.cred.capable(capSysAdmin):
+	case f&lxCloneNewMask != 0 && f&lxCloneNewUser == 0 && !g.cred.capable(capSysAdmin):
 		return fail(lxEPERM)
 	}
 	if f&lxCloneNewUser != 0 {
 		g.dfs.mu.Lock()
-		u, e := g.dfs.newUserNs(g.ps.cred.userns, &g.ps.cred, g.ps.rlim[8].cur, g.ps.rlim[rlimitMsgqueue].cur)
+		u, e := g.dfs.newUserNs(g.cred.userns, g.cred, g.ps.rlim[8].cur, g.ps.rlim[rlimitMsgqueue].cur)
 		g.dfs.mu.Unlock()
 		if e != 0 {
 			return fail(e)

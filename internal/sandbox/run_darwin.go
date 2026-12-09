@@ -610,6 +610,7 @@ func serve(ch *channel, fs *dfs, mp *memProc, cfg Config) (code int, own bool, e
 	g.tgid = 1
 	fs.mu.Lock()
 	g.ps = fs.pt[1]
+	g.cred = &g.ps.cred
 	g.ps.ft = g.ft
 	g.ft.max = int(g.ps.rlim[rlimitNofil].cur)
 	fs.mu.Unlock()

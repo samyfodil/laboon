@@ -552,7 +552,7 @@ func (g *dguest) execCreds(f execFile) (bprm, lxErrno) {
 		f.tracer = pr.linkCred(g.pid)
 	}
 	f.shared = g.fsShared()
-	return execCreds(&g.ps.cred, f, g.ps.personality, g.ps.rlim[rlimitStack].cur)
+	return execCreds(g.cred, f, g.ps.personality, g.ps.rlim[rlimitStack].cur)
 }
 
 // fsShared is whether g's root, cwd and umask are shared with a task outside

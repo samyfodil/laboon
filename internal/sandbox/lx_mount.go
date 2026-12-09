@@ -294,7 +294,7 @@ func (g *dguest) mount(srcAddr, tgtAddr, fsAddr, flags, dataAddr uint64) int64 {
 		// its owner's CAP_SYS_ADMIN mounts it (mount_capable).
 		ns := g.ipc()
 		g.dfs.mu.Lock()
-		ok := g.ps.cred.nsCapable(ns.owner, capSysAdmin)
+		ok := g.cred.nsCapable(ns.owner, capSysAdmin)
 		g.dfs.mu.Unlock()
 		if !ok {
 			return sErr(lxEPERM)

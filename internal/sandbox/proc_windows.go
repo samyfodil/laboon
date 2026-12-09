@@ -294,6 +294,7 @@ func (g *dguest) cloneThread(r cloneReq, cfg Config) int {
 	child.tgid = g.tgid
 	child.ppid = g.ppid
 	child.ps = g.ps
+	child.cred = g.cred.copied()
 	g.threadContext(child, r.flags)
 	if cloneHook != nil {
 		cloneHook(g)
@@ -404,7 +405,7 @@ func (g *dguest) cloneVMProc(r cloneReq, cfg Config) int {
 	if r.flags&lxCloneParent != 0 {
 		ppid, sig = g.ps.ppid, g.ps.exitSignal
 	}
-	ps := g.ps.forkState(gpid, ppid, sig)
+	ps := g.forkState(gpid, ppid, sig)
 	g.cloneNamespaces(child, ps, gpid, r)
 	parentPid := g.ps.ns.seen(ps) // the child's pid as the parent's namespace sees it
 	ps.shared, ps.ospid, ps.checkedIn = true, g.ps.ospid, true
@@ -415,7 +416,7 @@ func (g *dguest) cloneVMProc(r cloneReq, cfg Config) int {
 		vforkDone = make(chan struct{})
 		ps.vforkDone = vforkDone
 	}
-	child.ps, child.ppid = ps, ppid
+	child.ps, child.cred, child.ppid = ps, &ps.cred, ppid
 	fs.pt[gpid] = ps
 	fs.procs[gpid] = &dproc{ospid: g.ps.ospid, ppid: ppid, ch: cch, ps: ps, g: child}
 	event := g.ptraceFork(child, r)
@@ -513,7 +514,7 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 	if r.flags&lxCloneParent != 0 {
 		ppid, sig = g.ps.ppid, g.ps.exitSignal
 	}
-	ps := g.ps.forkState(gpid, ppid, sig)
+	ps := g.forkState(gpid, ppid, sig)
 	g.cloneNamespaces(child, ps, gpid, r)
 	parentPid := g.ps.ns.seen(ps)
 	ps.ft = child.ft
@@ -523,7 +524,7 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 		vforkDone = make(chan struct{})
 		ps.vforkDone = vforkDone
 	}
-	child.ps, child.ppid = ps, ppid
+	child.ps, child.cred, child.ppid = ps, &ps.cred, ppid
 	fs.pt[gpid] = ps
 	fs.procs[gpid] = &dproc{ppid: ppid, ch: cch, ps: ps, g: child}
 	event := g.ptraceFork(child, r)

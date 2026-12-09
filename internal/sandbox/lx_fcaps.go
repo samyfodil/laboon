@@ -110,7 +110,7 @@ func (g *dguest) capName(loc namespace.Loc, d *dfile) string {
 // capXattr serves a get, set or remove of security.capability on ci.
 func (g *dguest) capXattr(op uint64, ci capInode, buf uint64, size, flags int64) int64 {
 	g.dfs.mu.Lock()
-	cr := g.ps.cred.clone()
+	cr := g.cred.clone()
 	g.dfs.mu.Unlock()
 	cur := ci.a.Fcaps
 	switch op {
@@ -268,7 +268,7 @@ func (g *dguest) privKill(st lxStat) (core.AttrUpdate, bool) {
 		return u, kill
 	}
 	g.dfs.mu.Lock()
-	cr := &g.ps.cred
+	cr := g.cred
 	fsetid := cr.userns == nil && cr.capable(capFsetid)
 	c, _ := dacCredOf(cr)
 	g.dfs.mu.Unlock()

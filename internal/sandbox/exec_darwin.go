@@ -122,7 +122,7 @@ func (g *dguest) execve(dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	g.execDone(&t)
 	g.noteExec(gp, t.comm, argv, g.exePin(&t, namespace.Loc{}))
 	g.dfs.mu.Lock()
-	c, sec := g.ps.cred, uint64(b2i(g.ps.secure))<<32
+	c, sec := *g.cred, uint64(b2i(g.ps.secure))<<32
 	g.dfs.mu.Unlock()
 	g.ch.page.args = [6]uint64{
 		uint64(len(prefix)) | sec, argvAddr, skip, envpAddr,
@@ -329,7 +329,7 @@ func (g *dguest) execRespawn(t *execTarget, main, interp *execSrc, mainSites, in
 	g.noteExec(gp, t.comm, argv, g.exePin(t, namespace.Loc{}))
 
 	fs.mu.Lock()
-	c, sec := g.ps.cred, uint64(b2i(g.ps.secure))<<32
+	c, sec := *g.cred, uint64(b2i(g.ps.secure))<<32
 	fs.mu.Unlock()
 	pg := g.ch.page
 	pg.state, pg.kind, pg.stubSleep, pg.supSleep, pg.rip = 0, 0, 0, 0, 0

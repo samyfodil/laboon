@@ -248,7 +248,7 @@ func (g *dguest) chroot(pathAddr uint64) int64 {
 		return sErr(e)
 	}
 	g.dfs.mu.Lock()
-	ok := g.ps.cred.capable(capSysChroot)
+	ok := g.cred.capable(capSysChroot)
 	g.dfs.mu.Unlock()
 	if !ok {
 		return sErr(lxEPERM)
@@ -311,7 +311,7 @@ func (t *dguest) rootWhere(g *dguest) string {
 func (g *dguest) capableFs(cap uint, u *userNs) bool {
 	g.dfs.mu.Lock()
 	defer g.dfs.mu.Unlock()
-	return g.ps.cred.nsCapable(u, cap)
+	return g.cred.nsCapable(u, cap)
 }
 
 // mayMount is Linux's may_mount: CAP_SYS_ADMIN over the user namespace that
@@ -1310,7 +1310,7 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 		return sErr(e)
 	}
 	g.dfs.mu.Lock()
-	named := g.ps.cred.kids(false, &uid) && g.ps.cred.kids(true, &gid)
+	named := g.cred.kids(false, &uid) && g.cred.kids(true, &gid)
 	g.dfs.mu.Unlock()
 	// A read-only mount is EROFS before an id the caller's user namespace
 	// does not map (EINVAL) or any of the inode's checks, as Linux's

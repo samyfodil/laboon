@@ -102,7 +102,7 @@ func (g *dguest) joinNs(kinds int64, ref nsRef, net int32, pid int) lxErrno {
 			return lxESRCH
 		}
 		pn := p.g.namespaces()
-		ref = nsRef{mnt: pn.mnt, uts: pn.uts, ipc: pn.ipc, pid: p.ps.ns, cg: pn.cgns, user: p.ps.cred.userns}
+		ref = nsRef{mnt: pn.mnt, uts: pn.uts, ipc: pn.ipc, pid: p.ps.ns, cg: pn.cgns, user: p.g.cred.userns}
 		net = pn.net
 		if kinds&setnsNewNet != 0 && !g.mayEnterNetns(net) {
 			fs.mu.Unlock()
@@ -114,7 +114,7 @@ func (g *dguest) joinNs(kinds int64, ref nsRef, net int32, pid int) lxErrno {
 		return e
 	}
 	if kinds&setnsNewUser != 0 {
-		c := &g.ps.cred
+		c := g.cred
 		c.userns = ref.user
 		c.capEff, c.capPrm, c.capBnd, c.capInh = capAll, capAll, capAll, capAll
 	}
@@ -164,7 +164,7 @@ func (g *dguest) joinNs(kinds int64, ref nsRef, net int32, pid int) lxErrno {
 // pid namespace must be g's or one below it; a time namespace (the run's
 // only one) needs g's process single-threaded. The caller holds fs.mu.
 func (g *dguest) mayJoin(kinds int64, ref nsRef, net int32) lxErrno {
-	c := g.ps.cred
+	c := *g.cred
 	own := g.pfs == nil || g.pfs.users.Load() == 1
 	if kinds&setnsNewUser != 0 {
 		switch {

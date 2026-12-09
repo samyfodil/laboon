@@ -34,3 +34,13 @@ func TestKillCred(t *testing.T) {
 		t.Errorf("cross-uid process_vm should be EPERM: %q", s)
 	}
 }
+
+// TestThreadCreds checks credentials are per thread: a raw set*id or capset
+// changes the calling thread alone, permission checks judge by the acting
+// thread, a fork or exec from a thread carries its ids, and libc's setuid
+// reaches every thread (glibc's SIGSETXID, musl's __synccall).
+func TestThreadCreds(t *testing.T) {
+	for _, g := range []string{"tcreds", "tcreds+musl"} {
+		t.Run(g, func(t *testing.T) { runC(t, g, "ALL OK") })
+	}
+}

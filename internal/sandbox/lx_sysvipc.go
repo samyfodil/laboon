@@ -577,7 +577,7 @@ type ipcCaller struct {
 func (g *dguest) ipcCaller(ns *ipcNS) *ipcCaller {
 	g.dfs.mu.Lock()
 	defer g.dfs.mu.Unlock()
-	c := &g.ps.cred
+	c := g.cred
 	r := &ipcCaller{euid: c.euid, egid: c.egid, fsgid: c.fsgid, groups: slices.Clone(c.groups),
 		owner: c.nsCapable(ns.owner, capIpcOwner), admin: c.nsCapable(ns.owner, capSysAdmin),
 		lock: c.nsCapable(ns.owner, capIpcLock), lockAny: c.nsCapable(nil, capIpcLock), resource: c.nsCapable(nil, capSysResource),
@@ -1789,7 +1789,7 @@ func (ns *ipcNS) byRoot(g *dguest) bool {
 	uid, _ := ns.root()
 	g.dfs.mu.Lock()
 	defer g.dfs.mu.Unlock()
-	return g.ps.cred.euid == uid
+	return g.cred.euid == uid
 }
 
 func (ns *ipcNS) sysctl(name string, page uint64) []byte {

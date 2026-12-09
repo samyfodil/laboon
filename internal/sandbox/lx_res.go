@@ -64,6 +64,15 @@ func defaultRlimits() [rlimCount]rlimit {
 	return r
 }
 
+// mayPrlimit is Linux's check_prlimit_permission of c against another task's
+// credentials tc: c's real ids are all of tc's, or c has CAP_SYS_RESOURCE
+// over tc's user namespace.
+func (c *creds) mayPrlimit(tc *creds) bool {
+	return is(c.ruid, tc.ruid) && is(c.ruid, tc.euid) && is(c.ruid, tc.suid) &&
+		is(c.rgid, tc.rgid) && is(c.rgid, tc.egid) && is(c.rgid, tc.sgid) ||
+		c.nsCapable(tc.userns, 24) // CAP_SYS_RESOURCE
+}
+
 // prlimit gets and/or sets one resource limit of process pid (0 = self).
 // struct rlimit64 (and arm64's struct rlimit) is {u64 cur; u64 max}.
 func (g *dguest) prlimit(pid int, res uint64, newAddr, oldAddr uint64) int64 {
@@ -88,10 +97,14 @@ func (g *dguest) prlimit(pid int, res uint64, newAddr, oldAddr uint64) int64 {
 		fs.mu.Unlock()
 		return sErr(lxESRCH)
 	}
+	if tc := fs.taskCred(pid); pid != 0 && pid != g.pid && tc != nil && !g.cred.mayPrlimit(tc) {
+		fs.mu.Unlock()
+		return sErr(lxEPERM)
+	}
 	old := p.rlim[res]
 	if newAddr != 0 {
 		switch {
-		case nl.max > old.max && !g.ps.cred.capable(24): // CAP_SYS_RESOURCE
+		case nl.max > old.max && !g.cred.capable(24): // CAP_SYS_RESOURCE
 			fs.mu.Unlock()
 			return sErr(lxEPERM)
 		case res == rlimitNofil && nl.max > nrOpen:
@@ -296,7 +309,7 @@ func (g *dguest) schedSetscheduler(pid int, policy int64, paramAddr uint64, keep
 	if !ok || prio < lo || prio > hi {
 		return sErr(lxEINVAL)
 	}
-	if hi > 0 && !g.ps.cred.nsCapable(nil, capSysNice) {
+	if hi > 0 && !g.cred.nsCapable(nil, capSysNice) {
 		return sErr(lxEPERM)
 	}
 	p.sched.policy, p.sched.prio, p.sched.resetFork = int(policy), prio, reset
@@ -412,7 +425,7 @@ func (g *dguest) prioTargets(which, who int) ([]*pstate, lxErrno) {
 	case prioUser:
 		uid := uint32(who)
 		if who == 0 {
-			uid = g.ps.cred.euid
+			uid = g.cred.euid
 		}
 		for _, p := range g.dfs.pt {
 			if p.cred.ruid == uid && !p.zombie {
@@ -454,7 +467,7 @@ func (g *dguest) setpriority(which, who, nice int) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
-	me := &g.ps.cred
+	me := g.cred
 	for _, p := range ps {
 		// As Linux's set_one_prio_perm and can_nice.
 		if me.euid != p.cred.ruid && me.euid != p.cred.euid && !me.nsCapable(p.cred.userns, capSysNice) {

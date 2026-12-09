@@ -288,7 +288,7 @@ func (s *cgStore) change(w *dguest, gp string, create bool, mode uint32) lxErrno
 	if p == nil {
 		return lxENOENT // the parent cgroup does not exist
 	}
-	if c, ok := dacCredOf(&w.ps.cred); ok && !dacPermits(&c, p.dir.uid, p.dir.gid, p.dir.mode, true, mayWrite|mayExec) {
+	if c, ok := dacCredOf(w.cred); ok && !dacPermits(&c, p.dir.uid, p.dir.gid, p.dir.mode, true, mayWrite|mayExec) {
 		return lxEACCES
 	}
 	if create {
@@ -296,7 +296,7 @@ func (s *cgStore) change(w *dguest, gp string, create bool, mode uint32) lxErrno
 			return lxEEXIST
 		}
 		g := newCGGroup(gp, p, s.nextID)
-		c := &w.ps.cred
+		c := w.cred
 		g.made = [2]uint32{c.fsuid, c.fsgid}
 		g.dir = cgAttr{c.fsuid, c.fsgid, mode & 0o7777}
 		s.nextID++
