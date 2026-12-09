@@ -129,7 +129,7 @@ func (fs *dfs) newInitProc(ospid int, prog string, user *UserID) *pstate {
 // calling thread's credentials and scheduling, the process's limits,
 // personality and the dumpable / no_new_privs flags, and resets the rest. The
 // caller holds mu.
-func (g *dguest) forkState(tgid, ppid, exitSignal int) *pstate {
+func (g *dguest) forkState(tgid, ppid, exitSignal int, flags uint64) *pstate {
 	p := g.ps
 	ptid := g.pid
 	if ppid != p.tgid {
@@ -138,7 +138,7 @@ func (g *dguest) forkState(tgid, ppid, exitSignal int) *pstate {
 	ps := &pstate{
 		tgid: tgid, ppid: ppid, ptid: ptid, pgid: p.pgid, sid: p.sid, forked: true, start: time.Now(),
 		exitSignal: exitSignal, threads: 1, comm: map[int]string{},
-		cred: g.cred.clone(), rlim: p.rlim, sched: g.schedOf().forked(), hvf: p.hvf, rosetta: p.rosetta,
+		cred: g.cred.clone(), rlim: p.rlim, sched: g.schedOf().forked(flags), hvf: p.hvf, rosetta: p.rosetta,
 		personality: p.personality, dumpable: p.dumpable, noNewPrivs: p.noNewPrivs,
 		seccompProg: p.seccompProg, ns: p.ns, cg: p.cg,
 	}

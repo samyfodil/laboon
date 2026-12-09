@@ -71,7 +71,7 @@ func (g *dguest) cloneVMProc(r cloneReq, cfg Config) int {
 	if r.flags&lxCloneParent != 0 {
 		ppid, sig = g.ps.ppid, g.ps.exitSignal
 	}
-	ps := g.forkState(gpid, ppid, sig)
+	ps := g.forkState(gpid, ppid, sig, r.flags)
 	g.cloneNamespaces(child, ps, gpid, r)
 	ps.shared, ps.ospid, ps.checkedIn = true, g.ps.ospid, true
 	ps.ft = ft
@@ -197,7 +197,7 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 	if r.flags&lxCloneParent != 0 {
 		ppid, sig = g.ps.ppid, g.ps.exitSignal
 	}
-	ps := g.forkState(gpid, ppid, sig)
+	ps := g.forkState(gpid, ppid, sig, r.flags)
 	g.cloneNamespaces(child, ps, gpid, r)
 	ps.ft = child.ft
 	ps.comm[gpid] = g.ps.comm[g.pid]
