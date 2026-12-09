@@ -869,6 +869,8 @@ type dguest struct {
 
 	ps     *pstate                 // process state shared by the thread group (ids, limits, wait)
 	cred   *creds                  // this task's credentials: the leader's are its process's (ps.cred), another thread's its own
+	sched  *schedState             // under dfs.mu: another thread's own nice, policy and I/O priority; nil for the leader, whose are its process's (ps.sched)
+	pdeath int                     // under dfs.mu: the signal its parent's death sends it (PR_SET_PDEATHSIG), Linux's task->pdeath_signal
 	nsp    atomic.Pointer[nsproxy] // its namespaces: shared with the tasks it made or was made with until one unshares
 	nsGone bool                    // under dfs.mu: it exited, and holds nsp no longer
 	traced atomic.Bool

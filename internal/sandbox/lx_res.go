@@ -33,6 +33,7 @@ const (
 	rlimInf        = ^uint64(0)
 	rlimitStack    = 3
 	rlimitNofil    = 7
+	rlimitNice     = 13
 	rlimitMsgqueue = 12
 )
 
@@ -92,12 +93,13 @@ func (g *dguest) prlimit(pid int, res uint64, newAddr, oldAddr uint64) int64 {
 	}
 	fs := g.dfs
 	fs.mu.Lock()
-	p, e := g.procOf(pid)
-	if e != 0 || p.zombie {
+	t, e := g.taskOf(pid)
+	if e != 0 {
 		fs.mu.Unlock()
-		return sErr(lxESRCH)
+		return sErr(e)
 	}
-	if tc := fs.taskCred(pid); pid != 0 && pid != g.pid && tc != nil && !g.cred.mayPrlimit(tc) {
+	p := t.ps
+	if t != g && !g.cred.mayPrlimit(t.cred) {
 		fs.mu.Unlock()
 		return sErr(lxEPERM)
 	}
@@ -244,6 +246,42 @@ func hostCPUMask() uint64 {
 
 func defaultSched() schedState { return schedState{} }
 
+// schedOf is g's scheduling state: a thread's own, the leader's its
+// process's. The caller holds dfs.mu.
+func (g *dguest) schedOf() *schedState {
+	if g.sched != nil {
+		return g.sched
+	}
+	return &g.ps.sched
+}
+
+// taskOf is the live task tid names in g's pid namespace (0 = the caller), as
+// Linux's find_task_by_vpid, or ESRCH. The caller holds dfs.mu.
+func (g *dguest) taskOf(tid int) (*dguest, lxErrno) {
+	if tid == 0 {
+		return g, 0
+	}
+	if tid > 0 {
+		gt := g.ps.ns.globalOf(tid)
+		if d := g.dfs.procs[gt]; gt != 0 && d != nil && d.g != nil && d.ps != nil && !d.ps.zombie {
+			return d.g, 0
+		}
+	}
+	return nil, lxESRCH
+}
+
+// schedFor is the scheduling state of task pid in g's pid namespace (0 = the
+// caller); a zombie process's is its leader's. The caller holds dfs.mu.
+func (g *dguest) schedFor(pid int) (*schedState, lxErrno) {
+	if t, e := g.taskOf(pid); e == 0 {
+		return t.schedOf(), 0
+	}
+	if p := g.dfs.pt[g.ps.ns.globalOf(pid)]; pid > 0 && p != nil {
+		return &p.sched, 0
+	}
+	return nil, lxESRCH
+}
+
 // forked is the child's copy; SCHED_RESET_ON_FORK drops a real-time policy
 // and a negative nice.
 func (s schedState) forked() schedState {
@@ -291,13 +329,13 @@ func (g *dguest) schedSetscheduler(pid int, policy int64, paramAddr uint64, keep
 	fs := g.dfs
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	p, e := g.procOf(pid)
+	s, e := g.schedFor(pid)
 	if e != 0 {
 		return sErr(e)
 	}
-	reset := p.sched.resetFork
+	reset := s.resetFork
 	if keepPolicy {
-		policy = int64(p.sched.policy)
+		policy = int64(s.policy)
 	} else {
 		if policy < 0 {
 			return sErr(lxEINVAL)
@@ -312,7 +350,7 @@ func (g *dguest) schedSetscheduler(pid int, policy int64, paramAddr uint64, keep
 	if hi > 0 && !g.cred.nsCapable(nil, capSysNice) {
 		return sErr(lxEPERM)
 	}
-	p.sched.policy, p.sched.prio, p.sched.resetFork = int(policy), prio, reset
+	s.policy, s.prio, s.resetFork = int(policy), prio, reset
 	return 0
 }
 
@@ -323,11 +361,11 @@ func (g *dguest) schedGet(pid int, f func(s schedState) int64) int64 {
 	fs := g.dfs
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	p, e := g.procOf(pid)
+	s, e := g.schedFor(pid)
 	if e != 0 {
 		return sErr(e)
 	}
-	return f(p.sched)
+	return f(*s)
 }
 
 func (g *dguest) schedGetparam(pid int, addr uint64) int64 {
@@ -402,38 +440,43 @@ func (g *dguest) schedSetaffinity(pid int, size uint64, addr uint64) int64 {
 	return 0
 }
 
-// prioTargets returns the processes a get/setpriority (which, who) names. The
+// prioTargets returns the tasks a get/setpriority (which, who) names, as
+// Linux's: one task by its pid or tid, every thread of a process group, or
+// every thread whose real uid is the user's that g's pid namespace shows. The
 // caller holds mu.
-func (g *dguest) prioTargets(which, who int) ([]*pstate, lxErrno) {
-	var out []*pstate
+func (g *dguest) prioTargets(which, who int) ([]*dguest, lxErrno) {
+	var match func(t *dguest) bool
 	switch which {
 	case prioProcess:
-		p, e := g.procOf(who)
-		if e != 0 || p.zombie {
-			return nil, lxESRCH
+		t, e := g.taskOf(who)
+		if e != 0 {
+			return nil, e
 		}
-		return []*pstate{p}, 0
+		return []*dguest{t}, 0
 	case prioPgrp:
-		if who == 0 {
-			who = g.ps.pgid
+		pg := g.ps.pgid
+		if who != 0 {
+			pg = g.ps.ns.globalOf(who)
 		}
-		for _, p := range g.dfs.pt {
-			if p.pgid == who && !p.zombie {
-				out = append(out, p)
-			}
-		}
+		match = func(t *dguest) bool { return pg > 0 && t.ps.pgid == pg }
 	case prioUser:
-		uid := uint32(who)
-		if who == 0 {
-			uid = g.cred.euid
-		}
-		for _, p := range g.dfs.pt {
-			if p.cred.ruid == uid && !p.zombie {
-				out = append(out, p)
+		uid := g.cred.ruid
+		if who != 0 {
+			k, ok := g.cred.userns.kid(uint32(who), false)
+			if !ok {
+				return nil, lxESRCH
 			}
+			uid = k
 		}
+		match = func(t *dguest) bool { return t.cred.ruid == uid && g.dfs.pidInLocked(g.ps.ns, t.pid) != 0 }
 	default:
 		return nil, lxEINVAL
+	}
+	var out []*dguest
+	for _, d := range g.dfs.procs {
+		if t := d.g; t != nil && d.ps != nil && t.ps == d.ps && !d.ps.zombie && match(t) {
+			out = append(out, t)
+		}
 	}
 	if len(out) == 0 {
 		return nil, lxESRCH
@@ -447,40 +490,62 @@ func (g *dguest) getpriority(which, who int) int64 {
 	fs := g.dfs
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	ps, e := g.prioTargets(which, who)
+	ts, e := g.prioTargets(which, who)
 	if e != 0 {
 		return sErr(e)
 	}
-	best := 20
-	for _, p := range ps {
-		best = min(best, p.sched.nice)
+	best := 0
+	for _, t := range ts {
+		best = max(best, 20-t.schedOf().nice)
 	}
-	return int64(20 - best)
+	return int64(best)
 }
 
+// setpriority sets every target it may, returning the last refusal, as
+// Linux's.
 func (g *dguest) setpriority(which, who, nice int) int64 {
 	nice = max(-20, min(19, nice))
 	fs := g.dfs
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	ps, e := g.prioTargets(which, who)
+	ts, e := g.prioTargets(which, who)
 	if e != 0 {
 		return sErr(e)
 	}
-	me := g.cred
-	for _, p := range ps {
-		// As Linux's set_one_prio_perm and can_nice.
-		if me.euid != p.cred.ruid && me.euid != p.cred.euid && !me.nsCapable(p.cred.userns, capSysNice) {
-			return sErr(lxEPERM)
-		}
-		if nice < p.sched.nice && !me.nsCapable(nil, capSysNice) {
-			return sErr(lxEACCES)
+	for _, t := range ts {
+		if r := g.setOnePrio(t, nice); r != 0 {
+			e = r
 		}
 	}
-	for _, p := range ps {
-		p.sched.nice = nice
+	if e != 0 {
+		return sErr(e)
 	}
 	return 0
+}
+
+// setOnePrio is Linux's set_one_prio: g may renice t when its effective uid is t's real or effective one or it has
+// CAP_SYS_NICE over t's user namespace (set_one_prio_perm), lower t's nice
+// only within t's RLIMIT_NICE or with CAP_SYS_NICE (can_nice), and only
+// when its permitted capabilities cover t's (cap_safe_nice).
+func (g *dguest) setOnePrio(t *dguest, nice int) lxErrno {
+	me, tc, s := g.cred, t.cred, t.schedOf()
+	switch {
+	case !is(me.euid, tc.ruid, tc.euid) && !me.nsCapable(tc.userns, capSysNice):
+		return lxEPERM
+	case nice < s.nice && uint64(20-nice) > t.ps.rlim[rlimitNice].cur && !me.nsCapable(nil, capSysNice):
+		return lxEACCES
+	case !me.safeNice(tc):
+		return lxEPERM
+	}
+	s.nice = nice
+	return 0
+}
+
+// safeNice is Linux's cap_safe_nice: c may change the priority of a task
+// with credentials t when its permitted capabilities cover t's, or it has
+// CAP_SYS_NICE over t's user namespace.
+func (c *creds) safeNice(t *creds) bool {
+	return t.capPrm&^c.capPrm == 0 || c.nsCapable(t.userns, capSysNice)
 }
 
 func init() {

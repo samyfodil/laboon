@@ -72,6 +72,7 @@ const (
 	siQueue                   = -1
 	siTimer                   = -2
 	siTkill                   = -6
+	siSigio                   = -5
 	sigHUP, sigINT            = 1, 2
 	sigQUIT                   = 3
 	sigKILL                   = 9
@@ -1079,12 +1080,16 @@ func (sr *sigRun) takeTrap(t *sigThread) bool {
 func (sr *sigRun) notifyParent(p *sigProc, code int32, status int) {
 	sr.fs.mu.Lock()
 	sr.fs.cond.Broadcast() // a wait4 for WUNTRACED/WCONTINUED
+	ids := uint64(uint32(p.tgid))
+	if c := sr.fs.pt[p.tgid]; c != nil {
+		ids = sr.fs.childIDs(p.ppid, c)
+	}
 	sr.fs.mu.Unlock()
 	parent := sr.proc(p.ppid)
 	if parent == nil || sr.act(parent, sigCHLD).flags&saNoCldStop != 0 {
 		return
 	}
-	sr.send(parent, nil, sigCHLD, sigInfo{code: code, a: uint64(uint32(p.tgid)), b: uint64(uint32(status))}, nil)
+	sr.send(parent, nil, sigCHLD, sigInfo{code: code, a: ids, b: uint64(uint32(status))}, nil)
 }
 
 // ---- interruptible waits ------------------------------------------------------
@@ -1261,7 +1266,7 @@ func (g *dguest) readIntr(f *os.File, buf []byte, k readKind) (int, error) {
 func (g *dguest) raiseSelf(sig int) {
 	sr := g.sigs()
 	if t := sr.thread(g.pid); t != nil {
-		sr.queue(&t.q, sig, sigInfo{code: siUser, a: uint64(g.tgid)})
+		sr.queue(&t.q, sig, g.killInfo(siUser))
 	}
 }
 
@@ -1453,7 +1458,7 @@ func init() {
 		if !ok {
 			return sErr(lxESRCH)
 		}
-		return g.sendThread(0, gt, int(int32(a[1])), sigInfo{code: siTkill, a: uint64(uint32(g.nsPid(g.tgid)))})
+		return g.sendThread(0, gt, int(int32(a[1])), g.killInfo(siTkill))
 	}
 	syscalls[lxTgkill] = func(g *dguest, a [6]uint64) int64 {
 		tgid, tid := int(int32(a[0])), int(int32(a[1]))
@@ -1465,7 +1470,7 @@ func init() {
 		if !ok || !ok2 {
 			return sErr(lxESRCH)
 		}
-		return g.sendThread(gg, gt, int(int32(a[2])), sigInfo{code: siTkill, a: uint64(uint32(g.nsPid(g.tgid)))})
+		return g.sendThread(gg, gt, int(int32(a[2])), g.killInfo(siTkill))
 	}
 	syscalls[lxRtSigqueueinfo] = func(g *dguest, a [6]uint64) int64 {
 		tgid := int(int32(a[0]))
@@ -1490,7 +1495,7 @@ func init() {
 			return sErr(lxESRCH)
 		}
 		tgid, tid = gg, gt
-		si, e := g.queueInfo(tgid, a[3])
+		si, e := g.queueInfo(tid, a[3])
 		if e != 0 {
 			return sErr(e)
 		}
@@ -1547,24 +1552,75 @@ func (sr *sigRun) killTargets(g *dguest, pid int) []*sigProc {
 // or effective uid equals the target's real or saved uid, or it is SIGCONT
 // within the same session. The caller holds dfs.mu.
 func (g *dguest) killOK(tgid, tid, sig int) bool {
-	t := g.dfs.pt[tgid]
+	t, tc := g.dfs.killTarget(tgid, tid)
 	if t == nil {
 		return true // gone/zombie: let send resolve it, no creds to judge
 	}
 	if t == g.ps {
 		return true
 	}
-	c, tc := g.cred, &t.cred
-	if d := g.dfs.procs[tid]; tid != 0 && d != nil && d.g != nil && d.ps == t {
-		tc = d.g.cred
+	return killByCred(g.cred, tc) || sig == sigCONT && t.sid != 0 && g.ps.sid == t.sid
+}
+
+// killTarget is process tgid and the credentials of its thread tid (its
+// leader's for 0), the task a signal is judged against and addressed to. The
+// caller holds dfs.mu.
+func (fs *dfs) killTarget(tgid, tid int) (*pstate, *creds) {
+	t := fs.pt[tgid]
+	if t == nil {
+		return nil, nil
 	}
-	if c.nsCapable(tc.userns, capKill) {
-		return true
+	if d := fs.procs[tid]; tid != 0 && d != nil && d.g != nil && d.ps == t {
+		return t, d.g.cred
 	}
-	if is(c.euid, tc.ruid, tc.suid) || is(c.ruid, tc.ruid, tc.suid) {
-		return true
+	return t, &t.cred
+}
+
+// killByCred is Linux's kill_ok_by_cred: c may signal a task with
+// credentials tc when its real or effective uid is tc's real or saved one,
+// or it has CAP_KILL over tc's user namespace.
+func killByCred(c, tc *creds) bool {
+	return is(c.euid, tc.ruid, tc.suid) || is(c.ruid, tc.ruid, tc.suid) || c.nsCapable(tc.userns, capKill)
+}
+
+// killInfo is the siginfo of a signal g sends by kill, tkill or tgkill
+// (prepare_kill_siginfo): its pid and real uid as its own namespaces show
+// them, which idsFor moves to the target's.
+func (g *dguest) killInfo(code int32) sigInfo {
+	return sigInfo{code: code, a: uint64(uint32(g.nsPid(g.tgid))) | uint64(g.cred.shown(g.cred.ruid, false))<<32}
+}
+
+// hasIDs is Linux's has_si_pid_and_uid for a signal other than SIGCHLD:
+// whether a siginfo of code carries its sender's pid and uid.
+func hasIDs(code int32) bool {
+	if code == siTimer || code == siSigio {
+		return false
 	}
-	return sig == sigCONT && t.sid != 0 && g.ps.sid == t.sid
+	return code < 0 || code == siUser || code == siKernel
+}
+
+// idsFor is si as it reaches thread tc of process tp from g, as Linux's
+// send_signal_locked: a siginfo that carries a sender's pid and uid
+// (has_si_pid_and_uid) has the uid moved from g's user namespace to the
+// target's, and the pid zeroed where the target's pid namespace does not
+// show g. The caller holds dfs.mu.
+func (g *dguest) idsFor(si sigInfo, tp *pstate, tc *creds) sigInfo {
+	if tp == nil || !hasIDs(si.code) {
+		return si
+	}
+	pid, uid := uint32(si.a), uint32(si.a>>32)
+	if g.cred.userns != tc.userns {
+		k, ok := g.cred.userns.kid(uid, false)
+		if !ok {
+			k = noID
+		}
+		uid = tc.userns.shown(k, false)
+	}
+	if tp.ns.seen(g.ps) == 0 {
+		pid = 0
+	}
+	si.a = uint64(pid) | uint64(uid)<<32
+	return si
 }
 
 // nsSees reports whether process tgid is visible in g's pid namespace. The
@@ -1605,19 +1661,28 @@ func sysKill(g *dguest, a [6]uint64) int64 {
 		return sErr(lxESRCH)
 	}
 	// kill(-1) must not reach processes outside the caller's pid namespace, and
-	// every target is subject to the signal-sending credential check.
+	// every target is subject to the signal-sending credential check, against
+	// the thread a positive pid names.
+	tid := 0
+	if pid > 0 {
+		tid = pid
+	}
+	si := g.killInfo(siUser)
 	g.dfs.mu.Lock()
 	allow := ps[:0:0]
+	var sis []sigInfo
 	denied := false
 	for _, p := range ps {
 		if pid == -1 && !g.nsSees(p.tgid) {
 			continue
 		}
-		if !g.killOK(p.tgid, 0, sig) {
+		if !g.killOK(p.tgid, tid, sig) {
 			denied = true
 			continue
 		}
 		allow = append(allow, p)
+		tp, tc := g.dfs.killTarget(p.tgid, tid)
+		sis = append(sis, g.idsFor(si, tp, tc))
 	}
 	g.dfs.mu.Unlock()
 	if len(allow) == 0 {
@@ -1629,17 +1694,23 @@ func sysKill(g *dguest, a [6]uint64) int64 {
 	if sig == 0 {
 		return 0
 	}
-	for _, p := range allow {
-		sr.send(p, nil, sig, sigInfo{code: siUser, a: uint64(uint32(g.tgid))}, g)
+	for i, p := range allow {
+		sr.send(p, nil, sig, sis[i], g)
 	}
 	return 0
 }
 
-func (g *dguest) sendProc(tgid, sig int, si sigInfo) int64 {
+// sendProc sends to the process of pid, a process or one of its threads,
+// judged against that task, as Linux's kill_pid_info.
+func (g *dguest) sendProc(pid, sig int, si sigInfo) int64 {
 	if !validSig(sig) {
 		return sErr(lxEINVAL)
 	}
 	sr := g.sigs()
+	tgid := pid
+	if t := sr.thread(pid); t != nil {
+		tgid = t.tgid
+	}
 	p := sr.proc(tgid)
 	if p == nil {
 		if tgid > 0 && g.dfs.isZombie(tgid) {
@@ -1648,7 +1719,9 @@ func (g *dguest) sendProc(tgid, sig int, si sigInfo) int64 {
 		return sErr(lxESRCH)
 	}
 	g.dfs.mu.Lock()
-	ok := g.killOK(tgid, 0, sig)
+	ok := g.killOK(tgid, pid, sig)
+	tp, tc := g.dfs.killTarget(tgid, pid)
+	si = g.idsFor(si, tp, tc)
 	g.dfs.mu.Unlock()
 	if !ok {
 		return sErr(lxEPERM)
@@ -1684,6 +1757,8 @@ func (g *dguest) sendThread(tgid, tid, sig int, si sigInfo) int64 {
 	}
 	g.dfs.mu.Lock()
 	ok := g.killOK(t.tgid, tid, sig)
+	tp, tc := g.dfs.killTarget(t.tgid, tid)
+	si = g.idsFor(si, tp, tc)
 	g.dfs.mu.Unlock()
 	if !ok {
 		return sErr(lxEPERM)
@@ -1694,15 +1769,16 @@ func (g *dguest) sendThread(tgid, tid, sig int, si sigInfo) int64 {
 	return 0
 }
 
-// queueInfo reads a sigqueue siginfo. Only the sender's own process may be
-// sent a kernel-looking si_code (>= 0, or SI_TKILL), as on Linux.
-func (g *dguest) queueInfo(tgid int, addr uint64) (sigInfo, lxErrno) {
+// queueInfo reads a sigqueue siginfo for task target. Only the sending task
+// itself may be sent a kernel-looking si_code (>= 0, or SI_TKILL), as on
+// Linux, which compares the caller's own pid with the one named.
+func (g *dguest) queueInfo(target int, addr uint64) (sigInfo, lxErrno) {
 	b, err := g.readMem(addr, 32)
 	if err != nil {
 		return sigInfo{}, lxEFAULT
 	}
 	si := sigInfo{errno: int32(le32(b[4:])), code: int32(le32(b[8:])), a: le64(b[16:]), b: le64(b[24:])}
-	if (si.code >= 0 || si.code == siTkill) && tgid != g.tgid {
+	if (si.code >= 0 || si.code == siTkill) && target != g.pid {
 		return sigInfo{}, lxEPERM
 	}
 	return si, 0

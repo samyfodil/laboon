@@ -222,7 +222,7 @@ func sysPidfdSendSignal(g *dguest, a [6]uint64) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
-	si := sigInfo{code: siUser, a: uint64(uint32(g.tgid))}
+	si := g.killInfo(siUser)
 	if a[2] != 0 {
 		var en lxErrno
 		if si, en = g.queueInfo(pid, a[2]); en != 0 {

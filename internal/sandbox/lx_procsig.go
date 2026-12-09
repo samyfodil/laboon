@@ -7,7 +7,7 @@ package sandbox
 // and execs consult it, and PR_SET_PDEATHSIG goes through real delivery.
 
 func init() {
-	childExited = func(fs *dfs, ppid, pid, sig, status int) {
+	childExited = func(fs *dfs, ppid, pid, sig, status int, ids uint64) {
 		sr := fs.sigs()
 		sr.mu.Lock()
 		if p := sr.procs[pid]; p != nil {
@@ -25,7 +25,7 @@ func init() {
 		if parent == nil || sig == 0 {
 			return
 		}
-		si := sigInfo{code: cldExited, a: uint64(uint32(pid)), b: uint64(uint32((status >> 8) & 0xff))}
+		si := sigInfo{code: cldExited, a: ids, b: uint64(uint32((status >> 8) & 0xff))}
 		if status&0x7f != 0 {
 			si.code, si.b = cldKilled, uint64(uint32(status&0x7f))
 		}
@@ -47,12 +47,24 @@ func init() {
 		return 0, false
 	}
 	execHook = func(g *dguest) { g.sigExec() }
-	procSignal = func(fs *dfs, pid, sig int) {
+	procSignal = func(fs *dfs, pid, sig int, si sigInfo) {
 		sr := fs.sigs()
 		if p := sr.proc(pid); p != nil {
-			sr.send(p, nil, sig, sigInfo{code: siKernel}, nil)
+			sr.send(p, nil, sig, si, nil)
 		}
 	}
+}
+
+// childIDs is si_pid and si_uid of a SIGCHLD about child c to its parent
+// ppid, as Linux's do_notify_parent fills them: c's pid as the parent's pid
+// namespace shows it, and c's real uid as the parent's user namespace does.
+// The caller holds mu.
+func (fs *dfs) childIDs(ppid int, c *pstate) uint64 {
+	pp := fs.pt[ppid]
+	if pp == nil {
+		return uint64(uint32(c.tgid))
+	}
+	return uint64(uint32(pp.ns.seen(c))) | uint64(pp.cred.shown(c.cred.ruid, false))<<32
 }
 
 // isZombie reports whether pid has exited but not yet been waited for.
