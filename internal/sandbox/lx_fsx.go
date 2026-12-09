@@ -834,19 +834,20 @@ func fdOfLink(n core.Node) *dfile {
 
 // linkUnnamed gives an O_TMPFILE file a name at np: the object itself, made
 // by its directory's filesystem, as Linux links it, refused (ENOENT) for one
-// made O_EXCL. One of the run's private layer (a memfd, or an O_TMPFILE of a
-// filesystem that makes none) has its data copied into a new file there.
+// made O_EXCL. A memfd lives on shmem's internal mount, which no name is on
+// (EXDEV). An O_TMPFILE of a filesystem that makes none, one of the run's
+// private layer, has its data copied into a new file there.
 func (g *dguest) linkUnnamed(od *dfile, dloc namespace.Loc, np string) int64 {
 	if od.vf == nil {
 		return sErr(lxEBADF)
+	}
+	if od.fx.memfd || od.nfs != nil && od.nfs != dloc.FS {
+		return sErr(lxEXDEV)
 	}
 	if od.fx.tmpExcl {
 		return sErr(lxENOENT)
 	}
 	if od.nfs != nil {
-		if od.nfs != dloc.FS {
-			return sErr(lxEXDEV)
-		}
 		if _, err := dloc.FS.Link(dloc.Node, path.Base(np), od.vn); err != nil {
 			return sErr(osErrno(err))
 		}
