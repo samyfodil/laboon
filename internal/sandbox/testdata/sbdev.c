@@ -2,8 +2,10 @@
 // every tmpfs mount, every proc mount (since 5.8) and every devpts mount is a
 // superblock of its own and nsfs is one; stat, fstat, statx and mountinfo
 // agree on a mount's device, a FIFO's fstat too. proc and devpts have
-// 1024-byte blocks, the others the page size; mqueue keeps no birth time.
+// 1024-byte blocks, the others the page size; mqueue keeps no birth time. A
+// /proc/<pid>/ns link is a proc inode, the file it names nsfs's.
 #include "t.h"
+#include <dirent.h>
 #include <sched.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -119,6 +121,36 @@ static void procs(void) {
     agree(at("p2/self/status"), at("p2"), p2);
 }
 
+// nslink: the link /proc/self/ns/<name> is a proc inode (lstat: proc's
+// device and blocks, the inode readdir shows), the file it names nsfs's,
+// whose inode is the number the link reads.
+static void nslink(const char *src, const char *name, const struct stat *pr, const struct stat *ps) {
+    struct stat ls, fs;
+    char t[64] = "";
+    unsigned long long n = 0;
+    CHECK(readlink(src, t, sizeof t - 1) > 0 && sscanf(strchr(t, '[') ? strchr(t, '[') + 1 : "", "%llu", &n) == 1, "readlink %s: %s", src, t);
+    CHECK(lstat(src, &ls) == 0 && S_ISLNK(ls.st_mode) && ls.st_dev == pr->st_dev && ls.st_blksize == 1024 && ls.st_ino != ps->st_ino,
+          "lstat %s: mode %o %u:%u/%lu blksize %ld, proc %u:%u", src, ls.st_mode, major(ls.st_dev), minor(ls.st_dev), (unsigned long)ls.st_ino,
+          (long)ls.st_blksize, major(pr->st_dev), minor(pr->st_dev));
+    CHECK(S_ISREG(ps->st_mode) && (ps->st_mode & 07777) == 0444 && ps->st_ino == n && ps->st_dev != pr->st_dev && ps->st_blksize == 4096,
+          "stat %s: mode %o ino %lu blksize %ld, link reads %s", src, ps->st_mode, (unsigned long)ps->st_ino, (long)ps->st_blksize, t);
+    int fd = open(src, O_RDONLY);
+    CHECK(fd >= 0 && fstat(fd, &fs) == 0 && fs.st_dev == ps->st_dev && fs.st_ino == ps->st_ino && fs.st_mode == ps->st_mode,
+          "fstat %s: mode %o %u:%u/%lu", src, fs.st_mode, major(fs.st_dev), minor(fs.st_dev), (unsigned long)fs.st_ino);
+    close(fd);
+    fd = open(src, O_PATH | O_NOFOLLOW);
+    CHECK(fd >= 0 && fstat(fd, &fs) == 0 && fs.st_dev == ls.st_dev && fs.st_ino == ls.st_ino && S_ISLNK(fs.st_mode),
+          "fstat O_PATH|O_NOFOLLOW %s: mode %o %u:%u/%lu", src, fs.st_mode, major(fs.st_dev), minor(fs.st_dev), (unsigned long)fs.st_ino);
+    close(fd);
+    DIR *d = opendir("/proc/self/ns");
+    struct dirent *e;
+    unsigned long ino = 0;
+    while (d && (e = readdir(d)))
+        if (!strcmp(e->d_name, name)) ino = e->d_ino;
+    if (d) closedir(d);
+    CHECK(ino == ls.st_ino, "readdir /proc/self/ns: %s is inode %lu, lstat %lu", name, ino, (unsigned long)ls.st_ino);
+}
+
 static void nsfs(void) {
     const char *ns[] = {"net", "uts", "ipc"};
     struct stat pr, ps, st;
@@ -138,6 +170,7 @@ static void nsfs(void) {
         CHECK(st.st_dev == d, "%s: nsfs is one superblock", src);
         dev_t m = mountdev(at(dst));
         CHECK(m == d, "mountinfo of the bind of %s: %u:%u", src, major(m), minor(m));
+        nslink(src, ns[i], &pr, &ps);
     }
 }
 
