@@ -49,7 +49,7 @@ func (n *dnet) syncAddr(netns int32, m *netModel, body []byte) {
 	}
 	k := beIP(ip)
 	for _, l := range m.links {
-		if l.has[addrKey(lxAFInet, ip)] {
+		if l.has[addrKey(lxAFInet, ip)] > 0 {
 			n.ipNetns[k] = netns
 			return
 		}

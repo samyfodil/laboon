@@ -168,8 +168,10 @@ func (f *ifNet) byIndex(idx int32) *netLink {
 // all is every interface, in the order routing netlink dumps them.
 func (f *ifNet) all() []*netLink { return append(f.hosts[:len(f.hosts):len(f.hosts)], f.m.links...) }
 
-// changed feeds the data plane after l's model changed.
-func (f *ifNet) changed() {
+// changed runs addrconf and feeds the data plane after link l's model
+// changed.
+func (f *ifNet) changed(l *netLink) {
+	f.n.linkChanged(f.m, l)
 	if f.netns != 0 {
 		f.n.syncIPNetns(f.netns, f.m)
 	}
@@ -287,7 +289,7 @@ func (g *dguest) devIoctl(req uint64, b []byte, netns int32, admin bool) (lxErrn
 				l.txqlen = uint32(q)
 			}
 		}
-		f.changed()
+		f.changed(l)
 		return e, false
 	}
 	return 0, true
@@ -446,7 +448,7 @@ func (g *dguest) devinetIoctl(req uint64, b []byte, netns int32, admin bool) (lx
 	if l.host {
 		return 0, false
 	}
-	defer f.changed()
+	defer f.changed(l)
 	switch req {
 	case lxSiocsifflags:
 		fl := uint32(int32(int16(rd16(sin))))

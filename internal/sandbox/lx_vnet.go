@@ -158,20 +158,30 @@ func (n *dnet) vsource(netns int32, dst uint32, v6 bool) (uint32, bool) {
 type vconn struct{ src, dst vkey }
 
 // scopeOf maps a bind/connect address to its registry scope and key-ip, or
-// ok=false if the address is off both loopback and the virtual network.
-// Loopback keeps its address in the key so a 127/8 bind stays per-namespace and
-// distinct from the 0.0.0.0 wildcard (which also answers at the namespace's
-// assigned network address); a virtual-network address is keyed globally.
-// Membership in the virtual network comes from the model, not a fixed subnet.
+// ok=false if the address is off loopback, the virtual network and the
+// namespace's local table. Loopback keeps its address in the key so a 127/8
+// bind stays per-namespace and distinct from the 0.0.0.0 wildcard (which also
+// answers at the namespace's assigned network address); a virtual-network
+// address is keyed globally, a broadcast address or another address local by
+// the namespace's local table within it. Membership in the virtual network
+// comes from the model, not a fixed subnet.
 func (n *dnet) scopeOf(netns int32, ip uint32) (scope int32, keyIP uint32, ok bool) {
-	if loopback4(ip) || multicast4(ip) { // a group is bound to within a namespace
+	if loopback4(ip) || multicast4(ip) || ip == 0xffffffff { // a group is bound to within a namespace
 		return netns, ip, true
 	}
 	n.mu.Lock()
-	on := n.onVirtualNet(netns, ip)
-	n.mu.Unlock()
-	if on {
+	defer n.mu.Unlock()
+	t := uint8(rtnUnicast)
+	if m := n.nets[netns]; m != nil {
+		t = m.addrType4(ip)
+	}
+	switch {
+	case t == rtnBroadcast:
+		return netns, ip, true
+	case n.onVirtualNet(netns, ip):
 		return vnetGlobal, ip, true
+	case t == rtnLocal:
+		return netns, ip, true
 	}
 	return 0, 0, false
 }
