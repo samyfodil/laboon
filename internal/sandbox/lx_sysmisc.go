@@ -127,46 +127,68 @@ func (g *dguest) ioprioSet(which, who, prio int) int64 {
 	fs := g.dfs
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	ps, e := g.prioTargets(which-1, who)
+	ts, e := g.prioTargets(which-1, who)
 	if e != 0 {
 		return sErr(e)
 	}
-	me := g.cred
-	for _, p := range ps {
-		// As Linux's set_task_ioprio.
-		if !is(p.cred.ruid, me.euid, me.ruid) && !me.nsCapable(nil, capSysNice) {
-			return sErr(lxEPERM)
+	for _, t := range ts {
+		if e := g.setTaskIoprio(t, prio); e != 0 {
+			return sErr(e)
 		}
-	}
-	for _, p := range ps {
-		p.sched.ioprio = prio
 	}
 	return 0
 }
 
-// ioprioGet reports the highest priority among the targets (lowest class,
-// then lowest level); an unset one counts as best-effort level 4.
+// setTaskIoprio is Linux's set_task_ioprio: t's real uid must be g's real
+// or effective one, or g have CAP_SYS_NICE, and g's permitted capabilities
+// must cover t's (cap_safe_nice).
+func (g *dguest) setTaskIoprio(t *dguest, prio int) lxErrno {
+	me, tc := g.cred, t.cred
+	if !is(tc.ruid, me.euid, me.ruid) && !me.nsCapable(nil, capSysNice) || !me.safeNice(tc) {
+		return lxEPERM
+	}
+	t.schedOf().ioprio = prio
+	return 0
+}
+
+// ioprioGet reports a task's I/O priority as set, 0 for none; for a group or
+// a user, the highest priority among the targets (lowest class, then lowest
+// level), an unset one following the task's scheduling, as Linux's.
 func (g *dguest) ioprioGet(which, who int) int64 {
 	fs := g.dfs
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	ps, e := g.prioTargets(which-1, who)
+	ts, e := g.prioTargets(which-1, who)
 	if e != 0 {
 		return sErr(e)
 	}
-	eff := func(p int) int {
-		if p == 0 {
-			return ioprioClassBE<<13 | 4
-		}
-		return p
+	if which-1 == prioProcess {
+		return int64(ts[0].schedOf().ioprio)
 	}
 	best := -1
-	for _, p := range ps {
-		if best < 0 || eff(p.sched.ioprio) < eff(best) {
-			best = p.sched.ioprio
+	for _, t := range ts {
+		if p := t.schedOf().ioprioOf(); best < 0 || p < best {
+			best = p
 		}
 	}
 	return int64(best)
+}
+
+// ioprioOf is the I/O priority the task with s has, as Linux's
+// __get_task_ioprio: one it set, else its scheduling's, the class by its
+// policy and the level by its nice value.
+func (s *schedState) ioprioOf() int {
+	if s.ioprio>>13 != ioprioClassNone {
+		return s.ioprio
+	}
+	class := ioprioClassBE
+	switch s.policy {
+	case schedIdle:
+		class = ioprioClassIdle
+	case schedFifo, schedRR:
+		class = ioprioClassRT
+	}
+	return class<<13 | (s.nice+20)/5
 }
 
 // syslog is the kernel log of a container without CAP_SYSLOG: the log can be

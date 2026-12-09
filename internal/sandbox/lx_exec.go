@@ -229,6 +229,20 @@ func (g *dguest) takeOverGroup() []retiree {
 			}
 		}
 	}
+	// The retired threads' children pass to this one, their parent-death
+	// signals sent as de_thread's exits send them; its own follow its new tid.
+	gone := map[int]*creds{}
+	for _, w := range wakes {
+		if d := fs.procs[w.tid]; d != nil && d.g != nil {
+			gone[w.tid] = d.g.cred
+		}
+	}
+	deaths := fs.orphan(ps, func(p int) *creds { return gone[p] }, func() (int, int) { return ps.tgid, ps.tgid })
+	for _, c := range fs.pt {
+		if c.ppid == ps.tgid && c.ptid == g.pid {
+			c.ptid = ps.tgid
+		}
+	}
 	old := g.pid
 	if g.isThread {
 		me := fs.procs[g.pid]
@@ -241,6 +255,7 @@ func (g *dguest) takeOverGroup() []retiree {
 	if fs.tracing != nil {
 		fs.tracing.takeOver(g, old)
 	}
+	shown := ps.ns.seen(ps)
 	fs.mu.Unlock()
 	var held []retiree
 	for _, w := range wakes {
@@ -249,7 +264,8 @@ func (g *dguest) takeOverGroup() []retiree {
 			held = append(held, retiree{w.ch, w.slot})
 		}
 	}
-	fs.sigTakeOver(old, ps.tgid)
+	fs.sigTakeOver(old, ps.tgid, shown)
+	sendDeaths(fs, deaths)
 	return held
 }
 

@@ -44,3 +44,15 @@ func TestThreadCreds(t *testing.T) {
 		t.Run(g, func(t *testing.T) { runC(t, g, "ALL OK") })
 	}
 }
+
+// TestTaskState checks what Linux keeps per task rather than per process:
+// the parent-death signal (fired by the exit of the thread that forked the
+// child), nice and the I/O priority (named by tid, judged by the target
+// thread's ids); a kill naming a tid judged by that thread; si_uid and si_pid
+// of kill, tgkill and SIGCHLD; and priority and limit pids taken in the
+// caller's pid namespace.
+func TestTaskState(t *testing.T) {
+	for _, g := range []string{"credgaps", "credgaps+musl"} {
+		t.Run(g, func(t *testing.T) { runC(t, g, "ALL OK") })
+	}
+}

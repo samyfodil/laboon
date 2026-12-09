@@ -327,7 +327,7 @@ func is(v uint32, set ...uint32) bool {
 // withCreds runs f on the caller's credentials under the registry lock. As
 // Linux's commit_creds does, a change of effective or fs ids, or a gain in
 // permitted capabilities, makes the process non-dumpable (suid_dumpable 0)
-// and clears its parent-death signal.
+// and clears the thread's parent-death signal.
 func (g *dguest) withCreds(f func(c *creds) int64) int64 {
 	g.dfs.mu.Lock()
 	defer g.dfs.mu.Unlock()
@@ -335,7 +335,7 @@ func (g *dguest) withCreds(f func(c *creds) int64) int64 {
 	r := f(g.cred)
 	if credsRaised(&old, g.cred) {
 		g.ps.dumpable = 0
-		g.ps.pdeathsig = 0
+		g.pdeath = 0
 	}
 	return r
 }
@@ -939,12 +939,12 @@ func (g *dguest) prctl(a [6]uint64) int64 {
 			return sErr(lxEINVAL)
 		}
 		fs.mu.Lock()
-		g.ps.pdeathsig = int(arg2)
+		g.pdeath = int(arg2)
 		fs.mu.Unlock()
 		return 0
 	case prGetPdeathsig:
 		fs.mu.Lock()
-		v := g.ps.pdeathsig
+		v := g.pdeath
 		fs.mu.Unlock()
 		return putInt(arg2, int32(v))
 	case prGetDumpable:

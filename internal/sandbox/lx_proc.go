@@ -101,7 +101,7 @@ type pstate struct {
 	secure      bool // its image runs privileged (AT_SECURE)
 	noNewPrivs  bool
 	subreaper   bool
-	pdeathsig   int
+	ptid        int           // the thread that forked it, Linux's real_parent: its exit sends the parent-death signals
 	cpus        atomic.Uint64 // the CPU affinity mask, all the host's at first (darwin, windows: Linux pins the host threads)
 	seccomp     atomic.Int32  // SECCOMP_MODE_*: the mode the guest set; read lock-free on each syscall
 	seccompProg [][]byte      // installed seccomp-bpf filters, oldest first, each run on every syscall (under mu)
@@ -126,14 +126,19 @@ func (fs *dfs) newInitProc(ospid int, prog string, user *UserID) *pstate {
 }
 
 // forkState builds a child's pstate from its parent's: Linux fork copies the
-// calling thread's credentials, the process's limits, scheduling, personality and the dumpable / no_new_privs
-// flags, and resets the rest.
+// calling thread's credentials and scheduling, the process's limits,
+// personality and the dumpable / no_new_privs flags, and resets the rest. The
+// caller holds mu.
 func (g *dguest) forkState(tgid, ppid, exitSignal int) *pstate {
 	p := g.ps
+	ptid := g.pid
+	if ppid != p.tgid {
+		ptid = p.ptid // CLONE_PARENT: its parent's own parent thread
+	}
 	ps := &pstate{
-		tgid: tgid, ppid: ppid, pgid: p.pgid, sid: p.sid, forked: true, start: time.Now(),
+		tgid: tgid, ppid: ppid, ptid: ptid, pgid: p.pgid, sid: p.sid, forked: true, start: time.Now(),
 		exitSignal: exitSignal, threads: 1, comm: map[int]string{},
-		cred: g.cred.clone(), rlim: p.rlim, sched: p.sched.forked(), hvf: p.hvf, rosetta: p.rosetta,
+		cred: g.cred.clone(), rlim: p.rlim, sched: g.schedOf().forked(), hvf: p.hvf, rosetta: p.rosetta,
 		personality: p.personality, dumpable: p.dumpable, noNewPrivs: p.noNewPrivs,
 		seccompProg: p.seccompProg, ns: p.ns, cg: p.cg,
 	}
@@ -162,13 +167,12 @@ func (fs *dfs) commOf(tid int) (string, bool) {
 }
 
 // procView is a snapshot of one process for /proc: its ids, state, threads
-// and their names, nice value, limits and start time.
+// and their names, limits and start time.
 type procView struct {
 	Pid, PPid, Pgid, Sid int
 	Zombie               bool
 	Tids                 []int // ascending; the leader first
 	Comm                 map[int]string
-	Nice                 int
 	Rlim                 [rlimCount]rlimit
 	Start                time.Time
 	HostPid              int
@@ -189,7 +193,7 @@ func (fs *dfs) procView(pid int) (procView, bool) {
 	}
 	v := procView{
 		Pid: ps.tgid, PPid: ps.ppid, Pgid: ps.pgid, Sid: ps.sid, Zombie: ps.zombie,
-		Comm: map[int]string{}, Nice: ps.sched.nice, Rlim: ps.rlim, Start: ps.start, HostPid: ps.ospid,
+		Comm: map[int]string{}, Rlim: ps.rlim, Start: ps.start, HostPid: ps.ospid,
 	}
 	for tid, d := range fs.procs {
 		if d.ps == ps {
@@ -282,9 +286,10 @@ func (fs *dfs) setKillSig(pid, sig int) {
 // Hooks for the signal subsystem. The defaults keep a run without signal
 // delivery coherent; the signal code replaces them.
 var (
-	// procSignal sends sig to process pid (PR_SET_PDEATHSIG). By default a
-	// signal whose default action terminates kills the stub on the host.
-	procSignal = func(fs *dfs, pid, sig int) {
+	// procSignal sends sig to process pid with si (PR_SET_PDEATHSIG). By
+	// default a signal whose default action terminates kills the stub on the
+	// host.
+	procSignal = func(fs *dfs, pid, sig int, si sigInfo) {
 		switch sig {
 		case 1, 2, 3, 6, 9, 15: // HUP INT QUIT ABRT KILL TERM
 		default:
@@ -305,8 +310,8 @@ var (
 
 	// childExited notifies parent ppid that child pid exited with Linux wait
 	// status, through the child's exit signal sig (normally SIGCHLD; 0 sends
-	// nothing).
-	childExited = func(fs *dfs, ppid, pid, sig, status int) {}
+	// nothing), whose si_pid and si_uid are ids (childIDs).
+	childExited = func(fs *dfs, ppid, pid, sig, status int, ids uint64) {}
 
 	// sigchldIgnored reports whether process ppid has SIGCHLD set to SIG_IGN or
 	// SA_NOCLDWAIT, in which case its children are reaped as they exit and
@@ -358,7 +363,6 @@ func (fs *dfs) processExit(ps *pstate, code int, clean bool) {
 		stop chan struct{}
 	}
 	var wakes []wake
-	var deathsig []int
 	var tracekill, released []int
 	fs.mu.Lock()
 	ppid := ps.ppid
@@ -402,16 +406,13 @@ func (fs *dfs) processExit(ps *pstate, code int, clean bool) {
 			wakes = append(wakes, wake{tid, p.ch, p.stop})
 		}
 	}
-	heir := fs.reaperFor(ps)
-	for pid, c := range fs.pt {
-		if c.ppid != ps.tgid || pid == ps.tgid {
-			continue
+	deaths := fs.orphan(ps, func(int) *creds { return &ps.cred }, func() (int, int) {
+		heir := fs.reaperFor(ps)
+		if hp := fs.pt[heir]; hp != nil {
+			return heir, fs.liveThread(hp, 0)
 		}
-		c.ppid = heir
-		if c.pdeathsig != 0 && !c.zombie {
-			deathsig = append(deathsig, pid, c.pdeathsig)
-		}
-	}
+		return heir, heir
+	})
 	if ps.exit != nil {
 		ps.exit.end()
 	}
@@ -420,6 +421,7 @@ func (fs *dfs) processExit(ps *pstate, code int, clean bool) {
 		ps.vforkDone = nil
 	}
 	parent, sig, status := ps.ppid, ps.exitSignal, ps.status
+	ids := fs.childIDs(parent, ps)
 	if held {
 		sig = 0 // the parent is told when the tracer lets the zombie go (ptraceReleased)
 	}
@@ -443,19 +445,17 @@ func (fs *dfs) processExit(ps *pstate, code int, clean bool) {
 		fs.endServe(w.tid, w.stop, w.ch)
 	}
 	for _, pid := range tracekill {
-		procSignal(fs, pid, sigKILL)
+		procSignal(fs, pid, sigKILL, sigInfo{code: siKernel})
 	}
 	for _, pid := range released {
 		fs.ptraceReleased(pid)
 	}
-	for i := 0; i < len(deathsig); i += 2 {
-		procSignal(fs, deathsig[i], deathsig[i+1])
-	}
+	sendDeaths(fs, deaths)
 	if leader {
 		fs.endSession(ps.tgid)
 	}
 	if parent != 0 {
-		childExited(fs, parent, ps.tgid, sig, status)
+		childExited(fs, parent, ps.tgid, sig, status, ids)
 	}
 	fs.mu.Lock()
 	ps.told = true
@@ -477,6 +477,7 @@ func (fs *dfs) ptraceReleased(pid int) {
 		return
 	}
 	ppid, sig, status := ps.ppid, ps.exitSignal, ps.status
+	ids := fs.childIDs(ppid, ps)
 	fs.mu.Unlock()
 	if sigchldIgnored(fs, ppid) {
 		fs.mu.Lock()
@@ -490,7 +491,77 @@ func (fs *dfs) ptraceReleased(pid int) {
 		}
 		fs.mu.Unlock()
 	}
-	childExited(fs, ppid, pid, sig, status)
+	childExited(fs, ppid, pid, sig, status, ids)
+}
+
+// A death is a parent-death signal to send: sig to process pid, with si.
+type death struct {
+	pid, sig int
+	si       sigInfo
+}
+
+func sendDeaths(fs *dfs, ds []death) {
+	for _, d := range ds {
+		procSignal(fs, d.pid, d.sig, d.si)
+	}
+}
+
+// liveThread is a thread of ps other than not that has not exited, its
+// leader first, as Linux's find_alive_thread; ps's pid when there is none.
+// The caller holds mu.
+func (fs *dfs) liveThread(ps *pstate, not int) int {
+	if d := fs.procs[ps.tgid]; ps.tgid != not && d != nil && d.ps == ps && !ps.leaderGone {
+		return ps.tgid
+	}
+	best := 0
+	for tid, d := range fs.procs {
+		if d.ps == ps && tid != not && tid != ps.tgid && (best == 0 || tid < best) {
+			best = tid
+		}
+	}
+	if best == 0 {
+		return ps.tgid
+	}
+	return best
+}
+
+// orphan hands the children of ps whose parent thread is exiting (by gives
+// that thread's credentials, nil for one that is not) to the process and
+// thread heir picks, as Linux's forget_original_parent, and returns the
+// parent-death signals that sends: each thread of such a child that set one
+// has its process signaled, when the exiting thread may signal it
+// (check_kill_permission). The caller holds mu.
+func (fs *dfs) orphan(ps *pstate, by func(ptid int) *creds, heir func() (int, int)) []death {
+	var out []death
+	hp, ht := 0, 0
+	for _, c := range fs.pt {
+		if c.ppid != ps.tgid || c == ps {
+			continue
+		}
+		bc := by(c.ptid)
+		if bc == nil {
+			continue
+		}
+		if hp == 0 {
+			hp, ht = heir()
+		}
+		c.ppid, c.ptid = hp, ht
+		if c.zombie {
+			continue
+		}
+		for _, d := range fs.procs {
+			t := d.g
+			if d.ps != c || t == nil || t.pdeath == 0 {
+				continue
+			}
+			if !killByCred(bc, t.cred) && (t.pdeath != sigCONT || c.sid != ps.sid) {
+				continue
+			}
+			pid := uint64(uint32(c.ns.seen(ps)))
+			out = append(out, death{c.tgid, t.pdeath, sigInfo{code: siUser, a: pid | uint64(t.cred.shown(bc.ruid, false))<<32}})
+		}
+	}
+	return out
 }
 
 // reaperFor picks the new parent of an exiting process's children: its nearest
@@ -519,14 +590,35 @@ func (fs *dfs) groupExitCode(pid int) (int, bool) {
 // first, which ends the process.
 func (fs *dfs) threadDone(ps *pstate, tid int) bool {
 	fs.mu.Lock()
-	defer fs.mu.Unlock()
+	cr := &ps.cred
+	if d := fs.procs[tid]; d != nil && d.g != nil {
+		cr = d.g.cred
+	}
 	delete(fs.procs, tid)
 	delete(ps.comm, tid)
 	if tid != ps.tgid && (fs.tracing == nil || !fs.tracing.traced(tid)) { // the leader's id is dropped when the process is reaped
 		ps.ns.deregister(tid)
 	}
 	ps.threads--
-	return ps.leaderGone && ps.threads == 0
+	var deaths []death
+	if ps.threads > 0 && !ps.exiting {
+		deaths = fs.threadOrphans(ps, tid, cr)
+	}
+	last := ps.leaderGone && ps.threads == 0
+	fs.mu.Unlock()
+	sendDeaths(fs, deaths)
+	return last
+}
+
+// threadOrphans hands the children thread tid of ps forked to another of
+// its threads as tid exits with credentials cr. The caller holds mu.
+func (fs *dfs) threadOrphans(ps *pstate, tid int, cr *creds) []death {
+	return fs.orphan(ps, func(p int) *creds {
+		if p == tid {
+			return cr
+		}
+		return nil
+	}, func() (int, int) { return ps.tgid, fs.liveThread(ps, tid) })
 }
 
 // nrThreadGone is the stub's notice that it ended a thread on an exit (not
@@ -561,7 +653,12 @@ func (fs *dfs) leaderExited(g *dguest, code int) (int, bool) {
 	if !last && leaderHoldsSlot {
 		ps.heldSlot, g.slotHeld = g.slot, true
 	}
+	var deaths []death
+	if !last && !ps.exiting {
+		deaths = fs.threadOrphans(ps, ps.tgid, g.cred)
+	}
 	fs.mu.Unlock()
+	sendDeaths(fs, deaths)
 	if last {
 		fs.finishGroup(ps, nil)
 	}
@@ -637,9 +734,12 @@ func (g *dguest) execDone(t *execTarget) {
 	b := &t.b
 	ps.cred, ps.dumpable, ps.secure, ps.personality = b.cred, b.dumpable, b.secure, b.pers
 	g.cred = &ps.cred
+	if g.sched != nil {
+		ps.sched, g.sched = *g.sched, nil
+	}
 	ps.rlim[rlimitStack].cur = b.stack
 	if b.noPdeath {
-		ps.pdeathsig = 0
+		g.pdeath = 0
 	}
 	if ps.vforkDone != nil {
 		close(ps.vforkDone)

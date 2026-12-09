@@ -665,7 +665,7 @@ func (pr *ptraceRun) signal(g *dguest, sig int, si sigInfo) (int, sigInfo) {
 
 func (g *dguest) ptraceInject(sig int) {
 	if sig == sigKILL {
-		procSignal(g.dfs, g.tgid, sig)
+		procSignal(g.dfs, g.tgid, sig, sigInfo{code: siKernel})
 	}
 }
 

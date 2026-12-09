@@ -695,6 +695,9 @@ func (g *dguest) pidStat(ns *pidns, t, p *dguest) []byte {
 	p.pi.mu.Lock()
 	start := p.pi.start
 	p.pi.mu.Unlock()
+	g.dfs.mu.Lock()
+	nice := t.schedOf().nice
+	g.dfs.mu.Unlock()
 	startTicks := ticks(start.Sub(bootTime()))
 	var code0, code1, stk uint64
 	if u.img != nil {
@@ -706,7 +709,7 @@ func (g *dguest) pidStat(ns *pidns, t, p *dguest) []byte {
 	pgid, sid := g.pidIn(ns, v.Pgid), g.pidIn(ns, v.Sid)
 	return []byte(fmt.Sprintf("%d (%s) %c %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
 		pid, g.commOf(t), st, ppid, pgid, sid, g.ttyNr(v.Sid), -1, 4194560,
-		u.ti.faults, 0, u.ti.pageins, 0, utime, stime, 0, 0, 20+v.Nice, v.Nice, u.threads, 0, startTicks,
+		u.ti.faults, 0, u.ti.pageins, 0, utime, stime, 0, 0, 20+nice, nice, u.threads, 0, startTicks,
 		u.vsz, u.ti.rss/darwinPage, lxRlimInfinity, code0, code1, stk, 0, 0,
 		0, 0, 0, 0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0,
 		0, 0, 0, 0, 0, 0, 0, 0))
