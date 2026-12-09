@@ -11,6 +11,8 @@
 #include <sys/wait.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <sys/ioctl.h>
+#include <net/if.h>
 // A persisted network-namespace bind-mount must behave like the kernel's: the
 // file cannot be unlinked while bound (EBUSY), umount releases it, and setns
 // through it rejoins the SAME namespace it pinned — proven here by a listener
@@ -22,6 +24,13 @@ static void a4(struct sockaddr_in *s) {
 	memset(s, 0, sizeof *s); s->sin_family = AF_INET; s->sin_port = htons(PORT);
 	inet_pton(AF_INET, "127.0.0.1", &s->sin_addr);
 }
+static int lo_up(void) {
+	struct ifreq r; memset(&r, 0, sizeof r); strcpy(r.ifr_name, "lo");
+	int s = socket(AF_INET, SOCK_DGRAM, 0), e = -1;
+	if (s >= 0 && ioctl(s, SIOCGIFFLAGS, &r) == 0) { r.ifr_flags |= IFF_UP; e = ioctl(s, SIOCSIFFLAGS, &r); }
+	if (s >= 0) close(s);
+	return e;
+}
 int main(void) {
 	if (unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0) { perror("unshare user/ns"); return 10; }
 	mkdir(NST, 0755);
@@ -31,6 +40,7 @@ int main(void) {
 	if (a == 0) { // listener, in its own pinned netns
 		close(rdy[0]);
 		if (unshare(CLONE_NEWNET) != 0) { perror("A unshare net"); _exit(31); }
+		if (lo_up() != 0) { perror("A lo up"); _exit(38); }
 		int f = open(NST "/x", O_RDONLY | O_CREAT | O_EXCL, 0); if (f < 0) { perror("A create"); _exit(32); }
 		close(f);
 		if (mount("/proc/self/ns/net", NST "/x", NULL, MS_BIND, NULL) != 0) { perror("A bind"); _exit(33); }

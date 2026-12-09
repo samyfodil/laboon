@@ -186,6 +186,20 @@ func (n *dnet) scopeOf(netns int32, ip uint32) (scope int32, keyIP uint32, ok bo
 	return 0, 0, false
 }
 
+// bindScope is scopeOf for a bind, which a namespace without a local table
+// takes on any address (localAddr4), within the namespace.
+func (n *dnet) bindScope(netns int32, ip uint32) (scope int32, keyIP uint32, ok bool) {
+	if scope, keyIP, ok = n.scopeOf(netns, ip); ok || netns == 0 {
+		return scope, keyIP, ok
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if m := n.nets[netns]; m == nil || !m.local {
+		return netns, ip, true
+	}
+	return 0, 0, false
+}
+
 func vPath(dir string, k vkey) string {
 	return filepath.Join(dir, vBase("vnet", k))
 }
@@ -513,7 +527,7 @@ func (g *dguest) vbind(d *dfile, raw []byte) int64 {
 		return sErr(e)
 	}
 	n := g.netState()
-	scope, keyIP, ok := n.scopeOf(sk.netns, ip)
+	scope, keyIP, ok := n.bindScope(sk.netns, ip)
 	if !ok {
 		return sErr(lxEADDRNOTAVAIL) // not an address this namespace holds
 	}
@@ -604,6 +618,11 @@ func (g *dguest) vconnect(d *dfile, raw []byte) int64 {
 		return sErr(lxENETUNREACH)
 	}
 	n := g.netState()
+	if v6 || loopback4(dst) {
+		if _, e := n.loopRoute(sk.netns, dst, v6); e != 0 {
+			return sErr(e)
+		}
+	}
 	scope, keyIP, ok := n.scopeOf(sk.netns, dst)
 	if !ok {
 		// Not loopback or the virtual network: an external address. A container on
@@ -670,7 +689,7 @@ func (g *dguest) virtBind(d *dfile, raw []byte) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
-	scope, keyIP, ok := g.netState().scopeOf(d.sk.netns, ip)
+	scope, keyIP, ok := g.netState().bindScope(d.sk.netns, ip)
 	if !ok {
 		return sErr(lxEADDRNOTAVAIL)
 	}
@@ -815,22 +834,37 @@ func (n *dnet) vudpFrom(sk *dsock, path string) []byte {
 	return vName(sk.family, k.ip, k.port, k.v6)
 }
 
-// vudpSend sends a datagram to dst:port on loopback or the virtual network.
-// One to a port no socket is bound on, or that its receiver has no room for,
-// is dropped, as the kernel drops it.
-func (g *dguest) vudpSend(d *dfile, iovs [][2]uint64, dst uint32, port uint16, v6 bool) int64 {
+// vudpSend sends a datagram to ip:port on loopback or the virtual network,
+// a wildcard ip meaning the loopback. One to a port no socket is bound on,
+// that its receiver has no room for, or that goes out of a loopback that is
+// down, is dropped, as the kernel drops it.
+func (g *dguest) vudpSend(d *dfile, iovs [][2]uint64, ip uint32, port uint16, v6 bool) int64 {
 	total := iovTotal(iovs)
 	if total > 65507 {
 		return sErr(lxEMSGSIZE)
 	}
+	dst := ip
+	if dst == 0 {
+		dst = 127<<24 | 1
+	}
 	if e := g.vudpAutobind(d, dst, v6); e != 0 {
 		return sErr(e)
+	}
+	n := g.netState()
+	drop := false
+	if v6 || loopback4(ip) {
+		var e lxErrno
+		if drop, e = n.loopRoute(d.sk.netns, ip, v6); e != 0 {
+			return sErr(e)
+		}
 	}
 	data, e := g.gather(iovs, 0, total)
 	if e != 0 {
 		return sErr(e)
 	}
-	n := g.netState()
+	if drop {
+		return int64(total)
+	}
 	scope, keyIP, _ := n.scopeOf(d.sk.netns, dst)
 	fd, src := g.vsrcFd(d, hostFd(d.f), dst, v6)
 	n.mu.Lock()
@@ -872,6 +906,11 @@ func (g *dguest) virtConnect(d *dfile, raw []byte) int64 {
 	dst := ip
 	if dst == 0 {
 		dst = 127<<24 | 1
+	}
+	if v6 || loopback4(dst) {
+		if _, e := g.netState().loopRoute(d.sk.netns, dst, v6); e != 0 {
+			return sErr(e)
+		}
 	}
 	if multicast4(dst) || g.vudpLocal(d, dst, port) {
 		if e := g.vudpAutobind(d, dst, v6); e != 0 {
@@ -1016,7 +1055,7 @@ func (g *dguest) virtSend(d *dfile, iovs [][2]uint64, dest []byte) int64 {
 		return g.vmcSend(d, iovs, dst, port)
 	}
 	if g.vudpLocal(d, dst, port) {
-		return g.vudpSend(d, iovs, dst, port, v6)
+		return g.vudpSend(d, iovs, ip, port, v6)
 	}
 	if port == 53 && g.cfg.Net {
 		return g.vdnsSend(d, iovs, ip, port)

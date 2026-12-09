@@ -268,6 +268,12 @@ func TestIfIoctl(t *testing.T) { runC(t, "ifioctl.c", "ALL OK") }
 // namespace's local table holds.
 func TestNetAddr(t *testing.T) { runC(t, "netaddr.c", "ALL OK") }
 
+// A new network namespace's lo is down and address-less and it has no IPv4
+// local table: any IPv4 address binds, but 127/8 is unreachable and ::1 no
+// address until lo comes up; SIOCSIFADDR takes an IPv6 address another link
+// holds, and the address dumps list IPv4's then IPv6's in the kernel's order.
+func TestLoDown(t *testing.T) { runC(t, "lodown.c", "ALL OK") }
+
 // A file's mode and explicit times are its owner's or CAP_FOWNER's to change,
 // a touch also anyone's who may write it; chmod and chown drop set-group-ID
 // for a caller outside the group without CAP_FSETID.

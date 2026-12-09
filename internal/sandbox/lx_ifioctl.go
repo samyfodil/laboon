@@ -536,18 +536,22 @@ func badMask(v uint32) bool {
 }
 
 // in6Ioctl is an INET6 socket's SIOCSIFADDR and SIOCDIFADDR (struct
-// in6_ifreq), as addrconf_add_ifaddr and addrconf_del_ifaddr, and its
-// SIOCSIFDSTADDR, which only a SIT tunnel takes.
+// in6_ifreq), as addrconf_add_ifaddr and addrconf_del_ifaddr with
+// inet6_addr_add and inet6_addr_del, and its SIOCSIFDSTADDR, which only a SIT
+// tunnel takes. An address is added to a link with IPv6 (EINVAL below its
+// minimum MTU, EACCES with disable_ipv6) unless it is ::, multicast, or ::1
+// on a link other than a loopback (EADDRNOTAVAIL), or the link holds it
+// (EEXIST); another link may hold it too.
 func (g *dguest) in6Ioctl(req, arg uint64, netns int32) int64 {
+	if req != lxSiocsifdstaddr && !g.netCapable(netns, capNetAdmin) {
+		return sErr(lxEPERM)
+	}
 	b, err := g.readMem(arg, in6IfreqSize)
 	if err != nil {
 		return sErr(lxEFAULT)
 	}
 	if req == lxSiocsifdstaddr {
 		return sErr(lxENODEV)
-	}
-	if !g.netCapable(netns, capNetAdmin) {
-		return sErr(lxEPERM)
 	}
 	ip, plen, idx := b[:16], le32(b[16:]), int32(le32(b[20:]))
 	if plen > 128 {
@@ -559,7 +563,11 @@ func (g *dguest) in6Ioctl(req, arg uint64, netns int32) int64 {
 	if l == nil {
 		return sErr(lxENODEV)
 	}
+	noIPv6 := !l.loop && l.mtu < ipv6MinMTU
 	if req == lxSiocdifaddr {
+		if noIPv6 {
+			return sErr(lxENXIO)
+		}
 		for i, a := range l.addrs {
 			if a.family == lxAFInet6 && a.prefix == uint8(plen) && string(a.ip) == string(ip) {
 				if !l.host {
@@ -570,23 +578,21 @@ func (g *dguest) in6Ioctl(req, arg uint64, netns int32) int64 {
 		}
 		return sErr(lxEADDRNOTAVAIL)
 	}
-	a := net.IP(ip)
-	if a.IsUnspecified() || a.IsMulticast() || a.IsLoopback() && !l.loop {
+	switch {
+	case noIPv6:
+		return sErr(lxEINVAL)
+	case l.v6off != 0:
+		return sErr(lxEACCES)
+	case !l.takes6(ip):
 		return sErr(lxEADDRNOTAVAIL)
 	}
-	global := !a.IsLoopback() && !a.IsLinkLocalUnicast()
-	for _, o := range f.all() {
-		for _, oa := range o.addrs {
-			if (o == l || global) && oa.family == lxAFInet6 && a.Equal(oa.ip) {
-				return sErr(lxEEXIST)
-			}
+	if !l.host {
+		return sErr(f.m.addAddr(l, netAddr{family: lxAFInet6, ip: ip, prefix: uint8(plen)}))
+	}
+	for _, a := range l.addrs {
+		if a.family == lxAFInet6 && string(a.ip) == string(ip) {
+			return sErr(lxEEXIST)
 		}
-	}
-	if l.host {
-		return 0
-	}
-	if e := f.m.addAddr(l, netAddr{family: lxAFInet6, ip: ip, prefix: uint8(plen)}); e != 0 {
-		return sErr(e)
 	}
 	return 0
 }

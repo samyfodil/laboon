@@ -7,9 +7,20 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
-// In a fresh netns, a TCP server and client on 127.0.0.1 must talk over vnet.
+#include <sys/ioctl.h>
+#include <net/if.h>
+// In a fresh netns, once lo is up, a TCP server and client on 127.0.0.1 must
+// talk over vnet.
+static int lo_up(void) {
+	struct ifreq r; memset(&r, 0, sizeof r); strcpy(r.ifr_name, "lo");
+	int s = socket(AF_INET, SOCK_DGRAM, 0), e = -1;
+	if (s >= 0 && ioctl(s, SIOCGIFFLAGS, &r) == 0) { r.ifr_flags |= IFF_UP; e = ioctl(s, SIOCSIFFLAGS, &r); }
+	if (s >= 0) close(s);
+	return e;
+}
 int main(void) {
 	if (unshare(CLONE_NEWNET) != 0) perror("unshare(non-fatal)");
+	else if (lo_up() != 0) { perror("lo up"); return 8; }
 	int ls = socket(AF_INET, SOCK_STREAM, 0);
 	if (ls < 0) { perror("socket"); return 1; }
 	struct sockaddr_in a; memset(&a,0,sizeof a);

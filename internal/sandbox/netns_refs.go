@@ -269,8 +269,9 @@ func disableIPv6File(netns int32, dev string) *pnode {
 
 // mayBindPort refuses a bind of an INET socket of network namespace netns to
 // the address raw as Linux's inet_bind and inet6_bind: an IPv4 address, or an
-// IPv6 socket's v4-mapped one, the namespace does not have is EADDRNOTAVAIL
-// unless nonlocal (IP_FREEBIND or IP_TRANSPARENT), and a port below the
+// IPv6 socket's v4-mapped one, the namespace does not have, or an IPv6
+// unicast address none of its links holds, is EADDRNOTAVAIL unless nonlocal
+// (IP_FREEBIND or IP_TRANSPARENT), and a port below the
 // namespace's ip_unprivileged_port_start without CAP_NET_BIND_SERVICE over
 // it is EACCES, which IPv4 checks after the address and IPv6 before. The host
 // namespace's addresses are the host's to check but for a privileged port.
@@ -296,10 +297,13 @@ func (g *dguest) mayBindPort(netns int32, family int, raw []byte, nonlocal bool)
 	if family == lxAFInet6 {
 		a = netip.AddrFrom16([16]byte(raw[8:24]))
 	}
-	if a.Is4In6() || a.Is4() {
+	switch {
+	case a.Is4In6() || a.Is4():
 		if !nonlocal && (priv || netns != 0) && !g.localAddr4(netns, a.Unmap()) {
 			return lxEADDRNOTAVAIL
 		}
+	case !nonlocal && netns != 0 && !a.IsUnspecified() && !a.IsMulticast() && !g.holds6(netns, a):
+		return lxEADDRNOTAVAIL
 	}
 	if priv {
 		return lxEACCES
@@ -308,18 +312,21 @@ func (g *dguest) mayBindPort(netns int32, family int, raw []byte, nonlocal bool)
 }
 
 // localAddr4 is whether IPv4 address a may be bound in network namespace
-// netns without IP_FREEBIND, as inet_addr_valid_or_nonlocal: the wildcard, a
-// broadcast or multicast address, a loopback one, or one local by the
-// namespace's local table; in the host namespace also an address of one of
+// netns without IP_FREEBIND, as inet_addr_valid_or_nonlocal with
+// __inet_dev_addr_type: an address in 0/8, a broadcast or multicast one, one
+// local or broadcast by the namespace's local table, or any while it has no
+// local table, as a new namespace has none until lo comes up or it is given
+// an IPv4 address; in the host namespace also a loopback address or one of
 // the host's interfaces.
 func (g *dguest) localAddr4(netns int32, a netip.Addr) bool {
 	b := a.As4()
-	if b[0] == 0 || a == netip.AddrFrom4([4]byte{255, 255, 255, 255}) || a.IsMulticast() || a.IsLoopback() {
+	if b[0] == 0 || a == netip.AddrFrom4([4]byte{255, 255, 255, 255}) || a.IsMulticast() || netns == 0 && a.IsLoopback() {
 		return true
 	}
 	n := g.netState()
 	n.mu.Lock()
-	ok := n.linkModel(netns).addrType4(beIP(b[:])) != rtnUnicast
+	m := n.linkModel(netns)
+	ok := m.addrType4(beIP(b[:])) != rtnUnicast || netns != 0 && !m.local
 	n.mu.Unlock()
 	if ok || netns != 0 {
 		return ok
@@ -333,6 +340,21 @@ func (g *dguest) localAddr4(netns int32, a netip.Addr) bool {
 			if ipn, ok := ad.(*net.IPNet); ok && ipn.IP.Equal(a.AsSlice()) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// holds6 is whether a link of network namespace netns holds IPv6 address a
+// (ipv6_chk_addr).
+func (g *dguest) holds6(netns int32, a netip.Addr) bool {
+	n := g.netState()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	k := addrKey(lxAFInet6, a.AsSlice())
+	for _, l := range n.linkModel(netns).links {
+		if l.has[k] > 0 {
+			return true
 		}
 	}
 	return false
