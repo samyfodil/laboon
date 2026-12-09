@@ -943,13 +943,17 @@ func serveLoop(g *dguest, cfg Config) (code int, err error) {
 					ch.page.ret = uint64(g.fromGeneric(nr, a, h(g, ga)))
 				}
 				ch.page.ret = uint64(g.outResult(int64(ch.page.ret)))
-				g.ptraceSyscallExit(int64(ch.page.ret))
+				if isRealSyscall(nr) {
+					g.ptraceSyscallExit(int64(ch.page.ret)) // a stub's own request has no stops, as on entry
+				}
 				ch.reply(repResult)
 				break
 			}
 			g.traceNosys(gnr, ga)
 			ch.page.ret = errno(lxENOSYS)
-			g.ptraceSyscallExit(int64(ch.page.ret))
+			if isRealSyscall(nr) {
+				g.ptraceSyscallExit(int64(ch.page.ret))
+			}
 			ch.reply(repResult)
 		}
 
