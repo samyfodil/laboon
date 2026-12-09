@@ -93,6 +93,7 @@ type netModel struct {
 	used    *int // the run's netlink model bytes (nlBudget)
 	v6all   int  // conf/all/disable_ipv6
 	v6dflt  int  // conf/default/disable_ipv6, a new link's
+	local   bool // its IPv4 local table exists (fib_new_table): it was given an IPv4 address or local route
 }
 
 // A run's netlink models (interfaces, addresses and routes, and the nftables
@@ -239,11 +240,13 @@ func (m *netModel) byName(name string) *netLink {
 }
 
 // addAddr adds address a to link l. An IPv6 address needs the link's IPv6
-// (EINVAL below its minimum MTU, EACCES with disable_ipv6) and is EEXIST if
-// l holds it. An IPv4 address of 0.0.0.0 is dropped; another is placed as
-// __inet_insert_ifa places it: EEXIST if l holds it with a's mask in its
-// subnet, secondary, last, in the subnet of one l holds (EINVAL if their
-// scopes differ), else after the last primary of no narrower scope.
+// (EINVAL below its minimum MTU, EACCES with disable_ipv6), is EADDRNOTAVAIL
+// if l takes it not (takes6) and EEXIST if l holds it; it goes before the first of l's of no wider source scope, as
+// ipv6_link_dev_addr keeps them. An IPv4 address of 0.0.0.0 is dropped;
+// another is placed as __inet_insert_ifa places it: EEXIST if l holds it
+// with a's mask in its subnet, secondary, last, in the subnet of one l holds
+// (EINVAL if their scopes differ), else after the last primary of no
+// narrower scope.
 func (m *netModel) addAddr(l *netLink, a netAddr) lxErrno {
 	k := addrKey(a.family, a.ip)
 	pos := len(l.addrs)
@@ -252,10 +255,19 @@ func (m *netModel) addAddr(l *netLink, a netAddr) lxErrno {
 		switch {
 		case !l.loop && l.mtu < ipv6MinMTU:
 			return lxEINVAL
-		case l.has[k] > 0:
-			return lxEEXIST
 		case l.v6off != 0:
 			return lxEACCES
+		case !l.takes6(a.ip):
+			return lxEADDRNOTAVAIL
+		case l.has[k] > 0:
+			return lxEEXIST
+		}
+		sc := srcScope6(a.ip)
+		for i := range l.addrs {
+			if b := &l.addrs[i]; b.family == lxAFInet6 && sc >= srcScope6(b.ip) {
+				pos = i
+				break
+			}
 		}
 	case lxAFInet:
 		if beIP(a.ip) == 0 {
@@ -291,10 +303,84 @@ func (m *netModel) addAddr(l *netLink, a netAddr) lxErrno {
 	if l.has == nil {
 		l.has = map[string]int{}
 	}
+	m.local = m.local || a.family == lxAFInet
 	l.has[k]++
 	a.ip = append([]byte(nil), a.ip...)
 	l.addrs = append(l.addrs[:pos], append([]netAddr{a}, l.addrs[pos:]...)...)
 	return 0
+}
+
+// takes6 is whether l may be given IPv6 address ip, as ipv6_add_addr: not
+// ::, a multicast address, or ::1 but on a loopback.
+func (l *netLink) takes6(ip []byte) bool {
+	return string(ip) != string(net.IPv6unspecified) && ip[0] != 0xff && (l.loop || string(ip) != string(net.IPv6loopback))
+}
+
+// srcScope6 is IPv6 address ip's ipv6_addr_src_scope: a multicast
+// address's own, 2 for link-local and ::1, 5 for site-local, else global's
+// 0xe.
+func srcScope6(ip []byte) int {
+	switch {
+	case ip[0]&0xe0 != 0 && ip[0]&0xe0 != 0xe0:
+	case ip[0] == 0xff:
+		return int(ip[1] & 0xf)
+	case ip[0] == 0xfe && ip[1]&0xc0 == 0x80, string(ip) == string(net.IPv6loopback):
+		return 2
+	case ip[0] == 0xfe && ip[1]&0xc0 == 0xc0:
+		return 5
+	}
+	return 0xe
+}
+
+// scope6 is the scope Linux reports of IPv6 address ip (rt_scope of
+// ipv6_addr_scope).
+func scope6(ip []byte) uint8 {
+	switch {
+	case string(ip) == string(net.IPv6loopback):
+		return rtScopeHost
+	case ip[0] == 0xfe && ip[1]&0xc0 == 0x80:
+		return rtScopeLink
+	case ip[0] == 0xfe && ip[1]&0xc0 == 0xc0:
+		return rtScopeSite
+	}
+	return rtScopeUniv
+}
+
+// loopRoute is how a socket of namespace netns reaches ip, ::1 when v6, else
+// an IPv4 address in 127/8 or, sending a datagram, 0.0.0.0, which Linux
+// sends out lo without a route lookup: EADDRNOTAVAIL for ::1 while no link
+// holds it, ENETUNREACH for an address in 127/8 its local table holds not
+// (a new namespace's, until lo comes up); drop while lo is down, which drops
+// what goes out of it. The run's own namespace's lo is the host's, up.
+func (n *dnet) loopRoute(netns int32, ip uint32, v6 bool) (drop bool, e lxErrno) {
+	if netns == 0 {
+		return false, 0
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.linkModel(netns).loopRoute(ip, v6)
+}
+
+// loopRoute is dnet.loopRoute in m's namespace, not the run's own.
+func (m *netModel) loopRoute(ip uint32, v6 bool) (drop bool, e lxErrno) {
+	switch {
+	case v6:
+		held := false
+		for _, l := range m.links {
+			held = held || l.has[addrKey(lxAFInet6, net.IPv6loopback)] > 0
+		}
+		if !held {
+			return false, lxEADDRNOTAVAIL
+		}
+	case ip != 0 && m.addrType4(ip) != rtnLocal:
+		return false, lxENETUNREACH
+	}
+	for _, l := range m.links {
+		if l.loop {
+			return l.flags&lxIffUp == 0, 0
+		}
+	}
+	return true, 0
 }
 
 // unhas drops one count of address a from l.has.
@@ -699,6 +785,7 @@ const (
 	rtTableLocal  = 255
 	rtScopeHost   = 254
 	rtScopeLink   = 253
+	rtScopeSite   = 200
 	rtScopeUniv   = 0
 	rtnUnicast    = 1
 	rtnLocal      = 2
@@ -1081,6 +1168,7 @@ func (n *dnet) nlConfigure(m *netModel, typ, nlFlags uint16, body []byte) lxErrn
 			}
 			return 0
 		}
+		m.local = m.local || r.family == lxAFInet && r.table == rtTableLocal
 		if !nlCharge(m.used, nlRouteCost) {
 			return lxENOMEM
 		}
@@ -1178,22 +1266,22 @@ func (g *dguest) nlModelLinks(n *dnet, m *netModel, seq, pid uint32) [][]byte {
 	return msgs
 }
 
-// nlModelAddrs serializes the model's addresses as RTM_NEWADDR dump messages.
+// nlModelAddrs serializes the model's addresses of family as RTM_NEWADDR
+// dump messages; for a family without addresses of its own, those of every
+// family, as rtnl_dump_all dumps them: IPv4's, then IPv6's.
 func (g *dguest) nlModelAddrs(m *netModel, seq, pid uint32, family int) [][]byte {
+	if family != lxAFInet && family != lxAFInet6 {
+		return append(g.nlModelAddrs(m, seq, pid, lxAFInet), g.nlModelAddrs(m, seq, pid, lxAFInet6)...)
+	}
 	var msgs [][]byte
 	for _, l := range m.links {
 		for _, a := range l.addrs {
-			if family != 0 && family != a.family {
+			if family != a.family {
 				continue
 			}
 			scope, fl := a.scope, byte(0x80) // IFA_F_PERMANENT
 			if a.family == lxAFInet6 {
-				scope = rtScopeUniv
-				if ip := net.IP(a.ip); ip.IsLoopback() {
-					scope = rtScopeHost
-				} else if ip.IsLinkLocalUnicast() {
-					scope = rtScopeLink
-				}
+				scope = scope6(a.ip)
 			}
 			if a.sec {
 				fl |= 0x01 // IFA_F_SECONDARY

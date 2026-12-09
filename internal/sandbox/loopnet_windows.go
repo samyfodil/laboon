@@ -115,14 +115,15 @@ func (n *dnet) vnetOwner(a netip.Addr) (int32, bool) {
 }
 
 // inLocalTable is whether a is the limited broadcast address or local or a
-// broadcast address by netns's local table. n.mu is held.
+// broadcast address by netns's local table, any address while a namespace of
+// its own has none (localAddr4). n.mu is held.
 func (n *dnet) inLocalTable(netns int32, a netip.Addr) bool {
 	if !a.Is4() {
 		return false
 	}
 	b := a.As4()
 	m := n.nets[netns]
-	return beIP(b[:]) == 0xffffffff || m != nil && m.addrType4(beIP(b[:])) != rtnUnicast
+	return beIP(b[:]) == 0xffffffff || m != nil && m.addrType4(beIP(b[:])) != rtnUnicast || netns != 0 && (m == nil || !m.local)
 }
 
 // vnetDest reports whether a socket of netns reaches a on the virtual network.
@@ -461,22 +462,34 @@ func (n *dnet) loopFrom(s *dsock, dest netip.Addr) netip.AddrPort {
 
 // loopDest reads a datagram or connection destination for s, which must be on
 // the loopback interface or, from a namespace of its own, the virtual network.
-func loopDest(s *dsock, raw []byte) (netip.AddrPort, lxErrno) {
-	ap, e := inetAddr(raw, s.family, s.typ == lxSockDgram)
+// drop is for one that goes out of a loopback that is down (loopRoute); a
+// datagram sent to a wildcard goes out of the loopback without a route, a
+// connection to one is routed to the loopback's address.
+func loopDest(s *dsock, raw []byte, send bool) (ap netip.AddrPort, drop bool, e lxErrno) {
+	ap, e = inetAddr(raw, s.family, s.typ == lxSockDgram)
 	if e != 0 {
-		return ap, e
+		return ap, false, e
 	}
-	if loopLocal(ap.Addr()) {
-		return ap, 0
+	if a := ap.Addr().Unmap(); loopLocal(a) {
+		ip := uint32(0)
+		if a.Is4() {
+			b := a.As4()
+			ip = beIP(b[:])
+		}
+		if ip == 0 && !send {
+			ip = 127<<24 | 1
+		}
+		drop, e = s.n.loopRoute(s.netns, ip, a.Is6())
+		return ap, drop, e
 	}
 	n := s.n
 	n.mu.Lock()
 	on := n.vnetDest(s.netns, ap.Addr())
 	n.mu.Unlock()
 	if !on {
-		return ap, lxENETUNREACH
+		return ap, false, lxENETUNREACH
 	}
-	return ap, 0
+	return ap, false, 0
 }
 
 func (g *dguest) loopConnect(d *dfile, raw []byte) int64 {
@@ -518,7 +531,7 @@ func (g *dguest) loopConnect(d *dfile, raw []byte) int64 {
 			return 0
 		}
 	}
-	ap, e := loopDest(s, raw)
+	ap, _, e := loopDest(s, raw, false)
 	if e != 0 {
 		return sErr(e)
 	}
@@ -581,12 +594,12 @@ func (g *dguest) loopSend(s *dsock, src sendSrc, total int, dest []byte) int64 {
 		return sErr(lxEMSGSIZE)
 	}
 	var ap netip.AddrPort
-	group := false
+	group, drop := false, false
 	if dest != nil {
 		var e lxErrno
 		if ap, e = inetAddr(dest, s.family, true); e == 0 && ap.Addr().Unmap().Is4() && ap.Addr().Unmap().IsMulticast() {
 			group = true
-		} else if ap, e = loopDest(s, dest); e != 0 {
+		} else if ap, drop, e = loopDest(s, dest, true); e != 0 {
 			return sErr(e)
 		}
 	}
@@ -603,6 +616,12 @@ func (g *dguest) loopSend(s *dsock, src sendSrc, total int, dest []byte) int64 {
 		}
 		ap = s.raddr
 		group = ap.Addr().Unmap().Is4() && ap.Addr().Unmap().IsMulticast()
+		if a := ap.Addr().Unmap(); loopLocal(a) && s.netns != 0 {
+			var e lxErrno
+			if drop, e = n.linkModel(s.netns).loopRoute(beIP(a.AsSlice()), a.Is6()); e != 0 {
+				return sErr(e)
+			}
+		}
 	}
 	if s.shutWr {
 		return sErr(lxEPIPE)
@@ -615,6 +634,9 @@ func (g *dguest) loopSend(s *dsock, src sendSrc, total int, dest []byte) int64 {
 	}
 	if e := n.loopAutobind(s, ap.Addr()); e != 0 {
 		return sErr(e)
+	}
+	if drop {
+		return int64(total)
 	}
 	from := n.loopFrom(s, ap.Addr())
 	to := n.loopTarget(s.netns, s.typ, ap, from)
