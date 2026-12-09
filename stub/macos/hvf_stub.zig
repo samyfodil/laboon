@@ -238,16 +238,18 @@ fn pushStr(ram: []u8, top: *u64, s: [*:0]u8) u64 {
     return top.*;
 }
 
-// buildStack lays out the Linux initial stack: the argv and env strings and 16
-// random bytes grow down from stack_top, then the vector
+// buildStack lays out the Linux initial stack: 16 random bytes, the filename
+// the exec was given (AT_EXECFN), and the argv and env strings grow down from
+// stack_top, then the vector
 // (argc, argv.., NULL, envp.., NULL, auxv) sits below them, 16-aligned, with the
 // returned sp at argc -- exactly what a libc _start expects.
 // ids holds the uid, euid, gid, egid and AT_SECURE the supervisor passed.
-fn buildStack(ram: []u8, stack_top: u64, argv: [][*:0]u8, envp: [][*:0]u8, ld: Loaded, at_base: u64, vdso: u64, ids: [5]u64) u64 {
+fn buildStack(ram: []u8, stack_top: u64, argv: [][*:0]u8, envp: [][*:0]u8, execfn: [*:0]u8, ld: Loaded, at_base: u64, vdso: u64, ids: [5]u64) u64 {
     var top: u64 = stack_top;
     top -= 16; // 16 random bytes for AT_RANDOM
     const rnd = top;
     arc4random_buf(ram[@intCast(rnd)..].ptr, 16);
+    const execfn_va = pushStr(ram, &top, execfn);
     const argv_va = heap.alloc(u64, argv.len) catch _exit(1);
     const envp_va = heap.alloc(u64, envp.len) catch _exit(1);
     for (argv, 0..) |a, i| argv_va[i] = pushStr(ram, &top, a);
@@ -276,7 +278,7 @@ fn buildStack(ram: []u8, stack_top: u64, argv: [][*:0]u8, envp: [][*:0]u8, ld: L
         .{ AT_CLKTCK, 100 },
         .{ AT_SECURE, ids[4] },
         .{ AT_RANDOM, rnd },
-        .{ AT_EXECFN, if (argv.len > 0) argv_va[0] else rnd },
+        .{ AT_EXECFN, execfn_va },
         .{ AT_NULL, 0 },
     };
     const nslots = 1 + argv.len + 1 + envp.len + 1 + 2 * aux.len;
@@ -440,7 +442,7 @@ fn parseMarker(a0: [*:0]const u8) ?Marker {
 pub fn main() void {
     const argv = std.os.argv;
     if (argv.len >= 1 and std.mem.startsWith(u8, std.mem.span(argv[0]), "lc-fork@")) forkChildMain(argv);
-    if (argv.len < 3) _exit(2);
+    if (argv.len < 7) _exit(2);
     life.start(); // exit when the supervisor dies (lifeline fd 4); without this
     // an HVF stub survives a dead/SIGKILLed laboon and wedges the backend by
     // holding its Hypervisor.framework VM (new hv_vm_create then fails).
@@ -467,7 +469,7 @@ pub fn main() void {
     // empty argv[3] and enters at its own entry, as before.
     var enter: u64 = ld.entry;
     var at_base: u64 = 0;
-    if (argv.len > 3 and argv[3][0] != 0) {
+    if (argv[3][0] != 0) {
         const ldi = loadGuestAt(ram, argv[3], lay.interp, 0, ram.len, vmm.M_INTERP) catch _exit(1);
         vmm.reserveInterp(ldi.brk);
         enter = ldi.entry;
@@ -476,10 +478,11 @@ pub fn main() void {
     vm.setBrk(ld.brk + lay.brk_gap);
     vmm.setMmapTops(lay.stack_top - STACK_LEN, lay.ext_top);
     // The guest's own argv follows the stub's fixed args (chan, guest, interp,
-    // two site files). On an initial spawn the env rides the process
-    // environment; on a respawn it is inline after the argc'th argv entry.
-    const gargv = if (marker) |m| argv[6 .. 6 + m.argc] else (if (argv.len > 6) argv[6..] else argv[2..3]);
-    const genv = if (marker) |m| argv[6 + m.argc ..] else blk: {
+    // two site files, the exec's filename). On an initial spawn the env rides
+    // the process environment; on a respawn it is inline after the argc'th
+    // argv entry.
+    const gargv = if (marker) |m| argv[7 .. 7 + m.argc] else (if (argv.len > 7) argv[7..] else argv[2..3]);
+    const genv = if (marker) |m| argv[7 + m.argc ..] else blk: {
         var nenv: usize = 0;
         while (environ[nenv] != null) nenv += 1;
         const e = heap.alloc([*:0]u8, nenv) catch _exit(1);
@@ -487,7 +490,7 @@ pub fn main() void {
         break :blk e;
     };
     const vdso = vmm.placeVdso(ram.ptr, base);
-    const sp = buildStack(ram, lay.stack_top, gargv, genv, ld, at_base, vdso, if (marker) |m| m.ids else .{ 0, 0, 0, 0, 0 });
+    const sp = buildStack(ram, lay.stack_top, gargv, genv, argv[6], ld, at_base, vdso, if (marker) |m| m.ids else .{ 0, 0, 0, 0, 0 });
     const xstack = ld.xstack and ch.flags & chan.LAYOUT_REJECT_RWX == 0;
     vmm.addMap(lay.stack_top - STACK_LEN, lay.stack_top, if (xstack) 7 else 3, vmm.M_STACK, false, 0, 0);
     vm.start(enter, sp);

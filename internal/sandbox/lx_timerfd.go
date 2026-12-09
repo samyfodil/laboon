@@ -45,6 +45,9 @@ type timerfd struct {
 	t      *time.Timer
 	cond   *sync.Cond
 	closed bool
+	// canceled: the realtime clock was set since a setting that cancels on
+	// one (mightCancel); a read or an arming reports it, ECANCELED.
+	canceled bool
 }
 
 func (g *dguest) timerfdCreate(clock, flags int64) int64 {
@@ -151,14 +154,18 @@ func (g *dguest) timerfdSettime(fd, flags int64, newAddr, oldAddr uint64) int64 
 	}
 	t.setCount(0)
 	t.e, t.flags = expiry{interval: interval}, flags
+	canceled := false
 	if value != 0 {
-		clk := t.clk()
-		now, _ := clk.now()
+		now, _ := t.clk().now()
 		t.e.set(now, value, flags&lxTfdTimerAbstime != 0)
-		gen := t.gen
-		t.t = time.AfterFunc(clk.wait(t.e.next-now), func() { t.fire(gen) })
+		t.arm(now)
+		canceled = t.takeCancel()
 	}
 	t.mu.Unlock()
+	clockSets.sync(t)
+	if canceled {
+		return sErr(lxECANCELED)
+	}
 	if oldAddr != 0 {
 		if err := g.writeMem(oldAddr, old); err != nil {
 			return sErr(lxEFAULT)
@@ -187,10 +194,54 @@ func (t *timerfd) fire(gen uint64) {
 	if gen != t.gen || t.closed || t.e.next == 0 {
 		return
 	}
-	now := t.catchUp()
-	if t.e.next != 0 {
-		t.t = time.AfterFunc(t.clk().wait(t.e.next-now), func() { t.fire(gen) })
+	t.arm(t.catchUp())
+}
+
+// arm has the Go timer wait for the next expiry, if any, from now. The
+// caller holds mu.
+func (t *timerfd) arm(now time.Duration) {
+	if t.e.next == 0 {
+		return
 	}
+	gen := t.gen
+	t.t = time.AfterFunc(t.clk().wait(t.e.next-now), func() { t.fire(gen) })
+}
+
+// mightCancel reports whether a set of the realtime clock cancels t's
+// setting: an absolute one on a realtime clock with TFD_TIMER_CANCEL_ON_SET,
+// armed or not. The caller holds mu.
+func (t *timerfd) mightCancel() bool {
+	const f = lxTfdTimerAbstime | lxTfdTimerCancelOnSet
+	return !t.closed && (t.clock == 0 || t.clock == 8) && t.flags&f == f
+}
+
+// takeCancel reports, and clears, a cancellation still to be reported. The
+// caller holds mu.
+func (t *timerfd) takeCancel() bool {
+	if !t.canceled || !t.mightCancel() {
+		return false
+	}
+	t.canceled = false
+	return true
+}
+
+// clockWasSet is a set of the realtime clock: t's setting, if it cancels on
+// one, is canceled, which makes t readable; its absolute expiry is due by the
+// clock as it now reads.
+func (t *timerfd) clockWasSet() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.mightCancel() {
+		return
+	}
+	t.canceled = true
+	t.setCount(t.count + 1)
+	if t.t != nil {
+		t.t.Stop()
+		t.t = nil
+	}
+	t.gen++
+	t.arm(t.catchUp())
 }
 
 func (t *timerfd) close() {
@@ -201,6 +252,7 @@ func (t *timerfd) close() {
 	}
 	t.cond.Broadcast()
 	t.mu.Unlock()
+	clockSets.sync(t)
 }
 
 func (g *dguest) timerfdRead(d *dfile, v [][2]uint64) int64 {
@@ -211,6 +263,9 @@ func (g *dguest) timerfdRead(d *dfile, v [][2]uint64) int64 {
 	t.mu.Lock()
 	for t.catchUp(); t.count == 0; t.catchUp() {
 		if d.nonblock.Load() {
+			if t.canceled && t.mightCancel() {
+				break
+			}
 			t.mu.Unlock()
 			return sErr(lxEAGAIN)
 		}
@@ -218,6 +273,11 @@ func (g *dguest) timerfdRead(d *dfile, v [][2]uint64) int64 {
 			t.mu.Unlock()
 			return restartSys
 		}
+	}
+	if t.takeCancel() {
+		t.setCount(0)
+		t.mu.Unlock()
+		return sErr(lxECANCELED)
 	}
 	val := t.count
 	t.setCount(0)

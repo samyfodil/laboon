@@ -98,7 +98,7 @@ func (g *dguest) execve(dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	if err != nil {
 		return fail(lxENOMEM)
 	}
-	strs := append([]string{host, interpHost, mainSites, interpSites}, prefix...)
+	strs := append([]string{host, interpHost, mainSites, interpSites, t.execfn}, prefix...)
 	if !packStrings(g.scratch(), strs) {
 		return fail(lxE2BIG)
 	}
@@ -345,7 +345,7 @@ func (g *dguest) execRespawn(t *execTarget, main, interp *execSrc, mainSites, in
 			host, herr := link.add(main)
 			interpHost, ierr := link.add(interp)
 			job := []string{fmt.Sprintf("%x", slotOff), fmt.Sprintf("%x", uids), fmt.Sprintf("%x", gids),
-				fmt.Sprintf("%x", uint64(len(argv))|sec), host, interpHost, mainSites, interpSites}
+				fmt.Sprintf("%x", uint64(len(argv))|sec), host, interpHost, mainSites, interpSites, t.execfn}
 			if herr == nil && ierr == nil && link.commit() == nil && p.assign(fs, append(append(job, argv...), envv...)) {
 				cmd, mp = p.cmd, p.mp
 			} else {
@@ -361,7 +361,7 @@ func (g *dguest) execRespawn(t *execTarget, main, interp *execSrc, mainSites, in
 			interpHost, err = link.add(interp)
 		}
 		marker := fmt.Sprintf("lc-stub@%x@%x@%x@%x", slotOff, uids, gids, uint64(len(argv))|sec)
-		args := append(append([]string{marker, run.chanPath, host, interpHost, mainSites, interpSites}, argv...), envv...)
+		args := append(append([]string{marker, run.chanPath, host, interpHost, mainSites, interpSites, t.execfn}, argv...), envv...)
 		if err == nil {
 			if cmd, mp, err = run.spawn(run.stubFor(target), args, link.files, &fs.mu); err == nil {
 				err = link.commit()

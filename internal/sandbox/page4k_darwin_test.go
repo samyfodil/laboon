@@ -62,6 +62,13 @@ func TestAuxIDsHvf(t *testing.T) {
 	}
 }
 
+// TestExecFnHvf runs execfn (testdata/execfn.c), linked for 4 KiB pages, in
+// the VM: AT_EXECFN names the filename each exec was given.
+func TestExecFnHvf(t *testing.T) {
+	needHvf(t)
+	runExecFn(t, "execfn4k+musl")
+}
+
 // TestPage4KDynamic runs page4k as a dynamic PIE in Alpine, linked for 4 KiB
 // pages with a library linked so too: ld-musl maps both at 4 KiB. A shell execs
 // into it, and it execs back out into the shell's busybox, linked for the

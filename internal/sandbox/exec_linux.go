@@ -175,7 +175,7 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	for _, v := range old {
 		dg.host(unix.SYS_MUNMAP, v[0], v[1])
 	}
-	sp, start, err := dg.setupImages(exe, interp, argv, envv, lay, true)
+	sp, start, err := dg.setupImages(exe, interp, argv, envv, t.execfn, lay, true)
 	if err != nil {
 		if dg.cfg.Trace != nil {
 			fmt.Fprintf(dg.cfg.Trace, "[%d] execve %s: %v\n", dg.pid, t.gp, err)
@@ -213,10 +213,10 @@ func readHostAuxv(tags ...uint64) []uint64 {
 	return out
 }
 
-// setupImages maps exe (and interp) and a stack holding argv and env,
-// returning the stack pointer and where the program starts. replace maps
-// over what the images' ranges hold.
-func (dg *dguest) setupImages(exe, interp *image, argv, env []string, lay layout, replace bool) (sp, start uint64, err error) {
+// setupImages maps exe (and interp) and a stack holding argv, env and
+// execfn, returning the stack pointer and where the program starts. replace
+// maps over what the images' ranges hold.
+func (dg *dguest) setupImages(exe, interp *image, argv, env []string, execfn string, lay layout, replace bool) (sp, start uint64, err error) {
 	for _, img := range []*image{exe, interp} {
 		if img == nil {
 			continue
@@ -307,7 +307,7 @@ func (dg *dguest) setupImages(exe, interp *image, argv, env []string, lay layout
 		auxv = append(auxv, 33, v) // AT_SYSINFO_EHDR
 	}
 	auxv = append(auxv, rseqAuxv()...)
-	sp, stack := layoutStack(uint64(r)+stackSize, argv, env, platform, append(auxv, archAuxv()...))
+	sp, stack := layoutStack(uint64(r)+stackSize, argv, env, execfn, platform, append(auxv, archAuxv()...))
 	if err := dg.writeMem(sp, stack); err != nil {
 		return 0, 0, err
 	}

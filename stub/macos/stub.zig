@@ -1415,7 +1415,8 @@ fn cloneBootstrap(arg: ?*anyopaque) callconv(.C) ?*anyopaque {
 // cannot write our address space (no mach_vm view), so unlike the Linux stub
 // it hands us the work to do ourselves. The slot scratch holds four
 // NUL-terminated host paths (main ELF, interpreter or "", main sites file,
-// interpreter sites file or "") and then args[0] argv prefix strings (a #!
+// interpreter sites file or ""), the filename the exec was given (AT_EXECFN)
+// and then args[0] argv prefix strings (a #!
 // script's interpreter, its argument and the script path). The rest of argv
 // is the guest's own array at args[1] from index args[2], and the environment
 // is the guest's envp at args[3]. The strings are copied out before the old
@@ -1442,6 +1443,7 @@ fn lcExec(ch: *chan.Chan) u64 {
     const interpRaw = next(buf, &off);
     const mainSites = next(buf, &off);
     const interpSites = next(buf, &off);
+    var execfn = [1][*:0]const u8{next(buf, &off)};
 
     const gargv: ?[*]const ?[*:0]const u8 = @ptrFromInt(ch.args[1]);
     const skip: usize = @intCast(ch.args[2]);
@@ -1480,9 +1482,10 @@ fn lcExec(ch: *chan.Chan) u64 {
         bytes += l;
     }
     if (total > ARG_MAX) return neg(E2BIG);
+    bytes += std.mem.len(execfn[0]) + 1;
     const copy = alloc.alloc(u8, @max(bytes, 1)) catch return neg(E2BIG);
     var at: usize = 0;
-    for ([2][][*:0]const u8{ argv[0..argc], envp[0..nenv] }) |list| {
+    for ([3][][*:0]const u8{ argv[0..argc], envp[0..nenv], execfn[0..] }) |list| {
         for (list) |*s| {
             const l = std.mem.len(s.*) + 1;
             @memcpy(copy[at..][0..l], s.*[0..l]);
@@ -1504,15 +1507,15 @@ fn lcExec(ch: *chan.Chan) u64 {
     mem.reset();
     g_auxids = .{ ch.args[4] & 0xffffffff, ch.args[4] >> 32, ch.args[5] & 0xffffffff, ch.args[5] >> 32, ch.args[0] >> 32 };
     const interp: ?[*:0]const u8 = if (interpRaw[0] == 0) null else interpRaw;
-    if (tstate.arm64) loadAndEnter(mainPath, interp, mainSites, interpSites, argv[0..nv], envp[0..nenv]);
+    if (tstate.arm64) loadAndEnter(mainPath, interp, mainSites, interpSites, execfn[0], argv[0..nv], envp[0..nenv]);
     // An x86-64 syscall is served inside the SIGILL handler of its trap, which
     // the new image never returns to: it goes on from the thread's own stack
     // (dead below where the guest took over), out of the handler's state.
-    g_exec = .{ .path = mainPath, .interp = interp, .main_sites = mainSites, .interp_sites = interpSites, .argv = argv[0..nv], .envp = envp[0..nenv] };
+    g_exec = .{ .path = mainPath, .interp = interp, .main_sites = mainSites, .interp_sites = interpSites, .execfn = execfn[0], .argv = argv[0..nv], .envp = envp[0..nenv] };
     offHandler(@intFromPtr(pthread_getspecific(g_stk_key)));
 }
 
-var g_exec: struct { path: [*:0]const u8, interp: ?[*:0]const u8, main_sites: [*:0]const u8, interp_sites: [*:0]const u8, argv: []const [*:0]const u8, envp: []const [*:0]const u8 } = undefined;
+var g_exec: struct { path: [*:0]const u8, interp: ?[*:0]const u8, main_sites: [*:0]const u8, interp_sites: [*:0]const u8, execfn: [*:0]const u8, argv: []const [*:0]const u8, envp: []const [*:0]const u8 } = undefined;
 
 fn offHandler(sp: u64) noreturn {
     if (!tstate.arm64) asm volatile (
@@ -1536,7 +1539,7 @@ fn execOffHandler() callconv(.C) noreturn {
     var unb: u32 = stubSignals;
     _ = pthread_sigmask(SIG_UNBLOCK, &unb, null);
     const e = g_exec;
-    loadAndEnter(e.path, e.interp, e.main_sites, e.interp_sites, e.argv, e.envp);
+    loadAndEnter(e.path, e.interp, e.main_sites, e.interp_sites, e.execfn, e.argv, e.envp);
 }
 
 const SYS_sigreturn: u64 = 184;
@@ -1935,7 +1938,8 @@ const AT_EXECFN = 31;
 
 // buildInitStack lays out the Linux arm64 process-entry stack at the top of the
 // guest stack region and returns sp (pointing at argc). Layout, growing down:
-// the string/aux-data area (argv/env strings, 16 random bytes) sits at the very
+// the string/aux-data area (argv/env strings, the filename the exec was given
+// that AT_EXECFN points at, 16 random bytes) sits at the very
 // top; below it, 16-aligned, the vector argc / argv.. NULL / envp.. NULL / auxv
 // pairs / AT_NULL. A real libc/Zig _start reads exactly this. argv and env are
 // the guest-visible vectors passed by the supervisor (argv over the stub's own
@@ -1943,11 +1947,12 @@ const AT_EXECFN = 31;
 // static executable, the dynamic linker's load base when one is present, so the
 // interpreter can find itself. phdrAddr/phent/phnum are the MAIN program's
 // headers and entry is its entry point (where the interpreter hands off).
-fn buildInitStack(stkBase: u64, stkSize: u64, argv: []const [*:0]const u8, envp: []const [*:0]const u8, phdrAddr: u64, phent: u64, phnum: u64, entry: u64, atBase: u64, vdso: u64) u64 {
+fn buildInitStack(stkBase: u64, stkSize: u64, argv: []const [*:0]const u8, envp: []const [*:0]const u8, execfn: [*:0]const u8, phdrAddr: u64, phent: u64, phnum: u64, entry: u64, atBase: u64, vdso: u64) u64 {
     var top = stkBase + stkSize;
 
     // String area at the top, laid out as Linux does: argv strings ascending
-    // from argv[0], then the env strings, then an 8-byte zero end marker.
+    // from argv[0], then the env strings, the exec's filename, then an 8-byte
+    // zero end marker.
     // Programs depend on argv being one contiguous ascending block (libuv
     // sizes process.title's buffer as argv[argc-1] + len - argv[0]).
     const nargv = argv.len;
@@ -1959,6 +1964,8 @@ fn buildInitStack(stkBase: u64, stkSize: u64, argv: []const [*:0]const u8, envp:
     var total: u64 = 0;
     for (argv) |s| total += std.mem.len(s) + 1;
     for (envp) |s| total += std.mem.len(s) + 1;
+    const fnLen = std.mem.len(execfn) + 1;
+    total += fnLen;
     top -= 8;
     @as(*u64, @ptrFromInt(top)).* = 0;
     top -= total;
@@ -1975,12 +1982,13 @@ fn buildInitStack(stkBase: u64, stkSize: u64, argv: []const [*:0]const u8, envp:
         envAddr[si] = p;
         p += l;
     }
+    const execfnAddr = p;
+    @memcpy(@as([*]u8, @ptrFromInt(p))[0..fnLen], execfn[0..fnLen]);
     top &= ~@as(u64, 15);
 
     top -= 16;
     const randAddr = top;
     arc4random_buf(@ptrFromInt(randAddr), 16);
-    const execfn = if (nargv > 0) argvAddr[0] else randAddr;
 
     const aux = [_][2]u64{
         .{ if (vdso != 0) AT_SYSINFO_EHDR else AT_IGNORE, vdso },
@@ -2001,7 +2009,7 @@ fn buildInitStack(stkBase: u64, stkSize: u64, argv: []const [*:0]const u8, envp:
         .{ AT_CLKTCK, 100 },
         .{ AT_SECURE, g_auxids[4] },
         .{ AT_RANDOM, randAddr },
-        .{ AT_EXECFN, execfn },
+        .{ AT_EXECFN, execfnAddr },
         .{ AT_NULL, 0 },
     };
     // argc + argv[]+NULL + env[]+NULL + auxv pairs.
@@ -2318,7 +2326,7 @@ fn closeSrc(s: ElfSrc) void {
     }
 }
 
-fn loadAndEnter(path: [*:0]const u8, interpPath: ?[*:0]const u8, mainSites: [*:0]const u8, interpSites: [*:0]const u8, argv: []const [*:0]const u8, envp: []const [*:0]const u8) noreturn {
+fn loadAndEnter(path: [*:0]const u8, interpPath: ?[*:0]const u8, mainSites: [*:0]const u8, interpSites: [*:0]const u8, execfn: [*:0]const u8, argv: []const [*:0]const u8, envp: []const [*:0]const u8) noreturn {
     procinfo.publish(g_chan);
     mem.drawLayout(g_chan.flags);
     const mf = openSrc(path, 3);
@@ -2357,7 +2365,7 @@ fn loadAndEnter(path: [*:0]const u8, interpPath: ?[*:0]const u8, mainSites: [*:0
         } else if (mprotect(@ptrFromInt(stk_at), GUEST_STACK, 7) != 0) _exit(7);
     }
     const stk: *anyopaque = @ptrFromInt(stk_at);
-    const sp = buildInitStack(@intFromPtr(stk), GUEST_STACK, argv, envp, main_img.phdr, main_img.phent, main_img.phnum, main_img.entry, atBase, vdso);
+    const sp = buildInitStack(@intFromPtr(stk), GUEST_STACK, argv, envp, execfn, main_img.phdr, main_img.phent, main_img.phnum, main_img.entry, atBase, vdso);
     procinfo.info.sp = sp;
     procinfo.info.stack_lo = @intFromPtr(stk);
     procinfo.info.stack_hi = @intFromPtr(stk) + GUEST_STACK;
@@ -2459,7 +2467,8 @@ fn enterGuest(entry: u64, sp: u64) noreturn {
 
 // main argv: [1] channel shm path, [2] guest ELF host path, [3] interpreter
 // host path ("" = static), [4] main svc-sites file, [5] interpreter svc-sites
-// file ("" = static), [6..] the guest-visible argv. The guest env is the stub's
+// file ("" = static), [6] the filename the exec was given (AT_EXECFN), [7..]
+// the guest-visible argv. The guest env is the stub's
 // own environment (set by the supervisor). The channel + Seatbelt are brought
 // up before the guest is loaded.
 extern "c" var environ: [*c][*c]u8;
@@ -2467,7 +2476,7 @@ extern "c" var environ: [*c][*c]u8;
 // parseMarker decodes the argv[0] the supervisor gives a stub it starts for
 // an execve in a forked process: "lc-stub@<slot offset>@<uid|euid<<32>@
 // <gid|egid<<32>@<argc|AT_SECURE<<32>", hex. That stub's guest argv is
-// argv[6..6+argc] and its guest environment the rest of argv: its own
+// argv[7..7+argc] and its guest environment the rest of argv: its own
 // environment stays empty, so guest variables (DYLD_*, Malloc*) never configure the host process. A plain
 // "lc-stub" is the run's first process (slot 0, root ids, env from environ).
 fn parseMarker(a0: [*:0]const u8) ?[4]u64 {
@@ -2482,8 +2491,8 @@ fn parseMarker(a0: [*:0]const u8) ?[4]u64 {
 // parks on its own slot, fully set up and sandboxed, until the supervisor
 // hands it a program: the path of a job file in the slot scratch holding
 // NUL-separated fields -- target slot offset, uid|euid<<32, gid|egid<<32 and
-// argc|AT_SECURE<<32 (hex), the four host paths main takes in argv[2..5],
-// argv, then envp. It acks on the pool slot (which it never touches again),
+// argc|AT_SECURE<<32 (hex), the four host paths main takes in argv[2..5], the
+// exec's filename, argv, then envp. It acks on the pool slot (which it never touches again),
 // adopts the target slot and loads the program.
 fn poolOffset(a0: [*:0]const u8) ?u64 {
     var it = std.mem.splitScalar(u8, std.mem.span(a0), '@');
@@ -2517,21 +2526,21 @@ fn poolRun(base: [*]u8) noreturn {
         start = i + 1;
     }
     const f = fields.items;
-    if (f.len < 8) _exit(9);
+    if (f.len < 9) _exit(9);
     var num: [4]u64 = undefined;
     for (&num, 0..) |*v, i| v.* = std.fmt.parseInt(u64, std.mem.span(f[i]), 16) catch _exit(9);
     g_chan = @ptrCast(@alignCast(base + num[0]));
     sig.startThread(slotIndex(g_chan));
     g_auxids = .{ num[1] & 0xffffffff, num[1] >> 32, num[2] & 0xffffffff, num[2] >> 32, num[3] >> 32 };
-    const argc: usize = @intCast(@min(num[3] & 0xffffffff, f.len - 8));
+    const argc: usize = @intCast(@min(num[3] & 0xffffffff, f.len - 9));
     const interp: ?[*:0]const u8 = if (f[5][0] == 0) null else f[5];
-    loadAndEnter(f[4], interp, f[6], f[7], f[8 .. 8 + argc], f[8 + argc ..]);
+    loadAndEnter(f[4], interp, f[6], f[7], f[8], f[9 .. 9 + argc], f[9 + argc ..]);
 }
 
 pub fn main() void {
     mem.noteHost();
     const argv = std.os.argv;
-    if (argv.len < 6) _exit(2);
+    if (argv.len < 7) _exit(2);
     const pool = poolOffset(argv[0]);
     const marker = if (pool == null) parseMarker(argv[0]) else null;
     if (pthread_key_create(&g_tp_key, null) != 0) _exit(126); // guest thread-pointer slot
@@ -2575,7 +2584,7 @@ pub fn main() void {
         break :blk if (p[0] == 0) null else p;
     };
 
-    const rest: []const [*:0]const u8 = @ptrCast(argv[6..]);
+    const rest: []const [*:0]const u8 = @ptrCast(argv[7..]);
     var gargv: []const [*:0]const u8 = rest;
     var genv: []const [*:0]const u8 = &.{};
     if (marker) |mk| {
@@ -2590,8 +2599,8 @@ pub fn main() void {
         }
         if (m > 0) genv = @as([*]const [*:0]const u8, @ptrCast(environ))[0..m];
     }
-    // Guest argv: argv[6..]. Fall back to the host path if none was passed.
+    // Guest argv: argv[7..]. Fall back to the host path if none was passed.
     if (gargv.len == 0) gargv = @as([*]const [*:0]const u8, @ptrCast(&argv[2]))[0..1];
 
-    loadAndEnter(argv[2], interp, argv[4], argv[5], gargv, genv);
+    loadAndEnter(argv[2], interp, argv[4], argv[5], argv[6], gargv, genv);
 }

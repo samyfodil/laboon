@@ -19,6 +19,7 @@ import (
 // execTarget is a resolved execve.
 type execTarget struct {
 	gp     string   // the program's guest path
+	execfn string   // the filename the exec was given, as AT_EXECFN names it: the path, or /dev/fd/<dirfd>[/<path>]
 	comm   string   // the task name the exec gives: the path's last part as the caller named it
 	src    execSrc  // the ELF that runs, as the host reads it
 	prefix []string // argv a #! chain adds
@@ -432,6 +433,7 @@ func (g *dguest) execTarget(dirfd int64, pathAddr, argvAddr uint64, flags int64)
 		}
 	}
 
+	t.execfn = filename
 	var prefix []string
 	skip := uint64(0)
 	argc0 := g.hasArgv0(argvAddr)

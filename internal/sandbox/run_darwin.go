@@ -436,7 +436,11 @@ func runSandbox(path string, cfg Config, ck *ctxKill) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	stubArgv := append([]string{"lc-stub", chanFile.Name(), guestPath, interpHost, mainSitesPath, interpSitesPath}, guestArgv...)
+	execfn := path
+	if rootPath != "" {
+		execfn = filepath.Clean("/" + path)
+	}
+	stubArgv := append([]string{"lc-stub", chanFile.Name(), guestPath, interpHost, mainSitesPath, interpSitesPath, execfn}, guestArgv...)
 	// The stub goes in a process group of its own; every guest it forks
 	// inherits the group, so teardown kills the whole tree with one signal to
 	// -pgid.
