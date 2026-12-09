@@ -884,8 +884,8 @@ type opener struct {
 func (g *dguest) opener() opener {
 	g.dfs.mu.Lock()
 	defer g.dfs.mu.Unlock()
-	c, dac := dacCredOf(&g.ps.cred)
-	u := g.ps.cred
+	c, dac := dacCredOf(g.cred)
+	u := *g.cred
 	u.groups = slices.Clone(u.groups)
 	return opener{cred: c, dac: dac, ucred: u, cgns: g.namespaces().cgns.group()}
 }

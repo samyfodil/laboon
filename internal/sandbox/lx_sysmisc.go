@@ -108,7 +108,7 @@ func (g *dguest) ioprioSet(which, who, prio int) int64 {
 	class, level := prio>>13, prio&0x1fff
 	switch class {
 	case ioprioClassRT:
-		if !g.ps.cred.nsCapable(nil, capSysNice) && !g.ps.cred.nsCapable(nil, capSysAdmin) {
+		if !g.cred.nsCapable(nil, capSysNice) && !g.cred.nsCapable(nil, capSysAdmin) {
 			return sErr(lxEPERM)
 		}
 		fallthrough
@@ -131,7 +131,7 @@ func (g *dguest) ioprioSet(which, who, prio int) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
-	me := &g.ps.cred
+	me := g.cred
 	for _, p := range ps {
 		// As Linux's set_task_ioprio.
 		if !is(p.cred.ruid, me.euid, me.ruid) && !me.nsCapable(nil, capSysNice) {
@@ -191,7 +191,7 @@ func (g *dguest) syslog(typ int, buf uint64, n int64) int64 {
 func (g *dguest) setUTS(domain bool, addr uint64, n int64) int64 {
 	uts := g.utsNS()
 	g.dfs.mu.Lock()
-	ok := g.ps.cred.nsCapable(uts.userns(), capSysAdmin)
+	ok := g.cred.nsCapable(uts.userns(), capSysAdmin)
 	g.dfs.mu.Unlock()
 	if !ok {
 		return sErr(lxEPERM)
@@ -220,7 +220,7 @@ func utsFile(domain bool) *pnode {
 	byRoot := func(g *dguest) bool {
 		g.dfs.mu.Lock()
 		defer g.dfs.mu.Unlock()
-		return g.ps.cred.euid == 0
+		return g.cred.euid == 0
 	}
 	return &pnode{kind: pFile, perm: 0o644, write: true,
 		mayOpen: func(o *dguest, write bool) lxErrno {

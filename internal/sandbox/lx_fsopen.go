@@ -833,7 +833,7 @@ func (fs *dfs) anonFile(spec core.CreateSpec) (core.Node, core.File, error) {
 // owned by the caller, read and written through its File like any other.
 func (g *dguest) anonDesc(gp string, perm uint32) (*dfile, lxErrno) {
 	g.dfs.mu.Lock()
-	uid, gid := g.ps.cred.fsuid, g.ps.cred.fsgid
+	uid, gid := g.cred.fsuid, g.cred.fsgid
 	g.dfs.mu.Unlock()
 	n, nf, err := g.dfs.anonFile(core.CreateSpec{Kind: core.Reg, Mode: perm, Uid: uid, Gid: gid})
 	if err != nil {

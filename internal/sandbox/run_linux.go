@@ -226,6 +226,7 @@ func runSandbox(prog string, cfg Config, ck *ctxKill) (int, error) {
 	fs.adoptHop(cmd.Process.Pid, dg.mp.hopPend)
 	fs.mu.Lock()
 	dg.ps = fs.pt[1]
+	dg.cred = &dg.ps.cred
 	dg.ps.ft = dg.ft
 	dg.ft.max = int(dg.ps.rlim[rlimitNofil].cur)
 	fs.mu.Unlock()

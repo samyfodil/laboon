@@ -535,7 +535,7 @@ func (g *dguest) vbind(d *dfile, raw []byte) int64 {
 		return sErr(lxEINVAL) // already bound
 	}
 	n.mu.Lock()
-	k, vp, e := n.vreserve(n.vports, "vnet", vkey{scope, keyIP, port, v6}, sk.v6onlyLocked(), vshareOf(sk, g.ps.cred.euid), true)
+	k, vp, e := n.vreserve(n.vports, "vnet", vkey{scope, keyIP, port, v6}, sk.v6onlyLocked(), vshareOf(sk, g.cred.euid), true)
 	n.mu.Unlock()
 	if e != 0 {
 		return sErr(e)
@@ -710,7 +710,7 @@ func (g *dguest) vudpBind(d *dfile, k vkey, ip uint32) lxErrno {
 	}
 	n := g.netState()
 	n.mu.Lock()
-	k, vp, e := n.vreserve(n.vudps, "vudp", k, sk.v6onlyLocked(), vshareOf(sk, g.ps.cred.euid), false)
+	k, vp, e := n.vreserve(n.vudps, "vudp", k, sk.v6onlyLocked(), vshareOf(sk, g.cred.euid), false)
 	n.mu.Unlock()
 	if e != 0 {
 		return e

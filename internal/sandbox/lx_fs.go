@@ -868,6 +868,7 @@ type dguest struct {
 	forkMask []byte    // the forking thread's CPU affinity, for a fork child's first thread (Linux)
 
 	ps     *pstate                 // process state shared by the thread group (ids, limits, wait)
+	cred   *creds                  // this task's credentials: the leader's are its process's (ps.cred), another thread's its own
 	nsp    atomic.Pointer[nsproxy] // its namespaces: shared with the tasks it made or was made with until one unshares
 	nsGone bool                    // under dfs.mu: it exited, and holds nsp no longer
 	traced atomic.Bool
@@ -2404,7 +2405,7 @@ func (g *dguest) statx(dirfd int64, pathAddr uint64, flags int64, mask, bufAddr 
 // ownerShown has s show its owner as g's user namespace does.
 func (g *dguest) ownerShown(s *lxStat) {
 	g.dfs.mu.Lock()
-	c := &g.ps.cred
+	c := g.cred
 	if c.userns != nil {
 		s.uid, s.gid = c.shown(s.uid, false), c.shown(s.gid, true)
 	}

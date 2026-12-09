@@ -13,7 +13,7 @@ import (
 // process that keeps creating, adjusting and removing sets holds no state for
 // the removed ones.
 func TestSemRmidClearsUndo(t *testing.T) {
-	g := &dguest{mp: newMemProc(os.Getpid()), dfs: &dfs{}, ps: &pstate{cred: rootCreds()}}
+	g := &dguest{mp: newMemProc(os.Getpid()), dfs: &dfs{}, ps: &pstate{}, cred: new(rootCreds())}
 	defer dropIPC(g.dfs)
 	ns := g.ipc()
 	var op [6]byte
@@ -45,7 +45,7 @@ func TestSemRmidClearsUndo(t *testing.T) {
 // namespace freed gives its share back.
 func TestIPCPoolShared(t *testing.T) {
 	fs := &dfs{nextNsID: 1}
-	g := &dguest{mp: newMemProc(os.Getpid()), dfs: fs, ps: &pstate{cred: rootCreds()}}
+	g := &dguest{mp: newMemProc(os.Getpid()), dfs: fs, ps: &pstate{}, cred: new(rootCreds())}
 	defer dropIPC(fs)
 	a, b := fs.newChildIPC(nil, 0, 0), fs.newChildIPC(nil, 0, 0)
 	a.get()
@@ -65,7 +65,7 @@ func TestIPCPoolShared(t *testing.T) {
 // with ENOSPC, and a message larger than the run's message pool is ENOMEM.
 func TestIPCCeiling(t *testing.T) {
 	fs := &dfs{nextNsID: 1}
-	g := &dguest{mp: newMemProc(os.Getpid()), dfs: fs, ps: &pstate{cred: rootCreds()}}
+	g := &dguest{mp: newMemProc(os.Getpid()), dfs: fs, ps: &pstate{}, cred: new(rootCreds())}
 	defer dropIPC(fs)
 	ns := fs.newChildIPC(nil, 0, 0)
 	ns.get()

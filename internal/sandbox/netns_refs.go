@@ -93,7 +93,7 @@ func (g *dguest) capableIn(u *userNs, caps ...uint) bool {
 	g.dfs.mu.Lock()
 	defer g.dfs.mu.Unlock()
 	for _, c := range caps {
-		if g.ps.cred.nsCapable(u, c) {
+		if g.cred.nsCapable(u, c) {
 			return true
 		}
 	}
@@ -174,7 +174,7 @@ func (g *dguest) netSysctl(netns int32, n *pnode) *pnode {
 	fs := g.dfs
 	may := func(w *dguest) bool {
 		fs.mu.Lock()
-		root := w.ps.cred.euid == 0
+		root := w.cred.euid == 0
 		fs.mu.Unlock()
 		return root || w.netCapable(netns, capNetAdmin)
 	}

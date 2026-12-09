@@ -211,7 +211,7 @@ func (g *dguest) hostShare(d *dfile) vshare {
 	h := hostFd(d.f)
 	ra, _ := unix.GetsockoptInt(h, unix.SOL_SOCKET, unix.SO_REUSEADDR)
 	rp, _ := unix.GetsockoptInt(h, unix.SOL_SOCKET, unix.SO_REUSEPORT)
-	return vshare{reuse: ra != 0, reusePort: rp != 0, uid: g.ps.cred.euid}
+	return vshare{reuse: ra != 0, reusePort: rp != 0, uid: g.cred.euid}
 }
 
 // hostV6only reports whether d's host socket is an IPv6 one that binds IPv6's

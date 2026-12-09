@@ -464,9 +464,9 @@ func (g *dguest) pidDir(ns *pidns, t *dguest, task bool) *pnode {
 			{"cgroup", pfileR(func(r *dguest) []byte { return r.procCgroup(p) })},
 			{"loginuid", ints("4294967295")},
 			{"sessionid", pstr("4294967295")},
-			{"uid_map", g.idMapNode(p, false)},
-			{"gid_map", g.idMapNode(p, true)},
-			{"setgroups", g.setgroupsNode(p)},
+			{"uid_map", g.idMapNode(t, false)},
+			{"gid_map", g.idMapNode(t, true)},
+			{"setgroups", g.setgroupsNode(t)},
 			{"ns", goneWith(g.nsDir(t), gone)},
 			{"personality", pstr("00000000\n")},
 			{"wchan", pstr("0")},
@@ -485,7 +485,7 @@ func (g *dguest) pidDir(ns *pidns, t *dguest, task bool) *pnode {
 			if k.n.attr == nil {
 				perm := k.n.perm
 				k.n.attr = func() (uint32, uint32, uint32) {
-					uid, gid := g.dumpOwner(p, false)
+					uid, gid := g.dumpOwner(t, false)
 					return uid, gid, perm
 				}
 			}
@@ -493,19 +493,19 @@ func (g *dguest) pidDir(ns *pidns, t *dguest, task bool) *pnode {
 		return kids
 	})
 	n.attr = func() (uint32, uint32, uint32) {
-		uid, gid := g.dumpOwner(p, true)
+		uid, gid := g.dumpOwner(t, true)
 		return uid, gid, n.perm
 	}
 	return goneWith(n, gone)
 }
 
-// dumpOwner is task_dump_owner: who owns /proc/<pid> of process p, its
+// dumpOwner is task_dump_owner: who owns /proc/<pid> of task p, its
 // effective ids, and what that holds, the same while p is dumpable and its
 // user namespace's root otherwise.
 func (g *dguest) dumpOwner(p *dguest, dir bool) (uid, gid uint32) {
 	g.dfs.mu.Lock()
 	defer g.dfs.mu.Unlock()
-	c := &p.ps.cred
+	c := p.cred
 	if dir || p.ps.dumpable == 1 {
 		return c.euid, c.egid
 	}
@@ -567,7 +567,7 @@ func (g *dguest) nsDir(p *dguest) *pnode {
 	return pdir(func() []pchild {
 		n := p.namespaces()
 		g.dfs.mu.Lock()
-		pns, uns := p.ps.ns, p.ps.cred.userns
+		pns, uns := p.ps.ns, p.cred.userns
 		// pid_for_children names nothing until its namespace has had an init,
 		// as Linux's pidns_for_children_get.
 		hasInit := n.pidChild == nil || n.pidChild.next > 1
@@ -748,19 +748,20 @@ func (g *dguest) pidStatus(ns *pidns, t, p *dguest) []byte {
 	ns = g.procNs(ns)
 	g.dfs.mu.Lock()
 	own := p.ps.ns
+	c := t.cred.clone()
 	g.dfs.mu.Unlock()
 	tgid, pid, ppid := g.pidIn(ns, p.tgid), g.pidIn(ns, t.pid), g.pidIn(ns, v.PPid)
 	fmt.Fprintf(&b, "Name:\t%s\nUmask:\t0022\nState:\t%s\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t%d\n",
 		g.commOf(t), st, tgid, pid, ppid, g.tracerPid(ns, t.pid))
-	g.shownIDs(false, &v.Uid, &v.Euid, &v.Suid)
-	g.shownIDs(true, &v.Gid, &v.Egid, &v.Sgid)
+	g.shownIDs(false, &c.ruid, &c.euid, &c.suid, &c.fsuid)
+	g.shownIDs(true, &c.rgid, &c.egid, &c.sgid, &c.fsgid)
 	var groups strings.Builder
-	for _, gid := range v.Groups {
+	for _, gid := range c.groups {
 		g.shownIDs(true, &gid)
 		fmt.Fprintf(&groups, "%d ", gid)
 	}
 	fmt.Fprintf(&b, "Uid:\t%d\t%d\t%d\t%d\nGid:\t%d\t%d\t%d\t%d\nFDSize:\t%d\nGroups:\t%s\nNStgid:\t%s\nNSpid:\t%s\nNSpgid:\t%s\nNSsid:\t%s\n",
-		v.Uid, v.Euid, v.Suid, v.Euid, v.Gid, v.Egid, v.Sgid, v.Egid, fdsize, groups.String(),
+		c.ruid, c.euid, c.suid, c.fsuid, c.rgid, c.egid, c.sgid, c.fsgid, fdsize, groups.String(),
 		g.pidsIn(ns, own, p.tgid), g.pidsIn(ns, own, t.pid), g.pidsIn(ns, own, v.Pgid), g.pidsIn(ns, own, v.Sid))
 	fmt.Fprintf(&b, "Kthread:\t0\nVmPeak:\t%s\nVmSize:\t%s\nVmLck:\t%s\nVmPin:\t%s\nVmHWM:\t%s\nVmRSS:\t%s\n",
 		kb(u.vsz), kb(u.vsz), kb(0), kb(0), kb(u.ti.rss), kb(u.ti.rss))
@@ -769,7 +770,7 @@ func (g *dguest) pidStatus(ns *pidns, t, p *dguest) []byte {
 	fmt.Fprintf(&b, "CoreDumping:\t0\nTHP_enabled:\t1\nuntag_mask:\t0xffffffffffffff\nThreads:\t%d\nSigQ:\t0/63448\n", u.threads)
 	ss := g.sigs().status(t.pid, p.tgid)
 	fmt.Fprintf(&b, "SigPnd:\t%016x\nShdPnd:\t%016x\nSigBlk:\t%016x\nSigIgn:\t%016x\nSigCgt:\t%016x\n", ss[0], ss[1], ss[2], ss[3], ss[4])
-	fmt.Fprintf(&b, "CapInh:\t%016x\nCapPrm:\t%016x\nCapEff:\t%016x\nCapBnd:\t%016x\nCapAmb:\t0000000000000000\n", v.CapInh, v.CapPrm, v.CapEff, v.CapBnd)
+	fmt.Fprintf(&b, "CapInh:\t%016x\nCapPrm:\t%016x\nCapEff:\t%016x\nCapBnd:\t%016x\nCapAmb:\t%016x\n", c.capInh, c.capPrm, c.capEff, c.capBnd, c.capAmb)
 	fmt.Fprintf(&b, "NoNewPrivs:\t0\nSeccomp:\t0\nSeccomp_filters:\t0\nSpeculation_Store_Bypass:\tthread safe\nSpeculationIndirectBranch:\tunknown\n")
 	fmt.Fprintf(&b, "Cpus_allowed:\t%s\nCpus_allowed_list:\t%s\nMems_allowed:\t1\nMems_allowed_list:\t0\n", mask, cpuList(n))
 	fmt.Fprintf(&b, "voluntary_ctxt_switches:\t%d\nnonvoluntary_ctxt_switches:\t0\n", u.ti.csw)

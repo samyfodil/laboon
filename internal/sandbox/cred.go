@@ -17,7 +17,7 @@ func (c ucred) bytes() []byte {
 func (g *dguest) curCred() ucred {
 	c := ucred{pid: uint32(g.tgid)}
 	if g.ps != nil {
-		c.uid, c.gid = g.ps.cred.ruid, g.ps.cred.rgid
+		c.uid, c.gid = g.cred.ruid, g.cred.rgid
 	}
 	return c
 }
@@ -36,8 +36,8 @@ func (g *dguest) sentCred(ctl []byte) ucred {
 		}
 		if g.ps != nil {
 			g.dfs.mu.Lock()
-			g.ps.cred.kids(false, &ec.uid)
-			g.ps.cred.kids(true, &ec.gid)
+			g.cred.kids(false, &ec.uid)
+			g.cred.kids(true, &ec.gid)
 			g.dfs.mu.Unlock()
 		}
 		c.uid, c.gid = ec.uid, ec.gid

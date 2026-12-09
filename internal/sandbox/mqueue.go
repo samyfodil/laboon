@@ -440,7 +440,7 @@ type mqCaller struct {
 func (g *dguest) mqCaller() mqCaller {
 	g.dfs.mu.Lock()
 	defer g.dfs.mu.Unlock()
-	c := &g.ps.cred
+	c := g.cred
 	return mqCaller{resource: c.nsCapable(nil, capSysResource), user: ucKey{c.userns, c.ruid}, rlimit: g.ps.rlim[rlimitMsgqueue].cur,
 		fsuid: c.fsuid, fsgid: c.fsgid}
 }
@@ -924,7 +924,7 @@ func (g *dguest) mqNotify(fd int64, sevAddr uint64) int64 {
 	m := n.fs
 	if note != nil {
 		g.dfs.mu.Lock()
-		note.tgid, note.pidns, note.userns, note.execs = g.tgid, g.ps.ns, g.ps.cred.userns, g.ps.execs
+		note.tgid, note.pidns, note.userns, note.execs = g.tgid, g.ps.ns, g.cred.userns, g.ps.execs
 		g.dfs.mu.Unlock()
 	}
 	var drop *mqNote
@@ -984,7 +984,7 @@ func (g *dguest) mqFire(n *mqNote) {
 		dp := fs.procs[n.tgid]
 		same := dp != nil && dp.ps != nil && dp.ps.execs == n.execs
 		pid := g.taskPidLocked(g.tgid).in(n.pidns)
-		uid := n.userns.shown(g.ps.cred.ruid, false)
+		uid := n.userns.shown(g.cred.ruid, false)
 		fs.mu.Unlock()
 		if !same {
 			return

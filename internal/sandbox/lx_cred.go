@@ -6,8 +6,9 @@ import "github.com/samyfodil/laboon/core"
 
 // Guest credentials. The guest starts as root with every capability and may
 // switch ids the way Linux allows (setuid & co., capabilities following the
-// uid transitions as cap_emulate_setxuid does). Threads share their process's
-// credentials: musl and glibc already broadcast set*id to every thread.
+// uid transitions as cap_emulate_setxuid does). As on Linux each thread has
+// its own credentials, which a set*id call changes for the calling thread
+// alone; musl and glibc broadcast set*id to every thread.
 
 const (
 	lxCapget      = 90
@@ -90,6 +91,11 @@ func (c creds) clone() creds {
 	return c
 }
 
+func (c *creds) copied() *creds {
+	n := c.clone()
+	return &n
+}
+
 func (c *creds) capable(cap uint) bool { return c.capEff&(1<<cap) != 0 }
 
 // root is the kernel uid of root in c's user namespace, noID when it maps
@@ -125,7 +131,7 @@ func (g *dguest) shownIDs(gid bool, ids ...*uint32) {
 	g.dfs.mu.Lock()
 	defer g.dfs.mu.Unlock()
 	for _, id := range ids {
-		*id = g.ps.cred.shown(*id, gid)
+		*id = g.cred.shown(*id, gid)
 	}
 }
 
@@ -135,7 +141,7 @@ func (g *dguest) shownIDs(gid bool, ids ...*uint32) {
 func (g *dguest) auxIDs() []uint64 {
 	g.dfs.mu.Lock()
 	defer g.dfs.mu.Unlock()
-	c := &g.ps.cred
+	c := g.cred
 	return []uint64{
 		11, uint64(c.shown(c.ruid, false)), 12, uint64(c.shown(c.euid, false)),
 		13, uint64(c.shown(c.rgid, true)), 14, uint64(c.shown(c.egid, true)),
@@ -325,9 +331,9 @@ func is(v uint32, set ...uint32) bool {
 func (g *dguest) withCreds(f func(c *creds) int64) int64 {
 	g.dfs.mu.Lock()
 	defer g.dfs.mu.Unlock()
-	old := g.ps.cred
-	r := f(&g.ps.cred)
-	if credsRaised(&old, &g.ps.cred) {
+	old := *g.cred
+	r := f(g.cred)
+	if credsRaised(&old, g.cred) {
 		g.ps.dumpable = 0
 		g.ps.pdeathsig = 0
 	}
@@ -340,15 +346,16 @@ func credsRaised(old, c *creds) bool {
 	return c.euid != old.euid || c.egid != old.egid || c.fsuid != old.fsuid || c.fsgid != old.fsgid || c.capPrm&^old.capPrm != 0
 }
 
-// ptraceMayAccess is Linux's PTRACE_MODE_ATTACH_REALCREDS check of me against
-// t: same real ids all round, t dumpable, in me's user namespace and holding
-// no capability me lacks, or else CAP_SYS_PTRACE over t's user namespace. The
-// caller holds mu.
-func ptraceMayAccess(me, t *pstate) bool {
-	if me == t {
+// ptraceMayAccess is Linux's PTRACE_MODE_ATTACH_REALCREDS check of task me
+// against a task of process t whose credentials are tc: t is me's process,
+// or same real ids all round, t dumpable, in me's user namespace and holding
+// no capability me lacks, or else CAP_SYS_PTRACE over tc's user namespace.
+// The caller holds mu.
+func ptraceMayAccess(me *dguest, t *pstate, tc *creds) bool {
+	if me.ps == t {
 		return true
 	}
-	c, tc := &me.cred, &t.cred
+	c := me.cred
 	if c.nsCapable(tc.userns, capSysPtrace) {
 		return true
 	}
@@ -357,12 +364,12 @@ func ptraceMayAccess(me, t *pstate) bool {
 		t.dumpable == 1 && c.userns == tc.userns && tc.capPrm&^c.capPrm == 0
 }
 
-// ptraceTracemeOK is cap_ptrace_traceme: a task t may make its parent p its
-// tracer when p is in t's user namespace holding every capability t holds,
-// or has CAP_SYS_PTRACE over t's namespace. Ids and dumpability do not
-// matter. The caller holds mu.
-func ptraceTracemeOK(p, t *pstate) bool {
-	c, tc := &p.cred, &t.cred
+// ptraceTracemeOK is cap_ptrace_traceme: a task with credentials tc may make
+// its parent p its tracer when p is in tc's user namespace holding every
+// capability tc holds, or has CAP_SYS_PTRACE over tc's namespace. Ids and
+// dumpability do not matter. The caller holds mu.
+func ptraceTracemeOK(p *pstate, tc *creds) bool {
+	c := &p.cred
 	return c.userns == tc.userns && tc.capPrm&^c.capPrm == 0 || c.nsCapable(tc.userns, capSysPtrace)
 }
 
@@ -539,9 +546,9 @@ func (g *dguest) getres(ids [3]uint32, addrs [3]uint64) int64 {
 
 func (g *dguest) getgroups(size int64, list uint64) int64 {
 	g.dfs.mu.Lock()
-	groups := make([]uint32, len(g.ps.cred.groups))
-	for i, k := range g.ps.cred.groups {
-		groups[i] = g.ps.cred.shown(k, true)
+	groups := make([]uint32, len(g.cred.groups))
+	for i, k := range g.cred.groups {
+		groups[i] = g.cred.shown(k, true)
 	}
 	g.dfs.mu.Unlock()
 	if size < 0 {
@@ -572,7 +579,7 @@ func (g *dguest) setgroups(size int64, list uint64) int64 {
 	g.dfs.mu.Lock()
 	// As Linux's may_setgroups: and in a user namespace only once its gid
 	// map is written and setgroups not denied.
-	c := &g.ps.cred
+	c := g.cred
 	priv := c.capable(capSetgid) && (c.userns == nil || c.userns.gidMap != nil && !c.userns.noSetgroups)
 	g.dfs.mu.Unlock()
 	if !priv {
@@ -614,6 +621,18 @@ func capWords(version uint32) int {
 	return 0
 }
 
+// taskCred is the credentials of task tid, a global id, nil when there is no
+// such task. The caller holds dfs.mu.
+func (fs *dfs) taskCred(tid int) *creds {
+	if d := fs.procs[tid]; d != nil && d.g != nil {
+		return d.g.cred
+	}
+	if p := fs.pt[tid]; p != nil {
+		return &p.cred
+	}
+	return nil
+}
+
 func (g *dguest) capget(hdr, data uint64) int64 {
 	h, err := g.readMem(hdr, 8)
 	if err != nil {
@@ -635,16 +654,22 @@ func (g *dguest) capget(hdr, data uint64) int64 {
 	if pid < 0 {
 		return sErr(lxEINVAL)
 	}
+	tc := g.cred
+	if pid != 0 {
+		gp, ok := g.nsToGlobal(pid)
+		if !ok {
+			return sErr(lxESRCH)
+		}
+		g.dfs.mu.Lock()
+		tc = g.dfs.taskCred(gp)
+		g.dfs.mu.Unlock()
+		if tc == nil {
+			return sErr(lxESRCH)
+		}
+	}
 	g.dfs.mu.Lock()
-	p, e := g.procOf(pid)
-	var c creds
-	if e == 0 {
-		c = p.cred
-	}
+	c := *tc
 	g.dfs.mu.Unlock()
-	if e != 0 {
-		return sErr(e)
-	}
 	if data == 0 {
 		return 0
 	}
@@ -672,7 +697,7 @@ func (g *dguest) capset(hdr, data uint64) int64 {
 		g.writeMem(hdr, b[:])
 		return sErr(lxEINVAL)
 	}
-	if pid := int(int32(le32(h[4:]))); pid != 0 && pid != g.ps.tgid && pid != g.pid {
+	if pid := int(int32(le32(h[4:]))); pid != 0 && pid != g.nsPid(g.pid) {
 		return sErr(lxEPERM)
 	}
 	b, err := g.readMem(data, 12*n)
@@ -723,7 +748,7 @@ func (g *dguest) unshare(flags int64) int64 {
 	if flags&cloneNewUser != 0 && g.multithreaded() {
 		return sErr(lxEINVAL) // a new user namespace is the whole process's
 	}
-	if flags&lxCloneNewMask != 0 && flags&cloneNewUser == 0 && !g.ps.cred.capable(capSysAdmin) {
+	if flags&lxCloneNewMask != 0 && flags&cloneNewUser == 0 && !g.cred.capable(capSysAdmin) {
 		return sErr(lxEPERM)
 	}
 	if flags&cloneNewUser != 0 {
@@ -787,38 +812,38 @@ func (g *dguest) unshareNs(flags int64) {
 	if flags&lxCloneNewPid != 0 {
 		// unshare(CLONE_NEWPID) does not move the caller; its next children
 		// become pid 1 (then 2, ...) in a new pid namespace.
-		n.pidChild = g.ps.ns.child(fs.nextNsID, g.ps.cred.userns)
+		n.pidChild = g.ps.ns.child(fs.nextNsID, g.cred.userns)
 		fs.nextNsID++
 	}
 	if flags&lxCloneNewNet != 0 {
 		// unshare(CLONE_NEWNET) moves the caller into a new empty network
 		// namespace, cutting it off from the host network.
-		n.net = fs.newNetns(g.ps.cred.userns)
+		n.net = fs.newNetns(g.cred.userns)
 	}
 	if flags&lxCloneNewUts != 0 {
 		// unshare(CLONE_NEWUTS) gives the caller a private copy of the node and
 		// domain names.
-		n.uts = n.uts.clone(fs.nextNsID, g.ps.cred.userns)
+		n.uts = n.uts.clone(fs.nextNsID, g.cred.userns)
 		fs.nextNsID++
 	}
 	if flags&lxCloneNewIpc != 0 {
 		// unshare(CLONE_NEWIPC) moves the caller into a new empty IPC
 		// namespace owned by its user namespace.
-		n.ipc = fs.newChildIPC(g.ps.cred.userns, g.ps.cred.fsuid, g.ps.cred.fsgid)
+		n.ipc = fs.newChildIPC(g.cred.userns, g.cred.fsuid, g.cred.fsgid)
 	}
 	if flags&lxCloneNewNs != 0 {
 		// unshare(CLONE_NEWNS) moves the caller into a new mount namespace with
 		// a copy of its mounts; the mounts it then makes (a container runtime's
 		// relocated /proc and tmpfs mounts) are tagged with it and dropped when
 		// the last task in it exits or leaves it, as the one it leaves is here.
-		fs.inheritMounts(n.mnt, fs.nextNsID, g.ps.cred.userns)
+		fs.inheritMounts(n.mnt, fs.nextNsID, g.cred.userns)
 		n.mnt = fs.nextNsID
 		fs.nextNsID++
 	}
 	if flags&lxCloneNewCgroup != 0 {
 		// unshare(CLONE_NEWCGROUP) roots the caller's cgroup namespace at its
 		// cgroup: /proc/<pid>/cgroup and a cgroup2 mount it makes start there.
-		n.cgns = &cgNs{root: fs.cgStore().cgOf(g.ps), owner: g.ps.cred.userns}
+		n.cgns = &cgNs{root: fs.cgStore().cgOf(g.ps), owner: g.cred.userns}
 	}
 	g.setNsproxy(n, &left)
 	fs.mu.Unlock()
@@ -1086,13 +1111,13 @@ func init() {
 	}
 	syscalls[lxGetresuid] = func(g *dguest, a [6]uint64) int64 {
 		g.dfs.mu.Lock()
-		c := g.ps.cred
+		c := *g.cred
 		g.dfs.mu.Unlock()
 		return g.getres([3]uint32{c.shown(c.ruid, false), c.shown(c.euid, false), c.shown(c.suid, false)}, [3]uint64{a[0], a[1], a[2]})
 	}
 	syscalls[lxGetresgid] = func(g *dguest, a [6]uint64) int64 {
 		g.dfs.mu.Lock()
-		c := g.ps.cred
+		c := *g.cred
 		g.dfs.mu.Unlock()
 		return g.getres([3]uint32{c.shown(c.rgid, true), c.shown(c.egid, true), c.shown(c.sgid, true)}, [3]uint64{a[0], a[1], a[2]})
 	}
@@ -1150,7 +1175,7 @@ func (g *dguest) setSeccomp(mode, filter uint64) int64 {
 	}()
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	if mode == modeFilter && !g.ps.noNewPrivs && !g.ps.cred.capable(capSysAdmin) {
+	if mode == modeFilter && !g.ps.noNewPrivs && !g.cred.capable(capSysAdmin) {
 		return sErr(lxEACCES)
 	}
 	g.ps.seccomp.Store(int32(mode))

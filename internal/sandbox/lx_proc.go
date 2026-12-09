@@ -92,7 +92,7 @@ type pstate struct {
 	vforkDone chan struct{} // closed when a vfork child execs or exits
 	exit      *pidExit      // what this process's pidfds wait on; guarded by dfs.mu
 
-	cred  creds
+	cred  creds // the leader's credentials
 	rlim  [rlimCount]rlimit
 	sched schedState
 
@@ -126,13 +126,14 @@ func (fs *dfs) newInitProc(ospid int, prog string, user *UserID) *pstate {
 }
 
 // forkState builds a child's pstate from its parent's: Linux fork copies the
-// credentials, limits, scheduling, personality and the dumpable / no_new_privs
+// calling thread's credentials, the process's limits, scheduling, personality and the dumpable / no_new_privs
 // flags, and resets the rest.
-func (p *pstate) forkState(tgid, ppid, exitSignal int) *pstate {
+func (g *dguest) forkState(tgid, ppid, exitSignal int) *pstate {
+	p := g.ps
 	ps := &pstate{
 		tgid: tgid, ppid: ppid, pgid: p.pgid, sid: p.sid, forked: true, start: time.Now(),
 		exitSignal: exitSignal, threads: 1, comm: map[int]string{},
-		cred: p.cred.clone(), rlim: p.rlim, sched: p.sched.forked(), hvf: p.hvf, rosetta: p.rosetta,
+		cred: g.cred.clone(), rlim: p.rlim, sched: p.sched.forked(), hvf: p.hvf, rosetta: p.rosetta,
 		personality: p.personality, dumpable: p.dumpable, noNewPrivs: p.noNewPrivs,
 		seccompProg: p.seccompProg, ns: p.ns, cg: p.cg,
 	}
@@ -161,22 +162,16 @@ func (fs *dfs) commOf(tid int) (string, bool) {
 }
 
 // procView is a snapshot of one process for /proc: its ids, state, threads
-// and their names, credentials, nice value, limits and start time.
+// and their names, nice value, limits and start time.
 type procView struct {
 	Pid, PPid, Pgid, Sid int
 	Zombie               bool
 	Tids                 []int // ascending; the leader first
 	Comm                 map[int]string
-	Uid, Euid, Suid      uint32
-	Gid, Egid, Sgid      uint32
-	Groups               []uint32
-	CapEff, CapPrm       uint64
-	CapInh, CapBnd       uint64
 	Nice                 int
 	Rlim                 [rlimCount]rlimit
 	Start                time.Time
 	HostPid              int
-	Userns               bool // in a user namespace other than the initial one
 }
 
 // procView returns pid's snapshot (pid may also be one of its thread ids).
@@ -194,12 +189,7 @@ func (fs *dfs) procView(pid int) (procView, bool) {
 	}
 	v := procView{
 		Pid: ps.tgid, PPid: ps.ppid, Pgid: ps.pgid, Sid: ps.sid, Zombie: ps.zombie,
-		Comm: map[int]string{}, Uid: ps.cred.ruid, Euid: ps.cred.euid, Suid: ps.cred.suid,
-		Gid: ps.cred.rgid, Egid: ps.cred.egid, Sgid: ps.cred.sgid,
-		Groups: append([]uint32(nil), ps.cred.groups...),
-		CapEff: ps.cred.capEff, CapPrm: ps.cred.capPrm, CapInh: ps.cred.capInh, CapBnd: ps.cred.capBnd,
-		Nice: ps.sched.nice, Rlim: ps.rlim, Start: ps.start, HostPid: ps.ospid,
-		Userns: ps.cred.userns != nil,
+		Comm: map[int]string{}, Nice: ps.sched.nice, Rlim: ps.rlim, Start: ps.start, HostPid: ps.ospid,
 	}
 	for tid, d := range fs.procs {
 		if d.ps == ps {
@@ -644,6 +634,7 @@ func (g *dguest) execDone(t *execTarget) {
 	ps.comm = map[int]string{g.pid: commOf(t.comm)}
 	b := &t.b
 	ps.cred, ps.dumpable, ps.secure, ps.personality = b.cred, b.dumpable, b.secure, b.pers
+	g.cred = &ps.cred
 	ps.rlim[rlimitStack].cur = b.stack
 	if b.noPdeath {
 		ps.pdeathsig = 0
@@ -1130,7 +1121,7 @@ func (g *dguest) pidfdGetfd(pidfd int64, target int64, flags uint64) int64 {
 		fs.mu.Unlock()
 		return sErr(lxESRCH)
 	}
-	if !ptraceMayAccess(g.ps, p) {
+	if !ptraceMayAccess(g, p, &p.cred) {
 		fs.mu.Unlock()
 		return sErr(lxEPERM)
 	}
