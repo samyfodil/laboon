@@ -68,6 +68,10 @@ func (b *bindFS) StatFS(n Node) (StatFS, error) {
 	return s.StatFS(n)
 }
 
+func (b *bindFS) Tmpfile(dir Node, spec CreateSpec) (Node, File, error) {
+	return Tmpfile(b.fs, dir, spec)
+}
+
 func (b *bindFS) RenameExchange(fromDir Node, from string, toDir Node, to string) error {
 	x, ok := b.fs.(ExchangeRenamer)
 	if !ok {

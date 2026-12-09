@@ -136,3 +136,22 @@ func WritableInPlace(n Node) bool { p, ok := n.(InPlacer); return !ok || p.InPla
 type MagicLinker interface {
 	MagicLink() (target string, isPath bool)
 }
+
+// A Tmpfiler is a FileSystem that makes a regular file with no name, as
+// Linux's O_TMPFILE does: an object on the filesystem of dir, opened
+// read-write, that Link can give names to. Until its first name it can be
+// linked; once a name it was given is gone again, it cannot. A FileSystem that
+// cannot make one fails errors.ErrUnsupported.
+type Tmpfiler interface {
+	Tmpfile(dir Node, spec CreateSpec) (Node, File, error)
+}
+
+// Tmpfile makes an unnamed file in dir of fs where fs can (Tmpfiler), else
+// fails errors.ErrUnsupported.
+func Tmpfile(fs FileSystem, dir Node, spec CreateSpec) (Node, File, error) {
+	t, ok := fs.(Tmpfiler)
+	if !ok {
+		return nil, nil, errors.ErrUnsupported
+	}
+	return t.Tmpfile(dir, spec)
+}

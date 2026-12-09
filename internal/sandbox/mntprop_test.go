@@ -383,6 +383,11 @@ func TestKillPrivWrite(t *testing.T) { runC(t, "killprivw.c", "ALL OK") }
 // directory, as Linux's d_path of it.
 func TestTmpfileLink(t *testing.T) { runC(t, "tmpfilelink.c", "ALL OK") }
 
+// linkat of an O_TMPFILE file names its object: the name shares the
+// descriptor's inode, data and link count, on the root's upper and on a tmpfs,
+// and an O_EXCL one is never named.
+func TestTmpfileIno(t *testing.T) { runC(t, "tmpfileino.c", "ALL OK") }
+
 // An O_NOFOLLOW open of /proc/self/fd/<n> fails ELOOP whatever it holds, and
 // the link's mode is the descriptor's access.
 func TestFdLinkNofollow(t *testing.T) { runC(t, "fdnofollow.c", "ALL OK") }

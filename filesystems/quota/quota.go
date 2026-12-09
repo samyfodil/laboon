@@ -376,6 +376,27 @@ func (q *FS) Create(dir core.Node, name string, spec core.CreateSpec) (core.Node
 	return q.made(func() (core.Node, error) { return q.inner.Create(unwrap(dir), name, spec) })
 }
 
+// Tmpfile makes an unnamed file in dir, charged as a new object no name
+// keeps: its open files and holds do, until a Link gives it one.
+func (q *FS) Tmpfile(dir core.Node, spec core.CreateSpec) (core.Node, core.File, error) {
+	var f core.File
+	n, err := q.made(func() (core.Node, error) {
+		n, nf, err := core.Tmpfile(q.inner, unwrap(dir), spec)
+		f = nf
+		return n, err
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	in := unwrap(n)
+	q.mu.Lock()
+	o := q.objs[in.ID()]
+	o.links, o.opens = 0, 1
+	q.recharge(o)
+	q.mu.Unlock()
+	return n, q.wrapFile(f, in.ID(), o), nil
+}
+
 // made makes a new object with mk, its slot and pages reserved first.
 func (q *FS) made(mk func() (core.Node, error)) (core.Node, error) {
 	q.nsMu.Lock()

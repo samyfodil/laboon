@@ -832,12 +832,26 @@ func fdOfLink(n core.Node) *dfile {
 	return nil
 }
 
-// linkUnnamed gives an O_TMPFILE file a name at np. It has no host name to link,
-// so the name is created in the backend (which copies up its parents) and the
-// file's data copied into it; the description stays of the unnamed file.
+// linkUnnamed gives an O_TMPFILE file a name at np: the object itself, made
+// by its directory's filesystem, as Linux links it, refused (ENOENT) for one
+// made O_EXCL. One of the run's private layer (a memfd, or an O_TMPFILE of a
+// filesystem that makes none) has its data copied into a new file there.
 func (g *dguest) linkUnnamed(od *dfile, dloc namespace.Loc, np string) int64 {
 	if od.vf == nil {
 		return sErr(lxEBADF)
+	}
+	if od.fx.tmpExcl {
+		return sErr(lxENOENT)
+	}
+	if od.nfs != nil {
+		if od.nfs != dloc.FS {
+			return sErr(lxEXDEV)
+		}
+		if _, err := dloc.FS.Link(dloc.Node, path.Base(np), od.vn); err != nil {
+			return sErr(osErrno(err))
+		}
+		g.notify(np, inCreate, 0)
+		return 0
 	}
 	mode, size, err := od.hostStat()
 	if err != nil {
@@ -863,6 +877,9 @@ func (g *dguest) linkUnnamed(od *dfile, dloc namespace.Loc, np string) int64 {
 func (g *dguest) linkat(odfd int64, oaddr uint64, ndfd int64, naddr uint64, flags int64) int64 {
 	if flags&^(lxAtSymlinkFoll|lxAtEmptyPath) != 0 {
 		return sErr(lxEINVAL)
+	}
+	if flags&lxAtEmptyPath != 0 && !g.initCapable(capDacReadSearch) {
+		return sErr(lxENOENT)
 	}
 	sloc, od, e := g.pathArgLoc(odfd, oaddr, flags&lxAtSymlinkFoll != 0, flags)
 	if e != 0 {
