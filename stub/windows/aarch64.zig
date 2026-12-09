@@ -828,6 +828,7 @@ fn faultHandle(ep: *win.EXCEPTION_POINTERS) i32 {
     const rec = ep.ExceptionRecord;
     const regs = &c.DUMMYUNIONNAME.X;
     const addr = if (rec.NumberParameters >= 2) rec.ExceptionInformation[1] else c.Pc;
+    if (stub.mem.stackFault(rec.ExceptionCode, rec)) return -1;
     if (rec.ExceptionCode == STATUS_BREAKPOINT or rec.ExceptionCode == STATUS_ILLEGAL_INSTRUCTION) {
         // The brk after instructions run out of line (ool.zig), which
         // Windows reports as either.
