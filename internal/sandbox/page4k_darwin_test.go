@@ -47,6 +47,21 @@ func TestShmForkHvf(t *testing.T) {
 	}
 }
 
+// TestShmVmasHvf runs shmvma (testdata/shmvma.c), linked for 4 KiB pages
+// (shmvma4k), in the VM: shm_nattch counts each mapping of an attachment as
+// Linux counts its VMAs.
+func TestShmVmasHvf(t *testing.T) {
+	needHvf(t)
+	root, exe := guestRoot(t, "shmvma4k")
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	code, err := Run(ctx, exe, Config{Args: []string{exe}, RootFS: HostRoot(root), Stdout: &out, Stderr: &out})
+	if err != nil || code != 0 || !strings.Contains(out.String(), "ALL OK") {
+		t.Fatalf("code=%d err=%v out=%q", code, err, out.String())
+	}
+}
+
 // TestAuxIDsHvf runs auxids (testdata/auxids.c), linked for 4 KiB pages, in
 // the VM: the auxv carries the ids and AT_SECURE the supervisor computed for
 // each exec, a set-id one too.

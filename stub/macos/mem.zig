@@ -17,6 +17,7 @@ const procinfo = @import("procinfo.zig");
 const sig = @import("sig.zig");
 const wx = @import("wx.zig");
 const tstate = @import("tstate.zig");
+const shmvma = @import("shmvma");
 
 pub const PAGE: u64 = tstate.page;
 
@@ -158,7 +159,7 @@ const REWRITE_ASK_IMAGE: u64 = 2; // LC_REWRITE's 5th argument: 1 if the file is
 pub const LC_FS_PATCH: u64 = 0x4c430039; // (text, len, file off, guest fd, area, area len | tp << 32): move x86-64 %fs sites to islands in area
 const LC_SHMAT: u64 = 0x4c430003; // (shmid, shmflg) -> stub fd | pages << 32
 const LC_SHMATTACHED: u64 = 0x4c430004; // (shmid) -> attachment cookie
-const LC_SHMGONE: u64 = 0x4c430005; // (cookie): its last range is unmapped
+const LC_SHMGONE: u64 = 0x4c430005; // (cookie, n): the attachment has n mappings now (shmvma)
 const LC_RWX: u64 = 0x4c430030; // -> 0, or -EACCES when the run refuses W+X memory
 const KIND_ZERO: u64 = 1; // /dev/zero: an anonymous mapping
 const KIND_LAZY: u64 = 2; // a non-host file's backing, filled on demand (mapLazy)
@@ -338,6 +339,21 @@ pub fn init() void {
 pub fn handle(nr: u64, a: [*]const u64) ?u64 {
     if (overCap(growth(nr, a))) return if (nr == NR_BRK) brk_cur else neg(ENOMEM);
     const r = serve(nr, a);
+    if (r) |x| if (!isErr(x)) {
+        lock.lock();
+        switch (nr) {
+            NR_MMAP => if (a[3] & L_FIXED != 0) shmvma.cut(x, x + rdUp(a[1])),
+            NR_MUNMAP => shmvma.cut(a[0], a[0] +% rdUp(a[1])),
+            NR_MPROTECT => shmvma.protect(a[0], a[0] +% rdUp(a[1]), a[2]),
+            NR_MREMAP => shmvma.remap(a[0], a[1], a[2], a[3], x, PAGE),
+            else => {},
+        }
+        lock.unlock();
+    };
+    switch (nr) {
+        NR_MMAP, NR_MUNMAP, NR_MPROTECT, NR_MREMAP, NR_BRK, NR_SHMAT, NR_SHMDT => flushGone(),
+        else => {},
+    }
     switch (nr) {
         NR_MUNMAP, NR_MPROTECT, NR_MREMAP, NR_BRK, NR_SHMAT, NR_SHMDT => wroteMaps(),
         NR_MMAP => if (a[3] & L_FIXED != 0) wroteMaps(),
@@ -572,7 +588,8 @@ fn writablePrefix(addr: u64, n: u64) u64 {
 // mapping, direct or copied in, with its file and offset, so mremap can grow it
 // with more of the file and a DONTNEED can bring the file's bytes back; it
 // holds a reference on its fdlink entry, so the file outlives a guest close as
-// on Linux. shm names the SysV attachment the range belongs to. A nofork entry
+// on Linux. shm names the SysV attachment the range belongs to (its mappings
+// as Linux counts them are shmvma's). A nofork entry
 // is a shared range that MADV_DONTFORK took out of fork inheritance.
 const Kind = enum(u8) { file, nofork, vdso };
 const Vma = struct {
@@ -593,8 +610,6 @@ const Vma = struct {
 };
 const gpa = std.heap.page_allocator;
 var vmas: std.ArrayListUnmanaged(Vma) = .{};
-// SysV attachments whose last range went away, for flushGone to report.
-var shm_gone: std.ArrayListUnmanaged(u64) = .{};
 
 // The functions below run under lock.
 
@@ -612,10 +627,8 @@ fn vmaDel(i: usize) Vma {
 
 // vmaPunch forgets [lo, hi) (only entries of kind `only`, if given): entries
 // inside go, overlapping ones are trimmed or split, and a held one lets the
-// pages punched out go. An attachment left with no range is queued for
-// flushGone.
+// pages punched out go.
 fn vmaPunch(lo: u64, hi: u64, only: ?Kind) void {
-    const gone = shm_gone.items.len;
     var i: usize = 0;
     while (i < vmas.items.len) {
         const e = vmas.items[i];
@@ -639,13 +652,6 @@ fn vmaPunch(lo: u64, hi: u64, only: ?Kind) void {
             const a = @max(lo, v.lo);
             _ = root.hostCall(LC_PAGER, .{ v.id, v.off + (a - v.lo), PG_LET, @min(hi, v.hi) - a, 0, 0 });
         }
-        if (v.shm != 0 and std.mem.indexOfScalar(u64, shm_gone.items, v.shm) == null) shm_gone.append(gpa, v.shm) catch {};
-    }
-    var j = gone;
-    while (j < shm_gone.items.len) {
-        if (hasShm(shm_gone.items[j])) {
-            _ = shm_gone.swapRemove(j);
-        } else j += 1;
     }
 }
 
@@ -1115,13 +1121,6 @@ pub fn relazy() void {
     }
 }
 
-fn hasShm(c: u64) bool {
-    for (vmas.items) |e| {
-        if (e.shm == c) return true;
-    }
-    return false;
-}
-
 fn vmaAt(addr: u64) ?Vma {
     for (vmas.items) |e| {
         if (e.kind == .file and addr >= e.lo and addr < e.hi) return e;
@@ -1359,14 +1358,15 @@ pub fn maps(out: [*]MapEnt, cap: usize, from: u64, next: *u64) u64 {
     return w;
 }
 
-// flushGone tells the supervisor which SysV attachments are gone, after lock
-// is released.
+// flushGone tells the supervisor how many mappings each SysV attachment a
+// call changed now has, after lock is released.
 fn flushGone() void {
     while (true) {
         lock.lock();
-        const c = shm_gone.popOrNull();
+        const x = shmvma.next();
         lock.unlock();
-        _ = root.hostCall(LC_SHMGONE, .{ c orelse return, 0, 0, 0, 0, 0 });
+        const e = x orelse return;
+        _ = root.hostCall(LC_SHMGONE, .{ e[0], e[1], 0, 0, 0, 0 });
     }
 }
 
@@ -1392,7 +1392,7 @@ pub fn reset() void {
     while (vmas.items.len > 0) _ = vmaDel(vmas.items.len - 1);
     lazy_any.store(false, .monotonic);
     anons.clearRetainingCapacity();
-    shm_gone.clearRetainingCapacity();
+    shmvma.reset();
     if (brk_base != 0) _ = sys(SYS_munmap, brk_base, BRK_RESERVE, 0, 0, 0, 0);
     brk_base = 0;
     wroteMaps();
@@ -1690,7 +1690,6 @@ fn mmap(addr: u64, len: u64, prot_in: u64, flags: u64, fd: u64, off: u64) u64 {
         } else wx.mapped(r, n, prot, (!file or shared or !fileCode(r)) and prot & PROT_EXEC != 0, shared);
     }
     if (!isErr(r) and flags & L_POPULATE != 0) _ = sys(SYS_madvise, r, n, D_MADV_WILLNEED, 0, 0, 0);
-    flushGone();
     return r;
 }
 
@@ -2127,7 +2126,6 @@ fn munmap(addr: u64, len: u64) u64 {
         sys(SYS_munmap, addr, n, 0, 0, 0, 0);
     if (r < 0) return lx(r);
     dropped(addr, addr + n);
-    flushGone();
     return 0;
 }
 
@@ -2291,7 +2289,6 @@ fn mremap(old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u64) u64 {
     else
         remapCode(old, old_len, new_len, flags, new_addr);
     if (!isErr(r)) noteTaken(r, rdUp(new_len), false);
-    flushGone();
     return r;
 }
 
@@ -2404,9 +2401,19 @@ fn moveTo(old: u64, on_in: u64, nn: u64, dst: u64, flags: u64, first: Region, la
         return neg(ENOMEM);
     }
     if (flags & MREMAP_DONTUNMAP != 0) {
-        // The old range stays mapped but empty, as a fresh private mapping.
-        _ = sys(SYS_mmap, old, on, @intCast(first.info.prot & 7), D_PRIVATE | D_ANON | D_FIXED, @bitCast(@as(i64, -1)), 0);
-        anonAdd(old, old + on, false);
+        // The old range stays mapped: a shared mapping to what it shared,
+        // which now shows at dst too; a private one empty, as a fresh
+        // private mapping.
+        var at: u64 = old;
+        var cur: c_int = 0;
+        var max: c_int = 0;
+        if (first.info.inherit == VM_INHERIT_SHARE and mach_vm_remap(task, &at, on, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, task, dst, 0, &cur, &max, VM_INHERIT_SHARE) == 0) {
+            anonShared(dst, dst + on, old);
+            vmaAlias(dst, dst + on, old);
+        } else {
+            _ = sys(SYS_mmap, old, on, @intCast(first.info.prot & 7), D_PRIVATE | D_ANON | D_FIXED, @bitCast(@as(i64, -1)), 0);
+            anonAdd(old, old + on, false);
+        }
     } else {
         _ = sys(SYS_munmap, old, on, 0, 0, 0, 0);
     }
@@ -2496,16 +2503,21 @@ fn dup(old: u64, nn: u64, flags: u64, new_addr: u64) u64 {
     vmaPunch(d, d + nn, null);
     anonPunch(d, d + nn);
     anonShared(old, old + nn, d);
+    vmaAlias(old, old + nn, d);
+    return d;
+}
+
+// vmaAlias records at `to` a second mapping of the files [lo, hi) maps.
+fn vmaAlias(lo: u64, hi: u64, to: u64) void {
     var i: usize = 0;
     const n = vmas.items.len;
     while (i < n) : (i += 1) {
         const e = vmas.items[i];
-        if (e.kind != .file or e.hi <= old or e.lo >= old + nn) continue;
-        const lo = @max(e.lo, old);
-        const hi = @min(e.hi, old + nn);
-        _ = vmaAdd(.{ .lo = lo - old + d, .hi = hi - old + d, .id = e.id, .off = e.off + (lo - e.lo), .shared = e.shared, .noexec = e.noexec });
+        if (e.kind != .file or e.hi <= lo or e.lo >= hi) continue;
+        const l = @max(e.lo, lo);
+        const h = @min(e.hi, hi);
+        _ = vmaAdd(.{ .lo = l - lo + to, .hi = h - lo + to, .id = e.id, .off = e.off + (l - e.lo), .shared = e.shared, .noexec = e.noexec, .shm = e.shm });
     }
-    return d;
 }
 
 // ---- brk ---------------------------------------------------------------------------
@@ -2713,6 +2725,7 @@ pub fn forkSave(buf: *std.ArrayList(u8)) bool {
     }
     buf.appendSlice(std.mem.sliceAsBytes(taken.items)) catch return false;
     buf.appendSlice(std.mem.sliceAsBytes(images.items)) catch return false;
+    if (!shmvma.save(buf)) return false;
     return wx.forkSave(buf);
 }
 
@@ -2760,7 +2773,7 @@ pub fn forkLoad(b: *[]const u8) bool {
     for (std.mem.bytesAsSlice(Run, @as([]align(1) const u8, b.*[nv + na + nr + nt .. nv + na + nr + nt + ni]))) |e| images.append(gpa, e) catch return false;
     takeHost();
     b.* = b.*[nv + na + nr + nt + ni ..];
-    return true;
+    return shmvma.load(b);
 }
 
 // The break lives in a reservation made on first use; it grows by making pages
@@ -2795,6 +2808,7 @@ fn brk(addr: u64) u64 {
         if (jit.protect(brk_end, end - brk_end, PROT_RW) != 0) return brk_cur;
     } else if (end < brk_end) {
         _ = sys(SYS_mmap, end, brk_end - end, 0, D_PRIVATE | D_ANON | D_FIXED, @bitCast(@as(i64, -1)), 0);
+        shmvma.cut(end, brk_end);
         gone_lo = end;
         gone_hi = brk_end;
     }
@@ -3004,6 +3018,10 @@ fn shmat(shmid: u64, addr_in: u64, flg: u64) u64 {
             addr &= ~(PAGE - 1);
         } else if (addr & (PAGE - 1) != 0) return neg(EINVAL);
     }
+    lock.lock();
+    const room = shmvma.room();
+    lock.unlock();
+    if (!room) return neg(ENOMEM);
     const k = root.hostCall(LC_SHMAT, .{ shmid, flg, 0, 0, 0, 0 });
     if (isErr(k)) return k;
     const sfd: i32 = @intCast(k & 0xffffffff);
@@ -3026,38 +3044,28 @@ fn shmat(shmid: u64, addr_in: u64, flg: u64) u64 {
         for (vmas.items) |*e| {
             if (e.kind == .file and e.lo == r) e.shm = c;
         }
+        shmvma.cut(r, r + n);
+        shmvma.attach(r, r + n, prot, c, n);
     }
     lock.unlock();
     if (!isErr(c)) wx.mapped(r, n, prot, prot & PROT_EXEC != 0, true);
     if (!isErr(c) and prot & PROT_EXEC != 0) markCode(r, r + n);
-    flushGone();
     return if (isErr(c)) c else r;
 }
 
-// shmdt unmaps the attachment that starts at addr, all of it.
+// shmdt unmaps the mappings of an attachment that shmvma.detach picks for
+// addr, as Linux's does.
 fn shmdt(addr: u64) u64 {
     wx.hold();
     defer wx.release();
     lock.lock();
-    var c: u64 = 0;
-    for (vmas.items) |e| {
-        if (e.shm != 0 and e.lo -% e.off == addr) c = e.shm;
-    }
-    if (c == 0) {
-        lock.unlock();
-        return neg(EINVAL);
-    }
-    while (true) {
-        var found: ?Vma = null;
-        for (vmas.items) |e| {
-            if (e.shm == c) found = e;
-        }
-        const e = found orelse break;
+    defer lock.unlock();
+    const rs = shmvma.detach(addr) orelse return neg(EINVAL);
+    for (rs) |e| {
         _ = sys(SYS_munmap, e.lo, e.hi - e.lo, 0, 0, 0, 0);
         vmaPunch(e.lo, e.hi, null);
         wx.unmapped(e.lo, e.hi); // held already, so taken here without waiting
     }
-    lock.unlock();
-    flushGone();
+    for (rs) |e| shmvma.cut(e.lo, e.hi);
     return 0;
 }

@@ -4,6 +4,9 @@
 // moves one or, with MREMAP_DONTUNMAP or no old size, copies it; a fork child
 // has its parent's; and shmdt takes only those of the attachment that lie
 // where the segment mapped from its address would have them.
+// scripts/guests.sh links it for 4 KiB pages too, working in 16 KiB units
+// (shmvma4k), which an arm64 macOS host runs in the VM: there a shared
+// mapping keeps its place only on the host's 16 KiB pages.
 #include "t.h"
 #include <sys/mman.h>
 #include <sys/shm.h>
@@ -17,13 +20,23 @@ static long nattch(void) {
     return d.shm_nattch;
 }
 
-static char *hole(long n) { return mmap(0, n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); }
+#ifndef UNIT
+#define UNIT sysconf(_SC_PAGESIZE)
+#endif
+
+static char *hole(long n) {
+    char *p = mmap(0, n + page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char *a = (char *)(((unsigned long)p + page - 1) & -(unsigned long)page);
+    if (a > p) munmap(p, a - p);
+    munmap(a + n, p + n + page - (a + n));
+    return a;
+}
 
 #define AT(n, what) CHECK(nattch() == (n), "%s: %ld", what, nattch())
 
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    page = sysconf(_SC_PAGESIZE);
+    page = UNIT;
     id = shmget(IPC_PRIVATE, 4 * page, 0600);
 
     char *a = shmat(id, 0, 0);

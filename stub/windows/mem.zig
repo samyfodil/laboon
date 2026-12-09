@@ -52,6 +52,7 @@
 //   is frozen read-only, and in the run's other processes too, through the
 //   supervisor (sandbox/codereg.go).
 const std = @import("std");
+const shmvma = @import("shmvma");
 const win = std.os.windows;
 const root = @import("root");
 const ool = @import("ool.zig");
@@ -102,6 +103,7 @@ const MAP_ANON: u64 = 0x20;
 const MAP_FIXED_NOREPLACE: u64 = 0x100000;
 const MREMAP_MAYMOVE: u64 = 1;
 const MREMAP_FIXED: u64 = 2;
+const MREMAP_DONTUNMAP: u64 = 4;
 const MADV_DONTNEED: u64 = 4;
 
 const ENOMEM: u64 = 12;
@@ -757,14 +759,12 @@ fn unmapRange(lo: u64, hi: u64) bool {
         const key = regs[i].key;
         const fh = regs[i].fh;
         const name = regs[i].name;
-        const shm = regs[i].shm;
         if (!release(i, s, end)) {
             ok = false;
             break;
         }
         if (drop and !fileMapped(key)) _ = root.request(LC_DROPBACKING, .{ key, 0, 0, 0, 0, 0 });
         nameGone(name);
-        shmGone(shm);
         if (fh != 0) closeFileIfUnused(fh);
         a = end;
     }
@@ -780,16 +780,6 @@ fn nameGone(name: u64) void {
         if (r.kind != .free and r.name == name) return;
     }
     _ = root.request(LC_DROPNAME, .{ name, 0, 0, 0, 0, 0 });
-}
-
-// shmGone tells the supervisor once no region maps the SysV attachment shm
-// names any more: unmapped or mapped over, the attachment is detached.
-fn shmGone(shm: u64) void {
-    if (shm == 0) return;
-    for (regs[0..nreg]) |r| {
-        if (r.kind != .free and r.shm == shm) return;
-    }
-    _ = root.request(LC_SHMGONE, .{ shm, 0, 0, 0, 0, 0 });
 }
 
 fn sweepTramps() void {
@@ -1380,6 +1370,8 @@ fn munmap(addr: u64, len0: u64) u64 {
 
 fn mremap(old: u64, oldlen0: u64, newlen0: u64, flags: u64, newaddr: u64) u64 {
     if (old & (PAGE - 1) != 0 or newlen0 == 0) return neg(EINVAL);
+    if (flags & ~(MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP) != 0) return neg(EINVAL);
+    if (flags & MREMAP_DONTUNMAP != 0 and (flags & MREMAP_MAYMOVE == 0 or oldlen0 != newlen0)) return neg(EINVAL);
     const oldlen = up(oldlen0);
     const newlen = up(newlen0);
     if (oldlen == 0) return aliasView(old, newlen, flags, newaddr);
@@ -1405,7 +1397,7 @@ fn mremap(old: u64, oldlen0: u64, newlen0: u64, flags: u64, newaddr: u64) u64 {
         if (r.hi >= old + oldlen) break;
         if (j + 1 == nreg or regs[j + 1].lo != r.hi) return neg(EINVAL);
     }
-    if (flags & MREMAP_FIXED == 0) {
+    if (flags & (MREMAP_FIXED | MREMAP_DONTUNMAP) == 0) {
         if (newlen <= oldlen) {
             if (newlen < oldlen and !unmapRange(old + newlen, old + oldlen)) return neg(ENOMEM);
             return old;
@@ -1420,7 +1412,7 @@ fn mremap(old: u64, oldlen0: u64, newlen0: u64, flags: u64, newaddr: u64) u64 {
             }
         }
         if (flags & MREMAP_MAYMOVE == 0) return neg(ENOMEM);
-    } else if (flags & MREMAP_MAYMOVE == 0 or newaddr & (PAGE - 1) != 0) return neg(EINVAL);
+    } else if (flags & MREMAP_FIXED != 0 and (flags & MREMAP_MAYMOVE == 0 or newaddr & (PAGE - 1) != 0)) return neg(EINVAL);
     var dst: u64 = undefined;
     if (flags & MREMAP_FIXED != 0) {
         dst = mmap(newaddr, newlen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, 0, 0);
@@ -1434,7 +1426,10 @@ fn mremap(old: u64, oldlen0: u64, newlen0: u64, flags: u64, newaddr: u64) u64 {
     @memcpy(@as([*]u8, @ptrFromInt(dst))[0..n], @as([*]const u8, @ptrFromInt(old))[0..n]);
     if (name != 0) nameRange(dst, dst + newlen, name, off);
     if (nx) markNoexec(dst, dst + newlen);
-    _ = unmapRange(old, old + oldlen);
+    // MREMAP_DONTUNMAP leaves the old range mapped, empty.
+    if (flags & MREMAP_DONTUNMAP != 0) {
+        _ = mmap(old, oldlen, prot, MAP_PRIVATE | MAP_ANON | MAP_FIXED, 0, 0);
+    } else _ = unmapRange(old, old + oldlen);
     if (prot != PROT_READ | PROT_WRITE) _ = protect(dst, dst + newlen, prot);
     return dst;
 }
@@ -1463,7 +1458,7 @@ fn moveView(old: u64, oldlen: u64, newlen: u64, flags: u64, newaddr: u64) u64 {
         }
         a = q.hi;
     }
-    if (flags & MREMAP_FIXED == 0) {
+    if (flags & (MREMAP_FIXED | MREMAP_DONTUNMAP) == 0) {
         if (newlen <= oldlen) {
             if (newlen < oldlen and !unmapRange(old + newlen, old + oldlen)) return neg(ENOMEM);
             return old;
@@ -1475,7 +1470,7 @@ fn moveView(old: u64, oldlen: u64, newlen: u64, flags: u64, newaddr: u64) u64 {
             }
         }
         if (flags & MREMAP_MAYMOVE == 0) return neg(ENOMEM);
-    } else if (flags & MREMAP_MAYMOVE == 0 or newaddr & (PAGE - 1) != 0) return neg(EINVAL);
+    } else if (flags & MREMAP_FIXED != 0 and (flags & MREMAP_MAYMOVE == 0 or newaddr & (PAGE - 1) != 0)) return neg(EINVAL);
     var lo: u64 = undefined;
     if (flags & MREMAP_FIXED != 0) {
         if (newaddr < old + oldlen and old < newaddr + newlen) return neg(EINVAL);
@@ -1490,7 +1485,16 @@ fn moveView(old: u64, oldlen: u64, newlen: u64, flags: u64, newaddr: u64) u64 {
         _ = unmapRange(lo, lo + newlen);
         return neg(ENOMEM);
     }
-    _ = unmapRange(old, old + oldlen);
+    // MREMAP_DONTUNMAP leaves the old range mapped: a shared one as it is,
+    // a private one showing the file again, its own copies gone with the
+    // move.
+    if (flags & MREMAP_DONTUNMAP == 0 or r.lazy & LAZY_PRIV != 0) {
+        _ = unmapRange(old, old + oldlen);
+        if (flags & MREMAP_DONTUNMAP != 0) {
+            const k2 = carve(old, old + oldlen) orelse return lo;
+            _ = placeView(k2, old, oldlen, sec, size, off, &r);
+        }
+    }
     return lo;
 }
 
@@ -3782,12 +3786,37 @@ pub fn serve(nr: u64, a: [6]u64) ?u64 {
         else => return null,
     }
     acquire();
-    defer releaseLock();
-    defer switch (nr) {
+    const r = serveLocked(nr, a);
+    if (@as(i64, @bitCast(r)) >= 0) switch (nr) {
+        NR.mmap => if (a[3] & MAP_FIXED != 0) shmvma.cut(r, r + up(a[1])),
+        NR.munmap => shmvma.cut(a[0], a[0] +% up(a[1])),
+        NR.mprotect => shmvma.protect(a[0], a[0] +% up(a[1]), a[2]),
+        NR.mremap => shmvma.remap(a[0], a[1], a[2], a[3], r, PAGE),
+        else => {},
+    };
+    switch (nr) {
         NR.mprotect, NR.munmap, NR.brk, NR.mremap, NR.shmat, NR.shmdt => wroteMaps(),
         NR.mmap => if (a[3] & MAP_FIXED != 0) wroteMaps(),
         else => {},
-    };
+    }
+    releaseLock();
+    shmTell();
+    return r;
+}
+
+// shmTell tells the supervisor each attachment's count of mappings that
+// changed (shmvma), the lock let go.
+fn shmTell() void {
+    while (true) {
+        acquire();
+        const x = shmvma.next();
+        releaseLock();
+        const e = x orelse return;
+        _ = root.request(LC_SHMGONE, .{ e[0], e[1], 0, 0, 0, 0 });
+    }
+}
+
+fn serveLocked(nr: u64, a: [6]u64) u64 {
     return switch (nr) {
         NR.mmap => blk: {
             map_noexec = false;
@@ -3816,6 +3845,7 @@ fn shmat(shmid: u64, addr_in: u64, flg: u64) u64 {
     const SHM_REMAP: u64 = 0o40000;
     const SHM_EXEC: u64 = 0o100000;
     if (flg & SHM_EXEC != 0 and flg & SHM_RDONLY == 0 and !rwxAllowed()) return neg(EACCES);
+    if (!shmvma.room()) return neg(ENOMEM);
     var addr = addr_in;
     if (addr != 0) {
         if (flg & SHM_RND != 0) {
@@ -3865,29 +3895,16 @@ fn shmat(shmid: u64, addr_in: u64, flg: u64) u64 {
         return c;
     }
     regs[find(lo)].shm = c;
+    shmvma.cut(lo, lo + n);
+    shmvma.attach(lo, lo + n, prot, c, n);
     return lo;
 }
 
-// shmdt detaches the segment attached at addr: drop every region that carries
-// its cookie, then tell the supervisor the attachment is gone.
+// shmdt unmaps the mappings of an attachment that shmvma.detach picks for
+// addr, as Linux's does.
 fn shmdt(addr: u64) u64 {
-    var c: u64 = 0;
-    for (regs[0..nreg]) |r| {
-        if (r.shm != 0 and r.lo -% r.off == addr) c = r.shm;
-    }
-    if (c == 0) return neg(EINVAL);
-    var i: usize = 0;
-    while (i < nreg) {
-        if (regs[i].shm == c) {
-            const lo = regs[i].lo;
-            const hi = regs[i].hi;
-            regs[i].shm = 0; // clear first: release leaves a freed region in place
-            _ = release(i, lo, hi);
-            i = 0; // release may compact the table; rescan
-        } else {
-            i += 1;
-        }
-    }
-    _ = root.request(LC_SHMGONE, .{ c, 0, 0, 0, 0, 0 });
+    const rs = shmvma.detach(addr) orelse return neg(EINVAL);
+    for (rs) |e| _ = unmapRange(e.lo, e.hi);
+    for (rs) |e| shmvma.cut(e.lo, e.hi);
     return 0;
 }

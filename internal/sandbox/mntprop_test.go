@@ -42,6 +42,12 @@ func TestShmFork(t *testing.T) { runC(t, "shmfork.c", "ALL OK") }
 // left of it.
 func TestShmUnmap(t *testing.T) { runC(t, "shmunmap.c", "ALL OK") }
 
+// shm_nattch counts each mapping of an attachment, as Linux counts its VMAs:
+// a partial munmap or mprotect splits one, mremap moves or copies one, a fork
+// child has its parent's, and shmdt takes only those of the attachment that
+// lie where the segment mapped from its address would.
+func TestShmVmas(t *testing.T) { runC(t, "shmvma.c", "ALL OK") }
+
 // pivot_root moves the old root's mount to put_old, where a propagation
 // change, a detaching umount and rmdir act on it, and makes the new root's
 // mount the root; its EINVAL, EBUSY and ENOTDIR cases are Linux's.

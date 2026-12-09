@@ -9,6 +9,7 @@
 // Register/sysreg values are from <Hypervisor/hv_vcpu_types.h>.
 
 const std = @import("std");
+const shmvma = @import("shmvma");
 const smaps = @import("smaps.zig");
 const chan = @import("chan.zig"); // the shared-memory channel ABI, reused as-is
 const fdlink = @import("fdlink.zig");
@@ -706,6 +707,22 @@ pub const Vmm = struct {
         }
         const r = v.handleMem(ch, sc, exchange);
         if (noexec) if (r) |a| if (!isErrU(a)) markNoexec(a, a + ((sc.args[1] + 0xfff) & ~@as(u64, 0xfff)));
+        if (r) |x| if (!isErrU(x)) {
+            const a = sc.args;
+            g_shm_mu.lock();
+            switch (sc.nr) {
+                NR_MMAP => if (a[3] & MAP_FIXED != 0) shmvma.cut(x, x + pageUp(a[1])),
+                NR_MUNMAP => shmvma.cut(a[0], a[0] +% pageUp(a[1])),
+                NR_MPROTECT => shmvma.protect(a[0], a[0] +% pageUp(a[1]), a[2]),
+                NR_MREMAP => shmvma.remap(a[0], a[1], a[2], a[3], x, GP),
+                else => {},
+            }
+            g_shm_mu.unlock();
+        };
+        switch (sc.nr) {
+            NR_MMAP, NR_MUNMAP, NR_MPROTECT, NR_MREMAP, NR_SHMAT, NR_SHMDT => shmTell(v, ch, exchange),
+            else => {},
+        }
         switch (sc.nr) {
             NR_MMAP, NR_MUNMAP, NR_MREMAP, NR_BRK, NR_SHMAT, NR_SHMDT => publishMem(),
             else => {},
@@ -1848,6 +1865,7 @@ fn fileOff(e: MapEnt, at: u64) u64 {
 
 // anyMapped reports whether any of [lo, hi) is in a mapping or the heap.
 fn anyMapped(lo: u64, hi: u64) bool {
+    if (lo >= hi) return false;
     heapLock();
     const hlo = g_brk_start;
     const hhi = g_brk_cur;
@@ -2797,7 +2815,21 @@ const NR_SHMAT: u64 = 196;
 const NR_SHMDT: u64 = 197;
 const LC_SHMAT: u64 = 0x4c430003; // (shmid, shmflg) -> stub fd | guest pages << 32
 const LC_SHMATTACHED: u64 = 0x4c430004; // (shmid) -> attachment cookie
-const LC_SHMGONE: u64 = 0x4c430005; // (cookie): none of the attachment is mapped
+const LC_SHMGONE: u64 = 0x4c430005; // (cookie, n): the attachment has n mappings now
+
+// g_shm_mu guards shmvma, the attachments' mappings as Linux counts them.
+var g_shm_mu: std.Thread.Mutex = .{};
+
+// shmTell tells the supervisor each attachment's count that changed.
+fn shmTell(v: *Vmm, ch: *chan.Chan, exchange: ExchangeFn) void {
+    while (true) {
+        g_shm_mu.lock();
+        const x = shmvma.next();
+        g_shm_mu.unlock();
+        const e = x orelse return;
+        _ = lcCall(v, ch, LC_SHMGONE, .{ e[0], e[1], 0, 0, 0, 0 }, exchange);
+    }
+}
 
 fn shmat(v: *Vmm, ch: *chan.Chan, sc: Syscall, exchange: ExchangeFn) u64 {
     const SHM_RDONLY: u64 = 0o10000;
@@ -2812,6 +2844,10 @@ fn shmat(v: *Vmm, ch: *chan.Chan, sc: Syscall, exchange: ExchangeFn) u64 {
         } else if (addr & (GP - 1) != 0) return neg(EINVAL);
         if (addr & (HP - 1) != 0) return neg(EINVAL);
     } else if (flg & SHM_REMAP != 0) return neg(EINVAL);
+    g_shm_mu.lock();
+    const room = shmvma.room();
+    g_shm_mu.unlock();
+    if (!room) return neg(ENOMEM);
     const k = v.serveSyscall(ch, .{ .nr = LC_SHMAT, .args = .{ sc.args[0], flg, 0, 0, 0, 0 }, .elr = sc.elr, .spsr = sc.spsr }, exchange);
     if (isErrU(k)) return k;
     const sfd: i32 = @intCast(k & 0xffffffff);
@@ -2841,29 +2877,33 @@ fn shmat(v: *Vmm, ch: *chan.Chan, sc: Syscall, exchange: ExchangeFn) u64 {
         return m;
     }
     addMap(r, r + n, prot, M_FILE, true, 0, id);
+    g_shm_mu.lock();
+    shmvma.cut(r, r + n);
+    shmvma.attach(r, r + n, prot, c, n);
+    g_shm_mu.unlock();
     return r;
 }
 
-// shmdt unmaps the attachment that starts at addr, every part of it.
+// shmdt unmaps the mappings of an attachment that shmvma.detach picks for
+// addr, as Linux's does.
 fn shmdt(v: *Vmm, ch: *chan.Chan, addr: u64, exchange: ExchangeFn) u64 {
-    var c: u64 = 0;
-    g_lazy_mu.lock();
-    for (g_lazy.items) |e| {
-        if (e.shm != 0 and e.lo == addr and e.boff + (e.lo - e.hlo) == 0) c = e.shm;
+    g_shm_mu.lock();
+    const rs = shmvma.detach(addr) orelse {
+        g_shm_mu.unlock();
+        return neg(EINVAL);
+    };
+    const parts = gpa.dupe(shmvma.Vma, rs) catch {
+        g_shm_mu.unlock();
+        return neg(ENOMEM);
+    };
+    defer gpa.free(parts);
+    for (parts) |p| shmvma.cut(p.lo, p.hi);
+    g_shm_mu.unlock();
+    for (parts) |p| {
+        lazyUnmap(v, ch, p.lo, p.hi, exchange);
+        dropMaps(p.lo, p.hi);
     }
-    g_lazy_mu.unlock();
-    if (c == 0) return neg(EINVAL);
-    while (true) {
-        var part: ?[2]u64 = null;
-        g_lazy_mu.lock();
-        for (g_lazy.items) |e| {
-            if (e.shm == c) part = .{ e.lo, e.hi };
-        }
-        g_lazy_mu.unlock();
-        const p = part orelse return 0;
-        lazyUnmap(v, ch, p[0], p[1], exchange);
-        dropMaps(p[0], p[1]);
-    }
+    return 0;
 }
 
 fn lazyMapsId(id: u64) bool {
@@ -2911,8 +2951,6 @@ fn lazyUnmap(v: *Vmm, ch: *chan.Chan, lo: u64, hi: u64, exchange: ExchangeFn) vo
     while (holeIn(lo, hi)) |h| cede(v, ch, h, lo, hi, exchange);
     var gone: std.ArrayListUnmanaged(u64) = .{};
     defer gone.deinit(gpa);
-    var cut: std.ArrayListUnmanaged(u64) = .{};
-    defer cut.deinit(gpa);
     g_lazy_mu.lock();
     var i: usize = 0;
     while (i < g_lazy.items.len) {
@@ -2944,7 +2982,6 @@ fn lazyUnmap(v: *Vmm, ch: *chan.Chan, lo: u64, hi: u64, exchange: ExchangeFn) vo
             } else |_| {}
         }
         if (!left and !right) gone.append(gpa, e.id) catch {};
-        if (e.shm != 0) cut.append(gpa, e.shm) catch {};
         gpa.free(e.st);
         _ = g_lazy.swapRemove(i);
     }
@@ -2957,24 +2994,9 @@ fn lazyUnmap(v: *Vmm, ch: *chan.Chan, lo: u64, hi: u64, exchange: ExchangeFn) vo
             n += 1;
         }
     }
-    const nc = shmGoneLocked(cut.items);
     g_lazy_any.store(g_lazy.items.len != 0, .release);
     g_lazy_mu.unlock();
     for (gone.items[0..n]) |id| _ = lcCall(v, ch, LC_UNMAPFILE, .{ id, 0, 0, 0, 0, 0 }, exchange);
-    for (cut.items[0..nc]) |c| _ = lcCall(v, ch, LC_SHMGONE, .{ c, 0, 0, 0, 0, 0 }, exchange);
-}
-
-// shmGoneLocked keeps, at the front of cs, the attachments it names once
-// each that no lazy mapping holds any more, and returns how many.
-fn shmGoneLocked(cs: []u64) usize {
-    var n: usize = 0;
-    outer: for (cs) |c| {
-        for (g_lazy.items) |e| if (e.shm == c) continue :outer;
-        for (cs[0..n]) |d| if (d == c) continue :outer;
-        cs[n] = c;
-        n += 1;
-    }
-    return n;
 }
 
 // holeIn is the host page of a lazy mapping that [lo, hi) cuts a hole in,
@@ -3026,8 +3048,6 @@ fn cede(v: *Vmm, ch: *chan.Chan, h: u64, xlo: u64, xhi: u64, exchange: ExchangeF
     const host = v.ram + @as(usize, @intCast(h));
     var gone: [8]u64 = undefined;
     var ng: usize = 0;
-    var cut: [8]u64 = undefined;
-    var nc: usize = 0;
     g_lazy_mu.lock();
     for (parts[0..np]) |r| {
         const e = lazyAtLocked(r[0]) orelse continue;
@@ -3059,10 +3079,6 @@ fn cede(v: *Vmm, ch: *chan.Chan, h: u64, xlo: u64, xhi: u64, exchange: ExchangeF
             gone[ng] = e.id;
             ng += 1;
         }
-        if (e.shm != 0 and nc < cut.len) {
-            cut[nc] = e.shm;
-            nc += 1;
-        }
         gpa.free(e.st);
         _ = g_lazy.swapRemove(i);
     }
@@ -3080,11 +3096,9 @@ fn cede(v: *Vmm, ch: *chan.Chan, h: u64, xlo: u64, xhi: u64, exchange: ExchangeF
             n += 1;
         }
     }
-    nc = shmGoneLocked(cut[0..nc]);
     g_lazy_any.store(g_lazy.items.len != 0, .release);
     g_lazy_mu.unlock();
     for (gone[0..n]) |id| _ = lcCall(v, ch, LC_UNMAPFILE, .{ id, 0, 0, 0, 0, 0 }, exchange);
-    for (cut[0..nc]) |c| _ = lcCall(v, ch, LC_SHMGONE, .{ c, 0, 0, 0, 0, 0 }, exchange);
 }
 
 // lazySync is msync over [lo, hi): the shared lazy pages held writable are
@@ -3183,6 +3197,13 @@ fn lazyList(fd: c_int, off: *i64) bool {
         off.* += @intCast(@sizeOf(LazyRec) + e.st.len);
     }
     return true;
+}
+
+// shmList writes the attachments' mappings for a fork child to fd, at off.
+fn shmList(fd: c_int, off: i64) bool {
+    g_shm_mu.lock();
+    defer g_shm_mu.unlock();
+    return pwriteAll(fd, @ptrCast(&shmvma.t), @sizeOf(shmvma.Table), off);
 }
 
 // adoptLazy takes a fork parent's lazy mapping r, st its page states, in a
@@ -3388,7 +3409,8 @@ fn mremap(v: *Vmm, ch: *chan.Chan, sc: Syscall, exchange: ExchangeFn) u64 {
     if (flags & MREMAP_DONTUNMAP != 0 and (flags & MREMAP_MAYMOVE == 0 or old_len != new_len)) return neg(EINVAL);
     const on = (old_len +% 0xfff) & ~@as(u64, 0xfff);
     const nn = (new_len +% 0xfff) & ~@as(u64, 0xfff);
-    if (nn == 0 or on == 0) return neg(EINVAL);
+    if (nn == 0) return neg(EINVAL);
+    if (on == 0) return alias(v, ch, old, nn, flags, new_addr, sc, exchange);
     const keep = flags & MREMAP_DONTUNMAP != 0;
     if (nn <= on and flags & (MREMAP_FIXED | MREMAP_DONTUNMAP) == 0) {
         if (nn < on) {
@@ -3421,6 +3443,43 @@ fn mremap(v: *Vmm, ch: *chan.Chan, sc: Syscall, exchange: ExchangeFn) u64 {
     vmaRelocate(old, old + on, dst);
     moveMaps(old, on, dst, nn, keep);
     return dst;
+}
+
+// alias is mremap with no old size: a second mapping, at a new place, of the
+// shared memory [old, old+nn) maps (EINVAL for any other).
+fn alias(v: *Vmm, ch: *chan.Chan, old: u64, nn: u64, flags: u64, new_addr: u64, sc: Syscall, exchange: ExchangeFn) u64 {
+    if (flags & MREMAP_MAYMOVE == 0) return neg(ENOMEM);
+    if (!lazyShared(old, old + nn)) return neg(EINVAL);
+    var dst: u64 = undefined;
+    if (flags & MREMAP_FIXED != 0) {
+        if (new_addr & 0xfff != 0) return neg(EINVAL);
+        if (new_addr +% nn > EXT_TOP) return neg(ENOMEM);
+        if (new_addr < old + nn and old < new_addr + nn) return neg(EINVAL);
+        if (lazyCheck(old, nn, new_addr, nn)) |err| return err;
+        lazyUnmap(v, ch, new_addr, new_addr + nn, exchange);
+        lazyCede(v, ch, new_addr, new_addr + nn, exchange);
+        vmaWriteBack(v, ch, new_addr, new_addr + nn, true, sc, exchange);
+        dst = new_addr;
+    } else dst = bump(nn, old & (HP - 1)) orelse return neg(ENOMEM);
+    return lazyRemap(v, ch, old, nn, dst, nn, true, exchange);
+}
+
+// lazyShared reports whether shared lazy mappings cover all of [lo, hi).
+fn lazyShared(lo: u64, hi: u64) bool {
+    if (!g_lazy_any.load(.acquire)) return false;
+    g_lazy_mu.lock();
+    defer g_lazy_mu.unlock();
+    var a = lo;
+    outer: while (a < hi) {
+        for (g_lazy.items) |e| {
+            if (e.shared and e.lo <= a and a < e.hi) {
+                a = e.hi;
+                continue :outer;
+            }
+        }
+        return false;
+    }
+    return true;
 }
 
 // lazyEofAt gives the lazy mapping at a the end of file a move carries.
@@ -4447,7 +4506,7 @@ fn forkSpawn(v: *Vmm, ch: *chan.Chan, sc: Syscall, exchange: ExchangeFn) u64 {
         pwriteAll(rfd, @ptrCast(files.items.ptr), files.items.len * @sizeOf(fdlink.ForkEnt), off + 8);
     fdlink.forkListEnd();
     off += @intCast(8 + files.items.len * @sizeOf(fdlink.ForkEnt));
-    ok = ok and lazyList(rfd, &off);
+    ok = ok and lazyList(rfd, &off) and shmList(rfd, off);
     _ = close(rfd);
     if (!ok) return forkFailed(v, ch, sc, child_off, flags, exchange);
 

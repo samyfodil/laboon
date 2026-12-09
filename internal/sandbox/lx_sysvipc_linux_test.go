@@ -9,12 +9,6 @@ import (
 	"unsafe"
 )
 
-// shm_nattch counts each mapping of an attachment, as Linux counts its VMAs:
-// a partial munmap or mprotect splits one, mremap moves or copies one, a fork
-// child has its parent's, and shmdt takes only those of the attachment that
-// lie where the segment mapped from its address would.
-func TestShmVmas(t *testing.T) { runC(t, "shmvma.c", "ALL OK") }
-
 // Removing a set drops every process's SEM_UNDO adjustments for it, so a
 // process that keeps creating, adjusting and removing sets holds no state for
 // the removed ones.
