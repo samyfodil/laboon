@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const shmvma = @import("shmvma");
+const vmflags = @import("vmflags");
 const smaps = @import("smaps.zig");
 const chan = @import("chan.zig"); // the shared-memory channel ABI, reused as-is
 const fdlink = @import("fdlink.zig");
@@ -144,12 +145,19 @@ fn epipeRaises(sc: Syscall) bool {
 }
 const NR_MPROTECT: u64 = 226;
 const NR_MADVISE: u64 = 233;
+const NR_MLOCK: u64 = 228;
+const NR_MUNLOCK: u64 = 229;
+const NR_MLOCKALL: u64 = 230;
+const NR_MUNLOCKALL: u64 = 231;
+const NR_MLOCK2: u64 = 284;
+const LC_MEMLOCK: u64 = 0x4c430041; // () -> RLIMIT_MEMLOCK bytes the caller may lock, vmflags.UNLIMITED, or -EPERM
 const MADV_DONTNEED: u64 = 4;
 const MADV_FREE: u64 = 8;
 const MADV_REMOVE: u64 = 9;
 const MADV_DONTNEED_LOCKED: u64 = 24;
 const MAP_ANON: u64 = 0x20;
 const MAP_FIXED: u64 = 0x10;
+const MAP_LOCKED: u64 = 0x2000;
 const MAP_FIXED_NOREPLACE: u64 = 0x100000;
 const MAP_SHARED: u64 = 0x1;
 const MAP_TYPE: u64 = 0xf;
@@ -697,6 +705,25 @@ pub const Vmm = struct {
             return neg(ENOMEM);
         }
         if (!lazyArgs(v, ch, sc, exchange)) return neg(EFAULT);
+        switch (sc.nr) {
+            NR_MLOCK, NR_MUNLOCK, NR_MLOCK2, NR_MLOCKALL, NR_MUNLOCKALL => return lockCall(v, ch, sc, exchange),
+            NR_MADVISE => switch (sc.args[2]) {
+                0, 1, 2, 10...19 => return adviseFlags(sc.args[0], sc.args[1], sc.args[2]),
+                else => {},
+            },
+            else => {},
+        }
+        var lk: u64 = 0;
+        var brk_was: u64 = 0;
+        switch (sc.nr) {
+            NR_MMAP, NR_MREMAP, NR_BRK => {
+                if (prelock(v, ch, sc, &lk, exchange)) |e| return e;
+                heapLock();
+                brk_was = pageUp(g_brk_cur);
+                heapUnlock();
+            },
+            else => {},
+        }
         var noexec = false;
         if (sc.nr == NR_MMAP and sc.args[3] & MAP_ANON == 0) {
             // An executable mapping of a file on a noexec mount is EPERM, and
@@ -718,6 +745,21 @@ pub const Vmm = struct {
                 else => {},
             }
             g_shm_mu.unlock();
+            switch (sc.nr) {
+                NR_MMAP, NR_MUNMAP, NR_MREMAP, NR_BRK => {
+                    g_maps_lock.lock();
+                    defer g_maps_lock.unlock();
+                    switch (sc.nr) {
+                        NR_MMAP => _ = vmflags.mapped(x, x + pageUp(a[1]), lk),
+                        NR_MUNMAP => vmflags.cut(a[0], a[0] +% pageUp(a[1])),
+                        NR_MREMAP => vmflags.remap(a[0], a[1], a[2], a[3], x, GP),
+                        else => if (pageUp(x) > brk_was) {
+                            _ = vmflags.mapped(brk_was, pageUp(x), 0);
+                        } else if (pageUp(x) < brk_was) vmflags.cut(pageUp(x), brk_was),
+                    }
+                },
+                else => {},
+            }
         };
         switch (sc.nr) {
             NR_MMAP, NR_MUNMAP, NR_MPROTECT, NR_MREMAP, NR_SHMAT, NR_SHMDT => shmTell(v, ch, exchange),
@@ -837,7 +879,7 @@ pub const Vmm = struct {
                 if (addr & 0xfff != 0) return neg(EINVAL);
                 const n = (sc.args[1] +% 0xfff) & ~@as(u64, 0xfff);
                 if (n == 0) return 0;
-                if (addr +% n > v.ram_len) return neg(ENOMEM);
+                if (!guestMapped(addr, n, v.ram_len)) return neg(ENOMEM);
                 const pages: usize = @intCast(n >> 12);
                 if (sc.args[2] +% pages > v.ram_len) return neg(EFAULT);
                 const vec: [*]u8 = @ptrFromInt(@intFromPtr(v.ram) + sc.args[2]);
@@ -1996,19 +2038,11 @@ fn mapLess(_: void, a: MapEnt, b: MapEnt) bool {
     return a.lo < b.lo;
 }
 
-// listMaps writes the mappings at or above from into out in address order, the
-// heap among them, at most cap; next is where the next call starts, 0 once all
-// are written. It returns how many it wrote.
-pub fn listMaps(out: [*]MapEnt, cap: usize, from: u64, next: *u64) u64 {
-    next.* = 0;
-    heapLock();
-    const hlo = (g_brk_start + 0xfff) & ~@as(u64, 0xfff);
-    const hhi = (g_brk_cur + 0xfff) & ~@as(u64, 0xfff);
-    heapUnlock();
-    g_maps_lock.lock();
-    defer g_maps_lock.unlock();
-    const all = gpa.alloc(MapEnt, g_maps.items.len + 1) catch return 0;
-    defer gpa.free(all);
+// mapsAll lists every mapping, the heap among them, in address order, or
+// null when out of memory. g_maps_lock held; hlo and hhi are the heap's
+// bounds (heapBounds).
+fn mapsAll(hlo: u64, hhi: u64) ?[]MapEnt {
+    const all = gpa.alloc(MapEnt, g_maps.items.len + 1) catch return null;
     @memcpy(all[0..g_maps.items.len], g_maps.items);
     var n = g_maps.items.len;
     if (hhi > hlo) {
@@ -2016,17 +2050,136 @@ pub fn listMaps(out: [*]MapEnt, cap: usize, from: u64, next: *u64) u64 {
         n += 1;
     }
     std.mem.sort(MapEnt, all[0..n], {}, mapLess);
+    return all[0..n];
+}
+
+fn heapBounds() [2]u64 {
+    heapLock();
+    defer heapUnlock();
+    return .{ (g_brk_start + 0xfff) & ~@as(u64, 0xfff), (g_brk_cur + 0xfff) & ~@as(u64, 0xfff) };
+}
+
+// listMaps writes the mappings at or above from into out in address order, the
+// heap among them, each split where its VMA flags change (vmflags.zig) and
+// carrying them, at most cap; next is where the next call starts, 0 once all
+// are written. It returns how many it wrote.
+pub fn listMaps(out: [*]MapEnt, cap: usize, from: u64, next: *u64) u64 {
+    next.* = 0;
+    const h = heapBounds();
+    g_maps_lock.lock();
+    defer g_maps_lock.unlock();
+    const all = mapsAll(h[0], h[1]) orelse return 0;
+    defer gpa.free(all);
     var w: usize = 0;
-    for (all[0..n]) |e| {
-        if (e.lo < from) continue;
-        if (w == cap) {
-            next.* = e.lo;
-            break;
+    for (all) |e| {
+        var a = e.lo;
+        while (a < e.hi) {
+            const b = vmflags.edge(a, e.hi);
+            if (a >= from) {
+                if (w == cap) {
+                    next.* = a;
+                    return w;
+                }
+                out[w] = .{ .lo = a, .hi = b, .off = fileOff(e, a), .aux = e.aux, .attr = e.attr | vmflags.at(a) << vmflags.SHIFT };
+                w += 1;
+            }
+            a = b;
         }
-        out[w] = e;
-        w += 1;
     }
     return w;
+}
+
+// ---- locked memory and the flags madvise sets, kept as vmflags.zig keeps
+// them under g_maps_lock. What the caller may lock is the supervisor's to say
+// (LC_MEMLOCK). The VM's RAM is all resident, so locking faults nothing in.
+
+fn memlock(v: *Vmm, ch: *chan.Chan, exchange: ExchangeFn) i64 {
+    return @bitCast(lcCall(v, ch, LC_MEMLOCK, .{ 0, 0, 0, 0, 0, 0 }, exchange));
+}
+
+fn lockCall(v: *Vmm, ch: *chan.Chan, sc: Syscall, exchange: ExchangeFn) u64 {
+    const a = sc.args;
+    if (sc.nr == NR_MLOCK2 and a[2] & ~@as(u64, 1) != 0) return neg(EINVAL);
+    const limit: i64 = if (sc.nr == NR_MUNLOCK or sc.nr == NR_MUNLOCKALL) 0 else memlock(v, ch, exchange);
+    const h = heapBounds();
+    g_maps_lock.lock();
+    defer g_maps_lock.unlock();
+    const all = mapsAll(h[0], h[1]) orelse return neg(ENOMEM);
+    defer gpa.free(all);
+    const es: []const vmflags.Ent = @ptrCast(all);
+    const r: i64 = switch (sc.nr) {
+        NR_MLOCK => vmflags.mlock(es, a[0], a[1], vmflags.LOCKED, limit, GP),
+        NR_MLOCK2 => vmflags.mlock(es, a[0], a[1], vmflags.LOCKED | (if (a[2] != 0) vmflags.ONFAULT else 0), limit, GP),
+        NR_MUNLOCK => vmflags.munlock(es, a[0], a[1], GP),
+        NR_MLOCKALL => vmflags.mlockall(es, a[0], limit, GP),
+        else => blk: {
+            vmflags.munlockall();
+            break :blk 0;
+        },
+    };
+    return @bitCast(r);
+}
+
+fn adviseFlags(addr: u64, len: u64, advice: u64) u64 {
+    if (addr & (GP - 1) != 0) return neg(EINVAL);
+    const n = pageUp(len);
+    if (len != 0 and n == 0 or addr +% n < addr) return neg(EINVAL);
+    if (n == 0) return 0;
+    const h = heapBounds();
+    g_maps_lock.lock();
+    defer g_maps_lock.unlock();
+    const all = mapsAll(h[0], h[1]) orelse return neg(ENOMEM);
+    defer gpa.free(all);
+    return @bitCast(vmflags.advise(@ptrCast(all), addr, addr + n, advice).?);
+}
+
+// prelock checks what a call that maps memory may lock, as do_mmap does
+// MAP_LOCKED and mlockall(MCL_FUTURE)'s lock (mlock_future_ok), brk its
+// growth and mremap a locked mapping's (vma_to_resize), and sets lk to the
+// lock flags a new mapping takes. Non-null is the call's answer.
+fn prelock(v: *Vmm, ch: *chan.Chan, sc: Syscall, lk: *u64, exchange: ExchangeFn) ?u64 {
+    const a = sc.args;
+    var grow: u64 = 0;
+    switch (sc.nr) {
+        NR_MMAP => {},
+        NR_BRK => {
+            heapLock();
+            const cur = g_brk_cur;
+            const top = g_mmap_cur;
+            heapUnlock();
+            if (a[0] <= cur or a[0] >= top) return null;
+            grow = pageUp(a[0]) -| pageUp(cur);
+        },
+        NR_MREMAP => grow = pageUp(a[2]) -| pageUp(a[1]),
+        else => return null,
+    }
+    g_maps_lock.lock();
+    const def = vmflags.t.def;
+    const f = if (sc.nr == NR_MREMAP) vmflags.at(a[0]) else 0;
+    g_maps_lock.unlock();
+    const explicit = sc.nr == NR_MMAP and a[3] & MAP_LOCKED != 0;
+    switch (sc.nr) {
+        NR_MMAP => if (!vmflags.needLimit(explicit)) return null,
+        NR_BRK => if (def & vmflags.LOCKED == 0 or grow == 0) return null,
+        else => if (f & vmflags.LOCKED == 0 or grow == 0) return null,
+    }
+    const limit = memlock(v, ch, exchange);
+    g_maps_lock.lock();
+    defer g_maps_lock.unlock();
+    switch (sc.nr) {
+        NR_MMAP => {
+            const r = vmflags.mapLock(explicit, pageUp(a[1]), limit, GP);
+            if (r < 0) return @bitCast(r);
+            lk.* = @intCast(r);
+        },
+        NR_BRK => if (!vmflags.fits(grow, limit, GP)) {
+            heapLock();
+            defer heapUnlock();
+            return g_brk_cur;
+        },
+        else => if (!vmflags.fits(grow, limit, GP)) return neg(EAGAIN),
+    }
+    return null;
 }
 
 fn listMapsAs(out: [*]smaps.MapEnt, cap: usize, from: u64, next: *u64) u64 {
@@ -2707,7 +2860,6 @@ fn lazyArgs(v: *Vmm, ch: *chan.Chan, sc: Syscall, exchange: ExchangeFn) bool {
     return true;
 }
 
-
 // lazyMap maps the file of a mmap the supervisor answers is filled on demand
 // at region, whose host pages are the mapping's own; null: it is not. fill:
 // the pages are private RAM a touch copies the file into, region a host page,
@@ -2877,6 +3029,9 @@ fn shmat(v: *Vmm, ch: *chan.Chan, sc: Syscall, exchange: ExchangeFn) u64 {
         return m;
     }
     addMap(r, r + n, prot, M_FILE, true, 0, id);
+    g_maps_lock.lock();
+    _ = vmflags.mapped(r, r + n, 0);
+    g_maps_lock.unlock();
     g_shm_mu.lock();
     shmvma.cut(r, r + n);
     shmvma.attach(r, r + n, prot, c, n);
@@ -2902,6 +3057,9 @@ fn shmdt(v: *Vmm, ch: *chan.Chan, addr: u64, exchange: ExchangeFn) u64 {
     for (parts) |p| {
         lazyUnmap(v, ch, p.lo, p.hi, exchange);
         dropMaps(p.lo, p.hi);
+        g_maps_lock.lock();
+        vmflags.cut(p.lo, p.hi);
+        g_maps_lock.unlock();
     }
     return 0;
 }
@@ -4415,6 +4573,40 @@ fn copyMapped(v: *Vmm, fd: c_int, lo: u64, hi: u64) bool {
     return true;
 }
 
+// forkMaps is es without the parts vt marks MADV_DONTFORK, or null when out
+// of memory.
+fn forkMaps(es: []const MapEnt, vt: *const vmflags.Table) ?[]MapEnt {
+    var out: std.ArrayListUnmanaged(MapEnt) = .{};
+    for (es) |e| {
+        var a = e.lo;
+        for (vt.r[0..@intCast(vt.n)]) |r| {
+            if (r.hi <= a or r.f & vmflags.DONTCOPY == 0) continue;
+            if (r.lo >= e.hi) break;
+            if (r.lo > a) out.append(gpa, .{ .lo = a, .hi = r.lo, .off = fileOff(e, a), .aux = e.aux, .attr = e.attr }) catch {
+                out.deinit(gpa);
+                return null;
+            };
+            a = @min(r.hi, e.hi);
+        }
+        if (a < e.hi) out.append(gpa, .{ .lo = a, .hi = e.hi, .off = fileOff(e, a), .aux = e.aux, .attr = e.attr }) catch {
+            out.deinit(gpa);
+            return null;
+        };
+    }
+    return out.toOwnedSlice(gpa) catch null;
+}
+
+fn zeroRam(fd: c_int, lo: u64, hi: u64) bool {
+    const z = [_]u8{0} ** 0x4000;
+    var a = lo;
+    while (a < hi) {
+        const n = @min(hi - a, z.len);
+        if (!pwriteAll(fd, &z, @intCast(n), @intCast(a))) return false;
+        a += n;
+    }
+    return true;
+}
+
 fn pwriteAll(fd: c_int, buf: [*]const u8, n: usize, off: i64) bool {
     var done: usize = 0;
     while (done < n) {
@@ -4474,8 +4666,17 @@ fn forkSpawn(v: *Vmm, ch: *chan.Chan, sc: Syscall, exchange: ExchangeFn) u64 {
     const vram_path = std.fmt.bufPrintZ(&vram_buf, "/tmp/lc-fork-{d}-{d}-r", .{ pid, gpid }) catch return forkFailed(v, ch, sc, child_off, flags, exchange);
     const regs_path = std.fmt.bufPrintZ(&regs_buf, "/tmp/lc-fork-{d}-{d}-s", .{ pid, gpid }) catch return forkFailed(v, ch, sc, child_off, flags, exchange);
 
-    // 1. Snapshot the used RAM (reading v.ram, coherent with guest writes).
-    const maps = mapsSnapshot();
+    // 1. Snapshot the used RAM (reading v.ram, coherent with guest writes),
+    // MADV_WIPEONFORK ranges fresh; the mappings the child keeps leave
+    // MADV_DONTFORK ranges out (dup_mmap).
+    const vt = gpa.create(vmflags.Table) catch return forkFailed(v, ch, sc, child_off, flags, exchange);
+    defer gpa.destroy(vt);
+    g_maps_lock.lock();
+    vt.* = vmflags.t;
+    g_maps_lock.unlock();
+    const all = mapsSnapshot();
+    defer gpa.free(all);
+    const maps = forkMaps(all, vt) orelse return forkFailed(v, ch, sc, child_off, flags, exchange);
     defer gpa.free(maps);
     const cfd = open(vram_path.ptr, O_RDWR_V | O_CREAT_V | O_TRUNC_V, @as(c_int, 0o600));
     if (cfd < 0) return forkFailed(v, ch, sc, child_off, flags, exchange);
@@ -4483,6 +4684,9 @@ fn forkSpawn(v: *Vmm, ch: *chan.Chan, sc: Syscall, exchange: ExchangeFn) u64 {
         copyRam(v, cfd, g_brk_start, g_brk_cur) and
         copyRam(v, cfd, L3_BASE, EXT_BASE);
     for (maps) |e| copied = copied and copyMapped(v, cfd, e.lo, e.hi);
+    for (vt.r[0..@intCast(vt.n)]) |r| {
+        if (r.f & vmflags.WIPE != 0) copied = copied and zeroRam(cfd, r.lo, r.hi);
+    }
     _ = close(cfd);
     if (!copied) return forkFailed(v, ch, sc, child_off, flags, exchange);
 
@@ -4506,7 +4710,8 @@ fn forkSpawn(v: *Vmm, ch: *chan.Chan, sc: Syscall, exchange: ExchangeFn) u64 {
         pwriteAll(rfd, @ptrCast(files.items.ptr), files.items.len * @sizeOf(fdlink.ForkEnt), off + 8);
     fdlink.forkListEnd();
     off += @intCast(8 + files.items.len * @sizeOf(fdlink.ForkEnt));
-    ok = ok and lazyList(rfd, &off) and shmList(rfd, off);
+    ok = ok and lazyList(rfd, &off) and shmList(rfd, off) and
+        pwriteAll(rfd, @ptrCast(vt), @sizeOf(vmflags.Table), off + @sizeOf(shmvma.Table));
     _ = close(rfd);
     if (!ok) return forkFailed(v, ch, sc, child_off, flags, exchange);
 

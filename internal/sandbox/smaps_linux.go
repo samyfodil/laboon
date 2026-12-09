@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 )
 
@@ -27,6 +28,10 @@ func (g *dguest) smapsOf(p *dguest) ([]mapEnt, []vmaStat, bool) {
 	}
 	type hostVMA struct{ lo, hi uint64 }
 	host := map[hostVMA]string{}
+	var flags []struct {
+		hostVMA
+		f string
+	}
 	var cur hostVMA
 	var body strings.Builder
 	flush := func() {
@@ -43,6 +48,12 @@ func (g *dguest) smapsOf(p *dguest) ([]mapEnt, []vmaStat, bool) {
 			cur = hostVMA{lo, hi}
 			continue
 		}
+		if f, ok := strings.CutPrefix(line, "VmFlags:"); ok {
+			flags = append(flags, struct {
+				hostVMA
+				f string
+			}{cur, f})
+		}
 		body.WriteString(line)
 	}
 	flush()
@@ -52,6 +63,9 @@ func (g *dguest) smapsOf(p *dguest) ([]mapEnt, []vmaStat, bool) {
 			st[i] = parseSmapsBody(lines)
 		} else {
 			st[i] = pagemapStat(pid, e)
+			if j := sort.Search(len(flags), func(j int) bool { return flags[j].hi > e.lo }); j < len(flags) && flags[j].lo <= e.lo {
+				st[i].flags = flags[j].f
+			}
 		}
 	}
 	return es, st, true
@@ -104,3 +118,8 @@ func pagemapStat(pid int64, e mapEnt) vmaStat {
 	s.pss = s.rss
 	return s
 }
+
+// vmfOwned is the VMA flags the supervisor keeps over the host's: the locks,
+// which the host never takes (vmlock_linux.go). The advice the host kernel
+// applies itself, and shows in its own VmFlags.
+const vmfOwned = vmfLocked | vmfOnfault

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"runtime/debug"
 	"slices"
@@ -37,13 +38,23 @@ const protIgnored = 0x30
 
 func init() {
 	syscalls[lxBrk] = func(g *dguest, a [6]uint64) int64 {
-		r := g.sysBrk(a[0])
+		r := g.sysBrk(a[0], g.futureLock())
 		g.checkVmas("brk")
 		return r
 	}
 	syscalls[lxMmap] = func(g *dguest, a [6]uint64) int64 {
 		a[2] &^= protIgnored
+		fl, e := g.mapLock(a[3]&unix.MAP_LOCKED != 0, a[1])
+		if e != 0 {
+			return sErr(e)
+		}
+		a[3] &^= unix.MAP_LOCKED // the supervisor keeps the lock (vmlock_linux.go)
 		r := g.mmap(a)
+		if r >= 0 && fl != 0 {
+			g.mp.mu.Lock()
+			g.lockNew(uint64(r), a[1], fl)
+			g.mp.mu.Unlock()
+		}
 		g.checkVmas("mmap")
 		return r
 	}
@@ -54,7 +65,11 @@ func init() {
 	}
 	syscalls[lxMprotect] = func(g *dguest, a [6]uint64) int64 { return g.mprotect(a[0], a[1], a[2]&^protIgnored) }
 	syscalls[lxMremap] = func(g *dguest, a [6]uint64) int64 {
-		r := g.mremap(a)
+		limit := uint64(math.MaxUint64)
+		if g.mp.locks.Load() {
+			limit, _ = g.memlock()
+		}
+		r := g.mremap(a, limit)
 		g.checkVmas("mremap")
 		return r
 	}
@@ -67,14 +82,30 @@ func init() {
 }
 
 // advise runs madvise, msync or mincore on the guest's memory. The stub's own
-// ranges are not part of it: there they fail as on unmapped memory.
+// ranges are not part of it: there they fail as on unmapped memory. The host
+// applies madvise's flag changes itself, but MADV_WIPEONFORK stops at a
+// mapping of a file (EINVAL), which the host may hold as anonymous memory,
+// and MADV_DONTFORK and MADV_DOFORK are kept for a fork child's record too.
 func (g *dguest) advise(nr uintptr, a [6]uint64) int64 {
 	g.mp.mu.Lock()
 	if g.isReserved(a[0], a[1]) {
 		g.mp.mu.Unlock()
 		return sErr(lxENOMEM)
 	}
+	madv := nr == unix.SYS_MADVISE && a[0]%pageSize == 0
+	if end := a[0] + alignUp(a[1]); madv && a[2] == unix.MADV_WIPEONFORK && end > a[0] {
+		if f := g.mp.firstFile(a[0], end); f < end {
+			if f > a[0] {
+				g.host(nr, a[0], f-a[0], a[2])
+			}
+			g.mp.mu.Unlock()
+			return sErr(lxEINVAL)
+		}
+	}
 	r := g.host(nr, a[0], a[1], a[2])
+	if madv && (a[2] == unix.MADV_DONTFORK || a[2] == unix.MADV_DOFORK) && (r == 0 || r == -int64(unix.ENOMEM)) {
+		g.noteFork(a[0], a[0]+alignUp(a[1]), a[2] == unix.MADV_DONTFORK)
+	}
 	// The host validated the call. MS_SYNC writes the non-host files' shared
 	// mappings in the range back to them; MS_ASYNC and MS_INVALIDATE have nothing
 	// to do, the backing being every mapping's and every read's one copy.
@@ -89,7 +120,21 @@ func (g *dguest) advise(nr uintptr, a [6]uint64) int64 {
 	return r
 }
 
-func (g *dguest) sysBrk(want uint64) int64 {
+// futureLock is the lock flags mlockall(MCL_FUTURE) gives new memory and the
+// RLIMIT_MEMLOCK they count against, if any.
+func (g *dguest) futureLock() lockReq {
+	r := lockReq{fl: g.mp.defLock.Load(), limit: math.MaxUint64}
+	if r.fl != 0 {
+		r.limit, _ = g.memlock()
+	}
+	return r
+}
+
+// lockReq is the lock flags memory a call maps takes and the limit they
+// count against.
+type lockReq struct{ fl, limit uint64 }
+
+func (g *dguest) sysBrk(want uint64, lk lockReq) int64 {
 	m := g.mp
 	defer g.settleShm()
 	m.mu.Lock()
@@ -115,7 +160,7 @@ func (g *dguest) sysBrk(want uint64) int64 {
 	end := alignUp(want)
 	cur := alignUp(m.brk)
 	if end > cur {
-		if g.wouldExceed(end - cur) {
+		if g.wouldExceed(end-cur) || lk.fl&vmfLocked != 0 && !g.lockFits(end-cur, lk.limit) {
 			return int64(m.brk) // brk failure: the heap just does not grow
 		}
 		r := g.host(unix.SYS_MMAP, cur, end-cur, unix.PROT_READ|unix.PROT_WRITE,
@@ -125,6 +170,7 @@ func (g *dguest) sysBrk(want uint64) int64 {
 		}
 		g.trackAs(cur, end-cur, true)
 		g.nameMap(cur, end-cur, mapWhat{kind: mapHeap}, 0)
+		g.lockNew(cur, end-cur, lk.fl)
 	}
 	m.brk = want
 	return int64(want)
@@ -515,7 +561,10 @@ func (pm *stubPages) close() {
 	}
 }
 
-func (g *dguest) mremap(a [6]uint64) int64 {
+// mremap moves or resizes a mapping, its flags with it; a locked one grows
+// only within limit, RLIMIT_MEMLOCK (vma_to_resize), and the old place of
+// one MREMAP_DONTUNMAP keeps loses its lock (move_vma).
+func (g *dguest) mremap(a [6]uint64, limit uint64) int64 {
 	old, oldLen, newLen, flags := a[0], a[1], a[2], a[3]
 	defer g.settleShm()
 	g.mp.mu.Lock()
@@ -534,6 +583,9 @@ func (g *dguest) mremap(a [6]uint64) int64 {
 		g.parkSpecial(a[4], a[4]+alignUp(newLen))
 	}
 	v, _ := g.mp.vm.at(old)
+	if v.fl&vmfLocked != 0 && alignUp(newLen) > alignUp(oldLen) && !g.lockFits(alignUp(newLen)-alignUp(oldLen), limit) {
+		return sErr(lxEAGAIN)
+	}
 	ro := !g.mp.writable(old, old+max(oldLen, 1))
 	lz := g.mp.lazyAt(old)
 	var lzMap shMap
@@ -563,6 +615,15 @@ func (g *dguest) mremap(a [6]uint64) int64 {
 	g.trackAs(uint64(r), newLen, v.anon)
 	if v.what != (mapWhat{}) {
 		g.nameMap(uint64(r), newLen, v.what, v.off+(old-v.lo))
+	}
+	g.mp.vmMu.Lock()
+	g.mp.vm.setFl(uint64(r), uint64(r)+alignUp(newLen), 0, v.fl)
+	if flags&unix.MREMAP_DONTUNMAP != 0 {
+		g.mp.vm.setFl(old, old+alignUp(oldLen), vmfLockMask, 0)
+	}
+	g.mp.vmMu.Unlock()
+	if alignUp(newLen) > alignUp(oldLen) && v.fl&vmfLocked != 0 {
+		g.populate(uint64(r)+alignUp(oldLen), uint64(r)+alignUp(newLen))
 	}
 	if flags&unix.MREMAP_FIXED != 0 {
 		g.mp.removeShMap(uint64(r), uint64(r)+alignUp(newLen), g.dfs) // the file mappings the move replaced

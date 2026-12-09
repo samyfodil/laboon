@@ -576,6 +576,7 @@ pub export fn wWinMainCRTStartup() callconv(win.WINAPI) noreturn {
     arch.tebStore(0x10, ch.args[2] - GUEST_STACK);
     arch.tebStore(0x1478, ch.args[2] - GUEST_STACK);
     mem.init(ch.args[4], ch.args[5], ch.args[3]);
+    mem.noteStack(ch.args[2] - GUEST_STACK, ch.args[2]);
     if (!mem.adoptImages()) die(0xE0000012);
     const entry = ch.args[0];
     const sp = ch.args[1];

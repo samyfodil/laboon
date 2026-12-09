@@ -33,7 +33,7 @@ func (g *dguest) noteSpecial() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, e := range es {
-		if k := e.attr >> 8; k == mapVdso || k == mapVvar || k == mapVvarVclock {
+		if k := e.kind(); k == mapVdso || k == mapVvar || k == mapVvarVclock {
 			m.special = append(m.special, specialMap{lo: e.lo, hi: e.hi, kind: k})
 		}
 	}

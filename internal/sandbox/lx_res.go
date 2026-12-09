@@ -32,6 +32,7 @@ const (
 	rlimCount      = 16
 	rlimInf        = ^uint64(0)
 	rlimitStack    = 3
+	rlimitMemlock  = 8
 	rlimitNofil    = 7
 	rlimitMsgqueue = 12
 )

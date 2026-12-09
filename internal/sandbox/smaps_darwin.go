@@ -58,7 +58,7 @@ func smapsRecords(raw []byte) ([]mapEnt, []vmaStat, bool) {
 		c := r[40:]
 		s := vmaStat{rss: le64(c), pss: le64(c[8:]), pssDirty: le64(c[16:]), sharedClean: le64(c[24:]), sharedDirty: le64(c[32:]),
 			privateClean: le64(c[40:]), privateDirty: le64(c[48:]), referenced: le64(c[56:]), swap: le64(c[64:])}
-		switch k := es[i].attr >> 8; {
+		switch k := es[i].kind(); {
 		case es[i].attr&8 != 0:
 		case k == mapAnon || k == mapHeap || k == mapStack:
 			s.anon = s.rss
@@ -69,3 +69,7 @@ func smapsRecords(raw []byte) ([]mapEnt, []vmaStat, bool) {
 	}
 	return es, st, true
 }
+
+// vmfOwned is the VMA flags the stub keeps (stub/zig/vmflags.zig): all of
+// them, the host's regions having none of Linux's.
+const vmfOwned = vmfLocked | vmfOnfault | vmfDontcopy | vmfWipe | vmfDontdump | vmfHuge | vmfNohuge | vmfMerge | vmfSeq | vmfRand

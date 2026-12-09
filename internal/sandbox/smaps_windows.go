@@ -60,7 +60,7 @@ func workingSet(proc windows.Handle, e mapEnt) vmaStat {
 	var s vmaStat
 	info := make([]wsInfo, 1024)
 	dirty := e.attr&8 == 0
-	anon := dirty && (e.attr>>8 == mapAnon || e.attr>>8 == mapHeap || e.attr>>8 == mapStack)
+	anon := dirty && (e.kind() == mapAnon || e.kind() == mapHeap || e.kind() == mapStack)
 	for a := e.lo; a < e.hi; {
 		var mbi windows.MemoryBasicInformation
 		if windows.VirtualQueryEx(proc, uintptr(a), &mbi, unsafe.Sizeof(mbi)) != nil {
@@ -122,3 +122,7 @@ func workingSet(proc windows.Handle, e mapEnt) vmaStat {
 	}
 	return s
 }
+
+// vmfOwned is the VMA flags the stub keeps (stub/zig/vmflags.zig): all of
+// them, the host's regions having none of Linux's.
+const vmfOwned = vmfLocked | vmfOnfault | vmfDontcopy | vmfWipe | vmfDontdump | vmfHuge | vmfNohuge | vmfMerge | vmfSeq | vmfRand

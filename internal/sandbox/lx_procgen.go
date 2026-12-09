@@ -764,7 +764,7 @@ func (g *dguest) pidStatus(ns *pidns, t, p *dguest) []byte {
 		c.ruid, c.euid, c.suid, c.fsuid, c.rgid, c.egid, c.sgid, c.fsgid, fdsize, groups.String(),
 		g.pidsIn(ns, own, p.tgid), g.pidsIn(ns, own, t.pid), g.pidsIn(ns, own, v.Pgid), g.pidsIn(ns, own, v.Sid))
 	fmt.Fprintf(&b, "Kthread:\t0\nVmPeak:\t%s\nVmSize:\t%s\nVmLck:\t%s\nVmPin:\t%s\nVmHWM:\t%s\nVmRSS:\t%s\n",
-		kb(u.vsz), kb(u.vsz), kb(0), kb(0), kb(u.ti.rss), kb(u.ti.rss))
+		kb(u.vsz), kb(u.vsz), kb(g.lockedOf(p)), kb(0), kb(u.ti.rss), kb(u.ti.rss))
 	fmt.Fprintf(&b, "RssAnon:\t%s\nRssFile:\t%s\nRssShmem:\t%s\nVmData:\t%s\nVmStk:\t%s\nVmExe:\t%s\nVmLib:\t%s\nVmPTE:\t%s\nVmSwap:\t%s\nHugetlbPages:\t%s\n",
 		kb(u.ti.rss), kb(0), kb(0), kb(u.data), kb(u.stack), kb(text), kb(lib), kb(0), kb(0), kb(0))
 	fmt.Fprintf(&b, "CoreDumping:\t0\nTHP_enabled:\t1\nuntag_mask:\t0xffffffffffffff\nThreads:\t%d\nSigQ:\t0/63448\n", u.threads)
@@ -775,6 +775,24 @@ func (g *dguest) pidStatus(ns *pidns, t, p *dguest) []byte {
 	fmt.Fprintf(&b, "Cpus_allowed:\t%s\nCpus_allowed_list:\t%s\nMems_allowed:\t1\nMems_allowed_list:\t0\n", mask, cpuList(n))
 	fmt.Fprintf(&b, "voluntary_ctxt_switches:\t%d\nnonvoluntary_ctxt_switches:\t0\n", u.ti.csw)
 	return b.Bytes()
+}
+
+// lockedOf is the bytes process p has locked, its VmLck: its mappings with
+// VM_LOCKED, as mm->locked_vm counts them.
+func (g *dguest) lockedOf(p *dguest) uint64 {
+	var es []mapEnt
+	if p.tgid == g.tgid {
+		es, _ = g.hostMaps()
+	} else {
+		es, _ = g.otherMaps(p)
+	}
+	var n uint64
+	for _, e := range es {
+		if e.vmf()&vmfLocked != 0 {
+			n += e.hi - e.lo
+		}
+	}
+	return n
 }
 
 // pidMaps renders /proc/<pid>/maps. A process reading its own asks its stub,
@@ -1056,8 +1074,29 @@ func (g *dguest) sysinfo(addr uint64) int64 {
 
 // mapEnt is one guest mapping as stub/macos/mem.zig's MapEnt reports it: aux is
 // the open-file id of a file mapping or the SysV attachment cookie, attr packs
-// the host protection (bits 0-2), MAP_SHARED (bit 3) and the kind (bits 8+).
+// the host protection (bits 0-2), MAP_SHARED (bit 3), the kind (bits 8-15)
+// and the mapping's VMA flags (vmf*, bits 16+).
 type mapEnt struct{ lo, hi, off, aux, attr uint64 }
+
+func (e mapEnt) kind() uint64 { return e.attr >> 8 & 0xff }
+func (e mapEnt) vmf() uint64  { return e.attr >> 16 }
+
+// The VMA flags of a mapping that /proc/<pid>/smaps lists and that the
+// supervisor (Linux, vmlock_linux.go) or the stub (stub/zig/vmflags.zig)
+// keeps: VM_LOCKED, VM_LOCKONFAULT, VM_DONTCOPY, VM_WIPEONFORK, VM_DONTDUMP,
+// VM_HUGEPAGE, VM_NOHUGEPAGE, VM_MERGEABLE, VM_SEQ_READ and VM_RAND_READ.
+const (
+	vmfLocked = 1 << iota
+	vmfOnfault
+	vmfDontcopy
+	vmfWipe
+	vmfDontdump
+	vmfHuge
+	vmfNohuge
+	vmfMerge
+	vmfSeq
+	vmfRand
+)
 
 const (
 	mapAnon = 1 + iota
@@ -1157,7 +1196,7 @@ func (g *dguest) mapsLines(p *dguest, es []mapEnt) []string {
 			perm[3] = 's'
 		}
 		var fn fileName
-		switch e.attr >> 8 {
+		switch e.kind() {
 		case mapAnon:
 			if e.attr&8 != 0 {
 				fn.path = "/dev/zero (deleted)"
@@ -1189,7 +1228,7 @@ func (g *dguest) mapsLines(p *dguest, es []mapEnt) []string {
 		case mapStack:
 			fn.path = "[stack]"
 		case mapVdso, mapVvar, mapVvarVclock, mapVsyscall:
-			fn.path = specialMaps[e.attr>>8]
+			fn.path = specialMaps[e.kind()]
 		}
 		major := fn.dev>>8&0xfff | fn.dev>>32&^0xfff
 		minor := fn.dev&0xff | fn.dev>>12&^0xff

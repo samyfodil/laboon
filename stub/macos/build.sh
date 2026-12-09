@@ -9,13 +9,13 @@ set -e
 cd "$(dirname "$0")"
 ZIG=${ZIG:-/tmp/zig-linux-x86_64-0.13.0/zig}
 "$ZIG" build-exe -target aarch64-macos -lc -O ReleaseSmall \
-	-femit-bin=stub-arm64.bin --dep argtab --dep shmvma -Mroot=stub.zig -Margtab=../zig/argtab.zig -Mshmvma=../zig/shmvma.zig
+	-femit-bin=stub-arm64.bin --dep argtab --dep shmvma --dep vmflags -Mroot=stub.zig -Margtab=../zig/argtab.zig -Mshmvma=../zig/shmvma.zig -Mvmflags=../zig/vmflags.zig
 "$ZIG" build-exe -target x86_64-macos -lc -O ReleaseSmall -headerpad 0x200 \
-	-femit-bin=stub-amd64.bin --dep argtab --dep shmvma -Mroot=stub.zig -Margtab=../zig/argtab.zig -Mshmvma=../zig/shmvma.zig
+	-femit-bin=stub-amd64.bin --dep argtab --dep shmvma --dep vmflags -Mroot=stub.zig -Margtab=../zig/argtab.zig -Mshmvma=../zig/shmvma.zig -Mvmflags=../zig/vmflags.zig
 # The Rosetta host (rlaunch.zig): the arm64 stub on rt.zig's libSystem,
 # relocated into a flat image (reloc.zig) that the x86-64 launcher embeds.
 "$ZIG" build-exe -target aarch64-macos -lc -O ReleaseSmall -fentry=_rt_entry \
-	-femit-bin=rt-arm64.macho --dep argtab --dep shmvma -Mroot=rosetta_root.zig -Margtab=../zig/argtab.zig -Mshmvma=../zig/shmvma.zig
+	-femit-bin=rt-arm64.macho --dep argtab --dep shmvma --dep vmflags -Mroot=rosetta_root.zig -Margtab=../zig/argtab.zig -Mshmvma=../zig/shmvma.zig -Mvmflags=../zig/vmflags.zig
 "$ZIG" run reloc.zig -- rt-arm64.macho rt-arm64.img
 "$ZIG" build-exe -target x86_64-macos -lc -O ReleaseSmall -headerpad 0x200 \
 	-femit-bin=stub-rosetta.bin -Mroot=rlaunch.zig
