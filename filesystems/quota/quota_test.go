@@ -244,3 +244,28 @@ func TestSharedBudget(t *testing.T) {
 	}
 	fa.Close()
 }
+
+func TestDev(t *testing.T) {
+	const dev = 0x123
+	q := newTmpfs(t, Options{Bytes: 8 * PageSize, Dev: dev})
+	n, f := create(t, q, "a")
+	if _, err := f.WriteAt(make([]byte, 2*PageSize), 0); err != nil {
+		t.Fatal(err)
+	}
+	i, err := f.Stat()
+	if err != nil || i.ID() != n.ID() || n.ID().Dev != dev || q.Root().ID().Dev != dev {
+		t.Fatalf("node %v, open file %v (%v), root %v: want device %#x", n.ID(), i.ID(), err, q.Root().ID(), dev)
+	}
+	if l, err := q.Lookup(q.Root(), "a"); err != nil || l.ID() != n.ID() {
+		t.Fatalf("lookup: %v %v", l, err)
+	}
+	release := core.Hold(n)
+	f.Close()
+	if err := q.Remove(q.Root(), "a", false); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if b, _, i, _ := q.Usage(); b != 0 || i != 1 {
+		t.Fatalf("freed: bytes %d inodes %d, want 0 and the root's 1", b, i)
+	}
+}

@@ -40,6 +40,9 @@ type Options struct {
 	// Shared, if set, is space this FS draws from together with others, past
 	// its own Bytes.
 	Shared *Budget
+	// Dev, if set, is the device its objects report in place of the wrapped
+	// filesystem's: a tmpfs superblock's own.
+	Dev uint64
 }
 
 // Budget is space several FSes draw from together: the disk a run's writable
@@ -74,6 +77,7 @@ type FS struct {
 	host  bool
 	b     *Budget
 	obj   uint64 // pages every object takes beside its data
+	dev   uint64
 
 	nsMu     sync.Mutex // serializes changes to the names, so a removal's victim is the one looked up
 	appendMu sync.Mutex // serializes appends to files whose backing cannot append itself
@@ -99,7 +103,7 @@ type object struct {
 
 // New wraps inner, counting what its tree already holds.
 func New(inner core.FileSystem, o Options) (*FS, error) {
-	q := &FS{inner: inner, host: o.HostCounts, b: o.Shared, obj: pagesOf(int64(o.ObjectBytes)), objs: map[core.NodeID]*object{}}
+	q := &FS{inner: inner, host: o.HostCounts, b: o.Shared, obj: pagesOf(int64(o.ObjectBytes)), dev: o.Dev, objs: map[core.NodeID]*object{}}
 	q.maxPages, q.maxInodes = pagesOf(int64(o.Bytes)), o.Inodes
 	root := inner.Root()
 	if root == nil {
@@ -538,10 +542,21 @@ func (q *FS) LooseNames() bool {
 
 func (q *FS) Persist() error { return core.Persist(q.inner) }
 
-// node is a node of a FS: its regular files open counted.
+// node is a node of a FS: its regular files open counted. The FS keys its
+// records by the wrapped node's identity.
 type node struct {
 	core.Node
 	q *FS
+}
+
+func (n node) ID() core.NodeID { return n.q.shown(n.Node.ID()) }
+
+// shown is the identity an object of the wrapped filesystem has here.
+func (q *FS) shown(id core.NodeID) core.NodeID {
+	if q.dev != 0 {
+		id.Dev = q.dev
+	}
+	return id
 }
 
 func (q *FS) wrap(n core.Node) core.Node {
@@ -574,7 +589,7 @@ func (n node) Open(flags int) (core.File, error) {
 		n.q.recharge(o)
 	}
 	n.q.mu.Unlock()
-	return n.q.wrapFile(f, n.ID(), o), nil
+	return n.q.wrapFile(f, n.Node.ID(), o), nil
 }
 
 // Hold keeps a regular file's object charged while held, as an inode
@@ -594,7 +609,7 @@ func (n node) Hold() func() {
 			release()
 			n.q.mu.Lock()
 			o.opens--
-			n.q.settle(n.ID(), o)
+			n.q.settle(n.Node.ID(), o)
 			n.q.mu.Unlock()
 		})
 	}

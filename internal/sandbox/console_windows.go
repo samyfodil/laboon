@@ -79,7 +79,7 @@ func (fs *dfs) attachConsole(g *dguest) {
 	}
 	c.setup()
 
-	d := fs.term.newDev(fs, &ttyHub{n: g.netState()}, -1)
+	d := fs.term.baseInst().newDev(fs, &ttyHub{n: g.netState()}, -1)
 	d.con = c
 	d.sid, d.pgrp = 1, 1
 	d.slaves, d.slaveSeen = 1, true

@@ -4,8 +4,6 @@ package sandbox
 
 import (
 	"os"
-	"slices"
-	"strconv"
 	"sync"
 )
 
@@ -18,12 +16,6 @@ type ttyHub struct {
 }
 
 func (h *ttyHub) mutex() *sync.Mutex { return &h.n.mu }
-
-// termState is a run's terminals by index.
-type termState struct {
-	mu   sync.Mutex
-	devs map[int]*ttyDev
-}
 
 // touch wakes every waiter on d, its pollers with its new readiness. d.mu is held.
 func (d *ttyDev) touch() {
@@ -40,42 +32,8 @@ func (g *dguest) ttyWait(d *ttyDev, dl deadline) lxErrno {
 	return g.wait(d.n, dl)
 }
 
-func (g *dguest) newTTY() (*ttyDev, lxErrno) {
-	return g.term.newDev(g.dfs, &ttyHub{n: g.netState()}, -1), 0
-}
-
-// ptsDir is a devpts instance: ptmx and the run's terminals.
-func (g *dguest) ptsDir() *pnode {
-	ts := &g.term
-	node := func(i int) *pnode {
-		return &pnode{kind: pDev, perm: 0o620, rdev: lxMakedev(136, uint64(i))}
-	}
-	return &pnode{
-		kind: pDir, perm: 0o755,
-		kids: func() []pchild {
-			ts.mu.Lock()
-			ns := make([]int, 0, len(ts.devs))
-			for i := range ts.devs {
-				ns = append(ns, i)
-			}
-			ts.mu.Unlock()
-			slices.Sort(ns)
-			out := []pchild{{"ptmx", devNode("ptmx")}}
-			for _, i := range ns {
-				out = append(out, pchild{strconv.Itoa(i), node(i)})
-			}
-			return out
-		},
-		look: func(name string) *pnode {
-			if name == "ptmx" {
-				return devNode("ptmx")
-			}
-			if d := g.ptsDev(name); d != nil {
-				return node(d.idx)
-			}
-			return nil
-		},
-	}
+func (g *dguest) newTTY(in *ptsInst) (*ttyDev, lxErrno) {
+	return in.newDev(g.dfs, &ttyHub{n: g.netState()}, -1), 0
 }
 
 func (g *dguest) ttyLstat(gp string) (os.FileInfo, lxErrno, bool) { return nil, 0, false }

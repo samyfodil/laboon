@@ -172,7 +172,13 @@ func (memOps) poll(*dguest, *dfile, *waiter) (uint16, pollKind) {
 }
 
 func (memOps) stat(g *dguest, d *dfile) (lxStat, lxErrno) {
-	return g.linuxStat(pfi{name: d.mem.name, n: d.mem.n, id: d.mem.id}), 0
+	st := g.linuxStat(pfi{name: d.mem.name, n: d.mem.n, id: d.mem.id})
+	if d.spec.Node != nil {
+		if a, err := d.spec.Node.Stat(); err == nil && a.Blksize > 0 {
+			st.blksize = uint32(a.Blksize)
+		}
+	}
+	return st, 0
 }
 
 // setattr refuses a mode change and takes the rest unkept, as proc_setattr.

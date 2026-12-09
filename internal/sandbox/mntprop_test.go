@@ -396,3 +396,13 @@ func TestNsFileReopen(t *testing.T) { runC(t, "nsreopen.c", "ALL OK") }
 // leaves /dev/pts's contents behind; every anonymous-inode file is
 // anon_inodefs's one inode.
 func TestDevFS(t *testing.T) { runC(t, "devfs.c", "ALL OK") }
+
+// Every devpts mount is an instance of its own: its own pty indexes, ptmx and
+// device; /dev/ptmx makes its pty on the devpts beside it, and TIOCGPTPEER
+// opens the slave on the devpts the master's ptmx finds.
+func TestDevptsInstances(t *testing.T) { runC(t, "ptsinst.c", "ALL OK") }
+
+// Every tmpfs and proc mount is a superblock with its own device, nsfs is one,
+// and stat, statx, fstat and mountinfo agree on each; proc and devpts have
+// 1024-byte blocks; mqueue keeps no birth time.
+func TestSuperblockDevices(t *testing.T) { runC(t, "sbdev.c", "ALL OK") }
