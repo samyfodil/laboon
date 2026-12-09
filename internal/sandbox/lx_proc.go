@@ -616,7 +616,8 @@ func (fs *dfs) finishGroup(ps *pstate, err error) {
 	}
 }
 
-// forgetProc removes a process that never ran (its fork failed in the stub).
+// forgetProc removes a process that never ran (its fork failed in the stub),
+// waking a parent's wait that found it, which now finds no such child.
 func (fs *dfs) forgetProc(ps *pstate) {
 	fs.mu.Lock()
 	if fs.tracing != nil {
@@ -629,6 +630,7 @@ func (fs *dfs) forgetProc(ps *pstate) {
 		close(ps.vforkDone)
 		ps.vforkDone = nil
 	}
+	fs.cond.Broadcast()
 	fs.mu.Unlock()
 }
 

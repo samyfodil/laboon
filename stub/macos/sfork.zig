@@ -314,35 +314,95 @@ pub fn child(parent_pid: u64) ?Taken {
     return t;
 }
 
-fn take(task: u32, m: *const ForkMsg) ?Taken {
-    const raw: [*]const u8 = @ptrFromInt(m.blob.address);
-    defer _ = mach_vm_deallocate(task, m.blob.address, m.blob.size);
-    const ents: [*]const u32 = @ptrFromInt(m.regions.address);
-    defer _ = mach_vm_deallocate(task, m.regions.address, @as(u64, m.regions.count) * 4);
-    const fps: [*]const u32 = @ptrFromInt(m.files.address);
-    defer _ = mach_vm_deallocate(task, m.files.address, @as(u64, m.files.count) * 4);
-    defer drop(task, ents[0..m.regions.count]);
-    defer drop(task, fps[0..m.files.count]);
+// Buf is memory a message brought, mapped wherever the kernel found room.
+const Buf = struct {
+    at: u64,
+    len: u64,
 
-    var b: []const u8 = raw[0..m.blob.size];
+    fn bytes(x: Buf) []const u8 {
+        return @as([*]const u8, @ptrFromInt(x.at))[0..x.len];
+    }
+
+    fn ports(x: Buf) []const u32 {
+        return @as([*]const u32, @ptrFromInt(x.at))[0 .. x.len / 4];
+    }
+};
+
+// Parsed is the blob's head and lists, and the tables after them.
+const Parsed = struct { h: Blob, regions: []align(1) const mem.ForkRegion, files: []align(1) const fdlink.ForkEnt, rest: []const u8 };
+
+fn parse(blob: Buf, nregion: u64, nfile: u64) ?Parsed {
+    var b = blob.bytes();
     if (b.len < @sizeOf(Blob)) return null;
     const h = std.mem.bytesToValue(Blob, b[0..@sizeOf(Blob)]);
     b = b[@sizeOf(Blob)..];
     if (h.magic != MAGIC or h.tramp != @intFromPtr(&root.tramp_common) or h.tp_key != root.g_tp_key) return null;
-    if (h.nregion != m.regions.count or h.nfile != m.files.count) return null;
+    if (h.nregion != nregion or h.nfile != nfile) return null;
     const rl = h.nregion * @sizeOf(mem.ForkRegion);
     const fl = h.nfile * @sizeOf(fdlink.ForkEnt);
     if (b.len < rl + fl) return null;
-    const regions = std.mem.bytesAsSlice(mem.ForkRegion, @as([]align(1) const u8, b[0..rl]));
-    const files = std.mem.bytesAsSlice(fdlink.ForkEnt, @as([]align(1) const u8, b[rl .. rl + fl]));
-    b = b[rl + fl ..];
+    return .{
+        .h = h,
+        .regions = std.mem.bytesAsSlice(mem.ForkRegion, @as([]align(1) const u8, b[0..rl])),
+        .files = std.mem.bytesAsSlice(fdlink.ForkEnt, @as([]align(1) const u8, b[rl .. rl + fl])),
+        .rest = b[rl + fl ..],
+    };
+}
+
+// clash is the end of the last of regions that [lo, hi) overlaps, if any.
+fn clash(regions: []align(1) const mem.ForkRegion, lo: u64, hi: u64) ?u64 {
+    var end: ?u64 = null;
+    for (regions) |r| {
+        if (r.addr < hi and lo < r.addr + r.size) end = @max(end orelse 0, r.addr + r.size);
+    }
+    return end;
+}
+
+// clear moves x out of the parent's regions' way: the kernel maps what a
+// message carries wherever the child has room, which may be where the
+// parent's guest has memory outside its window, as large as the message is.
+fn clear(task: u32, x: *Buf, regions: []align(1) const mem.ForkRegion) bool {
+    if (x.len == 0) return true;
+    const lo = x.at & ~(mem.PAGE - 1);
+    const n = ((x.at + x.len + mem.PAGE - 1) & ~(mem.PAGE - 1)) - lo;
+    var from = clash(regions, lo, lo + n) orelse return true;
+    while (true) {
+        var a = from;
+        if (mach_vm_map(task, &a, n, 0, VM_FLAGS_ANYWHERE, 0, 0, 0, 3, 3, 1) != 0) return false;
+        if (clash(regions, a, a + n)) |end| {
+            _ = mach_vm_deallocate(task, a, n);
+            from = end;
+            continue;
+        }
+        @memcpy(@as([*]u8, @ptrFromInt(a))[0..x.len], x.bytes());
+        _ = mach_vm_deallocate(task, x.at, x.len);
+        x.at = a;
+        return true;
+    }
+}
+
+fn take(task: u32, m: *const ForkMsg) ?Taken {
+    var blob = Buf{ .at = m.blob.address, .len = m.blob.size };
+    var ents = Buf{ .at = m.regions.address, .len = @as(u64, m.regions.count) * 4 };
+    var fps = Buf{ .at = m.files.address, .len = @as(u64, m.files.count) * 4 };
+    defer _ = mach_vm_deallocate(task, blob.at, blob.len);
+    defer _ = mach_vm_deallocate(task, ents.at, ents.len);
+    defer _ = mach_vm_deallocate(task, fps.at, fps.len);
+    defer drop(task, ents.ports());
+    defer drop(task, fps.ports());
+
+    const first = parse(blob, m.regions.count, m.files.count) orelse return null;
+    if (!clear(task, &ents, first.regions) or !clear(task, &fps, first.regions) or !clear(task, &blob, first.regions)) return null;
+    const p = parse(blob, m.regions.count, m.files.count) orelse return null;
+    const h = p.h;
+    var b = p.rest;
 
     // The pooled stub's own restorer page is where the parent's lies.
     _ = munmap(@ptrFromInt(sig.g_restorer & ~@as(u64, mem.PAGE - 1)), mem.PAGE);
-    for (regions, 0..) |r, i| {
-        if (!place(task, r, ents[i])) return null;
+    for (p.regions, 0..) |r, i| {
+        if (!place(task, r, ents.ports()[i])) return null;
     }
-    if (!fdlink.forkAdopt(files, fps[0..m.files.count])) return null;
+    if (!fdlink.forkAdopt(p.files, fps.ports())) return null;
     if (!mem.forkLoad(&b) or !@import("wx.zig").forkLoad(&b) or !@import("fsisl.zig").forkLoad(&b)) return null;
     procinfo.info = h.info;
     sig.g_restorer = h.restorer;

@@ -2485,18 +2485,28 @@ fn dup(old: u64, nn: u64, flags: u64, new_addr: u64) u64 {
     const first = regionAt(old) orelse return neg(EFAULT);
     if (first.info.inherit != VM_INHERIT_SHARE) return neg(EINVAL);
     if (!mapped(old, old + nn)) return neg(EFAULT);
-    var d: u64 = 0;
-    var vf: c_int = VM_FLAGS_ANYWHERE;
-    if (flags & MREMAP_FIXED != 0) {
-        if (new_addr & (PAGE - 1) != 0) return neg(EINVAL);
-        d = new_addr;
-        vf = VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE;
-    }
+    const fixed = flags & MREMAP_FIXED != 0;
+    if (fixed and new_addr & (PAGE - 1) != 0) return neg(EINVAL);
     lock.lock();
     defer lock.unlock();
+    // An unplaced alias goes where the guest's layout puts it, as a moved
+    // range does, not where Darwin would: among the stub's own memory, where
+    // a fork child's would not find it free.
+    var d = new_addr;
+    if (!fixed) {
+        const r: i64 = @bitCast(placeAt(0, nn, 0, D_SHARED | D_ANON, -1, 0, false, true));
+        if (r < 0) return neg(ENOMEM);
+        d = @bitCast(r);
+    }
     var cur: c_int = 0;
     var max: c_int = 0;
-    if (mach_vm_remap(task, &d, nn, 0, vf, task, old, 0, &cur, &max, VM_INHERIT_SHARE) != 0) return neg(ENOMEM);
+    if (mach_vm_remap(task, &d, nn, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, task, old, 0, &cur, &max, VM_INHERIT_SHARE) != 0) {
+        if (!fixed) {
+            _ = sys(SYS_munmap, d, nn, 0, 0, 0, 0);
+            takenDel(d, d + nn);
+        }
+        return neg(ENOMEM);
+    }
     lock.unlock();
     filesGone(d, d + nn, null);
     lock.lock();
