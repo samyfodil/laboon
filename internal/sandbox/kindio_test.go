@@ -31,3 +31,7 @@ func TestKinds(t *testing.T) {
 		t.Fatalf("code %d err %v\n%s", code, err, out.String())
 	}
 }
+
+// TestPipeTimes: a pipe's write sets its mtime and ctime, a read its atime,
+// on the inode both ends share (testdata/pipetimes.c).
+func TestPipeTimes(t *testing.T) { runC(t, "pipetimes.c", "ALL OK") }

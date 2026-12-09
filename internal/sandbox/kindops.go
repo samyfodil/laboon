@@ -70,20 +70,32 @@ func (pipeOps) read(g *dguest, d *dfile, v [][2]uint64, _ int64) int64 {
 	if badLen(v) {
 		return sErr(lxEINVAL)
 	}
+	var n int64
 	if d.pipe != nil && d.pipe.io != nil {
-		return g.pipeVector(d, v, false)
+		n = g.pipeVector(d, v, false)
+	} else {
+		n = g.readHost(d, v, min(iovTotal(v), ioChunk))
 	}
-	return g.readHost(d, v, min(iovTotal(v), ioChunk))
+	if n > 0 && d.pipe != nil && !d.pipe.named {
+		d.pipe.attrs.accessed()
+	}
+	return n
 }
 
 func (pipeOps) write(g *dguest, d *dfile, v [][2]uint64) int64 {
 	if badLen(v) {
 		return sErr(lxEINVAL)
 	}
+	var n int64
 	if d.pipe != nil && d.pipe.io != nil {
-		return g.pipeVector(d, v, true)
+		n = g.pipeVector(d, v, true)
+	} else {
+		n = g.writeHost(d, v, int64(iovTotal(v)))
 	}
-	return g.writeHost(d, v, int64(iovTotal(v)))
+	if n > 0 && d.pipe != nil && !d.pipe.named {
+		d.pipe.attrs.modified()
+	}
+	return n
 }
 
 // stat is a FIFO end's node, through the handle its open took, else the
@@ -210,6 +222,22 @@ func (a *nodeAttrs) set(u core.AttrUpdate) {
 		a.mtime, a.has = *u.Mtime, a.has|attrMtime
 	}
 	a.ctime, a.has = time.Now().UnixNano(), a.has|attrCtime
+}
+
+// accessed and modified are a pipe's read and write of data, which Linux's
+// pipe_read and pipe_write record on its inode: atime, and mtime and ctime.
+func (a *nodeAttrs) accessed() {
+	now := time.Now().UnixNano()
+	a.mu.Lock()
+	a.atime, a.has = now, a.has|attrAtime
+	a.mu.Unlock()
+}
+
+func (a *nodeAttrs) modified() {
+	now := time.Now().UnixNano()
+	a.mu.Lock()
+	a.mtime, a.ctime, a.has = now, now, a.has|attrMtime|attrCtime
+	a.mu.Unlock()
 }
 
 // over puts the attributes that were set into st.
