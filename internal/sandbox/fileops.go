@@ -204,6 +204,8 @@ func opsFor(d *dfile) fileOps {
 	switch {
 	case d.fx.opath:
 		return opathOps{}
+	case d.mq != nil:
+		return mqOps{}
 	case d.vf != nil:
 		return regOps{}
 	case d.dirOpen():

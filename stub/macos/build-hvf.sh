@@ -13,5 +13,5 @@ cd "$(dirname "$0")"
 ZIG=${ZIG:-/tmp/zig-linux-x86_64-0.13.0/zig}
 "$ZIG" build-exe -target aarch64-macos -lc -O ReleaseSmall \
 	-F hvf-sdk -framework Hypervisor \
-	-femit-bin=hvf_stub.bin hvf_stub.zig
+	-femit-bin=hvf_stub.bin --dep shmvma -Mroot=hvf_stub.zig -Mshmvma=../zig/shmvma.zig
 rm -f hvf_stub.bin.o

@@ -157,7 +157,7 @@ func (g *dguest) clone(r cloneReq, cfg Config) int {
 	}
 	if f&lxCloneNewUser != 0 {
 		g.dfs.mu.Lock()
-		u, e := g.dfs.newUserNs(g.ps.cred.userns, &g.ps.cred, g.ps.rlim[8].cur)
+		u, e := g.dfs.newUserNs(g.ps.cred.userns, &g.ps.cred, g.ps.rlim[8].cur, g.ps.rlim[rlimitMsgqueue].cur)
 		g.dfs.mu.Unlock()
 		if e != 0 {
 			return fail(e)
@@ -202,7 +202,7 @@ func (g *dguest) newNamespaces(child *dguest, flags uint64, ps *pstate) {
 		fs.nextNsID++
 	}
 	if flags&lxCloneNewIpc != 0 {
-		n.ipc = fs.newChildIPC(ps.cred.userns)
+		n.ipc = fs.newChildIPC(ps.cred.userns, ps.cred.fsuid, ps.cred.fsgid)
 	}
 	if flags&lxCloneNewNs != 0 {
 		fs.ensureBinds(g.cfg.Mounts)

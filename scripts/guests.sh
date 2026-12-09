@@ -100,6 +100,7 @@ if has musl; then
 		zcc -pthread -static-pie -fPIE -Wl,-z,max-page-size=4096 -o "$out/mmaplazy4k" testdata/mmaplazy.c || failed="$failed mmaplazy4k"
 		zcc -pthread -static-pie -fPIE -Wl,-z,max-page-size=4096 -o "$out/futexq4k" testdata/futexq.c || failed="$failed futexq4k"
 		zcc -static-pie -fPIE -Wl,-z,max-page-size=4096 -o "$out/shmfork4k" internal/sandbox/testdata/shmfork.c || failed="$failed shmfork4k"
+		zcc -static-pie -fPIE -Wl,-z,max-page-size=4096 -DUNIT=16384 -o "$out/shmvma4k" internal/sandbox/testdata/shmvma.c || failed="$failed shmvma4k"
 	fi
 fi
 has go && for src in testdata/*.go testdata/*/main.go; do

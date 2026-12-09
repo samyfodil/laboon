@@ -11,7 +11,7 @@ ZIG=${ZIG:-/tmp/zig-linux-x86_64-0.13.0/zig}
 build() {
 	"$ZIG" build-exe -target "$1"-windows-gnu -mcpu=baseline -O ReleaseSmall \
 		-fentry=wWinMainCRTStartup --subsystem console --image-base 0x140000000 -fno-unwind-tables -fno-compiler-rt -lntdll \
-		-femit-bin="stub-$2.bin" stub.zig
+		-femit-bin="stub-$2.bin" --dep shmvma -Mroot=stub.zig -Mshmvma=../zig/shmvma.zig
 	rm -f "stub-$2.bin.o" "stub-$2.bin.obj" "stub-$2.pdb" "stub-$2.lib"
 }
 case ${1:-all} in

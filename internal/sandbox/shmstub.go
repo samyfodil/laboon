@@ -5,14 +5,15 @@ package sandbox
 func init() {
 	syscalls[lcShmat] = func(g *dguest, a [6]uint64) int64 { return g.ipc().shmat(g, int(int32(a[0])), int64(a[1])) }
 	syscalls[lcShmAttached] = func(g *dguest, a [6]uint64) int64 { return g.ipc().attached(g, int(int32(a[0]))) }
-	syscalls[lcShmGone] = func(g *dguest, a [6]uint64) int64 { return shmGone(g, a[0]) }
+	syscalls[lcShmGone] = func(g *dguest, a [6]uint64) int64 { return shmGone(g, a[0], int(a[1])) }
 }
 
 // shmat and shmdt are served in the stub (stub/macos/mem.zig), which maps a
 // segment's file like any shared file mapping. It asks here for the file
-// (lcShmat), reports the mapping made (lcShmAttached), and reports an
-// attachment once none of it is mapped any more (lcShmGone), whether by
-// shmdt, munmap or a mapping over it.
+// (lcShmat), reports the mapping made (lcShmAttached), and reports how many
+// mappings an attachment has once that changes (lcShmGone): a split by a
+// partial munmap or mprotect adds one as a VMA split does on Linux, and
+// shmdt, munmap or a mapping over it takes them away.
 
 // shmat returns the stub's fd for segment id's file and its size in pages.
 func (ns *ipcNS) shmat(g *dguest, id int, flg int64) int64 {
@@ -57,13 +58,29 @@ func (ns *ipcNS) attached(g *dguest, id int) int64 {
 	return int64(c)
 }
 
-func shmGone(g *dguest, c uint64) int64 {
+func shmGone(g *dguest, c uint64, n int) int64 {
 	g.mp.mu.Lock()
 	at := g.mp.shm[c]
-	delete(g.mp.shm, c)
+	if at == nil || n < 0 {
+		g.mp.mu.Unlock()
+		return 0
+	}
+	d := n - at.parts
+	at.parts = n
+	if n == 0 {
+		delete(g.mp.shm, c)
+	}
 	g.mp.mu.Unlock()
-	if at != nil {
-		at.detach(g.taskPid(g.tgid))
+	pid := g.taskPid(g.tgid)
+	switch {
+	case n == 0:
+		at.close(pid, -d, true)
+	case d < 0:
+		at.close(pid, -d, false)
+	default:
+		for range d {
+			at.open(pid)
+		}
 	}
 	return 0
 }

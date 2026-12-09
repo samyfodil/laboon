@@ -27,7 +27,7 @@ const (
 
 	lcShmat       = 0x4c430003 // (shmid) -> stub fd | pages<<32
 	lcShmAttached = 0x4c430004 // (shmid) -> attachment cookie
-	lcShmGone     = 0x4c430005 // (cookie): no part of the attachment is mapped
+	lcShmGone     = 0x4c430005 // (cookie, n): the attachment has n mappings now
 	lcCodeFile    = 0x4c430006 // (open-file id): the stub maps that file shared and executable
 	lcSyncFile    = 0x4c430007 // (open-file id): msync of a non-host file's MAP_SHARED mapping; write its backing back
 	lcUnmapFile   = 0x4c430008 // (open-file id): the stub's last mapping of that file is unmapped
@@ -160,6 +160,9 @@ func (g *dguest) mmapFd(fd int64, shared, wshared, code bool) int64 {
 	}
 	if d.isZeroDev() {
 		return kindZero << 32
+	}
+	if d.mq != nil {
+		return sErr(lxENODEV)
 	}
 	if d.nonHost() {
 		// A non-host file (in-memory, user-defined, network): the guest never

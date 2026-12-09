@@ -333,6 +333,7 @@ func (g *dguest) procSysKids() []pchild {
 			pchild{"nr_open", sysFile("1048576")},
 			pchild{"pipe-max-size", sysFile("1048576")},
 			pchild{"aio-max-nr", sysFile("65536")},
+			pchild{"mqueue", dir(g.mqSysctls()...)},
 			pchild{"inotify", dir(
 				pchild{"max_user_watches", sysFile(strconv.Itoa(inMaxWatches))},
 				pchild{"max_user_instances", sysFile(strconv.Itoa(inMaxInstances))},

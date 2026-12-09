@@ -9,12 +9,6 @@ import (
 	"unsafe"
 )
 
-// shm_nattch counts each mapping of an attachment, as Linux counts its VMAs:
-// a partial munmap or mprotect splits one, mremap moves or copies one, a fork
-// child has its parent's, and shmdt takes only those of the attachment that
-// lie where the segment mapped from its address would.
-func TestShmVmas(t *testing.T) { runC(t, "shmvma.c", "ALL OK") }
-
 // Removing a set drops every process's SEM_UNDO adjustments for it, so a
 // process that keeps creating, adjusting and removing sets holds no state for
 // the removed ones.
@@ -53,7 +47,7 @@ func TestIPCPoolShared(t *testing.T) {
 	fs := &dfs{nextNsID: 1}
 	g := &dguest{mp: newMemProc(os.Getpid()), dfs: fs, ps: &pstate{cred: rootCreds()}}
 	defer dropIPC(fs)
-	a, b := fs.newChildIPC(nil), fs.newChildIPC(nil)
+	a, b := fs.newChildIPC(nil, 0, 0), fs.newChildIPC(nil, 0, 0)
 	a.get()
 	for a.semget(g, 0, semMsl, ipcCreat|0o600) >= 0 {
 	}
@@ -73,7 +67,7 @@ func TestIPCCeiling(t *testing.T) {
 	fs := &dfs{nextNsID: 1}
 	g := &dguest{mp: newMemProc(os.Getpid()), dfs: fs, ps: &pstate{cred: rootCreds()}}
 	defer dropIPC(fs)
-	ns := fs.newChildIPC(nil)
+	ns := fs.newChildIPC(nil, 0, 0)
 	ns.get()
 	defer ns.put()
 	if e := ns.setSysctl("sem", 4096, fmt.Sprintf("%d %d %d %d", semMsl, 4*semMns, semOpm, semMni)); e != 0 {
