@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -30,4 +31,45 @@ func TestTimersNotEarly(t *testing.T) {
 	if err != nil || code != 0 || !strings.Contains(o.String(), "done fails=0") {
 		t.Fatalf("code=%d err=%v\n%s", code, err, o.String())
 	}
+}
+
+// TestTimerfdCancelOnSet: a set of the realtime clock cancels the timerfds
+// armed absolute on it with TFD_TIMER_CANCEL_ON_SET, and no others
+// (testdata/tfdcancel.c). The set is the one a host watch reports, made here
+// once the guest has armed them.
+func TestTimerfdCancelOnSet(t *testing.T) {
+	root, prog := guestRoot(t, "tfdcancel")
+	o := &setOnArmed{}
+	code, err := Run(context.Background(), prog, Config{Args: []string{"tfdcancel", "wait"}, RootFS: HostRoot(root), Stdout: o, Stderr: o})
+	if err != nil || code != 0 || !strings.Contains(o.String(), "ALL OK") {
+		t.Fatalf("code=%d err=%v\n%s", code, err, o.String())
+	}
+}
+
+// setOnArmed collects a guest's output and sets the clock, as the host watch
+// reports a set, once the guest says it armed its timers.
+type setOnArmed struct {
+	mu  sync.Mutex
+	b   bytes.Buffer
+	set bool
+}
+
+func (w *setOnArmed) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.b.Write(p)
+	if !w.set && strings.Contains(w.b.String(), "armed\n") {
+		w.set = true
+		clockSets.mu.Lock()
+		gen := clockSets.gen
+		clockSets.mu.Unlock()
+		clockSets.set(gen)
+	}
+	return len(p), nil
+}
+
+func (w *setOnArmed) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.String()
 }
