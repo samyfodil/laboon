@@ -877,6 +877,7 @@ func (fs *dfs) newTmpfs(o tmpfsOpts) (tmpfsFS, error) {
 // its source's mount if that is shared, and fails on an unbindable one.
 func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held func(), keep func() func()) int64 {
 	fs := g.dfs
+	inherit := held == nil
 	fail := func(e lxErrno) int64 {
 		if held != nil {
 			held()
@@ -918,6 +919,9 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 		if from.unbindable {
 			fs.dynMu.Unlock()
 			return fail(lxEINVAL)
+		}
+		if inherit {
+			held, keep = from.keep(), from.keep // a bind holds its source's superblock as the source does
 		}
 		rel, _ := below(src.bind, from.at)
 		n.sb, n.root, n.group, n.master = from.sb, joinRel(from.root, rel), from.group, from.master

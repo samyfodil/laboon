@@ -2,7 +2,10 @@
 // has one mqueue instance, on an anonymous device of its own, which every
 // mount -t mqueue there and mq_open/mq_unlink show; queues keep priority
 // order, block, time out and hand off; the status line, poll, notification
-// and the per-namespace limits in /proc/sys/fs/mqueue.
+// (dropped by any close of a description of the queue by its process: close,
+// dup2, dup3, close_range) and the per-namespace limits in
+// /proc/sys/fs/mqueue; an mqueue directory makes no O_TMPFILE file; a bind
+// of a mount holds the instance as the mount does, past its namespace.
 #include "t.h"
 #include <mqueue.h>
 #include <poll.h>
@@ -133,6 +136,18 @@ static void ops(void) {
     CHECK(q2 >= 0, "second open");
     close(q2);
     CHECK(status(q, b, sizeof b) == 60 && strstr(b, "SIGNO:0     NOTIFY_PID:0 "), "a close by the owner drops it [%s]", b);
+    int nul = open("/dev/null", O_RDONLY);
+    for (int how = 0; how < 3; how++) {
+        CHECK(mq_notify(q, &ev) == 0, "notify again %d", how);
+        q2 = mq_open(Q, O_RDONLY);
+        CHECK(q2 >= 0, "another open %d", how);
+        int r = how == 0 ? dup2(nul, q2) : how == 1 ? dup3(nul, q2, O_CLOEXEC) : syscall(SYS_close_range, q2, q2, 0);
+        CHECK(r >= 0, "replace %d", how);
+        CHECK(status(q, b, sizeof b) == 60 && strstr(b, "SIGNO:0     NOTIFY_PID:0 "), "%s drops it [%s]",
+              how == 0 ? "dup2" : how == 1 ? "dup3" : "close_range", b);
+        close(q2);
+    }
+    close(nul);
     ev.sigev_notify = 77;
     CHECK(mq_notify(q, &ev) == -1 && errno == EINVAL, "bad sigev_notify");
 
@@ -253,6 +268,7 @@ static int child(void) {
     CHECK(symlink("qb", in(M2, "l")) == -1 && errno == EPERM, "symlink");
     CHECK(link(in(M2, "qb"), in(M2, "h")) == -1 && errno == EPERM, "link");
     CHECK(rename(in(M2, "qb"), in(M2, "r")) == -1 && errno == EPERM, "rename");
+    CHECK(open(M2, O_TMPFILE | O_RDWR, 0600) == -1 && errno == EOPNOTSUPP, "O_TMPFILE");
     CHECK(unlink(in(M2, "qb")) == 0 && mq_open("/qb", O_RDWR) == (mqd_t)-1 && errno == ENOENT, "unlink through the mount");
     close(fd), close(b);
 
@@ -287,6 +303,39 @@ static int child(void) {
     close(x), mq_unlink("/x");
     CHECK((x = mq_open("/y", O_RDWR | O_CREAT, 0600, &tiny)) >= 0, "freed with the queue");
     close(x), mq_unlink("/y");
+    return fails != 0;
+}
+
+// bindHold: a child mounts its new IPC namespace's instance, binds that
+// mount, unmounts it and exits, so the namespace is gone; the bind holds the
+// instance, and its queue, as the mount did.
+static int bindHold(void) {
+    fails = 0;
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0) return printf("FAIL unshare %d\n", errno), 1;
+    mapids();
+    mount(0, "/", 0, MS_REC | MS_PRIVATE, 0);
+    pid_t c = fork();
+    if (c == 0) {
+        if (unshare(CLONE_NEWIPC) != 0) _exit(2);
+        if (mount("mqueue", M1, "mqueue", 0, 0) != 0) _exit(3);
+        mqd_t q = mq_open("/held", O_RDWR | O_CREAT, 0600, 0);
+        if (q < 0 || mq_send(q, "kept", 4, 1) != 0) _exit(4);
+        if (mount(M1, M2, 0, MS_BIND, 0) != 0) _exit(5);
+        if (umount(M1) != 0) _exit(6);
+        _exit(0);
+    }
+    int ws;
+    waitpid(c, &ws, 0);
+    CHECK(WIFEXITED(ws) && WEXITSTATUS(ws) == 0, "child %#x", ws);
+    struct stat st;
+    CHECK(stat(in(M2, "held"), &st) == 0 && st.st_size == 80, "the bind shows the queue");
+    int fd = open(in(M2, "held"), O_RDWR);
+    char b[8192];
+    unsigned pr;
+    CHECK(fd >= 0 && mq_receive(fd, b, sizeof b, &pr) == 4 && pr == 1 && !memcmp(b, "kept", 4), "its message");
+    CHECK(mq_open("/held", O_RDWR) == (mqd_t)-1 && errno == ENOENT, "not this namespace's");
+    close(fd);
+    CHECK(umount(M2) == 0, "umount the bind");
     return fails != 0;
 }
 
@@ -329,6 +378,10 @@ int main(void) {
     int ws;
     waitpid(c, &ws, 0);
     CHECK(WIFEXITED(ws) && WEXITSTATUS(ws) == 0, "namespace child");
+    c = fork();
+    if (c == 0) _exit(bindHold());
+    waitpid(c, &ws, 0);
+    CHECK(WIFEXITED(ws) && WEXITSTATUS(ws) == 0, "bind child");
     rmdir(M1), rmdir(M2);
     DONE();
 }

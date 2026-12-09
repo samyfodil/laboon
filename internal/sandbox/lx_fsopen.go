@@ -711,7 +711,7 @@ func (g *dguest) openTmpfile(dir namespace.Loc, flags, mode int64) int64 {
 		return sErr(lxEINVAL)
 	}
 	d, e := g.tmpfileDesc(dir, g.createPerm(mode))
-	if e == lxEOPNOTSUPP {
+	if d == nil && e == 0 {
 		d, e = g.anonDesc("", g.createPerm(mode))
 	}
 	if e != 0 {
@@ -852,7 +852,8 @@ func (g *dguest) anonDesc(gp string, perm uint32) (*dfile, lxErrno) {
 }
 
 // tmpfileDesc is a description of a new unnamed regular file with mode perm
-// made by dir's filesystem; EOPNOTSUPP where it makes none.
+// made by dir's filesystem; none where the filesystem has no tmpfile
+// operation of its own (core.Tmpfiler).
 func (g *dguest) tmpfileDesc(dir namespace.Loc, perm uint32) (*dfile, lxErrno) {
 	g.dfs.mu.Lock()
 	spec := core.CreateSpec{Kind: core.Reg, Mode: perm, Uid: g.ps.cred.fsuid, Gid: g.ps.cred.fsgid}
@@ -862,7 +863,7 @@ func (g *dguest) tmpfileDesc(dir namespace.Loc, perm uint32) (*dfile, lxErrno) {
 	}
 	n, nf, err := core.Tmpfile(dir.FS, dir.Node, spec)
 	if errors.Is(err, errors.ErrUnsupported) {
-		return nil, lxEOPNOTSUPP
+		return nil, 0
 	}
 	if err != nil {
 		return nil, osErrno(err)

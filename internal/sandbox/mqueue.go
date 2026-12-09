@@ -202,6 +202,11 @@ func (m *mqFS) Create(core.Node, string, core.CreateSpec) (core.Node, error) {
 
 func (m *mqFS) Link(core.Node, string, core.Node) (core.Node, error) { return nil, lxErr(lxEPERM) }
 
+// Tmpfile fails as mqueue's directories have no ->tmpfile.
+func (m *mqFS) Tmpfile(core.Node, core.CreateSpec) (core.Node, core.File, error) {
+	return nil, nil, lxErr(lxEOPNOTSUPP)
+}
+
 func (m *mqFS) Rename(core.Node, string, core.Node, string) error { return lxErr(lxEPERM) }
 
 // Remove is mqueue_unlink: the directory shrinks and the queue goes with its

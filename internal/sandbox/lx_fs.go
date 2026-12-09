@@ -1110,9 +1110,10 @@ func (t *ftable) remove(fd int) bool {
 	return true
 }
 
-// dupTo points newfd at oldfd's description (closing whatever newfd held),
-// returning newfd or EBADF. The caller rejects oldfd == newfd where it must.
-func (t *ftable) dupTo(oldfd, newfd int, cloexec bool) int64 {
+// dupTo points newfd at oldfd's description and returns newfd or EBADF; the
+// description newfd held is closed, closing running on it first. The caller
+// rejects oldfd == newfd where it must.
+func (t *ftable) dupTo(oldfd, newfd int, cloexec bool, closing func(*dfile)) int64 {
 	t.mu.Lock()
 	d, ok := t.fds[oldfd]
 	if !ok {
@@ -1132,6 +1133,7 @@ func (t *ftable) dupTo(oldfd, newfd int, cloexec bool) int64 {
 	t.cloexec[newfd] = cloexec
 	t.mu.Unlock()
 	if victim != nil {
+		closing(victim)
 		victim.unref()
 	}
 	return int64(newfd)
@@ -1788,7 +1790,7 @@ func (g *dguest) dup3(oldfd, newfd, flags int64) int64 {
 	if newfd < 3 {
 		defer syncStdio()
 	}
-	return g.ft.dupTo(int(oldfd), int(newfd), flags&lxOCloexec != 0)
+	return g.ft.dupTo(int(oldfd), int(newfd), flags&lxOCloexec != 0, g.mqFlush) // do_dup2's filp_close flushes
 }
 
 // Linux fcntl commands.
