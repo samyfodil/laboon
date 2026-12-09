@@ -171,6 +171,7 @@ func (sockOps) release(d *dfile) {
 	d.dropQueued()
 	d.releaseAll()
 	d.closeHost()
+	d.sk.released()
 }
 
 // hostKindStat is fstat of an object with no filesystem node of its own

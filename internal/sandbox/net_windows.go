@@ -442,6 +442,9 @@ func (g *dguest) socketpair(family, typ, proto int, svAddr uint64) int64 {
 func (d *dfile) dropQueued() {}
 
 // close is the socket's end with its last description.
+// released has nothing to do: a listener's backlog is the supervisor's own.
+func (s *dsock) released() {}
+
 func (s *dsock) close() {
 	s.nsRef.drop()
 	n := s.n

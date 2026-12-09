@@ -7,6 +7,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// backlogFull is what connect returns at a listener whose backlog is full.
+const backlogFull = unix.EAGAIN
+
+func hostUnixBacklog(b int) int { return b }
+
 // A guest AF_UNIX path is bound and reached through descriptors opened with
 // RESOLVE_NO_SYMLINKS, never by its host path: a symlink the guest swaps in
 // between resolving the path and the host call cannot lead out of the
