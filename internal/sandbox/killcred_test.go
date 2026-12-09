@@ -56,3 +56,14 @@ func TestTaskState(t *testing.T) {
 		t.Run(g, func(t *testing.T) { runC(t, g, "ALL OK") })
 	}
 }
+
+// TestSchedIO checks the sched_* calls' permissions (the target's owner,
+// RLIMIT_RTPRIO, RLIMIT_NICE, SCHED_IDLE, SCHED_RESET_ON_FORK, CAP_SYS_NICE)
+// and sched_setattr/sched_getattr; CLONE_IO's shared I/O priority; the sizes
+// /proc's links report; and a connect to an AF_UNIX listener whose backlog is
+// full, which waits for room or fails EAGAIN.
+func TestSchedIO(t *testing.T) {
+	for _, g := range []string{"schedio", "schedio+musl"} {
+		t.Run(g, func(t *testing.T) { runC(t, g, "ALL OK") })
+	}
+}
