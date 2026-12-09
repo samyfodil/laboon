@@ -531,7 +531,7 @@ func (g *dguest) loopConnect(d *dfile, raw []byte) int64 {
 			return 0
 		}
 	}
-	ap, _, e := loopDest(s, raw, false)
+	ap, drop, e := loopDest(s, raw, false)
 	if e != 0 {
 		return sErr(e)
 	}
@@ -551,11 +551,30 @@ func (g *dguest) loopConnect(d *dfile, raw []byte) int64 {
 		return sErr(lxEISCONN)
 	case skListening:
 		return sErr(lxEINVAL)
+	case skConnecting:
+		if d.nonblock.Load() {
+			return sErr(lxEALREADY)
+		}
+		return g.loopSynWait(d, lxEALREADY)
+	}
+	if sy := s.syn; sy != nil {
+		// Closed by its failed handshake: its error, or ECONNABORTED once
+		// SO_ERROR took that, and then it may connect anew.
+		s.syn = nil
+		e := s.soErr
+		s.soErr = 0
+		if e == 0 {
+			e = lxECONNABORTED
+		}
+		return sErr(e)
 	}
 	if e := n.loopAutobind(s, ap.Addr()); e != 0 {
 		return sErr(e)
 	}
 	n.loopNarrow(s, n.loopSrc(s, ap.Addr()))
+	if drop {
+		return g.loopSynSent(d, ap, cr)
+	}
 	l := n.loopTarget(s.netns, s.typ, ap, s.laddr)
 	if l == nil || l.state != skListening {
 		return sErr(lxECONNREFUSED)
@@ -572,9 +591,134 @@ func (g *dguest) loopConnect(d *dfile, raw []byte) int64 {
 			return sErr(lxECONNREFUSED)
 		}
 	}
+	n.loopJoin(g.dfs, s, l, ap, cr)
+	return 0
+}
+
+// loopSynSent leaves s's connect to ap in SYN_SENT, its SYN dropped by the
+// down loopback (synSent): each retransmission that finds the loopback up
+// reaches ap, and the connect then ends, connected or refused, as a host
+// connection's does (dial). A blocking connect waits for it up to
+// SO_SNDTIMEO. n.mu held.
+func (g *dguest) loopSynSent(d *dfile, ap netip.AddrPort, cr ucred) int64 {
+	s := d.sk
+	n := s.n
+	ip := uint32(0)
+	if a := ap.Addr().Unmap(); a.Is4() {
+		b := a.As4()
+		ip = beIP(b[:])
+	}
+	if ip == 0 && !ap.Addr().Unmap().Is6() {
+		ip = 127<<24 | 1
+	}
+	s.state, s.soErr = skConnecting, 0
+	s.syn = newSynSent(func() func() { n.mu.Lock(); return n.mu.Unlock }, func(sy *synSent) bool {
+		if s.closed || s.state != skConnecting {
+			sy.stop()
+			return true
+		}
+		if drop, e := n.linkModel(s.netns).loopRoute(ip, ap.Addr().Unmap().Is6()); drop || e != 0 {
+			return false
+		}
+		l := n.loopTarget(s.netns, s.typ, ap, s.laddr)
+		if l == nil || l.state != skListening {
+			sy.end(lxECONNREFUSED)
+			s.state, s.soErr = skNew, sy.takeErr()
+			n.changed(s)
+			return true
+		}
+		if len(l.backlog) >= l.maxBack {
+			return false // the SYN is dropped
+		}
+		n.loopJoin(g.dfs, s, l, ap, cr)
+		s.syn = nil
+		sy.end(0)
+		return true
+	}, func() {
+		s.state, s.soErr = skNew, s.syn.takeErr()
+		n.changed(s)
+	})
+	n.changed(s)
+	if d.nonblock.Load() {
+		return sErr(lxEINPROGRESS)
+	}
+	return g.loopSynWait(d, lxEINPROGRESS)
+}
+
+// loopSynWait waits for s's handshake to end, up to SO_SNDTIMEO, which
+// leaves it going on (timedOut); once it failed, the connect takes its
+// error, and the socket may connect anew. n.mu held.
+func (g *dguest) loopSynWait(d *dfile, timedOut lxErrno) int64 {
+	s := d.sk
+	end := deadlineOf(s.sndTimeo)
+	for s.state == skConnecting {
+		switch e := g.wait(s.n, end); e {
+		case 0:
+		case lxEAGAIN:
+			return sErr(timedOut)
+		case errRestart:
+			return sErr(lxEINTR)
+		default:
+			return sErr(e)
+		}
+	}
+	if s.state == skConnected {
+		return 0
+	}
+	s.syn = nil
+	e := s.soErr
+	s.soErr = 0
+	if e == 0 {
+		e = lxECONNABORTED
+	}
+	return sErr(e)
+}
+
+// loopSynIO is what a read or write of s does in or after a handshake whose
+// SYN the down loopback dropped (tcp_recvmsg, sk_stream_wait_connect): a
+// nonblocking one fails EAGAIN and a blocking one waits for it to end; once
+// it failed, which closed the socket, a read finds the end (0) and a write
+// EPIPE. ok is false where s is in no such handshake, or it connected.
+func (g *dguest) loopSynIO(d *dfile, write, nb bool) (e lxErrno, ok bool) {
+	s := d.sk
+	n := s.n
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if s.syn == nil {
+		return 0, false
+	}
+	timeo := s.rcvTimeo
+	if write {
+		timeo = s.sndTimeo
+	}
+	end := deadlineOf(timeo)
+	for s.state == skConnecting {
+		if nb {
+			return lxEAGAIN, true
+		}
+		if e := g.wait(n, end); e != 0 {
+			return e, true
+		}
+	}
+	if s.state == skConnected {
+		return 0, false
+	}
+	if e := s.soErr; e != 0 {
+		s.soErr = 0
+		return e, true
+	}
+	if write {
+		return lxEPIPE, true
+	}
+	return 0, true
+}
+
+// loopJoin connects s to the listener l as ap: the server's end goes on l's
+// backlog. n.mu held.
+func (n *dnet) loopJoin(fs *dfs, s, l *dsock, ap netip.AddrPort, cr ucred) {
 	n.ino++
 	srv := &dsock{family: l.family, typ: s.typ, proto: s.proto, n: n, ino: n.ino, cred: l.cred, maxBack: 128, loop: true, netns: l.netns}
-	srv.nsRef.set(g.dfs, srv.netns)
+	srv.nsRef.set(fs, srv.netns)
 	srv.laddr = netip.AddrPortFrom(loopDst(ap.Addr()), ap.Port())
 	srv.name, srv.peer = loopAs(srv.laddr, l.family), loopAs(s.laddr, l.family)
 	srv.pair, s.pair = s, srv
@@ -584,7 +728,6 @@ func (g *dguest) loopConnect(d *dfile, raw []byte) int64 {
 	l.backlog = append(l.backlog, srv)
 	n.readyIn(l)
 	n.changed(s)
-	return 0
 }
 
 // loopSend sends one datagram, to dest or the connected peer. One to a port no

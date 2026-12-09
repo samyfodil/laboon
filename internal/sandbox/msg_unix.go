@@ -76,6 +76,9 @@ func (g *dguest) sendIov(d *dfile, iovs [][2]uint64, dest, ctl []byte, flags uin
 		// through the normal path to its paired backing.
 		return g.virtSend(d, iovs, dest)
 	}
+	if e, ok := g.vsynIO(d, true, d.nonblock.Load() || flags&lxMsgDontwait != 0); ok {
+		return sErr(e)
+	}
 	if sk.sp != nil && sk.sp.peerClosed(sk.side) {
 		return sErr(lxEPIPE)
 	}
@@ -789,6 +792,9 @@ func (r *recvResult) hasControl() bool { return len(r.oob) > 0 || len(r.rights) 
 // byte count delivered.
 func (g *dguest) recvInto(d *dfile, iovs [][2]uint64, oobCap int, flags uint32) (recvResult, int, lxErrno) {
 	n := iovTotal(iovs)
+	if e, ok := g.vsynIO(d, false, d.nonblock.Load() || flags&lxMsgDontwait != 0); ok {
+		return recvResult{}, 0, e
+	}
 	r, e := g.recv(d, n, oobCap, flags)
 	if e != 0 {
 		return r, 0, e

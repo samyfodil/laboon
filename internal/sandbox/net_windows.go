@@ -109,6 +109,7 @@ type dsock struct {
 	shutRd   bool
 	shutWr   bool
 	soErr    lxErrno
+	syn      *synSent // a loopback connect whose SYN the down loopback dropped (loopConnect)
 	backlog  []*dsock
 	maxBack  int
 	acceptE  lxErrno   // the host's accept failed: the guest's next accept takes the error
@@ -297,14 +298,6 @@ func (g *dguest) waitOn(mu sync.Locker, ch <-chan struct{}, dl deadline) lxErrno
 	return 0
 }
 
-// deadlineOf is the end of a wait bounded by a socket timeout (0: none).
-func deadlineOf(t time.Duration) deadline {
-	if t <= 0 {
-		return 0
-	}
-	return deadlineIn(t)
-}
-
 func (g *dguest) creds() ucred {
 	var c ucred
 	g.withCreds(func(cr *creds) int64 {
@@ -457,6 +450,9 @@ func (s *dsock) close() {
 		return
 	}
 	s.closed = true
+	if s.syn != nil {
+		s.syn.stop()
+	}
 	rel := s.rx.drop()
 	if s.key != nil && n.names[s.key] == s {
 		delete(n.names, s.key)

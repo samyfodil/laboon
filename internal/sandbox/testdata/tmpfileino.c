@@ -3,9 +3,12 @@
 // through either is read through the other, st_nlink goes 0 -> 1 -> 2 and a
 // second linkat works; once its names are gone it cannot be linked again, an
 // O_TMPFILE|O_EXCL file is never linked (ENOENT), a link across mounts fails
-// EXDEV, and AT_EMPTY_PATH needs CAP_DAC_READ_SEARCH (ENOENT without).
+// EXDEV, before O_EXCL's ENOENT, and AT_EMPTY_PATH needs CAP_DAC_READ_SEARCH
+// (ENOENT without). A memfd lives on shmem's internal mount, so a link of it
+// anywhere fails EXDEV.
 #include "t.h"
 #include <linux/capability.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 
 static int dac_read_search(void) {
@@ -74,6 +77,7 @@ static void in(const char *dir, const char *other) {
     fd = open(dir, O_TMPFILE | O_EXCL | O_RDWR, 0600);
     CHECK(fd >= 0, "%s: O_TMPFILE|O_EXCL", dir);
     CHECK(lnk(fd, a) == ENOENT && access(a, F_OK) != 0, "%s: O_EXCL linkat", dir);
+    CHECK(lnk(fd, x) == EXDEV, "%s: O_EXCL across mounts: %d", dir, lnk(fd, x));
     errno = 0;
     CHECK(linkat(fd, "", AT_FDCWD, a, AT_EMPTY_PATH) != 0 && errno == ENOENT, "%s: O_EXCL AT_EMPTY_PATH", dir);
     close(fd);
@@ -89,6 +93,13 @@ static void in(const char *dir, const char *other) {
     }
     close(fd);
     unlink(a);
+
+    fd = memfd_create("tmpfileino", 0);
+    CHECK(fd >= 0 && write(fd, "m", 1) == 1, "memfd_create");
+    CHECK(lnk(fd, a) == EXDEV && access(a, F_OK) != 0, "%s: memfd linkat: %d", dir, lnk(fd, a));
+    r = linkat(fd, "", AT_FDCWD, a, AT_EMPTY_PATH) == 0 ? 0 : errno;
+    CHECK(r == (dac_read_search() ? EXDEV : ENOENT) && access(a, F_OK) != 0, "%s: memfd AT_EMPTY_PATH: %d", dir, r);
+    close(fd);
 }
 
 int main(int argc, char **argv) {

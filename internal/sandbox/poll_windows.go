@@ -68,6 +68,9 @@ func (s *dsock) pollMask() uint16 {
 		}
 		return m | pollOutSet
 	}
+	if s.syn != nil && s.syn.failed {
+		return m | s.syn.closedMask()
+	}
 	switch s.state {
 	case skConnecting:
 		return m

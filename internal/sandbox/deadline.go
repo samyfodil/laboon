@@ -24,6 +24,14 @@ func deadlineIn(d time.Duration) deadline {
 	return deadline(max(now+d, 1))
 }
 
+// deadlineOf is the end of a wait bounded by a socket timeout (0: none).
+func deadlineOf(t time.Duration) deadline {
+	if t <= 0 {
+		return 0
+	}
+	return deadlineIn(t)
+}
+
 // left is the time until dl, on the guest's clock.
 func (dl deadline) left() time.Duration { return time.Duration(dl) - monoNow() }
 

@@ -14,6 +14,15 @@
 //   address and ::1 off a loopback (EADDRNOTAVAIL), an address the link holds
 //   (EEXIST), a link without IPv6 (EINVAL, SIOCDIFADDR ENXIO) or with
 //   disable_ipv6 (EACCES), but takes one another link holds;
+// - a TCP connect to 127/8 while lo is down sends its SYN out of the down lo,
+//   which drops it: the socket stays in SYN_SENT (EINPROGRESS, then EALREADY;
+//   no poll event, no peer, nothing to accept; reads and writes EAGAIN)
+//   until a retransmission (1 s after it) finds lo up and connects, or is
+//   refused, which closes the socket: its poll has ERR until SO_ERROR takes
+//   ECONNREFUSED, a read ends, a write is EPIPE, and a connect ECONNABORTED;
+// - /proc/net/if_inet6 lists the namespace's IPv6 addresses (in no promised
+//   order), /proc/net/route the main table's IPv4 routes, among them each up
+//   link's prefix routes, and /proc/net/dev its links;
 // - RTM_GETADDR dumps IPv4's addresses (ifa_list order: primaries by scope,
 //   widest last, secondaries after) before IPv6's (each link's addr_list:
 //   by source scope, widest first, newest first within one), and a family
@@ -27,6 +36,7 @@
 #include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sched.h>
 #include <stdint.h>
 #include <sys/ioctl.h>
@@ -328,6 +338,69 @@ static void upAndDown(void) {
     CHECK(setFlags("lo", 1) == 0, "lo up again");
 }
 
+static int pollNow(int fd, int events, int ms) {
+    struct pollfd p = {fd, events, 0};
+    return poll(&p, 1, ms) < 0 ? -1 : p.revents;
+}
+
+static int soError(int fd) {
+    int e = -1;
+    socklen_t l = sizeof e;
+    getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &l);
+    return e;
+}
+
+// synSent: lo is up on entry and on return.
+static void synSent(void) {
+    socklen_t l;
+    struct sockaddr_storage s = sa("127.0.0.1", 7011, &l), closed = sa("127.0.0.1", 9, &l);
+    int ls = sock("127.0.0.1", SOCK_STREAM | SOCK_NONBLOCK);
+    CHECK(bind(ls, (void *)&s, l) == 0 && listen(ls, 4) == 0, "listen");
+    CHECK(setFlags("lo", 0) == 0, "lo down");
+    int c = sock("127.0.0.1", SOCK_STREAM | SOCK_NONBLOCK), c2 = sock("127.0.0.1", SOCK_STREAM);
+    int c3 = sock("127.0.0.1", SOCK_STREAM | SOCK_NONBLOCK);
+    CHECK(res(connect(c, (void *)&s, l)) == EINPROGRESS, "connect with lo down");
+    CHECK(pollNow(c, POLLIN | POLLOUT | POLLRDHUP, 0) == 0, "SYN_SENT poll %#x", pollNow(c, POLLIN | POLLOUT | POLLRDHUP, 0));
+    CHECK(soError(c) == 0, "SYN_SENT SO_ERROR");
+    CHECK(res(connect(c, (void *)&s, l)) == EALREADY, "connect again");
+    struct sockaddr_in me;
+    socklen_t ml = sizeof me;
+    CHECK(getpeername(c, (void *)&me, &ml) != 0 && errno == ENOTCONN, "SYN_SENT getpeername");
+    ml = sizeof me;
+    CHECK(getsockname(c, (void *)&me, &ml) == 0 && me.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && me.sin_port != 0,
+          "SYN_SENT getsockname");
+    CHECK(accept(ls, 0, 0) < 0 && errno == EAGAIN, "nothing to accept");
+    char b[4];
+    CHECK(read(c, b, 1) < 0 && errno == EAGAIN, "SYN_SENT read");
+    CHECK(send(c, "x", 1, MSG_NOSIGNAL) < 0 && errno == EAGAIN, "SYN_SENT send");
+    struct timeval tv = {0, 50000};
+    setsockopt(c2, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    CHECK(res(connect(c2, (void *)&s, l)) == EINPROGRESS, "blocking connect times out in progress");
+    CHECK(res(connect(c2, (void *)&s, l)) == EALREADY, "blocking connect again");
+    CHECK(res(connect(c3, (void *)&closed, l)) == EINPROGRESS, "connect to a closed port with lo down");
+    CHECK(setFlags("lo", 1) == 0, "lo up");
+    CHECK(pollNow(c, POLLOUT, 5000) == POLLOUT && soError(c) == 0, "a retransmission connects");
+    CHECK(pollNow(c2, POLLOUT, 5000) == POLLOUT && soError(c2) == 0, "the timed-out connect connects");
+    int a1 = accept(ls, 0, 0), a2 = accept(ls, 0, 0);
+    CHECK(a1 >= 0 && a2 >= 0, "accept both");
+    struct sockaddr_in p1;
+    socklen_t pl = sizeof p1;
+    getpeername(a1, (void *)&p1, &pl);
+    if (p1.sin_port != me.sin_port) {
+        int t = a1;
+        a1 = a2, a2 = t;
+    }
+    CHECK(send(c, "ping", 4, 0) == 4 && read(a1, b, 4) == 4 && !memcmp(b, "ping", 4), "connected");
+    int want = POLLIN | POLLOUT | POLLERR | POLLHUP | POLLRDHUP;
+    CHECK(pollNow(c3, POLLIN | POLLOUT | POLLRDHUP, 5000) == want, "refused poll %#x", pollNow(c3, POLLIN | POLLOUT | POLLRDHUP, 0));
+    CHECK(soError(c3) == ECONNREFUSED, "refused SO_ERROR");
+    CHECK(pollNow(c3, POLLIN | POLLOUT | POLLRDHUP, 0) == (want & ~POLLERR), "refused poll after SO_ERROR");
+    CHECK(read(c3, b, 1) == 0, "refused read");
+    CHECK(send(c3, "x", 1, MSG_NOSIGNAL) < 0 && errno == EPIPE, "refused send");
+    CHECK(res(connect(c3, (void *)&closed, l)) == ECONNABORTED, "refused connect again");
+    close(a1), close(a2), close(c), close(c2), close(c3), close(ls);
+}
+
 // localTable: in another new namespace, an IPv4 address on lo, down, makes
 // the local table, which holds that address but not 127/8.
 static void localTable(void) {
@@ -367,6 +440,57 @@ static void ioctl6(int d0) {
     CHECK(addr6(SIOCDIFADDR, d0, "2001:db8::7", 64) == ENXIO, "del below IPv6's MTU");
 }
 
+static int cmpstr(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+static void slurp(const char *p, char *b, int cap) {
+    int fd = open(p, O_RDONLY);
+    b[0] = 0;
+    if (fd >= 0) readall(fd, b, cap), close(fd);
+}
+
+// procNet checks /proc/net after order: d0 is down without IPv6, d1 up.
+static void procNet(int d1) {
+    char b[4096], want[2048], *lines[16];
+    slurp("/proc/net/if_inet6", b, sizeof b);
+    int n = 0;
+    for (char *t = strtok(b, "\n"); t && n < 16; t = strtok(NULL, "\n")) {
+        if (!strncmp(t, "fe80000000000000", 16) && strlen(t) > 32) memcpy(t, "fe80::ll                        ", 32);
+        if (strlen(t) > 44 && !strncmp(t + 42, "c0", 2)) t[42] = '8'; // IFA_F_TENTATIVE: DAD may not be done yet
+        lines[n++] = t;
+    }
+    qsort(lines, n, sizeof *lines, cmpstr);
+    char got[2048] = "";
+    for (int i = 0; i < n; i++) strcat(got, lines[i]), strcat(got, "\n");
+    snprintf(want, sizeof want,
+             "00000000000000000000000000000001 01 80 10 80       lo\n"
+             "20010db8000000000000000000000001 %02x 40 00 80       d1\n"
+             "20010db8000000000000000000000002 %02x 40 00 80       d1\n"
+             "20010db8000000000000000000000005 01 40 00 80       lo\n"
+             "fd000000000000000000000000000001 %02x 40 00 80       d1\n"
+             "fe80::ll                         %02x 40 20 80       d1\n"
+             "fec00000000000000000000000000001 %02x 40 40 80       d1\n",
+             d1, d1, d1, d1, d1);
+    CHECK(!strcmp(got, want), "if_inet6:\n%s want\n%s", got, want);
+
+    slurp("/proc/net/route", b, sizeof b);
+    char r[4][160];
+    snprintf(r[0], 160, "%-127s\n", "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT");
+    snprintf(r[1], 160, "%-127s\n", "d1\t0000000A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0");
+    snprintf(r[2], 160, "%-127s\n", "d1\t0000010A\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0");
+    snprintf(r[3], 160, "%-127s\n", "d1\t0000020A\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0");
+    snprintf(want, sizeof want, "%s%s%s%s", r[0], r[1], r[2], r[3]);
+    CHECK(!strcmp(b, want), "route:\n%s want\n%s", b, want);
+
+    slurp("/proc/net/dev", b, sizeof b);
+    got[0] = 0;
+    n = 0;
+    for (char *t = strtok(b, "\n"); t; t = strtok(NULL, "\n")) {
+        char name[32];
+        if (n++ >= 2 && sscanf(t, " %31[^:]:", name) == 1) strcat(got, name), strcat(got, " ");
+    }
+    CHECK(!strcmp(got, "lo d0 d1 "), "dev: %s", got);
+}
+
 static void order(int d1) {
     char b[1024], want[512];
     CHECK(add4(d1, "10.0.0.1", 24, RT_SCOPE_UNIVERSE) == 0, "add 10.0.0.1");
@@ -391,6 +515,7 @@ static void order(int d1) {
     CHECK(!strcmp(b, all), "AF_UNSPEC dump %s, want %s", b, all);
     dump(AF_PACKET, b, sizeof b);
     CHECK(!strcmp(b, all), "AF_PACKET dump %s, want %s", b, all);
+    procNet(d1);
 }
 
 int main(void) {
@@ -403,6 +528,7 @@ int main(void) {
     fresh();
     localTable();
     upAndDown();
+    synSent();
     nl = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
     CHECK(nl >= 0, "netlink socket");
     CHECK(dummy("d0") == 0 && dummy("d1") == 0, "dummies");

@@ -43,6 +43,9 @@ func (sockOps) poll(_ *dguest, d *dfile, w *waiter) (uint16, pollKind) {
 	if d.f == nil {
 		return pollDefaultMask, pollFixed
 	}
+	if m, ok := vsynPoll(d, w); ok {
+		return m, pollQueue
+	}
 	hw, ok := d.hostQueue(func() ([]hostSrc, hostLevelHint) { return sockSrcs(d), 0 })
 	if !ok {
 		return pollDefaultMask, pollFixed

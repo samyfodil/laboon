@@ -364,23 +364,6 @@ func (g *dguest) procSysKids() []pchild {
 	}
 }
 
-func procNet() *pnode {
-	return pdir(func() []pchild {
-		return []pchild{
-			{"if_inet6", pstr("")},
-			{"route", pstr("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT                                                       \n")},
-			{"dev", pstr("Inter-|   Receive                                                |  Transmit\n" +
-				" face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n" +
-				"    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n")},
-			{"tcp", pstr("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n")},
-			{"tcp6", pstr("  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n")},
-			{"udp", pstr("   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n")},
-			{"udp6", pstr("  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n")},
-			{"unix", pstr("Num       RefCount Protocol Flags    Type St Inode Path\n")},
-		}
-	})
-}
-
 // ---- /proc/<pid> -------------------------------------------------------------
 
 // procUsage gathers what stat/statm/status report about process p.
