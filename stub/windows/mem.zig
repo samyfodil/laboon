@@ -825,7 +825,7 @@ fn spanWithin(lo: u64, hi: u64, len: u64, reach: u64) ?u64 {
         var b = regs[i].hi;
         i += 1;
         while (i < nreg and regs[i].kind == .free and regs[i].lo == b and !areaStart(b)) : (i += 1) b = regs[i].hi;
-        if (b - a < len) continue;
+        if (b - a < len or (a >= stk_lo and a < stk_top)) continue;
         const t = if (b <= lo) b - len else if (a >= hi) a else continue;
         const span = @max(hi, t + len) - @min(lo, t);
         if (span < dist) {
@@ -3075,7 +3075,9 @@ fn heat(i: usize, page: u64, pc: u64) bool {
     }
     if (ta) |a| _ = applyStolen(a, page, aside, sc, nsites, null);
     const nx = placeExcl(aside, r.key, soff);
-    const m = splitView(i, page, page + PAGE) orelse {
+    // An island page the traps took (jitSiteWord) may have moved the view's
+    // index in the table.
+    const m = splitView(find(page), page, page + PAGE) orelse {
         dropOwn(page, page + PAGE, false);
         return false;
     };
@@ -3806,6 +3808,7 @@ fn rewritePage(page: u64, pc: u64) bool {
     const j = find(page);
     if (j == nreg or !emulated(j)) return false;
     const stack = regs[j].stack;
+    const prot = regs[j].prot; // j may move as trapSite takes island pages
     while (true) {
         if (!stack and !setProt(page, PAGE_READONLY)) return false;
         const src: [*]const u8 = @ptrFromInt(page);
@@ -3814,7 +3817,7 @@ fn rewritePage(page: u64, pc: u64) bool {
         const aa = areaArgs(ta);
         const rr = root.request(LC_ANON_SITES, .{ page, pc, 0, aa[0], aa[1], 0 });
         if (@as(i64, @bitCast(rr)) < 0) {
-            _ = setProt(page, winProt(regs[j].prot & ~PROT_EXEC));
+            _ = setProt(page, winProt(prot & ~PROT_EXEC));
             return false;
         }
         const r: usize = @intCast(rr & (ANON_STACK - 1));
