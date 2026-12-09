@@ -128,6 +128,8 @@ type ipcTunables struct {
 	shmMni, rmidForced      int
 	msgMax, msgMnb, msgMni  int
 	sem                     [4]int // SEMMSL, SEMMNS, SEMOPM, SEMMNI
+	// fs.mqueue's
+	mqQueuesMax, mqMsgMax, mqMsgsizeMax, mqMsgDefault, mqMsgsizeDefault int
 }
 
 func (fs *dfs) shmBudget() uint64 {
@@ -140,7 +142,8 @@ func (fs *dfs) shmBudget() uint64 {
 func (fs *dfs) ipcDefaults() ipcTunables {
 	all := fs.shmBudget()
 	return ipcTunables{shmMax: all, shmAll: all, shmUnit: 1, shmMni: shmMni,
-		msgMax: msgMax, msgMnb: msgMnb, msgMni: msgMni, sem: [4]int{semMsl, semMns, semOpm, semMni}}
+		msgMax: msgMax, msgMnb: msgMnb, msgMni: msgMni, sem: [4]int{semMsl, semMns, semOpm, semMni},
+		mqQueuesMax: mqDefaultQueues, mqMsgMax: mqDefaultMsg, mqMsgsizeMax: mqDefaultMsgsize, mqMsgDefault: mqDefaultMsg, mqMsgsizeDefault: mqDefaultMsgsize}
 }
 
 // shmAllBytes is SHMALL in bytes, saturating.
@@ -166,9 +169,9 @@ func shmPages(size, page uint64) uint64 { return (size + page - 1) / page }
 // segments (each a host file), semaphores and sets, queues, and queued
 // message bytes.
 type ipcUse struct {
-	shm                     uint64
-	segs, sems, sets, queue int
-	msg                     uint64
+	shm                          uint64
+	segs, sems, sets, queue, mqs int
+	msg                          uint64
 }
 
 // ipcPool is what every IPC namespace of a run takes from together, up to
@@ -181,7 +184,7 @@ type ipcPool struct {
 }
 
 func (fs *dfs) ipcCeiling() ipcUse {
-	return ipcUse{shm: fs.shmBudget(), segs: shmMni, sems: semMns, sets: semMni, queue: msgMni, msg: msgPool}
+	return ipcUse{shm: fs.shmBudget(), segs: shmMni, sems: semMns, sets: semMni, queue: msgMni, mqs: mqPoolQueues, msg: msgPool}
 }
 
 // take charges u to ns's run, if ns is live and u fits under the ceiling.
@@ -196,9 +199,9 @@ func (p *ipcPool) take(u, max ipcUse) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	n := p.used
-	n.shm, n.segs, n.sems, n.sets, n.queue, n.msg = n.shm+u.shm, n.segs+u.segs, n.sems+u.sems, n.sets+u.sets, n.queue+u.queue, n.msg+u.msg
+	n.shm, n.segs, n.sems, n.sets, n.queue, n.mqs, n.msg = n.shm+u.shm, n.segs+u.segs, n.sems+u.sems, n.sets+u.sets, n.queue+u.queue, n.mqs+u.mqs, n.msg+u.msg
 	if u.shm > 0 && n.shm > max.shm || u.segs > 0 && n.segs > max.segs || u.sems > 0 && n.sems > max.sems ||
-		u.sets > 0 && n.sets > max.sets || u.queue > 0 && n.queue > max.queue || u.msg > 0 && n.msg > max.msg {
+		u.sets > 0 && n.sets > max.sets || u.queue > 0 && n.queue > max.queue || u.mqs > 0 && n.mqs > max.mqs || u.msg > 0 && n.msg > max.msg {
 		return false
 	}
 	p.used = n
@@ -213,6 +216,7 @@ func (p *ipcPool) give(u ipcUse) {
 	p.used.sems -= u.sems
 	p.used.sets -= u.sets
 	p.used.queue -= u.queue
+	p.used.mqs -= u.mqs
 	p.used.msg -= u.msg
 }
 
@@ -223,18 +227,18 @@ type ucKey struct {
 	uid uint32
 }
 
-// shmLocks counts the locked segment pages charged to each user, and to the
-// creator of each user namespace above that user's, as Linux's
-// UCOUNT_RLIMIT_MEMLOCK counts (user_shm_lock).
-type shmLocks struct {
+// ucCharges counts what is charged to each user, and to the creator of each
+// user namespace above that user's, as Linux's per-user rlimit ucounts do:
+// the locked segment pages (UCOUNT_RLIMIT_MEMLOCK, user_shm_lock) or the
+// message queue bytes (UCOUNT_RLIMIT_MSGQUEUE).
+type ucCharges struct {
 	mu sync.Mutex
 	n  map[ucKey]uint64
 }
 
-// charge charges pages to u if it stays within limit pages, and within each
-// user namespace's memlock at the level above it, unless the caller holds
-// CAP_IPC_LOCK in the initial user namespace (any).
-func (l *shmLocks) charge(u ucKey, pages, limit uint64, any bool) bool {
+// charge charges pages to u if it stays within limit, and within each user
+// namespace's own limit (nsMax) at the level above it, unless any.
+func (l *ucCharges) charge(u ucKey, pages, limit uint64, any bool, nsMax func(*userNs) uint64) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !any {
@@ -242,7 +246,7 @@ func (l *shmLocks) charge(u ucKey, pages, limit uint64, any bool) bool {
 			return false
 		}
 		for ns := u.ns; ns != nil; ns = ns.parent {
-			if l.n[ucKey{ns.parent, ns.owner}]+pages > ns.memlock {
+			if l.n[ucKey{ns.parent, ns.owner}]+pages > nsMax(ns) {
 				return false
 			}
 		}
@@ -257,7 +261,7 @@ func (l *shmLocks) charge(u ucKey, pages, limit uint64, any bool) bool {
 	return true
 }
 
-func (l *shmLocks) uncharge(u ucKey, pages uint64) {
+func (l *ucCharges) uncharge(u ucKey, pages uint64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.take(u, pages)
@@ -266,7 +270,7 @@ func (l *shmLocks) uncharge(u ucKey, pages uint64) {
 	}
 }
 
-func (l *shmLocks) take(u ucKey, pages uint64) {
+func (l *ucCharges) take(u ucKey, pages uint64) {
 	if l.n[u] -= pages; l.n[u] == 0 {
 		delete(l.n, u)
 	}
@@ -335,6 +339,7 @@ type ipcNS struct {
 	id    int     // 0 is the run's; a CLONE_NEWIPC one's namespace id
 	owner *userNs // the user namespace it was made in, whose capabilities its checks need; nil is the initial one
 	refs  atomic.Int64
+	mq    *mqFS // its mqueue instance
 }
 
 // An IPC namespace lives while something holds it, as Linux's ipc_namespace
@@ -342,9 +347,12 @@ type ipcNS struct {
 // segment attached there. With its last holder it frees every segment, set
 // and queue it has (free_ipc_ns). The run's own lives until the run ends.
 
-func (fs *dfs) newIPCNS(id int, owner *userNs) *ipcNS {
+// newIPCNS makes an IPC namespace, its mqueue instance's root owned by uid
+// and gid, the creator's fs ids.
+func (fs *dfs) newIPCNS(id int, owner *userNs, uid, gid uint32) *ipcNS {
 	ns := &ipcNS{shm: map[int]*shmSeg{}, sem: map[int]*semSet{}, msg: map[int]*msgQueue{}, undo: map[*memProc]bool{},
 		lim: fs.ipcDefaults(), fs: fs, id: id, owner: owner}
+	ns.mq = newMqFS(ns, uid, gid)
 	for i := range ns.keys {
 		ns.keys[i] = map[int32]int{}
 	}
@@ -360,14 +368,15 @@ func (fs *dfs) newIPCNS(id int, owner *userNs) *ipcNS {
 
 // rootIPC is the run's IPC namespace, the initial user namespace's.
 func (fs *dfs) rootIPC() *ipcNS {
-	fs.ipcOnce.Do(func() { fs.ipcRoot = fs.newIPCNS(0, nil) })
+	fs.ipcOnce.Do(func() { fs.ipcRoot = fs.newIPCNS(0, nil, 0, 0) })
 	return fs.ipcRoot
 }
 
 // newChildIPC is a fresh IPC namespace made in user namespace owner, for
-// clone or unshare CLONE_NEWIPC; the caller holds fs.mu.
-func (fs *dfs) newChildIPC(owner *userNs) *ipcNS {
-	ns := fs.newIPCNS(fs.nextNsID, owner)
+// clone or unshare CLONE_NEWIPC by a process of fs ids uid and gid; the
+// caller holds fs.mu.
+func (fs *dfs) newChildIPC(owner *userNs, uid, gid uint32) *ipcNS {
+	ns := fs.newIPCNS(fs.nextNsID, owner, uid, gid)
 	fs.nextNsID++
 	return ns
 }
@@ -413,6 +422,7 @@ func (ns *ipcNS) free() {
 	ns.fs.ipcMu.Lock()
 	delete(ns.fs.ipcAll, ns)
 	ns.fs.ipcMu.Unlock()
+	ns.mq.nsGone()
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 	if ns.dead {
@@ -957,7 +967,7 @@ func (ns *ipcNS) shmctl(g *dguest, id int, cmd int64, buf uint64) int64 {
 		}
 		if s.perm.mode&shmLocked == 0 {
 			pages := shmPages(s.size, page)
-			if !ns.fs.memLock.charge(c.user, pages, rlimPages(c.memlock, page), c.lockAny) {
+			if !ns.fs.memLock.charge(c.user, pages, rlimPages(c.memlock, page), c.lockAny, func(u *userNs) uint64 { return u.memlock }) {
 				return sErr(lxENOMEM)
 			}
 			s.perm.mode |= shmLocked

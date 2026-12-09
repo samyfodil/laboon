@@ -246,6 +246,9 @@ func (g *dguest) create(ploc namespace.Loc, gp string, spec core.CreateSpec) (co
 	fs.mu.Lock()
 	spec.Uid, spec.Gid = g.ps.cred.fsuid, g.ps.cred.fsgid
 	fs.mu.Unlock()
+	if m := mqOf(ploc.FS); m != nil {
+		return g.mqCreate(m, ploc, path.Base(gp), spec)
+	}
 	if dfi, e := g.lstatLoc(ploc); e == 0 && dfi.Mode()&os.ModeSetgid != 0 {
 		_, spec.Gid, _ = g.ownerOf(dfi)
 	}

@@ -57,6 +57,9 @@ func (g *wguest) mapFile(dg *dguest, fd uint64) (*dfile, lxErrno) {
 	if d.fx.hasFlags && d.fx.oflags&lxOAccmod == lxOWronly {
 		return nil, lxEACCES
 	}
+	if d.mq != nil {
+		return nil, lxENODEV
+	}
 	if d.nonHost() { // a non-host regular file (in-memory, user-defined, network)
 		return d, 0
 	}

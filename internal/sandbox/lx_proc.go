@@ -57,10 +57,11 @@ type pstate struct {
 	start      time.Time
 	exitSignal int // signal the parent gets on exit; not SIGCHLD makes a "clone" child
 	execed     bool
-	forked     bool // its stub came from a fork, not an exec of the stub binary
-	shared     bool // a clone(CLONE_VM) child: a thread of its parent's stub, until it execs
-	hvf        bool // darwin: this process runs in the HVF (VM) stub, not the native one
-	rosetta    bool // darwin: this process runs in the Rosetta-hosted arm64 stub (Config.RosettaHost)
+	execs      uint64 // its successful execs, Linux's self_exec_id
+	forked     bool   // its stub came from a fork, not an exec of the stub binary
+	shared     bool   // a clone(CLONE_VM) child: a thread of its parent's stub, until it execs
+	hvf        bool   // darwin: this process runs in the HVF (VM) stub, not the native one
+	rosetta    bool   // darwin: this process runs in the Rosetta-hosted arm64 stub (Config.RosettaHost)
 
 	threads int            // live threads, the leader included
 	cloning int            // threads registered whose stub host thread is not yet spawned
@@ -639,6 +640,7 @@ func (g *dguest) execDone(t *execTarget) {
 	fs.mu.Lock()
 	ps := g.ps
 	ps.execed = true
+	ps.execs++
 	ps.comm = map[int]string{g.pid: commOf(t.comm)}
 	b := &t.b
 	ps.cred, ps.dumpable, ps.secure, ps.personality = b.cred, b.dumpable, b.secure, b.pers

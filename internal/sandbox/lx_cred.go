@@ -728,7 +728,7 @@ func (g *dguest) unshare(flags int64) int64 {
 	}
 	if flags&cloneNewUser != 0 {
 		if r := g.withCreds(func(c *creds) int64 {
-			u, e := g.dfs.newUserNs(c.userns, c, g.ps.rlim[8].cur)
+			u, e := g.dfs.newUserNs(c.userns, c, g.ps.rlim[8].cur, g.ps.rlim[rlimitMsgqueue].cur)
 			if e != 0 {
 				return sErr(e)
 			}
@@ -804,7 +804,7 @@ func (g *dguest) unshareNs(flags int64) {
 	if flags&lxCloneNewIpc != 0 {
 		// unshare(CLONE_NEWIPC) moves the caller into a new empty IPC
 		// namespace owned by its user namespace.
-		n.ipc = fs.newChildIPC(g.ps.cred.userns)
+		n.ipc = fs.newChildIPC(g.ps.cred.userns, g.ps.cred.fsuid, g.ps.cred.fsgid)
 	}
 	if flags&lxCloneNewNs != 0 {
 		// unshare(CLONE_NEWNS) moves the caller into a new mount namespace with

@@ -161,6 +161,9 @@ func (g *dguest) mmapFd(fd int64, shared, wshared, code bool) int64 {
 	if d.isZeroDev() {
 		return kindZero << 32
 	}
+	if d.mq != nil {
+		return sErr(lxENODEV)
+	}
 	if d.nonHost() {
 		// A non-host file (in-memory, user-defined, network): the guest never
 		// touches the real backing. A mapping maps the one per-vnode backing

@@ -742,7 +742,7 @@ func (g *dguest) describe(loc namespace.Loc, nf core.File, gp string) (*dfile, l
 		nf.Close()
 		return nil, lxENXIO // the name was given to a special since its lookup
 	}
-	d := &dfile{gp: gp, stub: -1, vf: nf, vn: loc.Node, fs: g.dfs, nfs: loc.FS, vmnt: loc.Mnt}
+	d := &dfile{gp: gp, stub: -1, vf: nf, vn: loc.Node, fs: g.dfs, nfs: loc.FS, vmnt: loc.Mnt, mq: mqInodeOf(loc)}
 	if hostBacked(nf) {
 		d.hf = nf
 	}

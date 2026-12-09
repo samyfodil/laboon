@@ -119,18 +119,18 @@ type dfs struct {
 	ns      *namespace.Namespace // the shared overlay view (no pseudo mounts); a guest uses its own g.ns built from fs.overlay
 	overlay core.FileSystem      // the overlay backend both ns and each guest's g.ns mount on /
 
-	term    termState
-	pst     procState // /proc, /sys, /dev
-	uts     utsState
-	ipcMu   sync.Mutex      // guards ipcAll
-	ipcAll  map[*ipcNS]bool // every IPC namespace not yet freed
-	ipcOnce sync.Once       // makes ipcRoot
-	ipcRoot *ipcNS          // the run's IPC namespace
-	ipcPool ipcPool         // what all its IPC namespaces' objects take
-	memLock shmLocks        // the segment pages SHM_LOCK charged to each user
-	ipcCap  uint64          // Config.MaxBytes, which also caps the segments' total
-	netOnce sync.Once
-	net     *dnet // sockets' shared state, set up on first use
+	term              termState
+	pst               procState // /proc, /sys, /dev
+	uts               utsState
+	ipcMu             sync.Mutex      // guards ipcAll
+	ipcAll            map[*ipcNS]bool // every IPC namespace not yet freed
+	ipcOnce           sync.Once       // makes ipcRoot
+	ipcRoot           *ipcNS          // the run's IPC namespace
+	ipcPool           ipcPool         // what all its IPC namespaces' objects take
+	memLock, msgQueue ucCharges       // the segment pages SHM_LOCK charged to each user
+	ipcCap            uint64          // Config.MaxBytes, which also caps the segments' total
+	netOnce           sync.Once
+	net               *dnet // sockets' shared state, set up on first use
 
 	anonOnce sync.Once       // makes anonFS
 	anonFS   core.FileSystem // the run-private layer unnamed files live on (anonFile)
@@ -963,6 +963,7 @@ type dfile struct {
 	pipe     *pipeObj  // set for a pipe end: both ends, for reopening via /proc/<pid>/fd
 	fifo     *fifoRv   // set for a named-pipe end: its open rendezvous, to drop its count on close
 	sk       *dsock    // set for a socket (f is the host socket)
+	mq       *mqInode  // set for a POSIX message queue
 	pid      int       // set for a pidfd: the process it refers to
 	px       *pidExit  // a pidfd's process exit
 	sf       *sigFile  // set for a signalfd (f is its readiness pipe)
@@ -1255,13 +1256,22 @@ func (g *dguest) dropFtable() {
 	g.ft.mu.Lock()
 	g.ft.refs--
 	last := g.ft.refs == 0
+	var flush []*dfile
 	if last {
 		for fd, d := range g.ft.fds {
 			delete(g.ft.fds, fd)
+			if d.mq != nil {
+				flush = append(flush, d)
+				d.refs.Add(1)
+			}
 			d.unref()
 		}
 	}
 	g.ft.mu.Unlock()
+	for _, d := range flush {
+		g.mqFlush(d)
+		d.unref()
+	}
 	if last {
 		g.dropPosixLocks(nil)
 	}
@@ -1285,6 +1295,9 @@ func (g *dguest) closeExec() {
 	}
 	g.ft.mu.Unlock()
 	for _, fd := range toDrop {
+		if d, ok := g.ft.get(fd); ok {
+			g.mqFlush(d)
+		}
 		g.ft.remove(fd)
 	}
 	syncStdio()
@@ -1711,6 +1724,7 @@ func (g *dguest) closeFd(fd int64) int64 {
 	if d.held() {
 		g.dropPosixLocks(d)
 	}
+	g.mqFlush(d)
 	last := d.refs.Load() == 1
 	if !g.ft.remove(int(fd)) {
 		return sErr(lxEBADF)

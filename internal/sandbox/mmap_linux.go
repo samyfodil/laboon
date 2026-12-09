@@ -667,6 +667,9 @@ func (g *dguest) mmapFile(a [6]uint64) (r int64) {
 	if a[2]&unix.PROT_EXEC != 0 && noExec {
 		return sErr(lxEPERM)
 	}
+	if d.mq != nil {
+		return sErr(lxENODEV)
+	}
 	if d.nonHost() {
 		return g.mmapVF(d, a) // a non-host regular file (in-memory, user-defined, network)
 	}

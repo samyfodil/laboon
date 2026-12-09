@@ -289,13 +289,17 @@ func (g *dguest) mount(srcAddr, tgtAddr, fsAddr, flags, dataAddr uint64) int64 {
 		data, _ := g.readCStr(dataAddr)
 		return g.mountMem(pt, data, src)
 	case "mqueue":
-		// It needs only a writable mount point here; the container workloads this
-		// serves do not exercise its object semantics.
-		backing, err := g.dfs.tmpLayer()
-		if err != nil {
-			return sErr(osErrno(err))
+		// The caller's IPC namespace's instance, whoever mounts it, so every
+		// mount of it there and mq_open show the same queues (mqueue_get_tree);
+		// its owner's CAP_SYS_ADMIN mounts it (mount_capable).
+		ns := g.ipc()
+		g.dfs.mu.Lock()
+		ok := g.ps.cred.nsCapable(ns.owner, capSysAdmin)
+		g.dfs.mu.Unlock()
+		if !ok {
+			return sErr(lxEPERM)
 		}
-		return g.mountOn(pt, mqueueFS{backing}, src, nil, nil)
+		return g.mountOn(pt, ns.mq, src, ns.mq.hold(), ns.mq.hold)
 	case "devpts":
 		return g.mountOn(pt, newPtsFS(g.term.newInst(), newAnonDev(), target), src, nil, nil)
 	case "proc":
@@ -1332,16 +1336,6 @@ func (fs *dfs) releaseOwned() {
 type tmpfsFS struct{ quota.Owned }
 
 func (tmpfsFS) fsType() uint64 { return tmpfsMagic }
-
-// mqueueFS is an mqueue mount: a writable directory with mqueue's statfs,
-// simple_statfs's.
-type mqueueFS struct{ hostfs.OwnedDir }
-
-func (mqueueFS) fsType() uint64 { return mqueueMagic }
-
-func (mqueueFS) StatFS(core.Node) (core.StatFS, error) {
-	return core.StatFS{Bsize: 4096, Type: mqueueMagic}, nil
-}
 
 // shmFS is the run's /dev/shm, shared by every guest: a sticky, world-writable
 // tmpfs, as the kernel's is.

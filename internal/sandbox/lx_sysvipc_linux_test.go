@@ -53,7 +53,7 @@ func TestIPCPoolShared(t *testing.T) {
 	fs := &dfs{nextNsID: 1}
 	g := &dguest{mp: newMemProc(os.Getpid()), dfs: fs, ps: &pstate{cred: rootCreds()}}
 	defer dropIPC(fs)
-	a, b := fs.newChildIPC(nil), fs.newChildIPC(nil)
+	a, b := fs.newChildIPC(nil, 0, 0), fs.newChildIPC(nil, 0, 0)
 	a.get()
 	for a.semget(g, 0, semMsl, ipcCreat|0o600) >= 0 {
 	}
@@ -73,7 +73,7 @@ func TestIPCCeiling(t *testing.T) {
 	fs := &dfs{nextNsID: 1}
 	g := &dguest{mp: newMemProc(os.Getpid()), dfs: fs, ps: &pstate{cred: rootCreds()}}
 	defer dropIPC(fs)
-	ns := fs.newChildIPC(nil)
+	ns := fs.newChildIPC(nil, 0, 0)
 	ns.get()
 	defer ns.put()
 	if e := ns.setSysctl("sem", 4096, fmt.Sprintf("%d %d %d %d", semMsl, 4*semMns, semOpm, semMni)); e != 0 {

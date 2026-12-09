@@ -29,10 +29,11 @@ const (
 	lxSetrlimit           = 164
 	lxGetrusage           = 165
 
-	rlimCount   = 16
-	rlimInf     = ^uint64(0)
-	rlimitStack = 3
-	rlimitNofil = 7
+	rlimCount      = 16
+	rlimInf        = ^uint64(0)
+	rlimitStack    = 3
+	rlimitNofil    = 7
+	rlimitMsgqueue = 12
 )
 
 // timerMax is the most POSIX timers a process holds, which RLIMIT_SIGPENDING
