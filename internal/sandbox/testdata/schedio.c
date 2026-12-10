@@ -2,6 +2,7 @@
 // context, the sizes /proc's links report, and an AF_UNIX connect to a full
 // backlog, as Linux 6.8. It starts as root; "privileged" is root of the
 // initial user namespace (CAP_SYS_NICE and CAP_SYS_RESOURCE there).
+// libc: musl
 #include "t.h"
 #include <stddef.h>
 #include <pthread.h>
@@ -82,6 +83,12 @@ static int tid(void) { return syscall(SYS_gettid); }
 static int waitOK(pid_t p) {
     int st;
     return waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+// exitOf is p's exit status, -1 if it did not exit.
+static int exitOf(pid_t p) {
+    int st;
+    return waitpid(p, &st, 0) == p && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
 // drop makes the caller uid 1001 with no capabilities.
@@ -489,11 +496,12 @@ static void backlog(void) {
         int s = unixSock(0);
         sndtimeo(s, 30000);
         write(ready[1], "r", 1);
-        _exit(!(connectTo(s, &a, sizeof a) == -1 && errno == ECONNREFUSED));
+        _exit(connectTo(s, &a, sizeof a) == 0 ? 255 : errno == ECONNREFUSED ? 0 : errno);
     }
     read(ready[0], &b, 1);
     close(l);
-    CHECK(waitOK(k), "closing the listener refuses the waiting connect");
+    int st = exitOf(k);
+    CHECK(st == 0, "closing the listener refuses the waiting connect: %s", st == 255 ? "it connected" : strerror(st));
     for (int i = 0; i < n; i++) close(c[i]);
     unlink(a.sun_path);
 
