@@ -31,8 +31,10 @@ const (
 	msNoexec      = 0x8
 	msNoatime     = 0x400
 	msNodiratime  = 0x800
+	msRelatime    = 0x200000
 	msStrictatime = 0x1000000
-	msMntFlags    = msNosuid | msNodev | msNoexec | msNoatime | msNodiratime | 0x200000 | msStrictatime // the per-mount flags it keeps: nosuid, nodev, noexec and the atime ones
+	msAtime       = msNoatime | msNodiratime | msRelatime | msStrictatime
+	msMntFlags    = msNosuid | msNodev | msNoexec | msAtime // the per-mount flags it keeps: nosuid, nodev, noexec and the atime ones
 	msRec         = 0x4000
 	msPrivate     = 0x40000
 	msSlave       = 0x80000
@@ -76,6 +78,54 @@ type dynMount struct {
 	unbindable bool
 	flags      uint64 // its per-mount flags (msMntFlags)
 	desc       mntDesc
+	// owner is the user namespace its superblock belongs to (s_user_ns),
+	// nil for the initial one.
+	owner *userNs
+	// lock is what a namespace less privileged than the one it was made in
+	// may not change (lockTree): the read-only, nosuid, nodev and noexec
+	// flags it had then (MNT_LOCK_*), its atime flags (lockAtime) and,
+	// lockMnt, the mount itself, which may not be unmounted or moved.
+	lock uint64
+}
+
+const (
+	lockAtime = 1 << 32
+	lockMnt   = 1 << 33
+)
+
+// lockTree locks m as Linux's lock_mnt_tree does for a mount a less
+// privileged mount namespace gets.
+func (m *dynMount) lockTree() {
+	m.lock |= lockAtime | lockMnt | m.flags&(msNosuid|msNodev|msNoexec)
+	if strings.HasPrefix(m.desc.opts, "ro") {
+		m.lock |= msRdonly
+	}
+}
+
+// lockedChange is whether giving m the read-only flag ro and per-mount flags
+// f clears a flag locked on it, or changes its locked atime flags (Linux's
+// can_change_locked_flags).
+func (m dynMount) lockedChange(ro bool, f uint64) bool {
+	if m.lock&msRdonly != 0 && !ro || m.lock&(msNosuid|msNodev|msNoexec)&^f != 0 {
+		return true
+	}
+	return m.lock&lockAtime != 0 && atimeOf(m.flags) != atimeOf(f)
+}
+
+// atimeOf is the atime behaviour the mount flags f give: relatime unless
+// noatime or strictatime.
+func atimeOf(f uint64) uint64 {
+	a := f & (msNoatime | msNodiratime)
+	if f&(msNoatime|msStrictatime) == 0 {
+		a |= msRelatime
+	}
+	return a
+}
+
+// sbNodev is whether the superblock of m opens no device: one of a user
+// namespace other than the initial one, but devpts (SB_I_NODEV).
+func (m dynMount) sbNodev() bool {
+	return m.owner != nil && m.desc.fstype != "devpts"
 }
 
 // mntSrc is what a new mount shows: its filesystem's type and source, or for
@@ -87,6 +137,7 @@ type mntSrc struct {
 	bindAt         namespace.Loc
 	rec            bool   // a recursive bind: the mounts below the source come too
 	root           string // the root mountinfo names, where it is not the filesystem's own
+	owner          *userNs
 }
 
 // pin holds the directory m is on. Another mount point cannot be renamed or
@@ -190,7 +241,10 @@ func (g *dguest) moveMount(srcAddr, tgtAddr uint64) int64 {
 	ns := g.mntns()
 	fs.dynMu.Lock()
 	oi := rootOf(fs.dynMounts, ns, old)
-	ms, e := fs.moveTree(fs.dynMounts, g.rootSpot(fs.dynMounts), oi, pt)
+	ms, e := fs.dynMounts, lxEINVAL
+	if oi < 0 || fs.dynMounts[oi].lock&lockMnt == 0 {
+		ms, e = fs.moveTree(fs.dynMounts, g.rootSpot(fs.dynMounts), oi, pt)
+	}
 	var unpin func()
 	moved := map[int]bool{}
 	if e == 0 {
@@ -274,7 +328,10 @@ func (g *dguest) mount(srcAddr, tgtAddr, fsAddr, flags, dataAddr uint64) int64 {
 	if err != nil {
 		return sErr(lxEFAULT)
 	}
-	src := mntSrc{fstype: fstype, source: "none", flags: flags}
+	g.dfs.mu.Lock()
+	own := g.cred.userns
+	g.dfs.mu.Unlock()
+	src := mntSrc{fstype: fstype, source: "none", flags: flags, owner: own}
 	if srcAddr != 0 {
 		if s, err := g.readCStr(srcAddr); err == nil && s != "" {
 			src.source = s
@@ -293,15 +350,29 @@ func (g *dguest) mount(srcAddr, tgtAddr, fsAddr, flags, dataAddr uint64) int64 {
 		// mount of it there and mq_open show the same queues (mqueue_get_tree);
 		// its owner's CAP_SYS_ADMIN mounts it (mount_capable).
 		ns := g.ipc()
-		g.dfs.mu.Lock()
-		ok := g.cred.nsCapable(ns.owner, capSysAdmin)
-		g.dfs.mu.Unlock()
-		if !ok {
+		if src.owner = ns.owner; !g.capableFs(capSysAdmin, src.owner) {
 			return sErr(lxEPERM)
 		}
 		return g.mountOn(pt, ns.mq, src, ns.mq.hold(), ns.mq.hold)
 	case "devpts":
 		return g.mountOn(pt, newPtsFS(g.term.newInst(), newAnonDev(), target), src, nil, nil)
+	case "proc", "sysfs", "cgroup2":
+		// The user namespace that owns the pid, network or cgroup namespace
+		// shown owns the superblock, and its CAP_SYS_ADMIN mounts it
+		// (mount_capable).
+		switch fstype {
+		case "proc":
+			src.owner = g.ps.ns.userns()
+		case "sysfs":
+			src.owner = g.dfs.netnsOwner(g.netns())
+		default:
+			src.owner = g.namespaces().cgns.userns()
+		}
+		if !g.capableFs(capSysAdmin, src.owner) {
+			return sErr(lxEPERM)
+		}
+	}
+	switch fstype {
 	case "proc":
 		f := newPnodeFS(g.procRoot(g.ps.ns), newAnonDev(), procMagic, target)
 		f.pidns = g.ps.ns
@@ -423,7 +494,21 @@ func (g *dguest) mountMem(pt namespace.Loc, data string, src mntSrc) int64 {
 	if !o.hasMode {
 		o.mode = 0o1777
 	}
-	if err := t.Root().SetAttr(core.AttrUpdate{Mode: &o.mode}); err != nil {
+	// The root belongs to the mounter's fsuid and fsgid unless uid= or gid=
+	// name ids of its user namespace (shmem_parse_one).
+	g.dfs.mu.Lock()
+	uid, gid, ok := g.cred.fsuid, g.cred.fsgid, true
+	if o.uid != nil {
+		uid, ok = g.cred.userns.kid(*o.uid, false)
+	}
+	if o.gid != nil && ok {
+		gid, ok = g.cred.userns.kid(*o.gid, true)
+	}
+	g.dfs.mu.Unlock()
+	if !ok {
+		return sErr(lxEINVAL)
+	}
+	if err := t.Root().SetAttr(core.AttrUpdate{Mode: &o.mode, Uid: &uid, Gid: &gid}); err != nil {
 		return sErr(osErrno(err))
 	}
 	return g.mountOn(pt, t, src, nil, nil)
@@ -442,8 +527,12 @@ func (g *dguest) remount(tgtAddr, flags, dataAddr uint64) int64 {
 	fs.dynMu.Lock()
 	i := g.remountTarget(fs.dynMounts, loc)
 	base := loc.FS
-	if i >= 0 && fs.dynMounts[i].mfs != nil {
-		base = fs.dynMounts[i].raw()
+	var m dynMount
+	if i >= 0 {
+		m = fs.dynMounts[i]
+		if m.mfs != nil {
+			base = m.raw()
+		}
 	}
 	fs.dynMu.Unlock()
 	t, tmp := base.(tmpfsFS)
@@ -452,6 +541,12 @@ func (g *dguest) remount(tgtAddr, flags, dataAddr uint64) int64 {
 		return 0
 	}
 	if !g.mayMount() {
+		return sErr(lxEPERM)
+	}
+	// As do_remount and do_reconfigure_mnt: no flag locked on the mount may
+	// go, and reconfiguring the superblock needs CAP_SYS_ADMIN over the user
+	// namespace it belongs to.
+	if i >= 0 && (m.lockedChange(flags&msRdonly != 0, remountFlags(m.flags, flags)) || flags&msBind == 0 && !g.capableFs(capSysAdmin, m.owner)) {
 		return sErr(lxEPERM)
 	}
 	if e := g.remountMount(loc, flags); e != 0 {
@@ -469,6 +564,16 @@ func (g *dguest) remount(tgtAddr, flags, dataAddr uint64) int64 {
 		return sErr(osErrno(err))
 	}
 	return 0
+}
+
+// remountFlags is the per-mount flags a remount with flags gives a mount whose
+// flags were old: those it names, with old's atime flags when it names none.
+func remountFlags(old, flags uint64) uint64 {
+	f := flags & msMntFlags
+	if f&msAtime == 0 {
+		f |= old & msAtime
+	}
+	return f
 }
 
 // remountTarget is the index of the mount of g's namespace, else of the root
@@ -529,7 +634,7 @@ func (g *dguest) remountMount(loc namespace.Loc, flags uint64) lxErrno {
 		fs.busy.mu.Unlock()
 		return lxEBUSY
 	}
-	ms[i].ro, ms[i].flags = ro, flags&msMntFlags
+	ms[i].ro, ms[i].flags = ro, remountFlags(ms[i].flags, flags)
 	var moved []fsMove
 	for j := range ms {
 		if j != i && (flags&msBind != 0 || ms[j].sb != ms[i].sb) {
@@ -654,12 +759,32 @@ func rewrap(ms []dynMount, i int) fsMove {
 // filesystem no mount shows any more is a detached mount's, whose flags went
 // with it: none.
 func (g *dguest) mountFlagsOf(loc namespace.Loc) uint64 {
-	fs := g.dfs
-	fs.dynMu.Lock()
-	ms := fs.dynMounts
-	fs.dynMu.Unlock()
+	m, _ := g.mountOf(loc)
+	return m.flags
+}
+
+// mountOf is the mount loc was found in, as mountFlagsOf finds it, and
+// whether there is one.
+func (g *dguest) mountOf(loc namespace.Loc) (dynMount, bool) {
+	ms := g.dfs.mountsNow()
 	if i := g.mountIn(ms, loc); i >= 0 {
-		return ms[i].flags
+		return ms[i], true
+	}
+	return dynMount{}, false
+}
+
+// fsMapped is EOVERFLOW unless the caller's fsuid and fsgid are ids of the
+// user namespace the superblock of the mount loc was found in belongs to, as
+// Linux's may_create needs of a new name (fsuidgid_has_mapping).
+func (g *dguest) fsMapped(loc namespace.Loc) lxErrno {
+	m, _ := g.mountOf(loc)
+	if m.owner == nil {
+		return 0
+	}
+	g.dfs.mu.Lock()
+	defer g.dfs.mu.Unlock()
+	if m.owner.view(g.cred.fsuid, false) == noID || m.owner.view(g.cred.fsgid, true) == noID {
+		return lxEOVERFLOW
 	}
 	return 0
 }
@@ -729,6 +854,15 @@ func (g *dguest) descRO(d *dfile) bool {
 	return i >= 0 && (ms[i].ro || ms[i].sbRO)
 }
 
+// descOwner is the user namespace the superblock d is on belongs to.
+func (g *dguest) descOwner(d *dfile) *userNs {
+	ms := g.dfs.mountsNow()
+	if i := g.descMount(ms, d); i >= 0 {
+		return ms[i].owner
+	}
+	return nil
+}
+
 // heldLoc is the location l, held since a walk found it, in the filesystem
 // its mount shows now: wrapped read-only while the mount or its superblock
 // is read-only, unwrapped once neither is, so a change through a descriptor
@@ -772,10 +906,11 @@ type tmpfsOpts struct {
 	mode          uint32
 	hasMode       bool
 	bytes, inodes *uint64
+	uid, gid      *uint32
 }
 
-// parseTmpfs reads a tmpfs mount's mode=, size=, nr_blocks= and nr_inodes=
-// options. A size is bytes with an optional k, m, g, t, p or e suffix, or a
+// parseTmpfs reads a tmpfs mount's mode=, uid=, gid=, size=, nr_blocks= and
+// nr_inodes= options. A size is bytes with an optional k, m, g, t, p or e suffix, or a
 // percentage of RAM; 0 is unlimited. Options it does not model are ignored.
 func parseTmpfs(data string) (tmpfsOpts, lxErrno) {
 	var o tmpfsOpts
@@ -791,6 +926,17 @@ func parseTmpfs(data string) (tmpfsOpts, lxErrno) {
 				return o, lxEINVAL
 			}
 			o.mode, o.hasMode = uint32(m)&0o7777, true
+		case "uid", "gid":
+			n, err := strconv.ParseUint(v, 10, 32)
+			if err != nil || n == uint64(noID) {
+				return o, lxEINVAL
+			}
+			id := uint32(n)
+			if k == "uid" {
+				o.uid = &id
+			} else {
+				o.gid = &id
+			}
 		case "size":
 			n, rest, ok := memparse(v)
 			if ok && rest == "%" {
@@ -906,7 +1052,7 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 	ms := slices.Clone(fs.dynMounts)
 	ns := g.mntns()
 	n := dynMount{at: cleanAbs(pt.Path), mfs: mfs, ns: ns, pt: pt, id: fs.newMntID(), root: "/", flags: src.flags & msMntFlags,
-		desc: mntDesc{fstype: src.fstype, source: src.source, super: "rw"}}
+		desc: mntDesc{fstype: src.fstype, source: src.source, super: "rw"}, owner: src.owner}
 	if src.bind == "" && src.flags&msRdonly != 0 {
 		// A new mount made read-only, the mount and its superblock; a bind
 		// ignores MS_RDONLY and keeps its source's, as Linux's do_loopback does.
@@ -916,7 +1062,7 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 	s := bindSource(ms, r, src)
 	if s >= 0 {
 		from := ms[s]
-		if from.unbindable {
+		if from.unbindable || !src.rec && lockedBelow(ms, s, src.bind) {
 			fs.dynMu.Unlock()
 			return fail(lxEINVAL)
 		}
@@ -927,6 +1073,7 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 		n.sb, n.root, n.group, n.master = from.sb, joinRel(from.root, rel), from.group, from.master
 		n.desc.fstype, n.desc.source, n.desc.super, n.desc.dev = from.desc.fstype, from.desc.source, from.desc.super, from.desc.dev
 		n.flags, n.ro, n.sbRO = from.flags, from.ro, from.sbRO // a bind keeps its source's per-mount flags
+		n.owner, n.lock = from.owner, from.lock&^lockMnt
 	}
 	if n.ro || n.sbRO {
 		n.mfs, n.rw = readonly.ReadOnly(mfs), mfs
@@ -1093,8 +1240,11 @@ func (fs *dfs) inheritMounts(parent, child int, userns *userNs) {
 		c.id, c.parent, c.ns, c.release = fs.newMntID(), ids[m.parent], child, m.keep()
 		c.pin()
 		ids[m.id] = c.id
-		if toSlave && c.group != 0 {
-			c.master, c.group = c.group, 0
+		if toSlave {
+			if c.group != 0 {
+				c.master, c.group = c.group, 0
+			}
+			c.lockTree()
 		}
 		dm = append(dm, c)
 	}
@@ -1265,6 +1415,10 @@ func (g *dguest) umount2(tgtAddr, flags uint64) int64 {
 	}
 	if idx >= 0 && fs.dynMounts[idx].base && fs.dynMounts[idx].at == fs.dynMounts[idx].home {
 		idx = -1 // a view's own mount where it puts it stays
+	}
+	if idx >= 0 && fs.dynMounts[idx].lock&lockMnt != 0 {
+		fs.dynMu.Unlock()
+		return sErr(lxEINVAL) // a mount a less privileged namespace got may not uncover what it covers
 	}
 	var dropped []dynMount
 	busy := false

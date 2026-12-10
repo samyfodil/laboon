@@ -305,6 +305,10 @@ func TestOwnerAttrs(t *testing.T) { runC(t, "ownerattr.c", "ALL OK") }
 // by its root id, and a write, truncate or chown drops it.
 func TestSetidExec(t *testing.T) { runC(t, "suidexec.c", "ALL OK") }
 
+// A superblock belongs to the user namespace it was made for, and a less
+// privileged mount namespace gets its mounts locked.
+func TestSuperblockUserns(t *testing.T) { runC(t, "suserns.c", "ALL OK") }
+
 // The auxv's AT_UID, AT_EUID, AT_GID and AT_EGID are the new image's ids and
 // AT_SECURE is set by a set-id exec, as root and as another user.
 func TestAuxIDs(t *testing.T) { runC(t, "auxids.c", "ALL OK") }

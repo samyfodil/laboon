@@ -1315,13 +1315,17 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 	g.dfs.mu.Unlock()
 	// A read-only mount is EROFS before an id the caller's user namespace
 	// does not map (EINVAL) or any of the inode's checks, as Linux's
-	// mnt_want_write precedes chown_common.
-	refuse := func(ro bool, cur lxStat) lxErrno {
+	// mnt_want_write precedes chown_common; an id the user namespace of the
+	// superblock does not map is EOVERFLOW before the owner checks
+	// (notify_change).
+	refuse := func(ro bool, cur lxStat, owner *userNs) lxErrno {
 		switch {
 		case ro:
 			return lxEROFS
 		case !named:
 			return lxEINVAL
+		case uid != noID && owner.view(uid, false) == noID, gid != noID && owner.view(gid, true) == noID:
+			return lxEOVERFLOW
 		}
 		return g.mayChown(cur, uid, gid)
 	}
@@ -1344,8 +1348,13 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 		if e != 0 {
 			return sErr(e)
 		}
-		fsys := d.mountLoc().FS
-		if e := refuse(fsys != nil && core.IsReadOnly(fsys), cur); e != 0 {
+		ml := d.mountLoc()
+		var owner *userNs
+		if ml.FS != nil {
+			m, _ := g.mountOf(ml)
+			owner = m.owner
+		}
+		if e := refuse(ml.FS != nil && core.IsReadOnly(ml.FS), cur, owner); e != 0 {
 			return sErr(e)
 		}
 		if u.Uid == nil && u.Gid == nil {
@@ -1367,7 +1376,8 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 		if ce != 0 {
 			return sErr(ce)
 		}
-		if e := refuse(core.IsReadOnly(loc.FS), cur); e != 0 {
+		m, _ := g.mountOf(loc)
+		if e := refuse(core.IsReadOnly(loc.FS), cur, m.owner); e != 0 {
 			return sErr(e)
 		}
 		perm, e := g.chownMode(cur)
@@ -1392,7 +1402,7 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 		return sErr(e)
 	}
 	cur := g.linuxStat(t.fi)
-	if e := refuse(g.descRO(d), cur); e != 0 {
+	if e := refuse(g.descRO(d), cur, g.descOwner(d)); e != 0 {
 		return sErr(e)
 	}
 	perm, e := g.chownMode(cur)
