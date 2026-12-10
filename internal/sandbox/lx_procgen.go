@@ -333,6 +333,7 @@ func (g *dguest) procSysKids() []pchild {
 			pchild{"nr_open", sysFile("1048576")},
 			pchild{"pipe-max-size", sysFile("1048576")},
 			pchild{"aio-max-nr", sysFile("65536")},
+			pchild{"binfmt_misc", pempty()},
 			pchild{"mqueue", dir(g.mqSysctls()...)},
 			pchild{"inotify", dir(
 				pchild{"max_user_watches", sysFile(strconv.Itoa(inMaxWatches))},
@@ -975,7 +976,7 @@ func fdinfo(p *dguest, in *pidns, fd int) []byte {
 
 // ---- /sys --------------------------------------------------------------------
 
-func sysRoot(cg *cgStore) *pnode {
+func sysRoot() *pnode {
 	h := hostCPUInfo()
 	dir := func(kids ...pchild) *pnode { return pdir(func() []pchild { return kids }) }
 	s := func(v string) *pnode { return pstr(v + "\n") }
@@ -1039,7 +1040,7 @@ func sysRoot(cg *cgStore) *pnode {
 				)},
 			)},
 		)},
-		pchild{"fs", dir(pchild{"cgroup", cgroupDir(cg)})},
+		pchild{"fs", dir(pchild{"cgroup", pempty()})},
 		pchild{"kernel", dir(
 			pchild{"mm", dir(
 				pchild{"transparent_hugepage", dir(

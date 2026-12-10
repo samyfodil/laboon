@@ -309,6 +309,10 @@ func TestSetidExec(t *testing.T) { runC(t, "suidexec.c", "ALL OK") }
 // privileged mount namespace gets its mounts locked.
 func TestSuperblockUserns(t *testing.T) { runC(t, "suserns.c", "ALL OK") }
 
+// A new user namespace mounts proc or sysfs only where one already shows the
+// whole filesystem.
+func TestMountTooRevealing(t *testing.T) { runC(t, "revealing.c", "ALL OK") }
+
 // The auxv's AT_UID, AT_EUID, AT_GID and AT_EGID are the new image's ids and
 // AT_SECURE is set by a set-id exec, as root and as another user.
 func TestAuxIDs(t *testing.T) { runC(t, "auxids.c", "ALL OK") }

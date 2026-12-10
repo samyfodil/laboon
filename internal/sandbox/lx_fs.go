@@ -86,6 +86,9 @@ type dfs struct {
 	nextGroup int
 	mntOwner  map[int]*userNs // on dynMu: the user namespace each mount namespace was made in, where it is not the initial one
 
+	baseMu sync.Mutex
+	bases  map[string]core.FileSystem // the instance each base pseudo mount is, which every guest's view of it shows (baseOf)
+
 	bindOnce sync.Once  // builds the Config.Mounts file binds once
 	binds    []dynMount // Config.Mounts host-directory binds (a host dir at a guest path), shared by every guest
 
@@ -354,6 +357,22 @@ func (fs *dfs) cgStore() *cgStore {
 	return fs.cgroups
 }
 
+// baseOf is the instance the base mount whose home is home is: f, the first
+// view of it made. Each guest's view shows that one (mounted), so a mount on
+// a directory in it is on that directory in every view.
+func (fs *dfs) baseOf(home string, f core.FileSystem) core.FileSystem {
+	fs.baseMu.Lock()
+	defer fs.baseMu.Unlock()
+	if b := fs.bases[home]; b != nil {
+		return b
+	}
+	if fs.bases == nil {
+		fs.bases = map[string]core.FileSystem{}
+	}
+	fs.bases[home] = f
+	return f
+}
+
 func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 	fs.ensureBinds(g.cfg.Mounts)
 	fs.dynMu.Lock()
@@ -368,21 +387,29 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 		ovDev = loc.Node
 	}
 	dev := &devFS{syn: g.devRoot(), ovFS: fs.overlay, ovDev: ovDev, dev: devDevtmp, born: time.Now().UnixNano()}
+	devOf := *dev
+	dev.of = fs.baseOf("/dev", &devOf).(*devFS)
+	// pseudo is the view of the base mount whose home is home that f is.
+	pseudo := func(home string, f *pnodeFS) *pnodeFS {
+		c := *f
+		f.of = fs.baseOf(home, &c).(*pnodeFS)
+		return f
+	}
 	// view is the filesystem of the base mount whose home is home, put at at.
 	view := func(home, at string) core.FileSystem {
 		switch home {
 		case "/proc":
 			f := newPnodeFS(g.procRoot(fs.initNs), devProc, procMagic, at)
 			f.pidns = fs.initNs
-			return f
+			return pseudo(home, f)
 		case "/sys":
-			return newPnodeFS(sysRoot(fs.cgStore()), devSys, sysfsMagic, at)
+			return pseudo(home, newPnodeFS(sysRoot(), devSys, sysfsMagic, at))
 		case cgRoot:
-			return newCgroupFS(fs.cgStore(), cgRoot, at)
+			return pseudo(home, newCgroupFS(fs.cgStore(), cgRoot, at))
 		case "/dev":
 			return dev
 		case "/dev/pts":
-			return newPtsFS(fs.term.baseInst(), devPts, at)
+			return pseudo(home, newPtsFS(fs.term.baseInst(), devPts, at))
 		}
 		return nil
 	}

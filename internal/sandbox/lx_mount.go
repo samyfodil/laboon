@@ -138,6 +138,71 @@ type mntSrc struct {
 	rec            bool   // a recursive bind: the mounts below the source come too
 	root           string // the root mountinfo names, where it is not the filesystem's own
 	owner          *userNs
+	lock           uint64 // the locked flags a new mount takes from a mount showing the same filesystem (tooRevealing)
+}
+
+// tooRevealing is Linux's mount_too_revealing for a new proc or sysfs mount
+// with flags in g's mount namespace. One that a user namespace other than the
+// initial one owns may mount it only where a mount of the same type already
+// shows the whole filesystem (mnt_already_visible): with flags as permissive
+// as the new ones, and no locked mount on it covering anything but a
+// permanently empty directory. The new mount keeps that mount's locked
+// read-only and atime flags, which lock is.
+func (g *dguest) tooRevealing(fstype string, flags uint64) (lock uint64, too bool) {
+	v := g.vns()
+	fs := g.dfs
+	ns := g.mntns()
+	fs.dynMu.Lock()
+	defer fs.dynMu.Unlock()
+	if fs.mntOwner[ns] == nil {
+		return 0, false
+	}
+	ms := fs.dynMounts
+next:
+	for _, m := range ms {
+		if m.ns != ns || m.desc.fstype != fstype || m.root != "/" {
+			continue
+		}
+		l := m.lock & (msRdonly | lockAtime)
+		if m.sbRO || strings.HasPrefix(m.desc.super, "ro") {
+			l |= msRdonly
+		}
+		if l&msRdonly != 0 && flags&msRdonly == 0 || l&lockAtime != 0 && atimeOf(m.flags) != atimeOf(flags&msMntFlags) {
+			continue
+		}
+		for _, c := range ms {
+			if c.ns == ns && c.parent == m.id && c.lock&lockMnt != 0 && !emptyMountPoint(v, m.id, c.at) {
+				continue next
+			}
+		}
+		return l, false
+	}
+	return 0, true
+}
+
+// emptyMountPoint is whether the directory at p in the mount id of v is one
+// that is always empty.
+func emptyMountPoint(v *namespace.Namespace, id int, p string) bool {
+	pm := v.ByID(id)
+	if pm == nil {
+		return false
+	}
+	rel, ok := below(p, pm.Path)
+	if !ok {
+		return false
+	}
+	n := pm.FS.Root()
+	for _, c := range strings.Split(strings.Trim(rel, "/"), "/") {
+		if c == "" {
+			continue
+		}
+		var err error
+		if n, err = pm.FS.Lookup(n, c); err != nil {
+			return false
+		}
+	}
+	pn, ok := readonly.UnwrapNode(n).(*pnodeNode)
+	return ok && pn.n != nil && pn.n.empty
 }
 
 // pin holds the directory m is on. Another mount point cannot be renamed or
@@ -322,7 +387,11 @@ func (g *dguest) mount(srcAddr, tgtAddr, fsAddr, flags, dataAddr uint64) int64 {
 		// filesystem, on the same confined backend and chokepoint; MS_REC
 		// takes the mounts below the source along (bindTree).
 		bfs, bn := g.bindable(src)
-		return g.mountOn(pt, bind.Bind(bfs, bn), mntSrc{bind: cleanAbs(src.Path), bindAt: src, flags: flags, rec: flags&msRec != 0}, nil, nil)
+		mfs := bind.Bind(bfs, bn)
+		if p, ok := bfs.(*pnodeFS); ok && p.magic == procMagic && bn.ID() == bfs.Root().ID() {
+			mfs = p // a whole proc shows each reader its own (forReader)
+		}
+		return g.mountOn(pt, mfs, mntSrc{bind: cleanAbs(src.Path), bindAt: src, flags: flags, rec: flags&msRec != 0}, nil, nil)
 	}
 	fstype, err := g.readCStr(fsAddr)
 	if err != nil {
@@ -371,6 +440,12 @@ func (g *dguest) mount(srcAddr, tgtAddr, fsAddr, flags, dataAddr uint64) int64 {
 		if !g.capableFs(capSysAdmin, src.owner) {
 			return sErr(lxEPERM)
 		}
+		if fstype != "cgroup2" {
+			var too bool
+			if src.lock, too = g.tooRevealing(fstype, flags); too {
+				return sErr(lxEPERM)
+			}
+		}
 	}
 	switch fstype {
 	case "proc":
@@ -378,7 +453,7 @@ func (g *dguest) mount(srcAddr, tgtAddr, fsAddr, flags, dataAddr uint64) int64 {
 		f.pidns = g.ps.ns
 		return g.mountOn(pt, f, src, nil, nil)
 	case "sysfs":
-		return g.mountOn(pt, newPnodeFS(sysRoot(g.cgStore()), devSys, sysfsMagic, target), src, nil, nil)
+		return g.mountOn(pt, newPnodeFS(sysRoot(), devSys, sysfsMagic, target), src, nil, nil)
 	case "cgroup2":
 		return g.mountOn(pt, newCgroupFS(g.cgStore(), g.cgroupMountRoot(), target), src, nil, nil)
 	case "overlay":
@@ -1075,6 +1150,7 @@ func (g *dguest) mountOn(at namespace.Loc, mfs core.FileSystem, src mntSrc, held
 		n.flags, n.ro, n.sbRO = from.flags, from.ro, from.sbRO // a bind keeps its source's per-mount flags
 		n.owner, n.lock = from.owner, from.lock&^lockMnt
 	}
+	n.lock |= src.lock
 	if n.ro || n.sbRO {
 		n.mfs, n.rw = readonly.ReadOnly(mfs), mfs
 	}

@@ -321,11 +321,6 @@ func (s *cgStore) change(w *dguest, gp string, create bool, mode uint32) lxErrno
 	return 0
 }
 
-// cgroupDir is the pnode the /sys/fs/cgroup mount and pseudoOpen resolve
-// through; both walk it with child/kids, which consult the shared store so a
-// created cgroup and its control files appear to every process.
-func cgroupDir(s *cgStore) *pnode { return s.dirNode(cgRoot) }
-
 func (s *cgStore) dirNode(gp string) *pnode {
 	return &pnode{
 		kind: pDir, perm: cgDirPerm, owned: true,
