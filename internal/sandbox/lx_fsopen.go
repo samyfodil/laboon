@@ -506,8 +506,10 @@ func (g *dguest) dirDesc(loc namespace.Loc, gp string) (*dfile, lxErrno) {
 // openRest opens gp, found as fi, which is no directory or FIFO.
 func (g *dguest) openRest(loc namespace.Loc, fi os.FileInfo, flags int64, wr bool) int64 {
 	gp := loc.Path
-	if fi.Mode()&os.ModeDevice != 0 && g.mountFlagsOf(loc)&msNodev != 0 {
-		return sErr(lxEACCES)
+	if fi.Mode()&os.ModeDevice != 0 {
+		if m, _ := g.mountOf(loc); m.flags&msNodev != 0 || m.sbNodev() {
+			return sErr(lxEACCES) // may_open_dev
+		}
 	}
 	if fi.Mode()&os.ModeCharDevice != 0 {
 		// A device node the guest made with mknod (a container runtime fills the
