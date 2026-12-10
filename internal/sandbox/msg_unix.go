@@ -8,6 +8,7 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -383,7 +384,9 @@ func (q queuedConns) drop() {
 		} else {
 			dropRights(c)
 		}
+		syscall.ForkLock.RLock()
 		unix.Close(c)
+		syscall.ForkLock.RUnlock()
 	}
 }
 

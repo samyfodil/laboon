@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"syscall"
 
 	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
@@ -62,10 +63,16 @@ func (hostStreamOps) release(d *dfile) {
 	d.closeHost()
 }
 
-// closeHost closes the host file a kind's description is served by.
+// closeHost closes the host file a kind's description is served by. A host
+// process being spawned holds a copy of every descriptor until it execs,
+// which would keep the object open past the guest's close (a listener still
+// taking connections, a pipe without its end of file), so the close waits
+// out a spawn in progress: spawns hold syscall.ForkLock exclusively.
 func (d *dfile) closeHost() {
 	if d.f != nil {
+		syscall.ForkLock.RLock()
 		d.f.Close()
+		syscall.ForkLock.RUnlock()
 	}
 }
 
