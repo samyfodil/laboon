@@ -8,6 +8,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// backlogFull is what Darwin's connect returns at a listener whose backlog is
+// full, which Linux makes wait.
+const backlogFull = unix.ECONNREFUSED
+
+// hostUnixBacklog is the backlog that lets as many connections queue as
+// Linux's backlog does: Darwin queues up to its backlog, Linux one more.
+func hostUnixBacklog(b int) int { return b + 1 }
+
 // bindUnix binds fd to a host path. Darwin's sun_path holds 103 bytes, and
 // the overlay's upper layer lives under a long temp dir, so a longer path is
 // bound at a short name and renamed into place (the socket stays reachable

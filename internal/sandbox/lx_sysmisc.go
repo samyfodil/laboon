@@ -147,7 +147,7 @@ func (g *dguest) setTaskIoprio(t *dguest, prio int) lxErrno {
 	if !is(tc.ruid, me.euid, me.ruid) && !me.nsCapable(nil, capSysNice) || !me.safeNice(tc) {
 		return lxEPERM
 	}
-	t.schedOf().ioprio = prio
+	t.schedOf().io.prio = prio
 	return 0
 }
 
@@ -163,7 +163,7 @@ func (g *dguest) ioprioGet(which, who int) int64 {
 		return sErr(e)
 	}
 	if which-1 == prioProcess {
-		return int64(ts[0].schedOf().ioprio)
+		return int64(ts[0].schedOf().io.prio)
 	}
 	best := -1
 	for _, t := range ts {
@@ -178,14 +178,14 @@ func (g *dguest) ioprioGet(which, who int) int64 {
 // __get_task_ioprio: one it set, else its scheduling's, the class by its
 // policy and the level by its nice value.
 func (s *schedState) ioprioOf() int {
-	if s.ioprio>>13 != ioprioClassNone {
-		return s.ioprio
+	if s.io.prio>>13 != ioprioClassNone {
+		return s.io.prio
 	}
 	class := ioprioClassBE
 	switch s.policy {
 	case schedIdle:
 		class = ioprioClassIdle
-	case schedFifo, schedRR:
+	case schedFifo, schedRR, schedDeadline:
 		class = ioprioClassRT
 	}
 	return class<<13 | (s.nice+20)/5

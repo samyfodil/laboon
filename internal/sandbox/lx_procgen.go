@@ -110,7 +110,7 @@ func (g *dguest) procGlobals(ns *pidns) []pchild {
 		{"version", pstr(fmt.Sprintf("Linux version %s (root@%s) (gcc (GCC) 13.2.0, GNU ld (GNU Binutils) 2.42) %s\n", utsRelease, utsNodename, utsVersion))},
 		{"cmdline", pstr("console=hvc0 root=/dev/vda rw\n")},
 		{"filesystems", pstr("nodev\tsysfs\nnodev\ttmpfs\nnodev\tbdev\nnodev\tproc\nnodev\tcgroup2\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\toverlay\n\text4\n")},
-		{"mounts", plink("self/mounts")},
+		{"mounts", symlink("self/mounts")},
 		{"swaps", pstr("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n")},
 		{"partitions", pstr("major minor  #blocks  name\n\n")},
 		{"diskstats", pstr("")},

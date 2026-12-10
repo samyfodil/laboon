@@ -234,12 +234,33 @@ const (
 	schedRR         = 2
 	schedBatch      = 3
 	schedIdle       = 5
+	schedDeadline   = 6
 	schedResetFork  = 0x40000000
 	prioProcess     = 0
 	prioPgrp        = 1
 	prioUser        = 2
 	capSysNice      = 23
 	affinityMaskLen = 8 // bytes: one long covers the host's CPUs
+	rlimitRtprio    = 14
+
+	lxSchedSetattr = 274
+	lxSchedGetattr = 275
+
+	schedFlagResetOnFork = 0x01
+	schedFlagReclaim     = 0x02
+	schedFlagDlOverrun   = 0x04
+	schedFlagKeepPolicy  = 0x08
+	schedFlagKeepParams  = 0x10
+	schedFlagUtilMin     = 0x20
+	schedFlagUtilMax     = 0x40
+	schedFlagAll         = 0x7f
+	schedFlagSugov       = 0x10000000
+	schedFlagUtilClamp   = schedFlagUtilMin | schedFlagUtilMax
+	schedDLFlags         = schedFlagReclaim | schedFlagDlOverrun | schedFlagSugov
+
+	schedAttrSize0 = 48 // SCHED_ATTR_SIZE_VER0
+	schedAttrSize  = 56 // sizeof(struct sched_attr)
+	uclampMax      = 1024
 )
 
 type schedState struct {
@@ -247,8 +268,16 @@ type schedState struct {
 	policy    int
 	prio      int
 	resetFork bool
-	ioprio    int
+	dl        [3]uint64 // SCHED_DEADLINE runtime, deadline, period
+	dlFlags   uint64
+	util      [2]uint32 // requested utilization clamps (uclamp_req): min, max
+	utilSet   [2]bool   // set by the task, not a default
+	io        *ioContext
 }
+
+// ioContext is Linux's io_context as far as the I/O priority goes: a CLONE_IO
+// child shares its creator's, any other has a copy.
+type ioContext struct{ prio int }
 
 func hostCPUMask() uint64 {
 	n := runtime.NumCPU()
@@ -258,7 +287,9 @@ func hostCPUMask() uint64 {
 	return uint64(1)<<n - 1
 }
 
-func defaultSched() schedState { return schedState{} }
+func defaultSched() schedState {
+	return schedState{util: [2]uint32{0, uclampMax}, io: &ioContext{}}
+}
 
 // schedOf is g's scheduling state: a thread's own, the leader's its
 // process's. The caller holds dfs.mu.
@@ -284,56 +315,83 @@ func (g *dguest) taskOf(tid int) (*dguest, lxErrno) {
 	return nil, lxESRCH
 }
 
-// schedFor is the scheduling state of task pid in g's pid namespace (0 = the
-// caller); a zombie process's is its leader's. The caller holds dfs.mu.
-func (g *dguest) schedFor(pid int) (*schedState, lxErrno) {
-	if t, e := g.taskOf(pid); e == 0 {
-		return t.schedOf(), 0
-	}
-	if p := g.dfs.pt[g.ps.ns.globalOf(pid)]; pid > 0 && p != nil {
-		return &p.sched, 0
-	}
-	return nil, lxESRCH
+// schedTask is a task the sched_* calls name: its scheduling state, its
+// credentials and its process's limits.
+type schedTask struct {
+	s    *schedState
+	cred *creds
+	rlim *[rlimCount]rlimit
 }
 
-// forked is the child's copy; SCHED_RESET_ON_FORK drops a real-time policy
-// and a negative nice.
-func (s schedState) forked() schedState {
+// schedFor is task pid in g's pid namespace (0 = the caller); a zombie
+// process is its leader. The caller holds dfs.mu.
+func (g *dguest) schedFor(pid int) (schedTask, lxErrno) {
+	if t, e := g.taskOf(pid); e == 0 {
+		return schedTask{t.schedOf(), t.cred, &t.ps.rlim}, 0
+	}
+	if p := g.dfs.pt[g.ps.ns.globalOf(pid)]; pid > 0 && p != nil {
+		return schedTask{&p.sched, &p.cred, &p.rlim}, 0
+	}
+	return schedTask{}, lxESRCH
+}
+
+// forked is the state of a task cloned with flags, as Linux's sched_fork,
+// uclamp_fork and copy_io: SCHED_RESET_ON_FORK takes a real-time or deadline
+// policy back to SCHED_OTHER at nice 0, else a negative nice to 0, and the
+// clamps to their defaults; the I/O context is shared under CLONE_IO.
+func (s schedState) forked(flags uint64) schedState {
 	if s.resetFork {
-		if s.policy == schedFifo || s.policy == schedRR {
-			s.policy, s.prio = schedOther, 0
-		}
-		if s.nice < 0 {
+		if rtPolicy(s.policy) || s.policy == schedDeadline {
+			s.policy, s.prio, s.nice, s.dl, s.dlFlags = schedOther, 0, 0, [3]uint64{}, 0
+		} else if s.nice < 0 {
 			s.nice = 0
 		}
+		s.util, s.utilSet = [2]uint32{0, uclampMax}, [2]bool{}
 		s.resetFork = false
+	}
+	if flags&cloneIO == 0 {
+		s.io = &ioContext{prio: s.io.prio}
 	}
 	return s
 }
+
+func rtPolicy(p int) bool   { return p == schedFifo || p == schedRR }
+func fairPolicy(p int) bool { return p == schedOther || p == schedBatch }
 
 func prioRange(policy int) (lo, hi int, ok bool) {
 	switch policy {
 	case schedFifo, schedRR:
 		return 1, 99, true
-	case schedOther, schedBatch, schedIdle:
+	case schedOther, schedBatch, schedIdle, schedDeadline:
 		return 0, 0, true
 	}
 	return 0, 0, false
 }
 
-func (g *dguest) readParam(addr uint64) (int, lxErrno) {
-	if addr == 0 {
-		return 0, lxEINVAL
-	}
+// schedAttr is Linux's struct sched_attr; policy -1 keeps the task's
+// (SETPARAM_POLICY).
+type schedAttr struct {
+	policy int
+	flags  uint64
+	nice   int
+	prio   uint32
+	dl     [3]uint64
+	util   [2]uint32
+}
+
+func (g *dguest) readParam(addr uint64) (uint32, lxErrno) {
 	b, err := g.readMem(addr, 4)
 	if err != nil {
 		return 0, lxEFAULT
 	}
-	return int(int32(le32(b))), 0
+	return le32(b), 0
 }
 
-func (g *dguest) schedSetscheduler(pid int, policy int64, paramAddr uint64, keepPolicy bool) int64 {
-	if pid < 0 {
+// schedSetscheduler is sched_setscheduler, or sched_setparam (policy -1), as
+// Linux's do_sched_setscheduler and _sched_setscheduler: the target's nice
+// stays, and SCHED_RESET_ON_FORK in the policy is the flag.
+func (g *dguest) schedSetscheduler(pid int, policy int, paramAddr uint64) int64 {
+	if paramAddr == 0 || pid < 0 {
 		return sErr(lxEINVAL)
 	}
 	prio, e := g.readParam(paramAddr)
@@ -343,28 +401,279 @@ func (g *dguest) schedSetscheduler(pid int, policy int64, paramAddr uint64, keep
 	fs := g.dfs
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	s, e := g.schedFor(pid)
+	t, e := g.schedFor(pid)
 	if e != 0 {
 		return sErr(e)
 	}
-	reset := s.resetFork
-	if keepPolicy {
-		policy = int64(s.policy)
-	} else {
-		if policy < 0 {
-			return sErr(lxEINVAL)
-		}
-		reset = policy&schedResetFork != 0
-		policy &^= schedResetFork
+	a := schedAttr{policy: policy, prio: prio, nice: t.s.nice}
+	if policy >= 0 && policy&schedResetFork != 0 {
+		a.flags, a.policy = schedFlagResetOnFork, policy&^schedResetFork
 	}
-	lo, hi, ok := prioRange(int(policy))
-	if !ok || prio < lo || prio > hi {
+	return sErr(g.setSched(t, a))
+}
+
+// setSched is Linux's __sched_setscheduler for a user's call: a's own
+// checks, then user_check_sched_setscheduler's (which CAP_SYS_NICE
+// overrides) and cap_safe_nice's, then the change. The caller holds dfs.mu.
+func (g *dguest) setSched(t schedTask, a schedAttr) lxErrno {
+	s := t.s
+	policy, reset := a.policy, a.flags&schedFlagResetOnFork != 0
+	if policy < 0 {
+		policy, reset = s.policy, s.resetFork
+	} else if _, _, ok := prioRange(policy); !ok {
+		return lxEINVAL
+	}
+	if a.flags&^(schedFlagAll|schedFlagSugov) != 0 || a.prio > 99 {
+		return lxEINVAL
+	}
+	if policy == schedDeadline && !checkDL(a) || rtPolicy(policy) != (a.prio != 0) {
+		return lxEINVAL
+	}
+	if !g.cred.nsCapable(nil, capSysNice) && !g.schedAllowed(t, a, policy, reset) {
+		return lxEPERM
+	}
+	if a.flags&schedFlagSugov != 0 {
+		return lxEINVAL
+	}
+	if !g.cred.safeNice(t.cred) {
+		return lxEPERM
+	}
+	if a.flags&schedFlagUtilClamp != 0 && !s.uclampValid(a) {
+		return lxEINVAL
+	}
+	s.resetFork = reset
+	if policy == s.policy && a.flags&schedFlagUtilClamp == 0 &&
+		!(fairPolicy(policy) && a.nice != s.nice) &&
+		!(rtPolicy(policy) && int(a.prio) != s.prio) &&
+		!(policy == schedDeadline && (a.dl != s.dl || a.flags&schedDLFlags != s.dlFlags)) {
+		return 0
+	}
+	if a.flags&schedFlagKeepParams == 0 {
+		s.policy = policy
+		switch {
+		case policy == schedDeadline:
+			s.dl, s.dlFlags = a.dl, a.flags&schedDLFlags
+			if s.dl[2] == 0 {
+				s.dl[2] = s.dl[1]
+			}
+		case fairPolicy(policy):
+			s.nice = a.nice
+		}
+		s.prio = int(a.prio)
+	}
+	s.setUclamp(a)
+	return 0
+}
+
+// schedAllowed is Linux's user_check_sched_setscheduler short of the
+// CAP_SYS_NICE that overrides it: a nice or real-time priority within the
+// target's RLIMIT_NICE and RLIMIT_RTPRIO, no SCHED_DEADLINE, SCHED_IDLE
+// left only as RLIMIT_NICE would allow its nice, a target g's effective uid
+// owns (check_same_owner), and SCHED_RESET_ON_FORK kept.
+func (g *dguest) schedAllowed(t schedTask, a schedAttr, policy int, reset bool) bool {
+	s := t.s
+	rtprio := t.rlim[rlimitRtprio].cur
+	niceOK := func(nice int) bool { return uint64(20-nice) <= t.rlim[rlimitNice].cur }
+	switch {
+	case fairPolicy(policy) && a.nice < s.nice && !niceOK(a.nice):
+	case rtPolicy(policy) && policy != s.policy && rtprio == 0:
+	case rtPolicy(policy) && int(a.prio) > s.prio && uint64(a.prio) > rtprio:
+	case policy == schedDeadline:
+	case s.policy == schedIdle && policy != schedIdle && !niceOK(s.nice):
+	case !is(g.cred.euid, t.cred.euid, t.cred.ruid):
+	case s.resetFork && !reset:
+	default:
+		return true
+	}
+	return false
+}
+
+// checkDL is Linux's __checkparam_dl: runtime <= deadline <= period (the
+// deadline when 0), the runtime at least 1024 ns, the period between the
+// default sched_deadline_period_min_us and _max_us.
+func checkDL(a schedAttr) bool {
+	if a.flags&schedFlagSugov != 0 {
+		return true
+	}
+	runtime, deadline, period := a.dl[0], a.dl[1], a.dl[2]
+	if deadline == 0 || runtime < 1<<10 || deadline&(1<<63) != 0 || period&(1<<63) != 0 {
+		return false
+	}
+	if period == 0 {
+		period = deadline
+	}
+	return period >= deadline && deadline >= runtime && period >= 100_000 && period <= (1<<22)*1000
+}
+
+// uclampValid is Linux's uclamp_validate: each clamp given is at most 1024,
+// or -1 for its default, and the minimum is not above the maximum.
+func (s *schedState) uclampValid(a schedAttr) bool {
+	lo, hi := int64(s.util[0]), int64(s.util[1])
+	if a.flags&schedFlagUtilMin != 0 {
+		lo = int64(int32(a.util[0]))
+		if lo+1 > uclampMax+1 || lo < -1 {
+			return false
+		}
+	}
+	if a.flags&schedFlagUtilMax != 0 {
+		hi = int64(int32(a.util[1]))
+		if hi+1 > uclampMax+1 || hi < -1 {
+			return false
+		}
+	}
+	return lo == -1 || hi == -1 || lo <= hi
+}
+
+// setUclamp is Linux's __setscheduler_uclamp: a clamp the task did not set,
+// or one set to -1, takes its default (a real-time or deadline task's minimum
+// is 1024), then a's given ones apply.
+func (s *schedState) setUclamp(a schedAttr) {
+	rt := rtPolicy(s.policy) || s.policy == schedDeadline
+	flag := [2]uint64{schedFlagUtilMin, schedFlagUtilMax}
+	for id := range 2 {
+		given := a.flags&flag[id] != 0
+		if a.flags&schedFlagUtilClamp == 0 && !s.utilSet[id] || given && a.util[id] == ^uint32(0) {
+			s.util[id], s.utilSet[id] = uint32(uclampMax*id), false
+			if rt && id == 0 {
+				s.util[id] = uclampMax
+			}
+		}
+		if given && a.util[id] != ^uint32(0) {
+			s.util[id], s.utilSet[id] = a.util[id], true
+		}
+	}
+}
+
+// params fills a with s's parameters as Linux's get_params: a deadline
+// task's, a real-time one's priority, anyone else's nice.
+func (s *schedState) params(a *schedAttr) {
+	switch {
+	case s.policy == schedDeadline:
+		a.prio, a.dl = uint32(s.prio), s.dl
+		a.flags = a.flags&^schedDLFlags | s.dlFlags
+	case rtPolicy(s.policy):
+		a.prio = uint32(s.prio)
+	default:
+		a.nice = s.nice
+	}
+}
+
+// schedSetattr is sched_setattr, as Linux's: the attribute's size rules
+// (sched_copy_attr), then SCHED_FLAG_KEEP_POLICY and _KEEP_PARAMS take the
+// target's own.
+func (g *dguest) schedSetattr(pid int, addr uint64, flags uint32) int64 {
+	if addr == 0 || pid < 0 || flags != 0 {
 		return sErr(lxEINVAL)
 	}
-	if hi > 0 && !g.cred.nsCapable(nil, capSysNice) {
-		return sErr(lxEPERM)
+	a, e := g.readSchedAttr(addr)
+	if e != 0 {
+		return sErr(e)
 	}
-	s.policy, s.prio, s.resetFork = int(policy), prio, reset
+	if a.policy < 0 {
+		return sErr(lxEINVAL)
+	}
+	if a.flags&schedFlagKeepPolicy != 0 {
+		a.policy = -1
+	}
+	fs := g.dfs
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	t, e := g.schedFor(pid)
+	if e != 0 {
+		return sErr(e)
+	}
+	if a.flags&schedFlagKeepParams != 0 {
+		t.s.params(&a)
+	}
+	return sErr(g.setSched(t, a))
+}
+
+// readSchedAttr reads a struct sched_attr as Linux's sched_copy_attr: a size
+// of 0 is the first version's, one outside [48, 4096] or with nonzero bytes
+// past the kernel's struct is E2BIG (the kernel's size written back), the
+// clamps need the second version, and the nice is clamped to [-20, 19].
+func (g *dguest) readSchedAttr(addr uint64) (schedAttr, lxErrno) {
+	b, err := g.readMem(addr, 4)
+	if err != nil {
+		return schedAttr{}, lxEFAULT
+	}
+	size := int(le32(b))
+	if size == 0 {
+		size = schedAttrSize0
+	}
+	tooBig := func() (schedAttr, lxErrno) {
+		var w [4]byte
+		put32(w[:], schedAttrSize)
+		if g.writeMem(addr, w[:]) != nil {
+			return schedAttr{}, lxEFAULT
+		}
+		return schedAttr{}, lxE2BIG
+	}
+	if size < schedAttrSize0 || size > 4096 {
+		return tooBig()
+	}
+	b, err = g.readMem(addr, size)
+	if err != nil {
+		return schedAttr{}, lxEFAULT
+	}
+	for _, c := range b[min(size, schedAttrSize):] {
+		if c != 0 {
+			return tooBig()
+		}
+	}
+	var k [schedAttrSize]byte
+	copy(k[:], b)
+	a := schedAttr{
+		policy: int(int32(le32(k[4:]))),
+		flags:  le64(k[8:]),
+		nice:   max(-20, min(19, int(int32(le32(k[16:]))))),
+		prio:   le32(k[20:]),
+		dl:     [3]uint64{le64(k[24:]), le64(k[32:]), le64(k[40:])},
+		util:   [2]uint32{le32(k[48:]), le32(k[52:])},
+	}
+	if a.flags&schedFlagUtilClamp != 0 && size < schedAttrSize {
+		return schedAttr{}, lxEINVAL
+	}
+	return a, 0
+}
+
+// schedGetattr is sched_getattr: the policy, SCHED_FLAG_RESET_ON_FORK, the
+// parameters get_params reports and the clamps, written in the caller's size
+// up to the kernel's, which the size field then holds.
+func (g *dguest) schedGetattr(pid int, addr uint64, usize, flags uint32) int64 {
+	if addr == 0 || pid < 0 || usize > 4096 || usize < schedAttrSize0 || flags != 0 {
+		return sErr(lxEINVAL)
+	}
+	fs := g.dfs
+	fs.mu.Lock()
+	t, e := g.schedFor(pid)
+	if e != 0 {
+		fs.mu.Unlock()
+		return sErr(e)
+	}
+	s := *t.s
+	fs.mu.Unlock()
+	a := schedAttr{policy: s.policy}
+	if s.resetFork {
+		a.flags = schedFlagResetOnFork
+	}
+	s.params(&a)
+	a.flags &= schedFlagAll
+	n := min(int(usize), schedAttrSize)
+	var k [schedAttrSize]byte
+	put32(k[0:], uint32(n))
+	put32(k[4:], uint32(a.policy))
+	put64(k[8:], a.flags)
+	put32(k[16:], uint32(int32(a.nice)))
+	put32(k[20:], a.prio)
+	put64(k[24:], a.dl[0])
+	put64(k[32:], a.dl[1])
+	put64(k[40:], a.dl[2])
+	put32(k[48:], s.util[0])
+	put32(k[52:], s.util[1])
+	if g.writeMem(addr, k[:n]) != nil {
+		return sErr(lxEFAULT)
+	}
 	return 0
 }
 
@@ -375,18 +684,23 @@ func (g *dguest) schedGet(pid int, f func(s schedState) int64) int64 {
 	fs := g.dfs
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	s, e := g.schedFor(pid)
+	t, e := g.schedFor(pid)
 	if e != 0 {
 		return sErr(e)
 	}
-	return f(*s)
+	return f(*t.s)
 }
 
 func (g *dguest) schedGetparam(pid int, addr uint64) int64 {
 	if addr == 0 {
 		return sErr(lxEINVAL)
 	}
-	prio := g.schedGet(pid, func(s schedState) int64 { return int64(s.prio) })
+	prio := g.schedGet(pid, func(s schedState) int64 {
+		if rtPolicy(s.policy) {
+			return int64(s.prio)
+		}
+		return 0
+	})
 	if prio < 0 {
 		return prio
 	}
@@ -575,10 +889,17 @@ func init() {
 		return g.setpriority(int(int32(a[0])), int(int32(a[1])), int(int32(a[2])))
 	}
 	syscalls[lxSchedSetscheduler] = func(g *dguest, a [6]uint64) int64 {
-		return g.schedSetscheduler(int(int32(a[0])), int64(int32(a[1])), a[2], false)
+		if int32(a[1]) < 0 {
+			return sErr(lxEINVAL)
+		}
+		return g.schedSetscheduler(int(int32(a[0])), int(int32(a[1])), a[2])
 	}
-	syscalls[lxSchedSetparam] = func(g *dguest, a [6]uint64) int64 {
-		return g.schedSetscheduler(int(int32(a[0])), 0, a[1], true)
+	syscalls[lxSchedSetparam] = func(g *dguest, a [6]uint64) int64 { return g.schedSetscheduler(int(int32(a[0])), -1, a[1]) }
+	syscalls[lxSchedSetattr] = func(g *dguest, a [6]uint64) int64 {
+		return g.schedSetattr(int(int32(a[0])), a[1], uint32(a[2]))
+	}
+	syscalls[lxSchedGetattr] = func(g *dguest, a [6]uint64) int64 {
+		return g.schedGetattr(int(int32(a[0])), a[1], uint32(a[2]), uint32(a[3]))
 	}
 	syscalls[lxSchedGetscheduler] = func(g *dguest, a [6]uint64) int64 {
 		return g.schedGet(int(int32(a[0])), func(s schedState) int64 {

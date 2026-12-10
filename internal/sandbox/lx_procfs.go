@@ -69,6 +69,7 @@ type pnode struct {
 	find    func(string) *pnode                           // pDir: lookup of unlisted names (/proc/<tid>)
 	look    func(string) *pnode                           // pDir: lookup without building the listing (fd/)
 	target  string                                        // pLink, and the readlink text of a pFdObj
+	lsize   int64                                         // pLink, pFdObj: st_size, 0 as a proc link's, 64 as an fd's; -1 the target's length, a plain symlink's
 	jump    *namespace.Loc                                // pLink: the held object a walk through it continues at
 	rdev    uint64                                        // pDev Linux device number
 	fd      *dfile                                        // pFdObj; a pLink to an open regular file
@@ -109,6 +110,10 @@ func pwfile(s string) *pnode {
 }
 
 func plink(t string) *pnode { return &pnode{kind: pLink, perm: 0o777, target: t} }
+
+// symlink is a plain symlink to t, sized as its target, as procfs's
+// proc_symlink and devtmpfs links are.
+func symlink(t string) *pnode { return &pnode{kind: pLink, perm: 0o777, target: t, lsize: -1} }
 
 // pnone is a link that names nothing: reading or following it fails ENOENT,
 // as /proc/self does for a reader its proc instance's pid namespace cannot see.
@@ -1001,13 +1006,13 @@ func devNode(name string) *pnode {
 	case "ptmx":
 		return dev(5, 2)
 	case "stdin":
-		return plink("/proc/self/fd/0")
+		return symlink("/proc/self/fd/0")
 	case "stdout":
-		return plink("/proc/self/fd/1")
+		return symlink("/proc/self/fd/1")
 	case "stderr":
-		return plink("/proc/self/fd/2")
+		return symlink("/proc/self/fd/2")
 	case "fd":
-		return plink("/proc/self/fd")
+		return symlink("/proc/self/fd")
 	case "pts":
 		return &pnode{kind: pDir, perm: 0o755, kids: func() []pchild { return nil }}
 	}
@@ -1098,7 +1103,7 @@ func darwinRdev(r uint64) uint64 {
 // Its mode is d's access (fdLinkPerm).
 func (g *dguest) fdNode(d *dfile) *pnode {
 	n := g.fdLink(d)
-	n.perm = fdLinkPerm(d)
+	n.perm, n.lsize = fdLinkPerm(d), 64 // proc_fd_instantiate's i_size
 	return n
 }
 

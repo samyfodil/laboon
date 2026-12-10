@@ -168,9 +168,13 @@ func (sockOps) protoName(d *dfile) string {
 }
 
 func (sockOps) release(d *dfile) {
-	d.dropQueued()
+	done := d.sk.closing()
+	q := d.dropQueued()
 	d.releaseAll()
 	d.closeHost()
+	done()
+	d.sk.released()
+	q.drop()
 }
 
 // hostKindStat is fstat of an object with no filesystem node of its own

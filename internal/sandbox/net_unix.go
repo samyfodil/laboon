@@ -53,6 +53,8 @@ type dsock struct {
 	vpeer      []byte // vnet: the loopback or virtual-network peer a virtual datagram socket is connected to
 	unlink     string // host file of an abstract name, removed with the socket
 	listening  bool
+	file       sockID     // AF_UNIX: the host socket file it is bound at
+	lsn        *dnet      // AF_UNIX: the run listing it as a listener (dnet.listeners)
 	adopted    bool       // received from outside the run: others may hold it too
 	held       *heldMsg   // a message a peek took off the host socket (holdPeeked)
 	rmu        sync.Mutex // serializes receives where a peek may take a message off the host socket (hostPeeksRights)
@@ -146,14 +148,17 @@ type dnet struct {
 	eg  *egress
 	dir string
 
+	connGate sync.RWMutex // AF_UNIX connects (read) against a listener's closing (write)
+
 	mu        sync.Mutex
 	seq       int
-	names     map[string][]byte      // host socket path -> guest sockaddr
-	conns     map[string]*credLink   // a connecting socket's hidden host name -> its connection's creds
-	nodeSocks map[core.NodeID]string // socket node -> the supervisor socket bound for it (bindPath)
-	dnsFrom   map[string]int         // family + server sockaddr -> sender fd
-	dnsPort   map[[2]int][]byte      // {family, sender port} -> server sockaddr
-	dnsTCP    net.Listener           // DNS over TCP, started on first use
+	names     map[string][]byte        // host socket path -> guest sockaddr
+	conns     map[string]*credLink     // a connecting socket's hidden host name -> its connection's creds
+	nodeSocks map[core.NodeID]string   // socket node -> the supervisor socket bound for it (bindPath)
+	listeners map[sockID]*unixListener // AF_UNIX listeners by socket file
+	dnsFrom   map[string]int           // family + server sockaddr -> sender fd
+	dnsPort   map[[2]int][]byte        // {family, sender port} -> server sockaddr
+	dnsTCP    net.Listener             // DNS over TCP, started on first use
 
 	vports  map[vkey]*vport              // vnet: stream endpoint reservations by (scope, ip, port)
 	vudps   map[vkey]*vport              // vnet: datagram endpoint reservations
@@ -209,6 +214,103 @@ func (n *dnet) tmpName() string {
 	s := n.seq
 	n.mu.Unlock()
 	return filepath.Join(n.dir, fmt.Sprintf("t%d", s))
+}
+
+// sockID is a host socket file's identity.
+type sockID struct{ dev, ino uint64 }
+
+// sockFile is the identity of the socket file at addr, zero if none.
+func sockFile(addr string) sockID {
+	var st unix.Stat_t
+	if unix.Stat(addr, &st) != nil {
+		return sockID{}
+	}
+	return sockID{uint64(st.Dev), st.Ino}
+}
+
+// unixListener is an AF_UNIX listener of the run, by its socket file: room
+// closes at an accept, a listen and the listener's close, waking the connects
+// that found its backlog full, as Linux's peer_wait.
+type unixListener struct {
+	s    *dsock
+	room chan struct{}
+}
+
+// listen lists s, listening at its socket file, or wakes the connects
+// waiting on it: a new backlog may have room.
+func (n *dnet) listen(s *dsock) {
+	s.mu.Lock()
+	id := s.file
+	if id != (sockID{}) {
+		s.lsn = n
+	}
+	s.mu.Unlock()
+	if id == (sockID{}) {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if l := n.listeners[id]; l != nil && l.s == s {
+		close(l.room)
+		l.room = make(chan struct{})
+		return
+	}
+	if n.listeners == nil {
+		n.listeners = map[sockID]*unixListener{}
+	}
+	n.listeners[id] = &unixListener{s: s, room: make(chan struct{})}
+}
+
+// roomMade wakes the connects waiting on listener s; gone drops it.
+func (s *dsock) roomMade(gone bool) {
+	s.mu.Lock()
+	n, id := s.lsn, s.file
+	s.mu.Unlock()
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	l := n.listeners[id]
+	if l == nil || l.s != s {
+		return
+	}
+	close(l.room)
+	l.room = make(chan struct{})
+	if gone {
+		delete(n.listeners, id)
+	}
+}
+
+// released drops s as a listener once its host socket is closed: the
+// connects waiting on it look again and are refused.
+func (s *dsock) released() { s.roomMade(true) }
+
+// closing holds off the run's AF_UNIX connects while listener s drains its
+// queue and closes, returning what lets them go: Linux's unix_release_sock
+// stops listening before it purges the queue, so no connect takes the room
+// the purge makes.
+func (s *dsock) closing() func() {
+	s.mu.Lock()
+	n, l := s.lsn, s.listening
+	s.mu.Unlock()
+	if n == nil || !l {
+		return func() {}
+	}
+	n.connGate.Lock()
+	return n.connGate.Unlock
+}
+
+// roomWait is what a connect finding the backlog of the listener at socket
+// file id full waits on; false when no listener of the run is bound there.
+func (n *dnet) roomWait(id sockID) (<-chan struct{}, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	l := n.listeners[id]
+	if id == (sockID{}) || l == nil {
+		return nil, false
+	}
+	return l.room, true
 }
 
 func (n *dnet) guestName(host string) []byte {
@@ -586,18 +688,20 @@ func (g *dguest) bind(fd int64, addr, addrlen uint64) int64 {
 	if d.sk.name != nil {
 		return sErr(lxEINVAL)
 	}
+	var file sockID
 	if abstract {
 		if err := n.bindUnix(hfd, host); err != nil {
 			return sErr(osErrno(err))
 		}
+		file = sockFile(host)
 	} else {
 		var e lxErrno
-		host, e = g.bindPath(hfd, sockPath)
+		host, file, e = g.bindPath(hfd, sockPath)
 		if e != 0 {
 			return sErr(e)
 		}
 	}
-	d.sk.name = canon
+	d.sk.name, d.sk.file = canon, file
 	if abstract {
 		d.sk.unlink = host
 	}
@@ -616,41 +720,47 @@ func (g *dguest) bind(fd int64, addr, addrlen uint64) int64 {
 // socket file: its parent must exist, the name must not. A filesystem that
 // holds host sockets binds it there; any other gets a Socket node, and hfd is
 // bound at a supervisor path the node's identity finds (nodeSock). It returns
-// the address hfd was bound at, which the kernel reports for it.
-func (g *dguest) bindPath(hfd int, name string) (string, lxErrno) {
+// the address hfd was bound at, which the kernel reports for it, and the
+// socket file's identity.
+func (g *dguest) bindPath(hfd int, name string) (string, sockID, lxErrno) {
 	loc, e := g.walkLocAt(lxAtFdcwd, name, false)
 	if e != 0 {
-		return "", e
+		return "", sockID{}, e
 	}
 	gp := loc.Path
 	ploc, e := g.sockDir(loc)
 	if e != 0 {
-		return "", e
+		return "", sockID{}, e
 	}
 	n := g.netState()
 	var bound string
+	var file sockID
 	var err error
 	if s, ok := ploc.FS.(core.SocketFS); ok {
 		_, err = s.BindSocket(ploc.Node, path.Base(gp), func(addr string) error {
 			bound = addr
-			return unix.Bind(hfd, &unix.SockaddrUnix{Name: addr})
+			if err := unix.Bind(hfd, &unix.SockaddrUnix{Name: addr}); err != nil {
+				return err
+			}
+			file = sockFile(addr)
+			return nil
 		})
 		if err == nil {
 			g.notify(gp, inCreate, 0)
-			return bound, 0
+			return bound, file, 0
 		}
 		if !errors.Is(err, core.ErrSocketUnsupported) {
-			return "", osErrno(err)
+			return "", sockID{}, osErrno(err)
 		}
 	}
 	node, err := g.create(ploc, gp, core.CreateSpec{Kind: core.Socket, Mode: g.createPerm(0o777)})
 	if err != nil {
-		return "", osErrno(err)
+		return "", sockID{}, osErrno(err)
 	}
 	bound = n.tmpName()
 	if err := n.bindUnix(hfd, bound); err != nil {
 		ploc.FS.Remove(ploc.Node, path.Base(gp), false)
-		return "", osErrno(err)
+		return "", sockID{}, osErrno(err)
 	}
 	n.mu.Lock()
 	if n.nodeSocks == nil {
@@ -659,7 +769,7 @@ func (g *dguest) bindPath(hfd int, name string) (string, lxErrno) {
 	n.nodeSocks[node.ID()] = bound
 	n.mu.Unlock()
 	g.notify(gp, inCreate, 0)
-	return bound, 0
+	return bound, sockFile(bound), 0
 }
 
 func (g *dguest) listen(fd int64, backlog int) int64 {
@@ -685,7 +795,11 @@ func (g *dguest) listen(fd int64, backlog int) int64 {
 			return r
 		}
 	}
-	if err := unix.Listen(hostFd(d.f), backlog); err != nil {
+	hb := backlog
+	if d.sk.family == lxAFUnix {
+		hb = hostUnixBacklog(backlog)
+	}
+	if err := unix.Listen(hostFd(d.f), hb); err != nil {
 		return sErr(osErrno(err))
 	}
 	if d.sk.vlo != nil {
@@ -699,6 +813,9 @@ func (g *dguest) listen(fd int64, backlog int) int64 {
 	d.sk.mu.Lock()
 	d.sk.listening = true
 	d.sk.mu.Unlock()
+	if d.sk.family == lxAFUnix {
+		g.netState().listen(d.sk)
+	}
 	return 0
 }
 
@@ -735,6 +852,9 @@ func (g *dguest) accept4(fd int64, addr, lenAddr uint64, flags int) int64 {
 	}
 	if err != nil {
 		return sErr(osErrno(err))
+	}
+	if d.sk.family == lxAFUnix {
+		d.sk.roomMade(false)
 	}
 	var nd *dfile
 	var peer []byte
@@ -845,15 +965,8 @@ func (g *dguest) connect(fd int64, addr, addrlen uint64) int64 {
 		if e := g.connCreds(d); e != 0 {
 			return sErr(e)
 		}
-		err := reach(func(sa *unix.SockaddrUnix) error { return unix.Connect(hfd, sa) })
-		if err == unix.EINPROGRESS || err == unix.EAGAIN {
-			err = g.awaitConnect(d)
-		}
-		if err == unix.ENOTSOCK {
-			err = unix.ECONNREFUSED // the name is not a socket
-		}
-		if err != nil {
-			return sErr(osErrno(err))
+		if e := g.connectUnix(d, reach); e != 0 {
+			return sErr(e)
 		}
 		if sk.typ == lxSockSeqpacket && !hostSeqpacket {
 			if e := g.seqConnect(d); e != 0 {
@@ -924,6 +1037,72 @@ func (g *dguest) connect(fd int64, addr, addrlen uint64) int64 {
 		return sErr(osErrno(err))
 	}
 	return 0
+}
+
+// connectUnix connects d's host socket to what reach reaches, as Linux's
+// unix_stream_connect: when a listener of the run has a full backlog, a
+// blocking connect waits for room (unix_wait_for_peer) up to SO_SNDTIMEO,
+// then EAGAIN, and a nonblocking one fails EAGAIN. Darwin refuses such a
+// connect (backlogFull).
+func (g *dguest) connectUnix(d *dfile, reach unixReach) lxErrno {
+	n, hfd := g.netState(), hostFd(d.f)
+	timeo := d.sk.timeout(true)
+	var end deadline
+	if timeo > 0 {
+		end = deadlineIn(timeo)
+	}
+	var room <-chan struct{}
+	unlisted := false
+	for {
+		var file sockID
+		err := reach(func(sa *unix.SockaddrUnix) error {
+			n.connGate.RLock()
+			err := unix.Connect(hfd, sa)
+			n.connGate.RUnlock()
+			if err == backlogFull {
+				file = sockFile(sa.Name)
+			}
+			return err
+		})
+		switch {
+		case err == unix.EINPROGRESS:
+			err = g.awaitConnect(d)
+		case err == unix.ENOTSOCK:
+			return lxECONNREFUSED // the name is not a socket
+		}
+		if err != backlogFull {
+			if err != nil {
+				return osErrno(err)
+			}
+			return 0
+		}
+		if room != nil {
+			e := g.waitOn(nil, room, end)
+			if e == errRestart && timeo > 0 {
+				e = lxEINTR
+			}
+			if e != 0 {
+				return e
+			}
+			room = nil
+			continue
+		}
+		r, ok := n.roomWait(file)
+		if !ok {
+			// A run listener leaves the list only after its host socket is
+			// closed, so a connect after this lookup is refused if the full
+			// backlog was one; one still full is a listener outside the run.
+			if unlisted {
+				return osErrno(err)
+			}
+			unlisted = true
+			continue
+		}
+		if d.nonblock.Load() || timeo < 0 {
+			return lxEAGAIN
+		}
+		room = r // one more try first: room made before this is not missed
+	}
 }
 
 // connCreds gives an unnamed AF_UNIX stream socket about to connect a hidden

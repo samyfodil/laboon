@@ -220,7 +220,7 @@ func (g *dguest) newNamespaces(child *dguest, flags uint64, ps *pstate) {
 // threadContext gives a thread g cloned with flags what its flags make its
 // own, as Linux's copy_fs and copy_namespaces: its root, working directory
 // and umask without CLONE_FS, and the namespaces CLONE_NEW* names; and a copy
-// of g's scheduling state, as sched_fork.
+// of g's scheduling state, as sched_fork and copy_io.
 func (g *dguest) threadContext(child *dguest, flags uint64) {
 	if flags&cloneFs == 0 && g.pfs != nil {
 		child.setPfs(g.pfs.clone())
@@ -228,7 +228,7 @@ func (g *dguest) threadContext(child *dguest, flags uint64) {
 	fs := g.dfs
 	fs.mu.Lock()
 	g.newNamespaces(child, flags, g.ps)
-	s := g.schedOf().forked()
+	s := g.schedOf().forked(flags)
 	child.sched = &s
 	fs.mu.Unlock()
 }
@@ -309,6 +309,7 @@ func (g *dguest) cloneRefused() bool {
 
 const cloneFiles = 0x00000400 // share the open-file table (same fds)
 const cloneFs = 0x00000200    // share the fs state (root and cwd)
+const cloneIO = 0x80000000    // share the I/O context
 
 // childDone ends a child process whose leader's serve loop returned.
 func (fs *dfs) childDone(child *dguest, code int, err error) {

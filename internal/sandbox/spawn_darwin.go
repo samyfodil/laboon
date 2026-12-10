@@ -166,7 +166,9 @@ func (c *stubCmd) Start() error {
 	envp, ke := cstrings(c.Env)
 	var pid int32
 	pp, pathp, argvp, envpp := unsafe.Pointer(&pid), unsafe.Pointer(&path[0]), unsafe.Pointer(&argv[0]), unsafe.Pointer(&envp[0])
+	syscall.ForkLock.Lock()
 	psSpawn.call(unsafe.Pointer(&rc), unsafe.Pointer(&pp), unsafe.Pointer(&pathp), unsafe.Pointer(&fp), unsafe.Pointer(&ap), unsafe.Pointer(&argvp), unsafe.Pointer(&envpp))
+	syscall.ForkLock.Unlock()
 	runtime.KeepAlive(path)
 	runtime.KeepAlive(ka)
 	runtime.KeepAlive(ke)
