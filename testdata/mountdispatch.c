@@ -11,6 +11,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
+#include <string.h>
 #include <unistd.h>
 
 static int fails;
@@ -21,8 +22,29 @@ static unsigned long fstype(const char *p) {
     return statfs(p, &s) == 0 ? (unsigned long)s.f_type : 0;
 }
 
+// userns enters a new user namespace, and the namespaces flags names, as
+// root of it mapping the caller's ids, as unshare -r does: a name made in a
+// filesystem of that namespace needs its creator's ids mapped there.
+static int userns(int flags) {
+    char b[32];
+    unsigned u = geteuid(), g = getegid();
+    if (unshare(CLONE_NEWUSER | flags) != 0) return -1;
+    int fd = open("/proc/self/uid_map", O_WRONLY);
+    snprintf(b, sizeof b, "0 %u 1", u);
+    int ok = fd >= 0 && write(fd, b, strlen(b)) > 0;
+    close(fd);
+    fd = open("/proc/self/setgroups", O_WRONLY);
+    ok = ok && fd >= 0 && write(fd, "deny", 4) == 4;
+    close(fd);
+    fd = open("/proc/self/gid_map", O_WRONLY);
+    snprintf(b, sizeof b, "0 %u 1", g);
+    ok = ok && fd >= 0 && write(fd, b, strlen(b)) > 0;
+    close(fd);
+    return ok ? 0 : -1;
+}
+
 int main(void) {
-    CHECK(unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0, "unshare");
+    CHECK(userns(CLONE_NEWNS | CLONE_NEWCGROUP) == 0, "unshare");
     CHECK(fstype("/dev/shm") == 0x01021994, "/dev/shm f_type %#lx", fstype("/dev/shm"));
     CHECK(fstype("/proc") == 0x9fa0, "/proc f_type %#lx", fstype("/proc"));
 

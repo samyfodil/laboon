@@ -474,15 +474,20 @@ func (fs *dfs) copyTo(ms []dynMount, d int, tree []int, r int, groups, masters [
 	}
 	R := ms[r]
 	ids := map[int]int{}
+	across := fs.mntOwner[R.ns] != fs.mntOwner[ms[d].ns]
 	for k, t := range tree {
 		o := ms[t]
 		c := o
+		if across {
+			c.lockTree() // as attach_recursive_mnt, into a namespace of another user namespace
+		}
 		rel, _ := below(o.at, top.at)
 		c.id, c.ns, c.at = fs.newMntID(), R.ns, joinRel(at, rel)
 		c.group, c.master = groups[k], masters[k]
 		c.parent = ids[o.parent]
 		c.pt.Path = c.at
 		if k == 0 {
+			c.lock &^= lockMnt
 			c.parent = R.id
 			c.pt = namespace.Loc{Path: at}
 			if o.pt.Node != nil {
@@ -538,6 +543,17 @@ func (fs *dfs) bindTree(ms []dynMount, s int, src string, top int) ([]dynMount, 
 }
 
 // mntNsFile is whether m binds a mount namespace file.
+// lockedBelow is whether a locked mount is on the place src of ms[s] or
+// below it, which a bind of src alone would uncover (has_locked_children).
+func lockedBelow(ms []dynMount, s int, src string) bool {
+	for _, m := range ms {
+		if _, ok := below(m.at, src); ok && m.parent == ms[s].id && m.ns == ms[s].ns && m.lock&lockMnt != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func mntNsFile(m dynMount) bool {
 	return m.desc.fstype == "nsfs" && strings.HasPrefix(m.root, "mnt:")
 }
@@ -615,6 +631,9 @@ func pivotMounts(ms []dynMount, r rootSpot, root, nl, ol namespace.Loc) ([]dynMo
 	if ms[oi].group != 0 || shared(ms[ni].parent) || shared(ms[ri].parent) {
 		return nil, lxEINVAL
 	}
+	if ms[ni].lock&lockMnt != 0 {
+		return nil, lxEINVAL
+	}
 	if ni == ri || oi == ri {
 		return nil, lxEBUSY
 	}
@@ -644,8 +663,10 @@ func pivotMounts(ms []dynMount, r rootSpot, root, nl, ol namespace.Loc) ([]dynMo
 		switch i {
 		case ri:
 			m.parent = ms[oi].id
+			m.lock &^= lockMnt
 		case ni:
 			m.parent = ms[ri].parent
+			m.lock |= ms[ri].lock & lockMnt // the new root takes the old one's lock
 		}
 		if !inNew[i] {
 			if rel, ok := below(m.at, from); ok {

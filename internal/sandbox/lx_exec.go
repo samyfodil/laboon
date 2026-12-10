@@ -550,7 +550,14 @@ func (g *dguest) execFileOf(po progOpen, where namespace.Loc) (execFile, lxErrno
 		return execFile{}, osErrno(err)
 	}
 	f := execFile{a: info.Attr()}
-	f.nosuid = where.FS != nil && g.mountFlagsOf(where)&msNosuid != 0
+	// A mount of another mount namespace, or whose superblock belongs to a
+	// user namespace the caller is not in, is nosuid (mnt_may_suid).
+	if m, ok := g.mountOf(where); where.FS != nil && ok {
+		g.dfs.mu.Lock()
+		in := m.owner.above(g.cred.userns)
+		g.dfs.mu.Unlock()
+		f.nosuid = m.flags&msNosuid != 0 || m.ns != g.mntns() || !in
+	}
 	if c, ok := g.fsCred(); ok {
 		f.unread = !dacPermits(&c, f.a.Uid, f.a.Gid, f.a.Mode&0o7777, false, mayRead)
 	}

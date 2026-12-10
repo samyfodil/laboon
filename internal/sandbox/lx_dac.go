@@ -131,6 +131,11 @@ func (g *dguest) dacCheck(gp string, want int) lxErrno {
 // fails the open with that error.
 func (g *dguest) dacOpen(loc namespace.Loc, fi os.FileInfo, flags int64) lxErrno {
 	const oPath = 0x200000
+	if fi == nil && loc.Node == nil && flags&lxOCreat != 0 {
+		if e := g.fsMapped(loc); e != 0 {
+			return e
+		}
+	}
 	c, ok := g.fsCred()
 	if !ok {
 		return 0
@@ -190,6 +195,9 @@ func (g *dguest) sockDir(loc namespace.Loc) (namespace.Loc, lxErrno) {
 	case a.Kind != core.Dir:
 		return namespace.Loc{}, lxENOTDIR
 	}
+	if e := g.fsMapped(ploc); e != 0 {
+		return namespace.Loc{}, e
+	}
 	if c, ok := g.fsCred(); ok && !g.dacFile(&c, core.FileInfo(path.Base(ploc.Path), a, ploc.Node.ID()), mayWrite|mayExec) {
 		return namespace.Loc{}, lxEACCES
 	}
@@ -198,6 +206,9 @@ func (g *dguest) sockDir(loc namespace.Loc) (namespace.Loc, lxErrno) {
 
 // dacCreateIn checks that a name may be created in the directory dir.
 func (g *dguest) dacCreateIn(dir namespace.Loc) lxErrno {
+	if e := g.fsMapped(dir); e != 0 {
+		return e
+	}
 	c, ok := g.fsCred()
 	if !ok {
 		return 0
