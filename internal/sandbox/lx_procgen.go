@@ -273,6 +273,9 @@ func (g *dguest) procSysKids() []pchild {
 			if v6 && key == "disable_ipv6" {
 				return g.netSysctl(netns, disableIPv6File(netns, dev))
 			}
+			if v6 && key == "accept_dad" {
+				return g.netSysctl(netns, acceptDadFile(netns, dev))
+			}
 			return netFile(confDefault(key))
 		}
 		return g.netOwned(netns, &pnode{kind: pDir, perm: 0o555,

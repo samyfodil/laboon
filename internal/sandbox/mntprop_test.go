@@ -279,6 +279,11 @@ func TestIfIoctl(t *testing.T) { runC(t, "ifioctl.c", "ALL OK") }
 // namespace's local table holds.
 func TestNetAddr(t *testing.T) { runC(t, "netaddr.c", "ALL OK") }
 
+// IPv6 addresses go through duplicate address detection, IFA_F_NOPREFIXROUTE
+// leaves out the prefix route, and a route through a link without carrier is
+// RTNH_F_LINKDOWN.
+func TestNetDad(t *testing.T) { runC(t, "netdad.c", "ALL OK") }
+
 // A new network namespace's lo is down and address-less and it has no IPv4
 // local table: any IPv4 address binds, but 127/8 is unreachable and ::1 no
 // address until lo comes up; SIOCSIFADDR takes an IPv6 address another link

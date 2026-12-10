@@ -5,6 +5,7 @@ package sandbox
 import (
 	"bytes"
 	"slices"
+	"time"
 )
 
 const (
@@ -60,6 +61,7 @@ func (m *netModel) kernelRoutes4() []netRoute {
 				continue
 			}
 			switch {
+			case a.flags&ifaFNoprefixroute != 0:
 			case l.loop && a.lpfx:
 				add(kr(rtTableLocal, rtnLocal, prefix, a.prefix, at))
 			case !l.loop && up:
@@ -74,14 +76,15 @@ func (m *netModel) kernelRoutes4() []netRoute {
 }
 
 // kernelRoutes6 is the IPv6 routes addrconf gives m's links: each address a
-// local route in the local table (ip6_ins_rt of its rt, at once as the model
-// has no duplicate address detection) and, short of /128, its prefix's in
-// the main table (addrconf_prefix_route); a configured link fe80::/64
-// (addrconf_addr_gen), and a link other than a loopback with IPv6
-// ff00::/8 (addrconf_add_mroute).
+// local route in the local table once duplicate address detection is done
+// with it (ip6_ins_rt of its rt) and, short of /128 and without
+// IFA_F_NOPREFIXROUTE, its prefix's in the main table
+// (addrconf_prefix_route); a configured link fe80::/64 (addrconf_addr_gen),
+// and a link other than a loopback with IPv6 ff00::/8 (addrconf_add_mroute).
 func (m *netModel) kernelRoutes6() []netRoute {
 	var rs []netRoute
 	add := addOnce(&rs)
+	now := time.Now()
 	kr := func(l *netLink, table uint32, typ uint8, dst []byte, plen uint8, prio uint32, seq uint64) netRoute {
 		return netRoute{family: lxAFInet6, table: table, rtype: typ, proto: rtProtoKernel, dst: dst, dstLen: plen,
 			oif: l.index, priority: prio, seq: seq}
@@ -92,8 +95,10 @@ func (m *netModel) kernelRoutes6() []netRoute {
 			if a.family != lxAFInet6 {
 				continue
 			}
-			add(kr(l, rtTableLocal, rtnLocal, a.ip, 128, 0, a.seq))
-			if a.prefix < 128 {
+			if !a.tentative(now) {
+				add(kr(l, rtTableLocal, rtnLocal, a.ip, 128, 0, a.seq))
+			}
+			if a.prefix < 128 && a.flags&ifaFNoprefixroute == 0 {
 				add(kr(l, rtTableMain, rtnUnicast, mask6(a.ip, a.prefix), a.prefix, ip6RtPrioAddrconf, a.seq))
 			}
 		}
@@ -222,7 +227,8 @@ func (r *netRoute) metric() uint32 {
 
 // rtmsg is r's RTM_NEWROUTE body, as fib_dump_info and rt6_fill_node make
 // it: IPv6's have a metric and a preference always, and the universe scope.
-func (r *netRoute) rtmsg() []byte {
+// flags is its nexthop's flags (nhFlags).
+func (r *netRoute) rtmsg(flags uint32) []byte {
 	id := r.tableID()
 	table := byte(id)
 	if id > 255 {
@@ -246,6 +252,7 @@ func (r *netRoute) rtmsg() []byte {
 		return b[:]
 	}
 	b := []byte{byte(r.family), r.dstLen, 0, 0, table, proto, scope, rtype, 0, 0, 0, 0} // struct rtmsg
+	put32(b[8:], flags)
 	b = append(b, rtattr(rtaTable, u32(id))...)
 	if r.dstLen > 0 {
 		b = append(b, rtattr(rtaDst, r.key())...)

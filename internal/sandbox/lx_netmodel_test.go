@@ -286,7 +286,7 @@ func TestNetModelRTNL(t *testing.T) {
 	// kernel's routes of the addresses: main's 10.0.0.0/24 first, by
 	// destination, then the local table's.
 	var got []string
-	for _, r := range g.nlModelRoutes(m, 1, 1, lxAFInet) {
+	for _, r := range g.nlModelRoutes(n, m, 1, 1, lxAFInet) {
 		rb := r[nlmsgHdrLen:]
 		at := parseNlAttrs(rb[12:])
 		got = append(got, fmt.Sprintf("%d %d %s/%d %s", rb[4], rb[7], net.IP(at[rtaDst]), rb[1], net.IP(at[rtaGateway])))
