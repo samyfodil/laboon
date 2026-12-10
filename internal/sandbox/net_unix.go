@@ -1035,6 +1035,7 @@ func (g *dguest) connectUnix(d *dfile, reach unixReach) lxErrno {
 		end = deadlineIn(timeo)
 	}
 	var room <-chan struct{}
+	unlisted := false
 	for {
 		var file sockID
 		err := reach(func(sa *unix.SockaddrUnix) error {
@@ -1069,7 +1070,14 @@ func (g *dguest) connectUnix(d *dfile, reach unixReach) lxErrno {
 		}
 		r, ok := n.roomWait(file)
 		if !ok {
-			return osErrno(err)
+			// A run listener leaves the list only after its host socket is
+			// closed, so a connect after this lookup is refused if the full
+			// backlog was one; one still full is a listener outside the run.
+			if unlisted {
+				return osErrno(err)
+			}
+			unlisted = true
+			continue
 		}
 		if d.nonblock.Load() || timeo < 0 {
 			return lxEAGAIN
