@@ -333,26 +333,23 @@ func claimToken(fd int, run *dnet, peek bool) *dfile {
 // dropQueued is the last close of the AF_UNIX socket d: the descriptions in
 // flight to it, in the messages it holds and in those of the connections
 // waiting in its listen queue, are released, as Linux's unix_release_sock
-// purges them.
-func (d *dfile) dropQueued() {
+// purges them. A listener's connections are taken off its queue here and
+// released by drop once it is closed (see closing).
+func (d *dfile) dropQueued() queuedConns {
+	var q queuedConns
 	if d.sk == nil {
-		return
+		return q
 	}
-	if h := d.sk.held; h != nil {
-		d.sk.held = nil
-		for _, x := range h.rights {
-			x.unref()
-		}
-	}
+	q.held, d.sk.held = d.sk.held, nil
 	if d.sk.family != lxAFUnix || d.sk.adopted || d.f == nil {
-		return
+		return q
 	}
 	h := hostFd(d.f)
 	if !d.sk.listening {
 		dropRights(h)
-		return
+		return q
 	}
-	seq := d.sk.typ == lxSockSeqpacket && !hostSeqpacket
+	q.seq = d.sk.typ == lxSockSeqpacket && !hostSeqpacket
 	unix.SetNonblock(h, true)
 	for {
 		c, _, err := unix.Accept(h)
@@ -360,9 +357,28 @@ func (d *dfile) dropQueued() {
 			continue
 		}
 		if err != nil {
-			return
+			return q
 		}
-		if seq {
+		q.conns = append(q.conns, c)
+	}
+}
+
+// queuedConns is what a closing socket held: a peeked message and the
+// connections waiting in its listen queue.
+type queuedConns struct {
+	held  *heldMsg
+	conns []int
+	seq   bool
+}
+
+func (q queuedConns) drop() {
+	if q.held != nil {
+		for _, x := range q.held.rights {
+			x.unref()
+		}
+	}
+	for _, c := range q.conns {
+		if q.seq {
 			seqDrop(c)
 		} else {
 			dropRights(c)

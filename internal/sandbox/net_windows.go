@@ -439,7 +439,14 @@ func (g *dguest) socketpair(family, typ, proto int, svAddr uint64) int64 {
 
 // dropQueued does nothing: a Windows socket's queues are the supervisor's,
 // and its close releases the descriptions they hold.
-func (d *dfile) dropQueued() {}
+func (d *dfile) dropQueued() queuedConns { return queuedConns{} }
+
+type queuedConns struct{}
+
+func (queuedConns) drop() {}
+
+// closing has nothing to hold off: a listener's backlog is the supervisor's own.
+func (s *dsock) closing() func() { return func() {} }
 
 // close is the socket's end with its last description.
 // released has nothing to do: a listener's backlog is the supervisor's own.

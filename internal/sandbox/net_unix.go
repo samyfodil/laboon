@@ -148,6 +148,8 @@ type dnet struct {
 	eg  *egress
 	dir string
 
+	connGate sync.RWMutex // AF_UNIX connects (read) against a listener's closing (write)
+
 	mu        sync.Mutex
 	seq       int
 	names     map[string][]byte        // host socket path -> guest sockaddr
@@ -283,6 +285,21 @@ func (s *dsock) roomMade(gone bool) {
 // released drops s as a listener once its host socket is closed: the
 // connects waiting on it look again and are refused.
 func (s *dsock) released() { s.roomMade(true) }
+
+// closing holds off the run's AF_UNIX connects while listener s drains its
+// queue and closes, returning what lets them go: Linux's unix_release_sock
+// stops listening before it purges the queue, so no connect takes the room
+// the purge makes.
+func (s *dsock) closing() func() {
+	s.mu.Lock()
+	n, l := s.lsn, s.listening
+	s.mu.Unlock()
+	if n == nil || !l {
+		return func() {}
+	}
+	n.connGate.Lock()
+	return n.connGate.Unlock
+}
 
 // roomWait is what a connect finding the backlog of the listener at socket
 // file id full waits on; false when no listener of the run is bound there.
@@ -1039,7 +1056,9 @@ func (g *dguest) connectUnix(d *dfile, reach unixReach) lxErrno {
 	for {
 		var file sockID
 		err := reach(func(sa *unix.SockaddrUnix) error {
+			n.connGate.RLock()
 			err := unix.Connect(hfd, sa)
+			n.connGate.RUnlock()
 			if err == backlogFull {
 				file = sockFile(sa.Name)
 			}
