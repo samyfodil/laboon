@@ -1745,8 +1745,8 @@ pub fn mapStack(n: u64, x: bool) u64 {
 // The initial stack is as Linux sets it up (setup_arg_pages): the pages of
 // the program's strings and STACK_EXPAND below them, within RLIMIT_STACK. A
 // fault below it grows it down to the page touched (expand_stack) when the
-// stack then stays within RLIMIT_STACK as the process last set it
-// (stack_rlim) and no accessible mapping lies within GUARD_GAP below that
+// stack then stays within RLIMIT_STACK as it is at the fault
+// (sig.stackLimit) and no accessible mapping lies within GUARD_GAP below that
 // page (stack_guard_gap); a mapping the guest leaves unplaced keeps out of
 // that gap.
 
@@ -1754,20 +1754,8 @@ pub const LC_STACK_LIMIT: u64 = 0x4c430042; // () -> RLIMIT_STACK's soft limit i
 const STACK_EXPAND: u64 = 128 << 10;
 const GUARD_GAP: u64 = 256 * PAGE;
 var stack_x = false;
-// stack_rlim is the limit as asked at the process's start and after the
-// guest's own setrlimit of it.
+// stack_rlim is the limit as last asked (sig.stackLimit).
 pub var stack_rlim: u64 = 8 << 20;
-pub var stack_known = false;
-
-// setsStackLimit reports whether guest call nr, in the guest's own numbers,
-// with frame's arguments sets RLIMIT_STACK: setrlimit or prlimit64.
-pub fn setsStackLimit(nr: u64, frame: [*]const u64) bool {
-    const setrlimit: u64 = if (tstate.arm64) 164 else 160;
-    const prlimit64: u64 = if (tstate.arm64) 261 else 302;
-    if (nr == setrlimit) return frame[0] == 3 and frame[1] != 0;
-    if (nr == prlimit64) return frame[1] == 3 and frame[2] != 0;
-    return false;
-}
 
 // initialStack is how large the initial stack is when the program's strings
 // take strs bytes and its start writes need below its top, under a stack
@@ -3004,12 +2992,12 @@ pub fn forkRegions(out: *std.ArrayList(ForkRegion)) bool {
 }
 
 // ForkState heads the tables a fork child takes over.
-pub const ForkState = extern struct { brk_base: u64, brk_cur: u64, brk_end: u64, brk_hint: u64, hint_exe: u64, stack_top: u64, mmap_base: u64, legacy_base: u64, stack_rlim: u64, legacy: u8, rwx: u8, raw_svc: u8, stack_known: u8, stack_x: u8, nvma: u32, nanon: u32, nroom: u32, ntaken: u32, nimage: u32 };
+pub const ForkState = extern struct { brk_base: u64, brk_cur: u64, brk_end: u64, brk_hint: u64, hint_exe: u64, stack_top: u64, mmap_base: u64, legacy_base: u64, stack_rlim: u64, legacy: u8, rwx: u8, raw_svc: u8, stack_x: u8, nvma: u32, nanon: u32, nroom: u32, ntaken: u32, nimage: u32 };
 
 // forkSave appends the tables to buf, after forkRegions; the child is the
 // same binary, so the entries go as they are.
 pub fn forkSave(buf: *std.ArrayList(u8)) bool {
-    const st = ForkState{ .brk_base = brk_base, .brk_cur = brk_cur, .brk_end = brk_end, .brk_hint = brk_hint, .hint_exe = hint_exe, .stack_top = stack_top, .mmap_base = mmap_base, .legacy_base = legacy_base, .stack_rlim = stack_rlim, .legacy = @intFromBool(legacy), .rwx = rwx_state.load(.monotonic), .raw_svc = @intFromBool(raw_svc), .stack_known = @intFromBool(stack_known), .stack_x = @intFromBool(stack_x), .nvma = @intCast(vmas.items.len), .nanon = @intCast(anons.items.len), .nroom = @intCast(nrooms), .ntaken = @intCast(taken.items.len), .nimage = @intCast(images.items.len) };
+    const st = ForkState{ .brk_base = brk_base, .brk_cur = brk_cur, .brk_end = brk_end, .brk_hint = brk_hint, .hint_exe = hint_exe, .stack_top = stack_top, .mmap_base = mmap_base, .legacy_base = legacy_base, .stack_rlim = stack_rlim, .legacy = @intFromBool(legacy), .rwx = rwx_state.load(.monotonic), .raw_svc = @intFromBool(raw_svc), .stack_x = @intFromBool(stack_x), .nvma = @intCast(vmas.items.len), .nanon = @intCast(anons.items.len), .nroom = @intCast(nrooms), .ntaken = @intCast(taken.items.len), .nimage = @intCast(images.items.len) };
     buf.appendSlice(std.mem.asBytes(&st)) catch return false;
     buf.appendSlice(std.mem.sliceAsBytes(vmas.items)) catch return false;
     buf.appendSlice(std.mem.sliceAsBytes(anons.items)) catch return false;
@@ -3049,7 +3037,6 @@ pub fn forkLoad(b: *[]const u8) bool {
     rwx_state.store(st.rwx, .monotonic);
     raw_svc = st.raw_svc != 0;
     stack_rlim = st.stack_rlim;
-    stack_known = st.stack_known != 0;
     stack_x = st.stack_x != 0;
     const nv = st.nvma * @sizeOf(Vma);
     const na = st.nanon * @sizeOf(Anon);

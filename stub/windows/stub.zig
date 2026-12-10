@@ -113,6 +113,7 @@ const REP_WRITABLE: u64 = 15; // make [args[0], +args[1]) writable for the super
 const REP_LAZYFIND: u64 = 26; // the first lazy page [args[0], +args[1]) waits on (a store if args[2]): ret 2 with it in args[2..5] (mem.lazyFind), else 0
 const REP_LAZYOPEN: u64 = 27; // open what the supervisor filled for a REP_LAZYFIND (mem.lazyOpen)
 const REP_CODE: u64 = 23; // the service thread: serve the shared-code registry's request (mem.serveCode)
+const REP_STACK: u64 = 28; // RLIMIT_STACK is now args[0] (mem.setStackLimit)
 const MSG_HOSTRET: u64 = 3;
 pub const SCRATCH_OFF: u64 = 128;
 const ST_REQ: u32 = 1;
@@ -250,6 +251,7 @@ fn exchange(ch: *Chan) void {
             REP_CODE => ch.ret = mem.serveCode(ch),
             REP_LAZYFIND => ch.ret = mem.lazyFind(ch),
             REP_LAZYOPEN => ch.ret = mem.lazyOpen(ch),
+            REP_STACK => ch.ret = mem.setStackLimit(ch.args[0]),
             else => return,
         }
         ch.kind = MSG_HOSTRET;
@@ -322,9 +324,7 @@ pub fn handle(nr: u64, args: [6]u64, site: u64, resume_at: u64) u64 {
     ch.rip = site;
     ch.guest_rip = resume_at;
     ch.ret = mem.outPrefix(nr, args);
-    const r = request(nr, args);
-    mem.limitCall(nr, args, r);
-    return r;
+    return request(nr, args);
 }
 
 // localTraced reports a syscall the stub served in-guest to the supervisor so a

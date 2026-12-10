@@ -31,11 +31,24 @@ extern "c" fn _exit(code: c_int) noreturn;
 // touched where the guest writes). The first GiB holds the binary, brk heap,
 // stack and VMM control region (4 KiB pages, so mprotect works there); the rest,
 // [1 GiB, 32 GiB), is the extended mmap window (1 GiB block descriptors, vmm.zig).
-// STACK_TOP sits just below the control region; small mmaps grow down below it
-// (MMAP_TOP), large ones live in the extended window.
+// STACK_TOP sits just below the control region; small mmaps grow down from
+// the stack's gap below it (mmapTop), large ones live in the extended window.
 const RAM_LEN: usize = 0x8_0000_0000;
 const STACK_TOP: u64 = 0x3FC0_0000; // just below the L3 page tables (vmm.zig L3_BASE)
-const STACK_LEN: u64 = STACK_TOP - vmm.MMAP_TOP;
+const STACK_RND: u64 = (1 << 14) * 0x1000;
+
+// mmapTop is where small mmaps start below the stack, as Linux's mmap_base
+// leaves RLIMIT_STACK rlim, the guard gap and the stack's randomization
+// between them, at least 128 MiB; at most MAX_GAP, half the first GiB, where
+// Linux allows five sixths of the address space.
+fn mmapTop(rlim: u64, norand: bool) u64 {
+    const MIN_GAP: u64 = 128 << 20;
+    const MAX_GAP: u64 = 512 << 20;
+    var gap = rlim;
+    const pad: u64 = 256 * 0x1000 + if (norand) 0 else STACK_RND;
+    if (gap +% pad > gap) gap += pad;
+    return STACK_TOP - @min(@max(gap, MIN_GAP), MAX_GAP);
+}
 
 // Layout is where an exec places what Linux's ASLR moves (an ET_EXEC stays at
 // its link address): the stack's top, with the small-mmap region below it; the
@@ -55,7 +68,7 @@ extern "c" fn arc4random_buf(buf: [*]u8, n: usize) void;
 fn drawLayout(norand: bool) Layout {
     if (norand) return .{ .stack_top = STACK_TOP, .brk_gap = 0, .pie_slide = 0, .interp = vmm.INTERP_BASE, .ext_top = vmm.EXT_TOP };
     return .{
-        .stack_top = STACK_TOP - @as(u64, arc4random_uniform(1 << 14)) * 0x1000,
+        .stack_top = STACK_TOP - @as(u64, arc4random_uniform(STACK_RND / 0x1000)) * 0x1000,
         .brk_gap = @as(u64, arc4random_uniform(BRK_GAP_MAX / 0x1000)) * 0x1000,
         .pie_slide = @as(u64, arc4random_uniform(1 << 12)) * 0x10000,
         .interp = vmm.INTERP_BASE + @as(u64, arc4random_uniform(1 << 16)) * 0x10000,
@@ -459,9 +472,13 @@ pub fn main() void {
     const base = mapChannel(chan_path);
     const slot_off = if (marker) |m| m.slot_off else 0;
     const ch: *chan.Chan = @ptrCast(@alignCast(base + slot_off));
-    const lay = drawLayout(ch.flags & chan.LAYOUT_NORAND != 0);
+    const norand = ch.flags & chan.LAYOUT_NORAND != 0;
+    const lay = drawLayout(norand);
+    if (!chan.init()) _exit(126);
+    const rlim = vmm.stackLimit(&vm, ch, chan.exchange);
+    const mtop = mmapTop(rlim, norand);
 
-    const ld = loadGuestAt(ram, guest_path, PIE_BASE, lay.pie_slide, lay.stack_top - STACK_LEN, vmm.M_MAIN) catch _exit(1);
+    const ld = loadGuestAt(ram, guest_path, PIE_BASE, lay.pie_slide, mtop, vmm.M_MAIN) catch _exit(1);
     // A dynamically-linked guest names its interpreter (ld.so) in argv[3]: load
     // it at lay.interp and enter THERE with AT_BASE pointing ld.so at itself
     // (it relocates itself, maps the shared libraries via file-backed mmap,
@@ -476,7 +493,7 @@ pub fn main() void {
         at_base = lay.interp;
     }
     vm.setBrk(ld.brk + lay.brk_gap);
-    vmm.setMmapTops(lay.stack_top - STACK_LEN, lay.ext_top);
+    vmm.setMmapTops(mtop, lay.ext_top);
     // The guest's own argv follows the stub's fixed args (chan, guest, interp,
     // two site files, the exec's filename). On an initial spawn the env rides
     // the process environment; on a respawn it is inline after the argc'th
@@ -492,11 +509,16 @@ pub fn main() void {
     const vdso = vmm.placeVdso(ram.ptr, base);
     const sp = buildStack(ram, lay.stack_top, gargv, genv, argv[6], ld, at_base, vdso, if (marker) |m| m.ids else .{ 0, 0, 0, 0, 0 });
     const xstack = ld.xstack and ch.flags & chan.LAYOUT_REJECT_RWX == 0;
-    vmm.addMap(lay.stack_top - STACK_LEN, lay.stack_top, if (xstack) 7 else 3, vmm.M_STACK, false, 0, 0);
+    // The initial stack: its strings and vector, and STACK_EXPAND below them
+    // within the limit (setup_arg_pages).
+    const used = lay.stack_top - (sp & ~@as(u64, 0xfff));
+    const len = if (used + vmm.STACK_EXPAND > rlim) @max(used, rlim & ~@as(u64, 0xfff)) else used + vmm.STACK_EXPAND;
+    const stk_lo = @max(lay.stack_top -| len, mtop);
+    if (stk_lo > (sp & ~@as(u64, 0xfff))) _exit(1);
+    vmm.setStack(&vm, mtop, stk_lo, lay.stack_top, if (xstack) 7 else 3);
     vm.start(enter, sp);
 
     vmm.g_chan_path = chan_path; // so a forked child maps the same channel
-    if (!chan.init()) _exit(126);
     if (!vmm.initThreads(base)) _exit(124); // futex buckets + threads; base for sibling slots
     vmm.account(ch);
     installSigKick();

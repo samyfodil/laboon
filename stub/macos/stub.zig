@@ -753,7 +753,6 @@ fn serveSyscall(frame: [*]u64) u64 {
     ch.ret = mem.outPrefix(gen, frame);
     const outs = argarea.prefetch(argArea(ch), ch.stdio & STDIO_TRACED != 0, frame[8], frame[0..6].*);
     const r = serveReplies(ch, frame, outs);
-    if (@as(i64, @bitCast(r)) >= 0 and mem.setsStackLimit(frame[8], frame)) mem.stack_rlim = sig.codeCall(mem.LC_STACK_LIMIT, .{ 0, 0, 0, 0, 0, 0 });
     if (@as(i64, @bitCast(r)) >= 0 and cutsFile(frame)) {
         if (!tstate.arm64) mem.refence();
         mem.relazy();
@@ -1483,7 +1482,7 @@ fn lcExec(ch: *chan.Chan) u64 {
         bytes += l;
     }
     bytes += std.mem.len(execfn[0]) + 1;
-    if (total + std.mem.len(execfn[0]) + 1 > mem.argLimit(mem.stack_rlim)) return neg(E2BIG);
+    if (total + std.mem.len(execfn[0]) + 1 > mem.argLimit(sig.codeCall(mem.LC_STACK_LIMIT, .{ 0, 0, 0, 0, 0, 0 }))) return neg(E2BIG);
     const copy = alloc.alloc(u8, @max(bytes, 1)) catch return neg(E2BIG);
     var at: usize = 0;
     for ([3][][*:0]const u8{ argv[0..argc], envp[0..nenv], execfn[0..] }) |list| {
@@ -2360,10 +2359,7 @@ fn loadAndEnter(path: [*:0]const u8, interpPath: ?[*:0]const u8, mainSites: [*:0
     var strs: u64 = std.mem.len(execfn) + 1;
     for (argv) |a| strs += std.mem.len(a) + 1;
     for (envp) |e| strs += std.mem.len(e) + 1;
-    if (!mem.stack_known) {
-        mem.stack_rlim = sig.codeCall(mem.LC_STACK_LIMIT, .{ 0, 0, 0, 0, 0, 0 });
-        mem.stack_known = true;
-    }
+    mem.stack_rlim = sig.codeCall(mem.LC_STACK_LIMIT, .{ 0, 0, 0, 0, 0, 0 });
     const stk_len = mem.initialStack(strs, strs + 8 * (argv.len + envp.len + 3) + 512, mem.stack_rlim);
     const xstack = main_img.xstack and mem.imageRwx();
     const stk_at = mem.mapStack(stk_len, xstack);

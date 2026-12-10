@@ -94,8 +94,8 @@ const PAGE_RWX: u64 = 0x3 | (3 << 8) | (1 << 10);
 const PTE_RO: u64 = 2 << 6; // AP=10: read-only at EL1
 const PTE_XN: u64 = (1 << 53) | (1 << 54); // PXN|UXN: execute-never
 
-// MMAP_TOP: small anonymous mmaps bump down from here through the first GiB; the
-// stack lives above it (its top is below L3_BASE in hvf_stub.zig).
+// MMAP_TOP: where small anonymous mmaps bump down from through the first GiB
+// until the stub sets the top below the stack's gap (hvf_stub.zig mmapTop).
 pub const MMAP_TOP: u64 = 0x3FB0_0000;
 
 // MMAP_MIN is Linux's mmap_min_addr: nothing is mapped below it, so a null
@@ -639,20 +639,7 @@ pub const Vmm = struct {
     // or above the table region are left alone. (A multithreaded guest's sibling
     // vcpus flush their own TLBs on their next exit; mprotect is rarely racing.)
     fn vmProtect(v: *Vmm, addr: u64, len: u64, prot: u64) u64 {
-        var va = @max(addr & ~@as(u64, 0xfff), MMAP_MIN);
-        const end = addr +% len;
-        while (va < end and va < L3_BASE) : (va += 0x1000) {
-            const l3e = L3_BASE + (va >> 21) * 0x1000 + ((va >> 12) & 0x1ff) * 8;
-            var desc: u64 = 0;
-            if (prot != 0) {
-                desc = va | PAGE_RWX;
-                if (prot & 2 == 0) desc |= PTE_RO; // no PROT_WRITE -> read-only
-                if (prot & 4 == 0) desc |= PTE_XN; // no PROT_EXEC -> execute-never
-            }
-            const d: *u64 = @ptrCast(@alignCast(v.ram + l3e));
-            if (@atomicLoad(u64, d, .monotonic) & HOLE != 0) desc = (desc & ~@as(u64, 1)) | HOLE;
-            @atomicStore(u64, d, desc, .release);
-        }
+        setPtes(v, addr, len, prot);
         v.flushTlb();
         return 0;
     }
@@ -793,6 +780,7 @@ pub const Vmm = struct {
                     if (sc.args[3] & MAP_FIXED == 0 and anyMapped(addr, addr + len)) return neg(EEXIST);
                     lazyUnmap(v, ch, addr, addr + len, exchange);
                     lazyCede(v, ch, addr, addr + len, exchange);
+                    if (inStackGap(addr, addr + len)) _ = v.vmProtect(addr, len, 7);
                     if (sc.args[3] & MAP_ANON == 0) if (fixedFile(v, ch, sc, addr, len, exchange)) |r| return r;
                     if (sc.args[3] & MAP_ANON == 0) {
                         // Recorded before the fill: the supervisor's writes reach
@@ -1218,6 +1206,7 @@ pub const Vmm = struct {
     pub fn deliverFault(v: *Vmm, ch: *chan.Chan, fl: Fault, exchange: ExchangeFn) bool {
         if (fl.s2 and lazyFault(v, ch, fl, exchange)) return true;
         if (!fl.s2 and holeFault(v, ch, fl, exchange)) return true;
+        if (!fl.s2 and stackFault(v, ch, fl, exchange)) return true;
         var sp: u64 = 0;
         _ = hv_vcpu_get_sys_reg(v.vcpu, SR_SP_EL1, &sp);
         const fsc = fl.iss & 0x3f;
@@ -2643,6 +2632,129 @@ fn tableAt(d: u64) ?u64 {
 // l3 is the stage-1 descriptor of the guest page at va: the page tables map
 // 4 KiB pages in the first GiB, and in the 2 MiB blocks of the extended
 // window l3Make split.
+// setPtes gives the first-GiB pages of [addr, addr+len) protection prot in
+// their descriptors, PROT_NONE none at all; the caller flushes the TLB.
+fn setPtes(v: *Vmm, addr: u64, len: u64, prot: u64) void {
+    var va = @max(addr & ~@as(u64, 0xfff), MMAP_MIN);
+    const end = addr +% len;
+    while (va < end and va < L3_BASE) : (va += 0x1000) {
+        const l3e = L3_BASE + (va >> 21) * 0x1000 + ((va >> 12) & 0x1ff) * 8;
+        var desc: u64 = 0;
+        if (prot != 0) {
+            desc = va | PAGE_RWX;
+            if (prot & 2 == 0) desc |= PTE_RO; // no PROT_WRITE -> read-only
+            if (prot & 4 == 0) desc |= PTE_XN; // no PROT_EXEC -> execute-never
+        }
+        const d: *u64 = @ptrCast(@alignCast(v.ram + l3e));
+        if (@atomicLoad(u64, d, .monotonic) & HOLE != 0) desc = (desc & ~@as(u64, 1)) | HOLE;
+        @atomicStore(u64, d, desc, .release);
+    }
+}
+
+// ---- the main stack -----------------------------------------------------------
+//
+// The initial stack is as Linux's setup_arg_pages leaves it; below it, down to
+// the top of the mmap area (g_stk_floor), the pages are closed, and a fault
+// on one grows the stack down to it (expand_downwards) while the stack then
+// stays within RLIMIT_STACK as it is at the fault and no accessible mapping
+// lies within STACK_GUARD_GAP below the page (stack_guard_gap).
+
+pub const LC_STACK_LIMIT: u64 = 0x4c430042; // () -> RLIMIT_STACK's soft limit in bytes (sandbox/stacklimit_stub.go)
+pub const STACK_EXPAND: u64 = 128 << 10;
+const STACK_GUARD_GAP: u64 = 256 * 0x1000;
+var g_stk_floor: u64 = 0;
+var g_stk_lo: u64 = 0;
+var g_stk_hi: u64 = 0;
+var g_stk_mu: std.Thread.Mutex = .{};
+
+// stackLimit asks the supervisor for RLIMIT_STACK's soft limit as it is now.
+pub fn stackLimit(v: *Vmm, ch: *chan.Chan, exchange: ExchangeFn) u64 {
+    ch.kind = chan.MSG_SYSCALL;
+    ch.nr = LC_STACK_LIMIT;
+    ch.args = .{ 0, 0, 0, 0, 0, 0 };
+    v.served(ch, exchange);
+    return ch.ret;
+}
+
+// setStack lists the initial stack [lo, hi) with protection prot and closes
+// the pages from floor up to it, before the guest first runs.
+pub fn setStack(v: *Vmm, floor: u64, lo: u64, hi: u64, prot: u64) void {
+    g_stk_floor = floor;
+    g_stk_lo = lo;
+    g_stk_hi = hi;
+    setPtes(v, floor, lo - floor, 0);
+    addMap(lo, hi, prot, M_STACK, false, 0, 0);
+}
+
+// inStackGap reports whether [lo, hi) reaches into the closed pages below
+// the stack.
+fn inStackGap(lo: u64, hi: u64) bool {
+    g_stk_mu.lock();
+    defer g_stk_mu.unlock();
+    return lo < g_stk_lo and hi > g_stk_floor;
+}
+
+// accessibleIn reports whether a mapping with some access lies in [lo, hi).
+fn accessibleIn(lo: u64, hi: u64) bool {
+    g_maps_lock.lock();
+    defer g_maps_lock.unlock();
+    for (g_maps.items) |e| {
+        if (e.attr & 7 != 0 and lo < e.hi and e.lo < hi) return true;
+    }
+    return false;
+}
+
+// growStackMap moves the bottom of the stack's lowest mapping from lo down to
+// page and returns its protection.
+fn growStackMap(page: u64, lo: u64) u64 {
+    g_maps_lock.lock();
+    defer g_maps_lock.unlock();
+    for (g_maps.items) |*e| {
+        if (e.lo == lo and e.attr >> 8 == M_STACK) {
+            e.lo = page;
+            return e.attr & 7;
+        }
+    }
+    g_maps.append(gpa, .{ .lo = page, .hi = lo, .off = 0, .aux = 0, .attr = M_STACK << 8 | 3 }) catch {};
+    return 3;
+}
+
+// stackFault grows the stack over the closed page a translation fault fl
+// touched, and reports whether the access may run again: also when another
+// thread grew it over the page since.
+fn stackFault(v: *Vmm, ch: *chan.Chan, fl: Fault, exchange: ExchangeFn) bool {
+    switch (fl.ec) {
+        0x20, 0x21, 0x24, 0x25 => {},
+        else => return false,
+    }
+    if (fl.iss & 0x3c != 0x04) return false;
+    const page = fl.far & ~@as(u64, 0xfff);
+    {
+        g_stk_mu.lock();
+        defer g_stk_mu.unlock();
+        if (page < g_stk_floor or page >= g_stk_hi) return false;
+    }
+    const rlim = stackLimit(v, ch, exchange);
+    {
+        g_stk_mu.lock();
+        defer g_stk_mu.unlock();
+        if (page >= g_stk_lo) {
+            const d = l3(v, page) orelse return false;
+            if (@atomicLoad(u64, d, .monotonic) & 1 == 0) return false;
+        } else {
+            if (g_stk_hi - page > rlim or accessibleIn(page -| STACK_GUARD_GAP, page)) return false;
+            setPtes(v, page, g_stk_lo - page, growStackMap(page, g_stk_lo));
+            g_stk_lo = page;
+        }
+    }
+    v.flushTlb();
+    var ps: u64 = 0;
+    _ = hv_vcpu_get_sys_reg(v.vcpu, SR_SPSR_EL1, &ps);
+    _ = hv_vcpu_set_reg(v.vcpu, REG_PC, fl.pc);
+    _ = hv_vcpu_set_reg(v.vcpu, REG_CPSR, ps);
+    return true;
+}
+
 fn l3(v: *Vmm, va: u64) ?*u64 {
     if (va < MMAP_MIN) return null;
     if (va < L3_BASE) return ram64(v, L3_BASE + (va >> 21) * 0x1000 + ((va >> 12) & 0x1ff) * 8);
@@ -4466,6 +4578,7 @@ pub const ForkRegs = extern struct {
     mmap_cur: u64, // g_mmap_cur (mmap bump pointer)
     ext_cur: u64, // g_ext_cur (extended mmap window bump pointer)
     ext_floor: u64, // g_ext_floor (extended window floor, past the interpreter)
+    stk: [3]u64, // g_stk_floor, g_stk_lo, g_stk_hi
     q: [32]Simd16, // q0..q31
 };
 
@@ -4508,6 +4621,9 @@ fn saveForkRegs(v: *Vmm, sc: Syscall, r: *ForkRegs) void {
     r.mmap_cur = g_mmap_cur;
     r.ext_cur = g_ext_cur;
     r.ext_floor = g_ext_floor;
+    g_stk_mu.lock();
+    r.stk = .{ g_stk_floor, g_stk_lo, g_stk_hi };
+    g_stk_mu.unlock();
     for (0..32) |i| {
         var q: Simd16 = undefined;
         _ = hv_vcpu_get_simd_fp_reg(v.vcpu, SIMD_Q0 + @as(u32, @intCast(i)), &q);
@@ -4533,6 +4649,7 @@ pub fn startForked(v: *Vmm, r: *const ForkRegs, set_heap: bool) void {
         g_mmap_cur = r.mmap_cur;
         g_ext_cur = r.ext_cur;
         g_ext_floor = r.ext_floor;
+        g_stk_floor, g_stk_lo, g_stk_hi = r.stk;
     }
     const tcr: u64 = 16 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 23) | (@as(u64, 2) << 32);
     _ = hv_vcpu_set_sys_reg(v.vcpu, SR_MAIR_EL1, 0xFF);

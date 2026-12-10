@@ -109,6 +109,10 @@ const (
 	// time that are executable writable again (stub/windows/mem.zig). Reply
 	// msgHostRet, ret 1 when the guest may not write all of it.
 	repWritable = 15
+	// Windows only: RLIMIT_STACK is now args[0]; the stub keeps the guard
+	// pages below its stack to it (stub/windows/mem.zig setStackLimit).
+	// Reply msgHostRet.
+	repStack = 28
 )
 
 // scratch is the per-slot byte buffer after the chanPage header, for the

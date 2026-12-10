@@ -19,16 +19,17 @@ type runInfo struct{}
 // attachments and SEM_UNDO adjustments are settled when the address space
 // ends (endWinProcess), not per thread, so release does nothing.
 type memProc struct {
-	w       *wguest
-	mu      sync.Mutex
-	names   map[uint64]fileName // a file mapping's id (the stub's region name) -> what /proc/<pid>/maps shows for it
-	nameID  map[fileName]uint64 // names' keys, by name
-	shm     map[uint64]*shmAttach
-	semadj  map[semKey]map[uint16]int
-	backing map[uint64]*backingRef     // shared-futex key -> the backing the stub maps for it (sharedback.go)
-	files   map[uint64]*fileHold       // shared-futex key -> the host-backed file the stub maps shared (filehold_stub.go)
-	held    map[uint64]map[int64]int32 // shared-futex key -> backing page -> its mappings here holding it writable (pager_stub.go)
-	hadLazy atomic.Bool                // the stub has mapped a backing filled on demand
+	w         *wguest
+	mu        sync.Mutex
+	names     map[uint64]fileName // a file mapping's id (the stub's region name) -> what /proc/<pid>/maps shows for it
+	nameID    map[fileName]uint64 // names' keys, by name
+	shm       map[uint64]*shmAttach
+	semadj    map[semKey]map[uint16]int
+	backing   map[uint64]*backingRef     // shared-futex key -> the backing the stub maps for it (sharedback.go)
+	files     map[uint64]*fileHold       // shared-futex key -> the host-backed file the stub maps shared (filehold_stub.go)
+	held      map[uint64]map[int64]int32 // shared-futex key -> backing page -> its mappings here holding it writable (pager_stub.go)
+	hadLazy   atomic.Bool                // the stub has mapped a backing filled on demand
+	stackOwed atomic.Bool                // RLIMIT_STACK changed since the stub was last told (setStackLimit)
 }
 
 func newMemProc() *memProc {

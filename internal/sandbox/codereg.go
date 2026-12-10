@@ -22,7 +22,8 @@ import (
 //     heats none until it goes on (codeStop, codeGo), so it holds none; the
 //     freezes it misses are owed, and the pages owed cool before it goes on.
 //     A stop waits for the requests it is already serving; a cut of its lazy
-//     pages it misses (a truncate) is owed too, and served as it goes on.
+//     pages it misses (a truncate) is owed too, and served as it goes on, as
+//     is a new stack limit (codeStack).
 //   - The supervisor's own writes to a file a stub maps shared and executable
 //     cool its hot pages of the file (codeCoolFile).
 // Each request is served on the goroutine of the stub asking, one page's at
@@ -40,6 +41,7 @@ const (
 	codeGo
 	codeDetachFile // file: let the views of it go, to map again when touched (Windows)
 	codeLazy       // backing, range, how: close, re-arm or cut its lazy pages there (pager_stub.go)
+	codeStack      // limit: RLIMIT_STACK is now limit (Windows)
 )
 
 // codeLink reaches a stub's service: tell has it serve op with body, waits
@@ -60,6 +62,11 @@ func (x objPage) bytes() []byte {
 }
 
 // codePage is a page's holders; mu orders its HOTs and COOLs.
+type owedAsk struct {
+	op   codeOp
+	body []byte
+}
+
 type codePage struct {
 	mu      sync.Mutex
 	holders map[int]bool // guarded by codeReg.mu
@@ -70,7 +77,7 @@ type codeReg struct {
 	live    map[int]codeLink           // the stubs that answer, by pid
 	pages   map[objPage]*codePage      // pages some stub holds or held
 	stopped map[int]map[objPage]bool   // stopped stubs, with the pages they owe a freeze
-	cuts    map[int][][]byte           // stopped stubs' owed lazy cuts (codeLazy bodies)
+	owed    map[int][]owedAsk          // stopped stubs' owed lazy cuts and stack limits
 	asking  map[int]int                // asks a stub is serving, which its stop waits for
 	asked   *sync.Cond                 // an ask ended
 	marks   map[[2]uint64]map[int]bool // files mapped shared and executable, by stub
@@ -115,7 +122,7 @@ func (r *codeReg) leave(pid int) {
 		delete(p.holders, pid)
 	}
 	delete(r.stopped, pid)
-	delete(r.cuts, pid)
+	delete(r.owed, pid)
 	for k, m := range r.marks {
 		if delete(m, pid); len(m) == 0 {
 			delete(r.marks, k)
@@ -198,21 +205,21 @@ func (r *codeReg) stop(pid int) {
 }
 
 // goOn lets stub pid go on through cont, which has the host run it. If it
-// was stopped, what it owes cools first; the cuts it owes are served before
-// cont where its service runs while it is stopped (servesStopped), else as
-// cont lets it go on; and it heats again after.
+// was stopped, what it owes cools first; the cuts and limits it owes are
+// served before cont where its service runs while it is stopped
+// (servesStopped), else as cont lets it go on; and it heats again after.
 func (r *codeReg) goOn(pid int, cont func()) {
 	if !r.going(pid) {
 		cont()
 		return
 	}
 	r.mu.Lock()
-	cuts := r.cuts[pid]
-	delete(r.cuts, pid)
+	owed := r.owed[pid]
+	delete(r.owed, pid)
 	r.mu.Unlock()
 	if servesStopped {
-		for _, b := range cuts {
-			r.tell(pid, codeLazy, b)
+		for _, o := range owed {
+			r.tell(pid, o.op, o.body)
 		}
 		cont()
 		r.tell(pid, codeGo, nil)
@@ -221,8 +228,8 @@ func (r *codeReg) goOn(pid int, cont func()) {
 	cut := make(chan struct{})
 	go func() {
 		defer close(cut)
-		for _, b := range cuts {
-			r.tell(pid, codeLazy, b)
+		for _, o := range owed {
+			r.tell(pid, o.op, o.body)
 		}
 	}()
 	cont()
@@ -348,18 +355,18 @@ func (r *codeReg) tell(pid int, op codeOp, body []byte) bool {
 
 // ask has stub pid serve op with body and returns its answer, 0 if the stub
 // has ended or never answered (it holds nothing); false if it is stopped and
-// cannot answer. A lazy cut a stopped stub cannot serve is owed: it is served
-// as the stub goes on (goOn).
+// cannot answer. A lazy cut or a stack limit a stopped stub cannot serve is
+// owed: it is served as the stub goes on (goOn).
 func (r *codeReg) ask(pid int, op codeOp, body []byte) (uint64, bool) {
 	r.mu.Lock()
 	_, stopped := r.stopped[pid]
 	l := r.live[pid]
 	if stopped {
-		if op == codeLazy && l != nil && binary.LittleEndian.Uint64(body[24:]) == lazyCut {
-			if r.cuts == nil {
-				r.cuts = map[int][][]byte{}
+		if l != nil && (op == codeStack || op == codeLazy && binary.LittleEndian.Uint64(body[24:]) == lazyCut) {
+			if r.owed == nil {
+				r.owed = map[int][]owedAsk{}
 			}
-			r.cuts[pid] = append(r.cuts[pid], append([]byte(nil), body...))
+			r.owed[pid] = append(r.owed[pid], owedAsk{op, append([]byte(nil), body...)})
 		}
 		r.mu.Unlock()
 		return 0, false

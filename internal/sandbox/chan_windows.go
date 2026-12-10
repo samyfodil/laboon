@@ -340,14 +340,15 @@ func ntWrite(proc windows.Handle, addr uint64, data []byte) bool {
 
 // openStack opens the guard pages of [addr, addr+n) below the main stack, as
 // Linux grows a stack under the kernel's own access, and reports whether the
-// range reaches the stack's area: a guard page the failed access met is open
-// already, the others are opened here.
+// range lies below the stack's top, where its area, which the stub extends
+// down, may reach: a guard page the failed access met is open already, the
+// others are opened here.
 func (g *dguest) openStack(addr, n uint64) bool {
 	w := g.mp.w
-	if w == nil || w.stackTop == 0 || addr >= w.stackTop || addr+n <= w.stackTop-stackArea {
+	if w == nil || w.stackTop == 0 || addr >= w.stackTop {
 		return false
 	}
-	a, end := max(addr, w.stackTop-stackArea)&^(pageSize-1), min(addr+n, w.stackTop)
+	a, end := addr&^(pageSize-1), min(addr+n, w.stackTop)
 	for a < end {
 		var mbi windows.MemoryBasicInformation
 		if windows.VirtualQueryEx(g.ch.proc, uintptr(a), &mbi, unsafe.Sizeof(mbi)) != nil {
