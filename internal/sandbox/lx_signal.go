@@ -830,6 +830,9 @@ func (sr *sigRun) target(p *sigProc, sig int) *sigThread {
 // is the sending guest thread (nil for the supervisor). It reports whether the
 // signal was queued, dropped, or found the real-time queue full.
 func (sr *sigRun) send(p *sigProc, th *sigThread, sig int, si sigInfo, from *dguest) int {
+	if from != nil && p.tgid == 1 && sr.fs.idleRun && (sig == sigKILL || sig == sigSTOP) {
+		return sigDropped // an idle run's init, as a container's init, takes neither from inside the run
+	}
 	switch sig {
 	case sigKILL:
 		sr.kill(p, sigKILL)
