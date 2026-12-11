@@ -351,6 +351,28 @@ type WriteFileSystem interface {
 	WriteFile(dir Node, name string, spec CreateSpec, data []byte) (Node, error)
 }
 
+// WriteFile makes name in dir from spec with data as its content: through fs's
+// own WriteFile where fs is a WriteFileSystem, else with Create and a write to
+// the new file.
+func WriteFile(fs FileSystem, dir Node, name string, spec CreateSpec, data []byte) (Node, error) {
+	if w, ok := fs.(WriteFileSystem); ok {
+		return w.WriteFile(dir, name, spec, data)
+	}
+	n, err := fs.Create(dir, name, spec)
+	if err != nil || len(data) == 0 {
+		return n, err
+	}
+	f, err := n.Open(os.O_WRONLY | os.O_TRUNC)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := f.WriteAt(data, 0); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return n, f.Close()
+}
+
 // Dirent is one entry of a merged directory listing. Ino is the entry's inode
 // number (0 if the backend does not supply one), so a getdents reply can carry
 // d_ino without a stat per entry.

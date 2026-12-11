@@ -101,9 +101,20 @@ func IsReadOnly(fs FileSystem) bool { _, ok := fs.(ReadOnlyFS); return ok }
 // nodes: that layer's own filesystem and node, with the union's conventions
 // (whiteout and opaque markers) left as written. A union assembled over a
 // directory of this one (a guest's overlay mount) reads its layers there, so the
-// markers it writes stay visible to it.
+// markers it writes stay visible to it. A wrapper over a filesystem that is not
+// a union answers a nil FileSystem.
 type Layered interface {
 	Layer(n Node) (FileSystem, Node)
+}
+
+// Layer is the layer holding n where fs is a union that names one, else fs and n.
+func Layer(fs FileSystem, n Node) (FileSystem, Node) {
+	if l, ok := fs.(Layered); ok {
+		if lf, ln := l.Layer(n); lf != nil {
+			return lf, ln
+		}
+	}
+	return fs, n
 }
 
 // Persister is a FileSystem that holds in memory metadata its durable store

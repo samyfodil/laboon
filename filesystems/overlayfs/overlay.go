@@ -606,25 +606,7 @@ func (f *overlay) copyUpReg(pdir Node, name string, a Attr, src Node) (Node, err
 }
 
 func (f *overlay) writeTop(pdir Node, name string, spec CreateSpec, data []byte) (Node, error) {
-	if w, ok := f.top().(WriteFileSystem); ok {
-		return w.WriteFile(pdir, name, spec, data)
-	}
-	n, err := f.top().Create(pdir, name, spec)
-	if err != nil {
-		return nil, err
-	}
-	if len(data) > 0 {
-		wf, err := n.Open(os.O_WRONLY | os.O_TRUNC)
-		if err != nil {
-			return nil, err
-		}
-		_, err = wf.WriteAt(data, 0)
-		wf.Close()
-		if err != nil {
-			return nil, err
-		}
-	}
-	return n, nil
+	return WriteFile(f.top(), pdir, name, spec, data)
 }
 
 // unwhiteout removes a .wh.name marker from the top directory node, if present.

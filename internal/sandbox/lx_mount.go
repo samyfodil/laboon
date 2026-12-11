@@ -523,11 +523,7 @@ func (g *dguest) overlayLayer(p string) (core.FileSystem, lxErrno) {
 	case loc.Node.Kind() != core.Dir:
 		return nil, lxENOTDIR
 	}
-	fsys, n := loc.FS, loc.Node
-	if l, ok := fsys.(core.Layered); ok {
-		fsys, n = l.Layer(n)
-	}
-	return bind.Bind(fsys, n), 0
+	return bind.Bind(core.Layer(loc.FS, loc.Node)), 0
 }
 
 // parseOverlayOpts pulls lowerdir/upperdir/workdir out of an overlay mount's
