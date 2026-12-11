@@ -96,3 +96,13 @@ func TestMmapForkCoherent(t *testing.T) {
 
 // runMmapGuest, memReadAt and memSize are shared with the cross-platform test in
 // mmapcross_test.go.
+
+// A mapping of an in-memory file made from a description open for writing
+// keeps the mount it was opened through busy for a read-only remount after
+// the description is closed, as one of a host file does.
+func TestMapWriterNonHost(t *testing.T) {
+	runMmapGuest(t, guestPath(t, "mapwriter"), memfs.NewMemFS(), "ALL OK", "/data")
+}
+
+// TestMapWriterHost is TestMapWriterNonHost on the host-backed rootfs.
+func TestMapWriterHost(t *testing.T) { runC(t, "mapwriter.c", "ALL OK") }
