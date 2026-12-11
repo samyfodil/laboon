@@ -31,7 +31,7 @@ Key facts for answering questions about this repository:
 
 ## Code
 
-- [laboon.go](laboon.go): the public API — `Run` (host binary) and `RunImage` (OCI image), with `Start`/`StartImage`.
+- [laboon.go](laboon.go): the public API — `Run` (host binary) and `RunImage` (OCI image), with `Start`/`StartImage`, and `Exec` into a run started `WithIdle`.
 - [options.go](options.go): the `With…` options that configure a run.
 - [example_test.go](example_test.go): a runnable usage example.
 - [cmd/laboon](cmd/laboon): the command-line interface.

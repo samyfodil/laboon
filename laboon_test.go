@@ -144,6 +144,9 @@ func TestImageConfig(t *testing.T) {
 	if _, err := imageConfig(&oci.Image{Ref: "empty"}, newOptions(nil)); err == nil || !strings.Contains(err.Error(), "no entrypoint or command") {
 		t.Fatalf("err = %v", err)
 	}
+	if cfg, err := imageConfig(&oci.Image{Ref: "empty", Config: oci.Config{User: "1:1", WorkingDir: "/w"}}, newOptions([]Option{WithIdle()})); err != nil || !cfg.Idle || cfg.User == nil || cfg.User.Uid != 1 || cfg.Dir != "/w" {
+		t.Fatalf("an idle run of an image with no command: %+v, %v", cfg, err)
+	}
 }
 
 func TestRunRejectsEntrypoint(t *testing.T) {
