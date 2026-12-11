@@ -220,6 +220,7 @@ func serveChild(child *dguest) {
 	}
 	defer fs.freeStubSlot(child.slot, ospid)
 	child.mp.setStub(ospid)
+	child.stackCheckIn()
 	child.mp.hopP.Store(child.mp.hopPend) // the child started it before announcing
 	fs.mu.Lock()
 	child.ps.ospid, child.ps.checkedIn = ospid, true

@@ -19,9 +19,13 @@ import (
 // mapping below it, a lock of every mapping, a listing.
 
 // hostStackLimit sets the stub process's RLIMIT_STACK soft limit to the
-// guest's, cur, as far as the host's hard limit allows.
+// guest's, cur, as far as the host's hard limit allows. A fork child's stub
+// not yet checked in takes the guest's limit as it checks in (stackCheckIn).
 func (g *dguest) hostStackLimit(cur uint64) {
 	pid := int(g.mp.pid.Load())
+	if pid == 0 {
+		return
+	}
 	var r unix.Rlimit
 	if unix.Prlimit(pid, unix.RLIMIT_STACK, nil, &r) != nil {
 		return
@@ -32,6 +36,15 @@ func (g *dguest) hostStackLimit(cur uint64) {
 
 // setStackLimit is a setrlimit of RLIMIT_STACK on g's process.
 func (g *dguest) setStackLimit(cur uint64) { g.hostStackLimit(cur) }
+
+// stackCheckIn gives a fork child's stub, now known by pid, the guest's
+// limit, which a prlimit may have changed while it was not.
+func (g *dguest) stackCheckIn() {
+	g.dfs.mu.Lock()
+	cur := g.ps.rlim[rlimitStack].cur
+	g.dfs.mu.Unlock()
+	g.hostStackLimit(cur)
+}
 
 // stackFloor is the end of the guest's highest mapping below the stack: the
 // stack may have grown down to it unseen. g.mp.mu held.

@@ -852,6 +852,14 @@ fn goCall(nr: u64, a0: u64, a1: u64) u64 {
     return goCallArgs(nr, .{ a0, a1, 0, 0, 0, 0 });
 }
 
+// stackLimit is RLIMIT_STACK as it is now, which another process's prlimit
+// may have changed since this one last asked; when no call can be made, as
+// it was last asked.
+pub fn stackLimit() u64 {
+    if (tl.ready and !tl.busy) @atomicStore(u64, &mem.stack_rlim, goCallArgs(mem.LC_STACK_LIMIT, .{ 0, 0, 0, 0, 0, 0 }), .monotonic);
+    return @atomicLoad(u64, &mem.stack_rlim, .monotonic);
+}
+
 // codeCall makes a call for wx.zig from its fault handling.
 pub fn codeCall(nr: u64, args: [6]u64) u64 {
     return goCallArgs(nr, args);
@@ -1966,7 +1974,7 @@ fn onFault(dsig_in: c_int, si: *std.c.siginfo_t, ctx: ?*anyopaque) callconv(.C) 
     if ((dsig_in == DW_SIGSEGV or dsig_in == DW_SIGBUS) and (tstate.arm64 or mc.es.trapno == 14)) {
         const far = if (tstate.arm64) mc.es.far else mc.es.faultvaddr;
         if (mem.unfence(far)) return;
-        if (mem.belowStack(far) and mem.growStack(far, mem.stack_rlim)) return;
+        if (mem.belowStack(far) and mem.growStack(far, stackLimit())) return;
     }
     // A touch of a lazy mapping's page not filled yet: the supervisor fills
     // it and the access is tried again, or it lies past the file's end.

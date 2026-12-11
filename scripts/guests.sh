@@ -96,12 +96,13 @@ if has musl; then
 	# reaches.
 	if [ $arch = arm64 ]; then
 		zcc -pthread -DHI -static -no-pie -fno-pie -Wl,--image-base=0x7000000000 -Wl,-z,max-page-size=4096 -o "$out/page4khi" testdata/page4k.c || failed="$failed page4khi"
-		# mmaplazy, futexq and shmfork linked for 4 KiB pages, which the HVF stub runs.
+		# mmaplazy, futexq, shmfork and stacklate linked for 4 KiB pages, which the HVF stub runs.
 		zcc -pthread -static-pie -fPIE -Wl,-z,max-page-size=4096 -o "$out/mmaplazy4k" testdata/mmaplazy.c || failed="$failed mmaplazy4k"
 		zcc -pthread -static-pie -fPIE -Wl,-z,max-page-size=4096 -o "$out/futexq4k" testdata/futexq.c || failed="$failed futexq4k"
 		zcc -static-pie -fPIE -Wl,-z,max-page-size=4096 -o "$out/shmfork4k" internal/sandbox/testdata/shmfork.c || failed="$failed shmfork4k"
 		zcc -static-pie -fPIE -Wl,-z,max-page-size=4096 -DUNIT=16384 -o "$out/shmvma4k" internal/sandbox/testdata/shmvma.c || failed="$failed shmvma4k"
 		zcc -static-pie -fPIE -Wl,-z,max-page-size=4096 -o "$out/vmasplit4k" internal/sandbox/testdata/vmasplit.c || failed="$failed vmasplit4k"
+		zcc -static-pie -fPIE -Wl,-z,max-page-size=4096 -o "$out/stacklate4k" internal/sandbox/testdata/stacklate.c || failed="$failed stacklate4k"
 	fi
 fi
 has go && for src in testdata/*.go testdata/*/main.go; do

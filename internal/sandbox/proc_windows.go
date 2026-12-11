@@ -186,6 +186,7 @@ func serveGuest(dg *dguest) (code int, err error) {
 			pg.ret = uint64(r)
 			if isRealSyscall(nr) {
 				dg.ptraceSyscallExit(r) // a stub's own request has no stops, as on entry
+				dg.giveStack()
 			}
 			ch.reply(repResult)
 		}

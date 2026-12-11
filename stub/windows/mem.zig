@@ -1005,10 +1005,10 @@ fn addArea(lo: u64, hi: u64) void {
     nareas += 1;
 }
 
-// sweepAreas releases each area but the first that nothing is mapped in, as
-// a new one is made: a program that maps at hint after hint (V8 places each
-// heap page at a random one) leaves as many areas as it holds mappings there,
-// not one for every mapping it ever made.
+// sweepAreas releases each area but the first and the stack's that nothing
+// is mapped in, as a new one is made: a program that maps at hint after
+// hint (V8 places each heap page at a random one) leaves as many areas as it
+// holds mappings there, not one for every mapping it ever made.
 fn sweepAreas() void {
     var k: usize = 0;
     var i: usize = 0;
@@ -1017,7 +1017,7 @@ fn sweepAreas() void {
         while (i < nreg and regs[i].hi <= a.lo) : (i += 1) {}
         var j = i;
         while (j < nreg and regs[j].lo < a.hi and regs[j].kind == .free) : (j += 1) {}
-        if (a.lo == first_area or a.lo == stk_lo or (j < nreg and regs[j].lo < a.hi) or !releaseArea(a, j - i)) {
+        if (a.lo == first_area or (a.lo >= stk_lo and a.lo < stk_top) or (j < nreg and regs[j].lo < a.hi) or !releaseArea(a, j - i)) {
             k += 1;
             continue;
         }
@@ -1904,13 +1904,17 @@ fn linuxProt(p: u32) u64 {
 // it: the host grows a thread's stack so within the range its TEB gives
 // (DeallocationStack up), and the fault handler opens any other
 // (stackFault). The stack reaches down to its lowest open page. The guard
-// pages are kept to the limit as it is at the guest's last setrlimit and out
-// of stack_guard_gap above an accessible mapping below (restack); the rest of
+// pages are kept to the limit as it is now (setStackLimit), and out of
+// stack_guard_gap above an accessible mapping below (restack); the rest of
 // the area is free for the guest to map in, but by a hint: mmap leaves the
-// gap and the stack alone, and goes elsewhere unasked.
+// gap and the stack alone, and goes elsewhere unasked. The area starts at
+// STACK_AREA and extends down where the host has room: to the limit, up to
+// STACK_EAGER; past that, unlimited too, as the stack reaches the area's
+// bottom or a fault lands below it with nothing mapped between (stackMore).
 
 pub const LC_STACK_LIMIT: u64 = 0x4c430042; // () -> RLIMIT_STACK's soft limit in bytes (sandbox/stacklimit_stub.go)
 const STACK_AREA: u64 = 128 << 20; // sandbox's stackArea
+const STACK_EAGER: u64 = 1 << 30;
 const GUARD_GAP: u64 = 256 * PAGE;
 var stk_lo: u64 = 0;
 var stk_top: u64 = 0;
@@ -1947,6 +1951,7 @@ pub fn adoptStack(top: u64, x: bool, teb: u64) bool {
     tebSet(0x08, top);
     tebSet(0x10, v);
     tebSet(0x1478, floor);
+    restack();
     return true;
 }
 
@@ -2014,13 +2019,13 @@ fn nearStack(lo: u64, hi: u64) bool {
 }
 
 // restack keeps the guard pages below the stack to how low it may grow now
-// (acct_stack_growth, and expand_downwards' stack_guard_gap), with the
-// limit asked again when again. The lock is held.
-fn restack(again: bool) void {
+// (acct_stack_growth, and expand_downwards' stack_guard_gap). The lock is
+// held.
+fn restack() void {
     if (stk_top == 0) return;
-    if (again) stk_rlim = root.request(LC_STACK_LIMIT, .{ 0, 0, 0, 0, 0, 0 });
     const v = stackFrom();
-    var floor = @max(stk_lo, stk_top -| (stk_rlim & ~(PAGE - 1)));
+    if (stk_rlim <= STACK_EAGER and limitFloor() < stk_lo) extendStack(limitFloor());
+    var floor = @max(stk_lo, limitFloor());
     for (regs[0..nreg]) |r| {
         if (r.kind == .free or r.stk or r.hi > v) continue;
         floor = @max(floor, if (r.prot & 7 != 0) r.hi +| GUARD_GAP else r.hi);
@@ -2055,16 +2060,102 @@ fn restack(again: bool) void {
     tebSet(0x1478, floor);
 }
 
-// stackFault opens the guard page below the stack that exception code says
-// was touched, rec's address, and reports whether it did: the host opened
-// it already, but for a thread whose TEB does not hold the stack's range.
-pub fn stackFault(code: u32, rec: *const win.EXCEPTION_RECORD) bool {
+// setStackLimit keeps the guard pages to RLIMIT_STACK, now v: the
+// supervisor's word as one of the guest's calls returns (REP_STACK) or, to a
+// process with shared memory, at once (serveCode's codeStack).
+pub fn setStackLimit(v: u64) u64 {
+    acquire();
+    defer releaseLock();
+    stk_rlim = v;
+    restack();
+    return 0;
+}
+
+// limitFloor is how far down the limit lets the stack reach. The lock is held.
+fn limitFloor() u64 {
+    return stk_top -| (stk_rlim & ~(PAGE - 1));
+}
+
+// extendStack extends the stack's area down to lo, at the host's allocation
+// granularity, where the host has nothing. The lock is held.
+fn extendStack(lo: u64) void {
+    var b: usize = lo & ~@as(u64, 0xffff);
+    if (b >= stk_lo) return;
+    b = (freeFrom(b) + 0xffff) & ~@as(u64, 0xffff);
+    if (b >= stk_lo) return;
+    var s: usize = stk_lo - b;
+    if (NtAllocateVirtualMemoryEx(SELF, &b, &s, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, 0x01, null, 0) < 0) return;
+    var i: usize = 0;
+    while (i < nreg and regs[i].lo < stk_lo) : (i += 1) {}
+    if (!insertAt(i, .{ .lo = b, .hi = b + s, .kind = .free, .prot = 0, .sec = 0, .off = 0 })) {
+        var fb: usize = b;
+        var fs: usize = 0;
+        _ = NtFreeVirtualMemory(SELF, &fb, &fs, MEM_RELEASE);
+        return;
+    }
+    addArea(b, b + s);
+    stk_lo = b;
+}
+
+// stackMore extends the area below a stack past STACK_EAGER or unlimited, by
+// STACK_AREA or down to the page at to when lower, within the limit, and
+// reports whether it did. The lock is held.
+fn stackMore(to: u64) bool {
+    if (stk_top == 0 or stk_rlim <= STACK_EAGER or to < limitFloor()) return false;
+    const was = stk_lo;
+    extendStack(@max(limitFloor(), @min(to, stk_lo -| STACK_AREA)));
+    if (stk_lo == was) return false;
+    restack();
+    return true;
+}
+
+// bareBelow reports whether nothing is mapped from page up to the stack: a
+// fault there is the stack's to grow over. The lock is held.
+fn bareBelow(page: u64) bool {
+    return page < stk_lo and freeFrom(page) == page;
+}
+
+// freeFrom is the lowest address from lo up from which the host has nothing
+// up to the stack's area, which it is when there is none.
+fn freeFrom(lo: u64) u64 {
+    var a = lo;
+    while (a < stk_lo) {
+        var mi: MemInfo = undefined;
+        if (NtQueryVirtualMemory(SELF, a, 0, &mi, @sizeOf(MemInfo), null) < 0) return stk_lo;
+        const end = mi.base + mi.size;
+        if (mi.state == MEM_FREE_STATE and end >= stk_lo) return a;
+        a = end;
+    }
+    return stk_lo;
+}
+
+// stackFault handles exception code at rec's address on the stack, raised
+// by guest code when guest: a guard page below it touched, which the host
+// opened already but for a thread whose TEB does not hold the stack's
+// range; the bottom of its area reached; or, past it, an access with nothing
+// mapped between. It reports whether the access may run again.
+pub fn stackFault(code: u32, rec: *const win.EXCEPTION_RECORD, guest: bool) bool {
     const STATUS_GUARD_PAGE_VIOLATION: u32 = 0x80000001;
     const STATUS_STACK_OVERFLOW: u32 = 0xC00000FD;
+    const STATUS_ACCESS_VIOLATION: u32 = 0xC0000005;
+    if (code == STATUS_ACCESS_VIOLATION) {
+        if (!guest or rec.NumberParameters < 2 or stk_top == 0) return false;
+        const a = rec.ExceptionInformation[1];
+        if (a >= @atomicLoad(u64, &stk_lo, .monotonic)) return false;
+        acquire();
+        defer releaseLock();
+        return bareBelow(a & ~(PAGE - 1)) and stackMore(a & ~(PAGE - 1));
+    }
     if (code != STATUS_GUARD_PAGE_VIOLATION and code != STATUS_STACK_OVERFLOW) return false;
     if (rec.NumberParameters < 2) return code == STATUS_STACK_OVERFLOW;
     const a = rec.ExceptionInformation[1];
-    return stk_top != 0 and a >= stk_lo and a < stk_top;
+    if (stk_top == 0 or a < stk_lo or a >= stk_top) return false;
+    if (code == STATUS_STACK_OVERFLOW and guest) {
+        acquire();
+        defer releaseLock();
+        _ = stackMore(stk_lo);
+    }
+    return true;
 }
 
 // mappedAt reports whether the guest has a mapping at a, for a fault there:
@@ -2077,20 +2168,6 @@ pub fn mappedAt(a: u64) bool {
     if (mi.state == MEM_FREE_STATE) return false;
     const i = find(a);
     return i < nreg and regs[i].kind != .free;
-}
-
-// limitCall restacks after the guest's own successful setrlimit or
-// prlimit64 of RLIMIT_STACK: the stack may grow as far as the new limit.
-pub fn limitCall(nr: u64, a: [6]u64, r: u64) void {
-    const set = switch (nr) {
-        NR.setrlimit => a[0] == 3 and a[1] != 0,
-        NR.prlimit64 => a[1] == 3 and a[2] != 0,
-        else => false,
-    };
-    if (!set or @as(i64, @bitCast(r)) < 0) return;
-    acquire();
-    defer releaseLock();
-    restack(true);
 }
 
 // ---- locked memory and the flags madvise sets, kept as vmflags.zig keeps
@@ -3496,6 +3573,7 @@ pub fn serveCode(ch: *root.Chan) u64 {
         },
         5 => detachFile(a[1]), // codeDetachFile
         6 => return lazyRange(a[1], a[2], a[3], a[4]), // codeLazy
+        7 => _ = setStackLimit(a[1]), // codeStack
         else => {},
     }
     return 0;
@@ -4189,9 +4267,9 @@ pub fn serve(nr: u64, a: [6]u64) ?u64 {
         else => {},
     };
     if (@as(i64, @bitCast(r)) >= 0) switch (nr) {
-        NR.mmap, NR.shmat => if (nearStack(r, r +% up(a[1]))) restack(false),
-        NR.munmap, NR.shmdt => if (nearStack(a[0], a[0] +% up(a[1])) or nr == NR.shmdt) restack(false),
-        NR.mremap => if (nearStack(a[0], a[0] +% up(a[1])) or nearStack(r, r +% up(a[2]))) restack(false),
+        NR.mmap, NR.shmat => if (nearStack(r, r +% up(a[1]))) restack(),
+        NR.munmap, NR.shmdt => if (nearStack(a[0], a[0] +% up(a[1])) or nr == NR.shmdt) restack(),
+        NR.mremap => if (nearStack(a[0], a[0] +% up(a[1])) or nearStack(r, r +% up(a[2]))) restack(),
         else => {},
     };
     switch (nr) {
