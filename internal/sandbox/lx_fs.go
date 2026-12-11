@@ -1218,6 +1218,7 @@ func (t *ftable) share() *ftable {
 func newDguest(fs *dfs, ch *hostChan, mem []byte, slot int, cfg Config) *dguest {
 	g := &dguest{dfs: fs, cfg: cfg, ch: ch, mem: mem, slot: slot, ft: newFtable(), pfs: newProcFs(), pi: fs.pst.boot}
 	fs.ipcCap = cfg.MaxBytes
+	cfg.pub.serve(fs)
 	n := &nsproxy{uts: &fs.uts, ipc: fs.rootIPC()}
 	fs.mu.Lock()
 	fs.nsGet(n)

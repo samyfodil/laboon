@@ -51,10 +51,11 @@ func (sockOps) poll(_ *dguest, d *dfile, w *waiter) (uint16, pollKind) {
 		return pollDefaultMask, pollFixed
 	}
 	queue(&hw.q, w)
+	m := sockLevel(d) | d.sk.pub.pollMask()
 	if _, ok := d.sk.heldLen(); ok {
-		return sockLevel(d) | lxPollIn | lxPollRdnorm, pollQueue
+		m |= lxPollIn | lxPollRdnorm
 	}
-	return sockLevel(d), pollQueue
+	return m, pollQueue
 }
 
 func sockSrcs(d *dfile) []hostSrc {

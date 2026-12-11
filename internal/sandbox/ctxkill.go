@@ -22,6 +22,8 @@ const cancelCode = 128 + 9
 // own exit status.
 func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 	k := watchCtx(ctx)
+	cfg.pub = startPublish(cfg.Publish)
+	defer cfg.pub.close()
 	code, err := runSandbox(prog, cfg, k)
 	return k.result(code, err)
 }

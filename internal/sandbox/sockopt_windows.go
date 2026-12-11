@@ -220,6 +220,9 @@ func sockoptValue(s *dsock, level, name int) ([]byte, lxErrno) {
 		case lxSoError:
 			e := s.soErr
 			s.soErr = 0
+			if e == 0 && s.loop && s.rx.err == lxECONNRESET {
+				e, s.rx.err = s.rx.err, 0
+			}
 			return i32bytes(int(e)), 0
 		case lxSoPeercred:
 			c := s.peerCred

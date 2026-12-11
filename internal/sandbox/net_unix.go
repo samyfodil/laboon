@@ -75,6 +75,7 @@ type dsock struct {
 	mcNet      *dnet            // vnet: the run whose interfaces took its groups in
 	syn        *synSent         // vnet: a connect whose SYN a down loopback dropped (vsynStart); sk.mu
 	pending    bool             // vnet: a nonblocking connect returned EINPROGRESS and the handshake is done; the next connect returns 0
+	pub        *pubLink         // vnet: the guest's end of a published connection (publish_unix.go)
 }
 
 // vsrc is a unix datagram socket a vnet socket bound to a wildcard sends
@@ -119,6 +120,7 @@ func (s *dsock) close() {
 			vremove(s.vn.vudps, s.vk, s.vp)
 		} else {
 			vremove(s.vn.vports, s.vk, s.vp)
+			s.vn.vroomed()
 		}
 		s.vn.mu.Unlock()
 	}
@@ -169,6 +171,7 @@ type dnet struct {
 	vseq    uint64                       // vnet: the last reservation's sequence number (vport.seq)
 	ipNetns map[uint32]int32             // vnet: virtual-network address -> the namespace it is assigned to
 	pubs    map[int32]map[uint16]hostPub // vnet: realized -p publications per namespace, by host port
+	vroom   chan struct{}                // vnet: closed when a stream listener may take a connection it could not (vroomed); nil while none waits
 
 	nets   map[int32]*netModel // per-netns interface/address/route model (routing netlink)
 	nftns  map[int32]*nftState // per-netns nftables ruleset (netfilter netlink)
@@ -806,9 +809,13 @@ func (g *dguest) listen(fd int64, backlog int) int64 {
 		if err := unix.Listen(vloFd(d), backlog); err != nil {
 			return sErr(osErrno(err))
 		}
-		if e := g.netState().vlistenOn(d.sk.vk, d.sk.vp); e != 0 {
+		n := g.netState()
+		if e := n.vlistenOn(d.sk.vk, d.sk.vp); e != 0 {
 			return sErr(e)
 		}
+		n.mu.Lock()
+		n.vroomed()
+		n.mu.Unlock()
 	}
 	d.sk.mu.Lock()
 	d.sk.listening = true
