@@ -79,7 +79,7 @@ func (fs *LinuxFS) readlinkH(h *hostHandle) (string, error) {
 			return "", err
 		}
 		if m < n {
-			return string(b[:m]), nil
+			return guestTarget(string(b[:m])), nil
 		}
 	}
 }
@@ -269,7 +269,11 @@ func (fs *LinuxFS) makeAt(dir *hostHandle, name string, spec core.CreateSpec, pe
 	case core.Dir:
 		return unix.Mkdirat(dir.fd, name, perm)
 	case core.Symlink:
-		return unix.Symlinkat(spec.Target, dir.fd, name)
+		t, err := symlinkTarget(fs.inert, spec.Target)
+		if err != nil {
+			return err
+		}
+		return unix.Symlinkat(t, dir.fd, name)
 	case core.Fifo:
 		return unix.Mkfifoat(dir.fd, name, perm)
 	case core.Socket:

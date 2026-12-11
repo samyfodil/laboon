@@ -36,7 +36,11 @@ type LinuxFS struct {
 	rootAbs string
 	mu      sync.Mutex
 	root    atomic.Pointer[rootDir]
+	inert   bool // the guest's symlinks keep their targets folded (inertlink.go)
 }
+
+// keepLinks folds the targets of the guest's symlinks made here.
+func (fs *LinuxFS) keepLinks() { fs.inert = true }
 
 func NewHostFS(rootAbs, upperAbs, workAbs string) HostFS {
 	return newCachedFS(&LinuxFS{rootAbs: rootAbs}, rootAbs, upperAbs)
@@ -160,7 +164,7 @@ func (fs *LinuxFS) hReadlink(p string) (string, error) {
 				return err
 			}
 			if m < n {
-				s = string(b[:m])
+				s = guestTarget(string(b[:m]))
 				return nil
 			}
 		}
@@ -176,7 +180,11 @@ func (fs *LinuxFS) hMkdir(p string, perm uint32) error {
 }
 
 func (fs *LinuxFS) hSymlink(target, p string) error {
-	return fs.atParent(p, func(d int, base string) error { return unix.Symlinkat(target, d, base) })
+	t, err := symlinkTarget(fs.inert, target)
+	if err != nil {
+		return err
+	}
+	return fs.atParent(p, func(d int, base string) error { return unix.Symlinkat(t, d, base) })
 }
 
 func (fs *LinuxFS) hMkfifo(p string, perm uint32) error {

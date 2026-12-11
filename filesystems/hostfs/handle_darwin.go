@@ -304,7 +304,7 @@ func (fs *DarwinFS) readlinkH(h *hostHandle) (string, error) {
 		s, err = read(func(b []byte) (int, error) { return unix.Readlinkat(dir, name, b) })
 		return err
 	})
-	return s, err
+	return guestTarget(s), err
 }
 
 // withObject runs op on a descriptor of h's object itself, a non-directory
@@ -489,7 +489,11 @@ func (fs *DarwinFS) makeAt(dir *hostHandle, name string, spec core.CreateSpec, p
 	case core.Dir:
 		return unix.Mkdirat(dir.fd, name, perm)
 	case core.Symlink:
-		return unix.Symlinkat(spec.Target, dir.fd, name)
+		t, err := symlinkTarget(fs.inert, spec.Target)
+		if err != nil {
+			return err
+		}
+		return unix.Symlinkat(t, dir.fd, name)
 	case core.Fifo:
 		if fs.workAbs == "" {
 			return inDirFd(dir.fd, func() error { return unix.Mkfifo(name, perm) })

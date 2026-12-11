@@ -38,7 +38,11 @@ type DarwinFS struct {
 	rootAbs, workAbs string
 	mu               sync.Mutex
 	root             atomic.Pointer[rootDir]
+	inert            bool // the guest's symlinks keep their targets folded (inertlink.go)
 }
+
+// keepLinks folds the targets of the guest's symlinks made here.
+func (fs *DarwinFS) keepLinks() { fs.inert = true }
 
 func NewHostFS(rootAbs, upperAbs, workAbs string) HostFS {
 	return newCachedFS(&DarwinFS{rootAbs: rootAbs, workAbs: workAbs}, rootAbs, upperAbs)
@@ -201,7 +205,7 @@ func (fs *DarwinFS) hReadlink(p string) (string, error) {
 			return "", &os.PathError{Op: "readlink", Path: p, Err: err}
 		}
 		if m < n {
-			return string(b[:m]), nil
+			return guestTarget(string(b[:m])), nil
 		}
 	}
 }
@@ -221,7 +225,11 @@ func (fs *DarwinFS) hSymlink(target, p string) error {
 		return err
 	}
 	defer d.Close()
-	return unix.Symlinkat(target, int(d.Fd()), base)
+	t, err := symlinkTarget(fs.inert, target)
+	if err != nil {
+		return err
+	}
+	return unix.Symlinkat(t, int(d.Fd()), base)
 }
 
 // hMkfifo has no mkfifoat to call, so the FIFO is made in the private work dir
