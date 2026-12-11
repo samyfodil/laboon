@@ -739,7 +739,9 @@ func (g *dguest) mmapFile(a [6]uint64) (r int64) {
 		return sErr(lxENODEV)
 	}
 	if d.nonHost() {
-		return g.mmapVF(d, a) // a non-host regular file (in-memory, user-defined, network)
+		r := g.mmapVF(d, a) // a non-host regular file (in-memory, user-defined, network)
+		g.holdMapped(d, r, a[1])
+		return r
 	}
 	if d.fx.opath {
 		return sErr(lxEBADF)
@@ -756,12 +758,19 @@ func (g *dguest) mmapFile(a [6]uint64) (r int64) {
 	case err != nil:
 		return sErr(osErrno(err))
 	}
-	if r >= 0 { // shared or private, a mapping holds its file as a VMA's vm_file does
-		if h := holdFile(d, int64(alignUp(a[1])/pageSize)); h != nil {
-			g.mp.addFileMap(uint64(r), uint64(r)+alignUp(a[1]), h)
-		}
-	}
+	g.holdMapped(d, r, a[1])
 	return r
+}
+
+// holdMapped has the mapping of n bytes of d's file made at r, if made,
+// hold the file, shared or private, as a VMA's vm_file does.
+func (g *dguest) holdMapped(d *dfile, r int64, n uint64) {
+	if r < 0 {
+		return
+	}
+	if h := holdFile(d, int64(alignUp(n)/pageSize)); h != nil {
+		g.mp.addFileMap(uint64(r), uint64(r)+alignUp(n), h)
+	}
 }
 
 // mmapVF maps a non-host regular file (in-memory, user-defined, network-backed)

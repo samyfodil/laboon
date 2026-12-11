@@ -93,9 +93,7 @@ func (g *wguest) mapName(dg *dguest, fd uint64, r int64) int64 {
 		dg.mp.mu.Lock()
 		id := dg.fileNameID(d)
 		dg.ch.page.args[5] = id
-		if !d.nonHost() {
-			dg.mp.holdFileLocked(id, d)
-		}
+		dg.mp.holdFileLocked(id, d)
 		dg.mp.mu.Unlock()
 		if dg.noexecDesc(d) {
 			dg.ch.page.args[5] |= nameNoExec

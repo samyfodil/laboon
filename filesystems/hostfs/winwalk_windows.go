@@ -222,8 +222,8 @@ type winPlace struct {
 // kernel refuses a reparse point on the way (OBJ_DONT_REPARSE). The handles
 // the walk opens are closed when op returns.
 func (fs *WinFS) at(p string, parent bool, op func(pl winPlace) error) error {
-	fs.walkMu.RLock()
-	defer fs.walkMu.RUnlock()
+	walkMu.RLock()
+	defer walkMu.RUnlock()
 	return fs.walk(p, parent, op)
 }
 
@@ -439,8 +439,8 @@ func (fs *WinFS) atID(base, tok string, parent bool, op func(pl winPlace) error)
 // its exact name, and returns it with its handle information. A reparse point
 // is opened as itself; the caller decides what it means.
 func (fs *WinFS) openObj(p string, access, share, opts uint32, use func(h windows.Handle, fi *windows.ByHandleFileInformation, pl winPlace) error) error {
-	fs.walkMu.RLock()
-	defer fs.walkMu.RUnlock()
+	walkMu.RLock()
+	defer walkMu.RUnlock()
 	return fs.openWalk(p, access, share, opts, use)
 }
 

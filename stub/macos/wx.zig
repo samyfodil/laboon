@@ -224,6 +224,22 @@ fn svcAt(a: u64) bool {
     return @as(*const u32, @ptrFromInt(a)).* == SVC0;
 }
 
+// siteOf is where an x86-64 instruction at pc that may be a trap the stub
+// placed has its trap: past the prefixes a prefixed syscall keeps before its
+// 0f 05. On arm64, pc.
+pub fn siteOf(pc: u64) u64 {
+    if (!X86) return pc;
+    const ip: [*]const u8 = @ptrFromInt(pc);
+    var i: usize = 0;
+    while (i < 13) : (i += 1) {
+        switch (ip[i]) {
+            0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf0, 0xf2, 0xf3, 0x40...0x4f => {},
+            else => break,
+        }
+    }
+    return pc + i;
+}
+
 fn trapAt(a: u64) bool {
     if (X86) return @as(*align(1) const u16, @ptrFromInt(a)).* == 0x0b0f;
     return @as(*const u32, @ptrFromInt(a)).* == TRAP;

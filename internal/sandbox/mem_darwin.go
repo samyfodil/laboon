@@ -205,6 +205,7 @@ func (g *dguest) mmapFd(fd int64, shared, wshared, code bool) int64 {
 		} else {
 			g.mp.backing[id] = &backingRef{sb: sb, refs: 1}
 		}
+		g.mp.holdFileLocked(id, d)
 		g.mp.mu.Unlock()
 		g.mp.hadLazy.Store(true)
 		if code {

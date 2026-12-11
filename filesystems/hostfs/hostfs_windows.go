@@ -109,10 +109,13 @@ type WinFS struct {
 	rootAbs, upperAbs, workAbs string
 	lowerExact, upperExact     bool // the layer is case-insensitive: check exact names
 	anchors                    []*winAnchor
-	// walkMu is held shared by every walk and alone by an exchange, whose
-	// renames no walk may come between (see hRename).
-	walkMu sync.RWMutex
 }
+
+// walkMu is held shared by every walk and alone by an exchange, whose
+// renames no walk may come between (see hRename): one for every WinFS, as
+// two may reach the same host directory and Linux's exchange is atomic to
+// all.
+var walkMu sync.RWMutex
 
 // HostONonblock is the host open flag for a non-blocking open; Windows files
 // have none.
@@ -908,8 +911,8 @@ func (fs *WinFS) hRename(from, to string, exchange bool) error {
 	if !exchange {
 		return fs.rename(from, to, true)
 	}
-	fs.walkMu.Lock()
-	defer fs.walkMu.Unlock()
+	walkMu.Lock()
+	defer walkMu.Unlock()
 	tmp, err := fs.park(from)
 	if err != nil {
 		return err
@@ -949,8 +952,8 @@ func (fs *WinFS) existsWalk(p string) bool {
 }
 
 func (fs *WinFS) rename(from, to string, replace bool) error {
-	fs.walkMu.RLock()
-	defer fs.walkMu.RUnlock()
+	walkMu.RLock()
+	defer walkMu.RUnlock()
 	return fs.renameWalk(from, to, replace)
 }
 

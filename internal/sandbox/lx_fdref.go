@@ -30,10 +30,10 @@ func (d *dfile) releaseAll() {
 	d.unwatchHost()
 	d.unuseVn()
 	if h := d.fsFile(); h != nil {
-		h.Close() // the File the Namespace opened it through
+		closeOutsideSpawn(h) // the File the Namespace opened it through
 	}
 	if up := d.devUp.Load(); up != nil {
-		(*up).Close()
+		closeOutsideSpawn(*up)
 	}
 	if d.dirRel != nil {
 		d.dirRel()

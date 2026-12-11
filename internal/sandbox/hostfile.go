@@ -176,6 +176,19 @@ func (d *dfile) unuseVn() {
 	}
 }
 
+// writerKey is the mount and superblock d writes through; false when d is
+// no writer.
+func (d *dfile) writerKey() (writerKey, bool) {
+	d.vuse.mu.Lock()
+	defer d.vuse.mu.Unlock()
+	if d.vuse.w == nil {
+		return writerKey{}, false
+	}
+	return writerKey{d.vuse.w.mnt, d.vuse.w.sb}, true
+}
+
+type writerKey struct{ mnt, sb int }
+
 // writer is another hold of d's writer, for a mapping made from d, which
 // holds its file as long as it lives, as a Linux VMA holds its struct file;
 // nil when d is no writer.

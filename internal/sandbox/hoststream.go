@@ -70,10 +70,15 @@ func (hostStreamOps) release(d *dfile) {
 // out a spawn in progress: spawns hold syscall.ForkLock exclusively.
 func (d *dfile) closeHost() {
 	if d.f != nil {
-		syscall.ForkLock.RLock()
-		d.f.Close()
-		syscall.ForkLock.RUnlock()
+		closeOutsideSpawn(d.f)
 	}
+}
+
+// closeOutsideSpawn closes c once no spawn is in progress (see closeHost).
+func closeOutsideSpawn(c io.Closer) {
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+	c.Close()
 }
 
 // specialOps is a special file of the guest's filesystem served by a host

@@ -11,8 +11,14 @@ import "github.com/samyfodil/laboon/internal/rewrite"
 func x64AnonAnalyze(code []byte, entries []int) (sites []int, steal []uint8, exits []int, setsSP bool) {
 	plan, exits, setsSP := rewrite.AnonPlan(code, entries)
 	for _, s := range plan {
-		sites = append(sites, int(s.Off))
-		steal = append(steal, s.Steal)
+		off, st := int(s.Off), s.Steal
+		if n := rewrite.InsnLen(code[off:]); n > 2 {
+			// A prefixed syscall: its 0f 05 is the site, and the stub,
+			// finding the trap past the prefixes it keeps, serves it there.
+			off, st = off+n-2, 0
+		}
+		sites = append(sites, off)
+		steal = append(steal, st)
 	}
 	return sites, steal, exits, setsSP
 }
