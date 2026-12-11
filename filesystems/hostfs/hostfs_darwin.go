@@ -295,7 +295,7 @@ func (fs *DarwinFS) bindSockH(d *hostHandle, name string, bind func(addr string)
 // the connect itself goes by that name: another socket renamed over it
 // between the check and the connect is the one reached.
 func (fs *DarwinFS) reachSockH(h *hostHandle, op func(addr string) error) error {
-	return withName(h, func(dir int, name string, _ *HostInfo) error {
+	return actByName(h, func(dir int, name string) error {
 		return inDirFd(dir, func() error { return op(name) })
 	})
 }

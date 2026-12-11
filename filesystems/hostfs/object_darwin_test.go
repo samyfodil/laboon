@@ -405,3 +405,60 @@ func TestPinReleasedInUse(t *testing.T) {
 		t.Errorf("%d operations went through the pin, want 3", taken)
 	}
 }
+
+// TestNameSwapByLaboon: a rename through laboon that swaps another object in
+// at a fifo's name while the fifo is acted on by that name waits for the act,
+// which reaches the fifo.
+func TestNameSwapByLaboon(t *testing.T) {
+	root, f := objectTree(t)
+	at := func(n string) string { return filepath.Join(root, n) }
+	if err := unix.Mkfifo(at("p"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, at("imp"), "x")
+	if err := os.Chmod(at("imp"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fifoID := fileIDOf(t, at("p"))
+	nodes := lookupAll(t, f, "p")
+
+	blocked, done := make(chan struct{}, 1), make(chan error, 1)
+	dirLockWaitHook = func() { blocked <- struct{}{} }
+	ran := false
+	nameCheckedHook = func(name string) {
+		if name != "p" || ran {
+			return
+		}
+		ran = true
+		go func() { done <- f.RenameExchange(f.Root(), "p", f.Root(), "imp") }()
+		select {
+		case <-blocked:
+		case err := <-done:
+			done <- err
+		}
+	}
+	t.Cleanup(func() { nameCheckedHook, dirLockWaitHook = nil, nil })
+
+	mode := uint32(0o600)
+	if err := nodes["p"].SetAttr(core.AttrUpdate{Mode: &mode}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !ran {
+		t.Fatal("no name check ran")
+	}
+	if id := fileIDOf(t, at("imp")); id != fifoID {
+		t.Fatalf("exchange left %v at imp, want the fifo %v", id, fifoID)
+	}
+	for name, want := range map[string]os.FileMode{"imp": 0o600, "p": 0o644} {
+		fi, err := os.Lstat(at(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != want {
+			t.Errorf("%s: mode %v, want %v", name, fi.Mode().Perm(), want)
+		}
+	}
+}

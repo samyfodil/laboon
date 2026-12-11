@@ -1,6 +1,7 @@
 package hostfs
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -89,6 +90,30 @@ func withName(h *hostHandle, op func(dir int, name string, fi *HostInfo) error) 
 // nameCheckedHook, set only by tests, runs between withName's check and its
 // operation.
 var nameCheckedHook func(name string)
+
+// actByName runs act on the name h's object is reached by, checked to reach
+// it, with the names in its directory held still meanwhile (actIn): the
+// act cannot reach another object a rename or unlink made by laboon put
+// there.
+func actByName(h *hostHandle, act func(dir int, name string) error) error {
+	dir, name, err := h.named()
+	if err != nil {
+		return err
+	}
+	defer dir.unref()
+	defer actIn(dir.id)()
+	fi, err := darwinStatAt(dir.fd, name)
+	if err != nil {
+		return err
+	}
+	if fileID(fi) != h.id {
+		return unix.ENOENT
+	}
+	if nameCheckedHook != nil {
+		nameCheckedHook(name)
+	}
+	return act(dir.fd, name)
+}
 
 // pinH opens a held regular file by its checked name, read-write where the
 // host allows it, so the file is still reached once the name is removed.
@@ -286,9 +311,8 @@ func (fs *DarwinFS) readlinkH(h *hostHandle) (string, error) {
 // darwin keeps no descriptor of: its pin where it is pinned, else one opened
 // by its checked name and checked to be it. A fifo, a socket or a device
 // cannot be opened so (objectOpens), nor a file the host user has no access
-// to at all: act runs on its checked name in its directory's handle instead,
-// so another object renamed over it between the
-// check and the act is the one acted on.
+// to at all: act runs on its checked name in its directory's handle instead
+// (actByName).
 func withObject(h *hostHandle, op func(fd int) error, act func(dir int, name string) error) error {
 	if fd, ok, err := pinDup(h); ok {
 		if err != nil {
@@ -298,12 +322,12 @@ func withObject(h *hostHandle, op func(fd int) error, act func(dir int, name str
 		return op(fd)
 	}
 	if _, err := objectOpens(h.kind); err != nil {
-		return withName(h, func(dir int, name string, _ *HostInfo) error { return act(dir, name) })
+		return actByName(h, act)
 	}
-	return withName(h, func(dir int, name string, _ *HostInfo) error {
+	err := withName(h, func(dir int, name string, _ *HostInfo) error {
 		fd, err := openObject(dir, name, h.kind)
 		if err == unix.EACCES {
-			return act(dir, name)
+			return errNoAccess
 		}
 		if err != nil {
 			return err
@@ -314,7 +338,15 @@ func withObject(h *hostHandle, op func(fd int) error, act func(dir int, name str
 		}
 		return op(fd)
 	})
+	if err == errNoAccess {
+		return actByName(h, act)
+	}
+	return err
 }
+
+// errNoAccess is withObject's word that the host user may not open the
+// object at all.
+var errNoAccess = errors.New("no access")
 
 func openAtRetry(d int, name string, flags int) (int, error) {
 	for {
@@ -496,6 +528,7 @@ func (fs *DarwinFS) makeAt(dir *hostHandle, name string, spec core.CreateSpec, p
 }
 
 func (fs *DarwinFS) unlinkAt(dir *hostHandle, name string, isDir bool) error {
+	defer changeIn(dir.id)()
 	fl := 0
 	if isDir {
 		fl = unix.AT_REMOVEDIR
@@ -504,6 +537,7 @@ func (fs *DarwinFS) unlinkAt(dir *hostHandle, name string, isDir bool) error {
 }
 
 func (fs *DarwinFS) renameAt(from *hostHandle, fname string, to *hostHandle, tname string, exchange bool) error {
+	defer changeIn(from.id, to.id)()
 	var fl uint32 = unix.RENAME_NOFOLLOW_ANY
 	if exchange {
 		fl |= unix.RENAME_SWAP
@@ -517,7 +551,7 @@ func (fs *DarwinFS) linkAt(target, dir *hostHandle, name string) error {
 	if target.fd >= 0 {
 		return unix.EPERM
 	}
-	return withName(target, func(td int, tname string, _ *HostInfo) error {
+	return actByName(target, func(td int, tname string) error {
 		if err := unix.Linkat(td, tname, dir.fd, name, 0); err != nil {
 			return err
 		}
