@@ -193,6 +193,12 @@ func (fs *DarwinFS) hParent(p string) (*os.File, string, error) {
 }
 
 func (fs *DarwinFS) hReadlink(p string) (string, error) {
+	s, err := fs.hostReadlink(p)
+	return guestTarget(s), err
+}
+
+// hostReadlink is what the symlink p holds on the host.
+func (fs *DarwinFS) hostReadlink(p string) (string, error) {
 	d, base, err := fs.hParent(p)
 	if err != nil {
 		return "", err
@@ -205,7 +211,7 @@ func (fs *DarwinFS) hReadlink(p string) (string, error) {
 			return "", &os.PathError{Op: "readlink", Path: p, Err: err}
 		}
 		if m < n {
-			return guestTarget(string(b[:m])), nil
+			return string(b[:m]), nil
 		}
 	}
 }
