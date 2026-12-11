@@ -23,6 +23,7 @@ type FS interface {
 	core.Parenter
 	core.Locator
 	core.Samer
+	core.FileCloner
 	Unwrap() core.FileSystem
 }
 

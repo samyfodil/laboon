@@ -531,6 +531,22 @@ func (fs *DarwinFS) makeAt(dir *hostHandle, name string, spec core.CreateSpec, p
 	return unix.Close(fd)
 }
 
+func (fs *DarwinFS) cloneAt(src, dir *hostHandle, name string, perm uint32) error {
+	in, err := fs.openH(src, unix.O_RDONLY)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	if err := unix.Fclonefileat(hostFd(in), dir.fd, name, unix.CLONE_NOOWNERCOPY); err != nil {
+		return cloneErr(err)
+	}
+	if err := unix.Fchmodat(dir.fd, name, perm&0o777, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		unix.Unlinkat(dir.fd, name, 0)
+		return err
+	}
+	return nil
+}
+
 func (fs *DarwinFS) unlinkAt(dir *hostHandle, name string, isDir bool) error {
 	defer changeIn(dir.id)()
 	fl := 0

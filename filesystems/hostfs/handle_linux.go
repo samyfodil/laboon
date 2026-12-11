@@ -286,6 +286,28 @@ func (fs *LinuxFS) makeAt(dir *hostHandle, name string, spec core.CreateSpec, pe
 	return unix.Close(fd)
 }
 
+func (fs *LinuxFS) cloneAt(src, dir *hostHandle, name string, perm uint32) error {
+	in, err := fs.openH(src, unix.O_RDONLY)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	fd, err := unix.Openat(dir.fd, name, unix.O_CREAT|unix.O_EXCL|unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, perm&0o777)
+	if err != nil {
+		return err
+	}
+	err = unix.IoctlFileClone(fd, hostFd(in))
+	if err == nil {
+		err = unix.Fchmod(fd, perm&0o777)
+	}
+	if err != nil {
+		unix.Close(fd)
+		unix.Unlinkat(dir.fd, name, 0)
+		return cloneErr(err)
+	}
+	return unix.Close(fd)
+}
+
 func (fs *LinuxFS) unlinkAt(dir *hostHandle, name string, isDir bool) error {
 	fl := 0
 	if isDir {

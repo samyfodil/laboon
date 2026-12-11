@@ -8,6 +8,7 @@ import (
 
 	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
+	"github.com/samyfodil/laboon/filesystems/memfs"
 )
 
 func newTmpfs(t *testing.T, o Options) Owned {
@@ -267,5 +268,69 @@ func TestDev(t *testing.T) {
 	release()
 	if b, _, i, _ := q.Usage(); b != 0 || i != 1 {
 		t.Fatalf("freed: bytes %d inodes %d, want 0 and the root's 1", b, i)
+	}
+}
+
+// copyCloner clones by copying, standing in for a volume that shares blocks.
+type copyCloner struct{ core.FileSystem }
+
+func (c copyCloner) CloneFile(dir core.Node, name string, spec core.CreateSpec, src core.Node) (core.Node, error) {
+	a, err := src.Stat()
+	if err != nil {
+		return nil, err
+	}
+	r, err := src.Open(os.O_RDONLY)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	b := make([]byte, a.Size)
+	if _, err := r.ReadAt(b, 0); err != nil {
+		return nil, err
+	}
+	return core.WriteFile(c.FileSystem, dir, name, spec, b)
+}
+
+// A clone is charged as a new file of its size, and one that does not fit
+// fails ENOSPC, making nothing; a filesystem that cannot clone answers
+// errors.ErrUnsupported.
+func TestCloneCharged(t *testing.T) {
+	q, err := New(copyCloner{memfs.NewMemFS()}, Options{Bytes: 5 * PageSize, Inodes: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, f := create(t, q, "src")
+	if _, err := f.WriteAt(make([]byte, 2*PageSize), 0); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	spec := core.CreateSpec{Kind: core.Reg, Mode: 0o644}
+	if _, err := core.CloneFile(q, q.Root(), "c1", spec, src); err != nil {
+		t.Fatal(err)
+	}
+	if used, _, inodes, _ := q.Usage(); used != 4*PageSize || inodes != 3 {
+		t.Errorf("after a clone: %d bytes, %d inodes, want %d and 3 (the root's, the source's and the clone's)", used, inodes, 4*PageSize)
+	}
+	if _, err := core.CloneFile(q, q.Root(), "c2", spec, src); !isNoSpace(err) {
+		t.Errorf("a clone past the limit: %v, want ENOSPC", err)
+	}
+	if _, err := q.Lookup(q.Root(), "c2"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a clone past the limit left a name: %v", err)
+	}
+	if used, _, inodes, _ := q.Usage(); used != 4*PageSize || inodes != 3 {
+		t.Errorf("after a clone that did not fit: %d bytes, %d inodes", used, inodes)
+	}
+	if err := q.Remove(q.Root(), "c1", false); err != nil {
+		t.Fatal(err)
+	}
+	if used, _, _, _ := q.Usage(); used != 2*PageSize {
+		t.Errorf("after the clone's removal: %d bytes", used)
+	}
+	b, err := New(memfs.NewMemFS(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.CloneFile(b.Root(), "c", spec, b.Root()); !errors.Is(err, errors.ErrUnsupported) {
+		t.Errorf("over a filesystem that cannot clone: %v", err)
 	}
 }

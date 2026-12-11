@@ -20,8 +20,8 @@ import (
 // symlink inside the instance cannot name a path outside it.
 //
 // It passes on every optional capability fs has, each held to the same
-// checks: a socket bound or a file written in bulk is denied as its Create is,
-// and the layer a union names is hardened alike.
+// checks: a socket bound, or a file written in bulk or cloned, is denied as
+// its Create is, and the layer a union names is hardened alike.
 func HardenFS(fs FileSystem, opts ...HardenOption) FileSystem {
 	h := &hardenFS{FileSystem: fs}
 	for _, o := range opts {
@@ -93,6 +93,13 @@ func (h *hardenFS) WriteFile(dir Node, name string, spec CreateSpec, data []byte
 		return nil, syscall.EPERM
 	}
 	return WriteFile(h.FileSystem, dir, name, spec, data)
+}
+
+func (h *hardenFS) CloneFile(dir Node, name string, spec CreateSpec, src Node) (Node, error) {
+	if h.denied(spec.Kind) {
+		return nil, syscall.EPERM
+	}
+	return CloneFile(h.FileSystem, dir, name, spec, src)
 }
 
 func (h *hardenFS) BindSocket(dir Node, name string, bind func(addr string) error) (Node, error) {

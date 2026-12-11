@@ -74,6 +74,10 @@ func (b *bindFS) WriteFile(dir Node, name string, spec CreateSpec, data []byte) 
 	return WriteFile(b.fs, dir, name, spec, data)
 }
 
+func (b *bindFS) CloneFile(dir Node, name string, spec CreateSpec, src Node) (Node, error) {
+	return CloneFile(b.fs, dir, name, spec, src)
+}
+
 func (b *bindFS) LookupPath(dir Node, rel string) (Node, error) {
 	l, ok := b.fs.(PathLooker)
 	if !ok {
