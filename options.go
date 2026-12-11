@@ -1,7 +1,10 @@
 package laboon
 
 import (
+	"fmt"
 	"io"
+	"net"
+	"net/netip"
 	"strings"
 
 	"github.com/samyfodil/laboon/internal/rewrite"
@@ -25,6 +28,13 @@ type options struct {
 	userSet  bool
 	pull     oci.Options
 	platform string
+	pubs     []publish
+}
+
+// publish is a WithPublish: a host address and the guest port published there.
+type publish struct {
+	host string
+	port int
 }
 
 func newOptions(opts []Option) *options {
@@ -187,6 +197,27 @@ func WithMaxTasks(n int) Option {
 // unless WithAllowCIDRs covers them.
 func WithNet() Option {
 	return func(o *options) { o.cfg.Net = true }
+}
+
+// WithPublish publishes the guest's TCP port guestPort on the host address
+// hostAddr, an IP and a port ("127.0.0.1:8080", "[::1]:8080"), as docker run
+// -p 127.0.0.1:8080:80 does. laboon listens on hostAddr for as long as the run
+// runs, and relays each connection to the socket the guest listens on at
+// guestPort, in its first network namespace, on 127.0.0.1, else ::1: a
+// listener on either, or on a wildcard of either family, takes it. The guest
+// sees the connection come from its own loopback, 127.0.0.1 or ::1, at an
+// ephemeral port. A connection that finds no listener in the guest is reset,
+// as Docker's proxy ends one it has nowhere to forward. A host port of 0
+// picks a free one, which Process.Published reports.
+//
+// Publishing is inbound only: it needs no WithNet and gives the guest no
+// egress. Any host address can be published on: loopback keeps the guest's
+// server to this host, while a wildcard such as 0.0.0.0, or another
+// interface's address, opens it to the network. TCP only: UDP is not
+// published. Run, RunImage, Start and StartImage fail if hostAddr cannot be
+// listened on.
+func WithPublish(hostAddr string, guestPort int) Option {
+	return func(o *options) { o.pubs = append(o.pubs, publish{hostAddr, guestPort}) }
 }
 
 // WithNoNet takes loopback away too: without WithNet, the guest can make no
@@ -354,6 +385,29 @@ func WithNoRewrite() Option {
 // served through the trap).
 func WithStrictRewrite() Option {
 	return func(o *options) { o.cfg.StrictRewrite = true }
+}
+
+// listen opens the host listeners of o's WithPublish options into cfg.
+func (o *options) listen(cfg *sandbox.Config) error {
+	for _, p := range o.pubs {
+		ap, err := netip.ParseAddrPort(p.host)
+		if err == nil && (p.port < 1 || p.port > 65535) {
+			err = fmt.Errorf("guest port %d out of range", p.port)
+		}
+		var l *net.TCPListener
+		if err == nil {
+			l, err = net.ListenTCP("tcp", net.TCPAddrFromAddrPort(ap))
+		}
+		if err != nil {
+			for _, q := range cfg.Publish {
+				q.Listener.Close()
+			}
+			cfg.Publish = nil
+			return fmt.Errorf("publish %s: %w", p.host, err)
+		}
+		cfg.Publish = append(cfg.Publish, sandbox.Publish{Listener: l, Port: uint16(p.port)})
+	}
+	return nil
 }
 
 // environ is base with o's environment options applied.

@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"path"
 	"strings"
@@ -47,7 +49,11 @@ var defaultEnv = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/"}
 // or errors.Is(err, context.DeadlineExceeded) holds. A guest that exits on
 // its own before the kill lands reports its own exit status.
 func Run(ctx context.Context, program string, opts ...Option) (int, error) {
-	prog, cfg, err := programConfig(program, newOptions(opts))
+	o := newOptions(opts)
+	prog, cfg, err := programConfig(program, o)
+	if err == nil {
+		err = o.listen(&cfg)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -61,7 +67,11 @@ func Run(ctx context.Context, program string, opts ...Option) (int, error) {
 // environment and working directory apply. Cancelling ctx ends the run as it
 // does for Run.
 func RunImage(ctx context.Context, ref string, opts ...Option) (int, error) {
-	prog, cfg, err := imageRun(ctx, ref, newOptions(opts))
+	o := newOptions(opts)
+	prog, cfg, err := imageRun(ctx, ref, o)
+	if err == nil {
+		err = o.listen(&cfg)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -72,6 +82,7 @@ func RunImage(ctx context.Context, ref string, opts ...Option) (int, error) {
 type Process struct {
 	cancel  context.CancelFunc
 	control *sandbox.Control
+	pubs    []sandbox.Publish
 	started chan struct{}
 	done    chan struct{}
 	code    int
@@ -81,7 +92,11 @@ type Process struct {
 // Start starts program as Run does and returns without waiting for it.
 // Cancelling ctx, or Kill, ends the run as cancelling Run's context does.
 func Start(ctx context.Context, program string, opts ...Option) (*Process, error) {
-	prog, cfg, err := programConfig(program, newOptions(opts))
+	o := newOptions(opts)
+	prog, cfg, err := programConfig(program, o)
+	if err == nil {
+		err = o.listen(&cfg)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -92,7 +107,11 @@ func Start(ctx context.Context, program string, opts ...Option) (*Process, error
 // returns without waiting for it. Errors pulling or reading the image are
 // returned here.
 func StartImage(ctx context.Context, ref string, opts ...Option) (*Process, error) {
-	prog, cfg, err := imageRun(ctx, ref, newOptions(opts))
+	o := newOptions(opts)
+	prog, cfg, err := imageRun(ctx, ref, o)
+	if err == nil {
+		err = o.listen(&cfg)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +122,7 @@ func start(ctx context.Context, prog string, cfg sandbox.Config) *Process {
 	ctx, cancel := context.WithCancel(ctx)
 	ctrl := &sandbox.Control{}
 	cfg.Control = ctrl
-	p := &Process{cancel: cancel, control: ctrl, started: make(chan struct{}), done: make(chan struct{})}
+	p := &Process{cancel: cancel, control: ctrl, pubs: cfg.Publish, started: make(chan struct{}), done: make(chan struct{})}
 	go func() {
 		defer cancel()
 		p.code, p.err = sandbox.Run(ctx, prog, cfg)
@@ -146,6 +165,20 @@ func (p *Process) Kill() {
 // guest's own pid 1.
 func (p *Process) Pid() int {
 	return p.control.Pid()
+}
+
+// Published is where WithPublish published guestPort: the host addresses
+// listened on, in the order of the options, each with the port the host chose
+// for a port of 0. It is known from when Start returns, and nil for a port
+// not published.
+func (p *Process) Published(guestPort int) []netip.AddrPort {
+	var out []netip.AddrPort
+	for _, q := range p.pubs {
+		if int(q.Port) == guestPort {
+			out = append(out, q.Listener.Addr().(*net.TCPAddr).AddrPort())
+		}
+	}
+	return out
 }
 
 // Signal sends sig to the guest's init process (pid 1) as a signal it can
