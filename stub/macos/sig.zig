@@ -1944,10 +1944,13 @@ fn onFault(dsig_in: c_int, si: *std.c.siginfo_t, ctx: ?*anyopaque) callconv(.C) 
         } else {
             // A rewritten guest syscall site is a 2-byte ud2 (0f 0b). Service it
             // straight from the mcontext and resume past it (AMD64.md 1e/1f).
-            // Only the traps the stub placed (wx.zig) are.
-            switch (wx.isTrap(tstate.pc(mc))) {
+            // Only the traps the stub placed (wx.zig) are; a prefixed
+            // syscall's keeps its prefixes before it.
+            const at = wx.siteOf(tstate.pc(mc));
+            switch (wx.isTrap(at)) {
                 .again => return,
                 .trap => {
+                    tstate.setPc(mc, at);
                     // Darwin hands an AVX context (es, ss, then the AVX float
                     // state: 1028 bytes) to a thread that uses AVX.
                     @import("root").serveTrap(mc, uc.mcsize >= MCONTEXT_AVX64);

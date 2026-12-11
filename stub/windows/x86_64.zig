@@ -639,9 +639,25 @@ fn faultHandle(ep: *win.EXCEPTION_POINTERS) i32 {
     // A ud2 is a syscall only where the rewriter or the stub put it: any
     // other is the guest's. One whose page was stopped since holds the
     // syscall again, and is served as the trap it was.
-    const ip: [*]const u8 = @ptrFromInt(c.Rip);
-    if (ip[0] != 0x0f or (ip[1] != 0x0b and ip[1] != 0x05) or !stub.mem.isTrap(c.Rip)) return faultOut(ep, stub.SIGILL, c.Rip);
+    const at = siteOf(c.Rip) orelse return faultOut(ep, stub.SIGILL, c.Rip);
+    if (!stub.mem.isTrap(at)) return faultOut(ep, stub.SIGILL, c.Rip);
+    c.Rip = at;
     return serveUd2(c);
+}
+
+// siteOf is where the trap (0f 0b), or the syscall it holds again, of the
+// instruction at pc is: past the prefixes a prefixed syscall keeps before
+// it. null when the instruction is neither.
+fn siteOf(pc: u64) ?u64 {
+    const ip: [*]const u8 = @ptrFromInt(pc);
+    var i: usize = 0;
+    while (i < 13) : (i += 1) {
+        switch (ip[i]) {
+            0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf0, 0xf2, 0xf3, 0x40...0x4f => {},
+            else => break,
+        }
+    }
+    return if (ip[i] == 0x0f and (ip[i + 1] == 0x0b or ip[i + 1] == 0x05)) pc + i else null;
 }
 
 fn faultAddr(ep: *win.EXCEPTION_POINTERS, pc: u64) u64 {
