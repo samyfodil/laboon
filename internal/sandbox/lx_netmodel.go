@@ -5,8 +5,10 @@ package sandbox
 import (
 	"crypto/rand"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Per-network-namespace interface/address/route model: the control plane of
@@ -37,6 +39,66 @@ type netAddr struct {
 	sec    bool
 	lpfx   bool   // a loopback's primary whose prefix is a local route (fib_add_ifaddr)
 	seq    uint64 // when it was added (netModel.seq)
+	flags  uint32 // the IFA_F_* flags it was given (ifaKept)
+	born   time.Time
+	// An IPv6 address is tentative while duplicate address detection runs:
+	// until dadEnd, or while dadWait, until its link is ready to start it.
+	dadWait bool
+	dadEnd  time.Time
+}
+
+const (
+	ifaFSecondary     = 0x01
+	ifaFNodad         = 0x02
+	ifaFOptimistic    = 0x04
+	ifaFHomeaddress   = 0x10
+	ifaFTentative     = 0x40
+	ifaFPermanent     = 0x80
+	ifaFManagetemp    = 0x100
+	ifaFNoprefixroute = 0x200
+	ifaFMcautojoin    = 0x400
+
+	// ifaKept6 is what inet6_rtm_newaddr keeps of the flags asked for.
+	ifaKept6 = ifaFNodad | ifaFHomeaddress | ifaFManagetemp | ifaFNoprefixroute | ifaFMcautojoin
+)
+
+// tentative is whether IPv6 address a is still under duplicate address
+// detection at now.
+func (a *netAddr) tentative(now time.Time) bool {
+	return a.dadWait || now.Before(a.dadEnd)
+}
+
+// ifaFlags is the flags a dump reports of a at now.
+func (a *netAddr) ifaFlags(now time.Time) uint32 {
+	f := a.flags | ifaFPermanent
+	if a.sec {
+		f |= ifaFSecondary
+	}
+	if a.family == lxAFInet6 && a.tentative(now) {
+		f |= ifaFTentative
+	}
+	return f
+}
+
+// startDad begins duplicate address detection of IPv6 address a on link l of
+// m, as addrconf_dad_begin: none on a loopback or NOARP link, with IFA_F_NODAD,
+// or with accept_dad off for the link and all links (it is not tentative);
+// none until l is ready (it stays tentative); else it takes a random delay of
+// up to rtr_solicit_delay (1s) and then dad_transmits (1) solicitations
+// retrans_time (1s) apart.
+func (m *netModel) startDad(l *netLink, a *netAddr) {
+	a.dadWait, a.dadEnd = false, time.Time{}
+	if l.loop || l.flags&lxIffNoarp != 0 || a.flags&ifaFNodad != 0 || m.dadAll < 1 && l.acceptDad < 1 {
+		return
+	}
+	if !l.ready {
+		a.dadWait = true
+		return
+	}
+	var r [2]byte
+	rand.Read(r[:])
+	delay := time.Duration(int(r[0])<<8|int(r[1])) * time.Second / 65536
+	a.dadEnd = time.Now().Add(delay + time.Second)
 }
 
 // addr4 is IPv4 address a's ifa_address: its peer's, else its own.
@@ -52,25 +114,26 @@ func beBytes(v uint32) []byte { return []byte{byte(v >> 24), byte(v >> 16), byte
 
 // netLink is one interface in a netns.
 type netLink struct {
-	index  int32
-	name   string
-	kind   string // "" (device), "veth", "bridge", "dummy", "tun", "tap"
-	flags  uint32 // dev->flags: IFF_*, RUNNING and LOWER_UP derived (devFlags)
-	mtu    uint32
-	txqlen uint32
-	hw     [6]byte
-	master int32 // IFLA_MASTER: the bridge this link is enslaved to (0 = none)
-	peer   int32 // IFLA_LINK: the peer interface index (a veth's other end)
-	peerNs int32 // a veth pair's end: the namespace its other end is in
-	loop   bool  // loopback
-	addrs  []netAddr
-	has    map[string]int // how many of addrs hold each addrKey
-	host   bool           // a snapshot of a real host interface, flags as the host reports them
-	ready  bool           // addrconf configured it since it came up (IF_READY)
-	v6off  int            // its disable_ipv6
-	upSeq  uint64         // when it last came up (netModel.seq)
-	llSeq  uint64         // when addrconf gave it fe80::/64 (ready)
-	mSeq   uint64         // when it gained IPv6's multicast route, 0 for none (addrconf_add_mroute)
+	index     int32
+	name      string
+	kind      string // "" (device), "veth", "bridge", "dummy", "tun", "tap"
+	flags     uint32 // dev->flags: IFF_*, RUNNING and LOWER_UP derived (devFlags)
+	mtu       uint32
+	txqlen    uint32
+	hw        [6]byte
+	master    int32 // IFLA_MASTER: the bridge this link is enslaved to (0 = none)
+	peer      int32 // IFLA_LINK: the peer interface index (a veth's other end)
+	peerNs    int32 // a veth pair's end: the namespace its other end is in
+	loop      bool  // loopback
+	addrs     []netAddr
+	has       map[string]int // how many of addrs hold each addrKey
+	host      bool           // a snapshot of a real host interface, flags as the host reports them
+	ready     bool           // addrconf configured it since it came up (IF_READY)
+	v6off     int            // its disable_ipv6
+	acceptDad int            // its accept_dad
+	upSeq     uint64         // when it last came up (netModel.seq)
+	llSeq     uint64         // when addrconf gave it fe80::/64 (ready)
+	mSeq      uint64         // when it gained IPv6's multicast route, 0 for none (addrconf_add_mroute)
 }
 
 func addrKey(family int, ip []byte) string { return string(rune(family)) + string(ip) }
@@ -99,6 +162,8 @@ type netModel struct {
 	used    *int   // the run's netlink model bytes (nlBudget)
 	v6all   int    // conf/all/disable_ipv6
 	v6dflt  int    // conf/default/disable_ipv6, a new link's
+	dadAll  int    // conf/all/accept_dad
+	dadDflt int    // conf/default/accept_dad, a new link's
 	local   bool   // its IPv4 local table exists (fib_new_table): it was given an IPv4 address or local route
 	seq     uint64 // counts changes, so routes that share a prefix keep the order they were added in
 }
@@ -156,8 +221,9 @@ func ipLen(family int) int {
 // address-less, exactly as the kernel presents a newly unshared netns.
 func seedNetns() *netModel {
 	return &netModel{
-		links:   []*netLink{{index: 1, name: "lo", loop: true, mtu: 65536, flags: lxIffLoopback, txqlen: 1000}},
+		links:   []*netLink{{index: 1, name: "lo", loop: true, mtu: 65536, flags: lxIffLoopback, txqlen: 1000, acceptDad: 1}},
 		nextIdx: 2,
+		dadDflt: 1,
 	}
 }
 
@@ -178,7 +244,7 @@ func (n *dnet) linkModel(id int32) *netModel {
 	m := n.nets[id]
 	if m == nil {
 		if id == 0 {
-			m = &netModel{nextIdx: virtBase}
+			m = &netModel{nextIdx: virtBase, dadDflt: 1}
 		} else {
 			m = seedNetns()
 		}
@@ -312,9 +378,12 @@ func (m *netModel) addAddr(l *netLink, a netAddr) lxErrno {
 	}
 	m.local = m.local || a.family == lxAFInet
 	m.seq++
-	a.seq = m.seq
+	a.seq, a.born = m.seq, time.Now()
 	if a.family == lxAFInet6 && !l.loop && l.mSeq == 0 {
 		l.mSeq = m.seq // inet6_addr_add's addrconf_add_dev
+	}
+	if a.family == lxAFInet6 {
+		m.startDad(l, &a)
 	}
 	l.has[k]++
 	a.ip = append([]byte(nil), a.ip...)
@@ -517,7 +586,7 @@ const (
 // with the flags, MTU, queue length, disable_ipv6 and hardware address a new
 // device of that kind has: an Ethernet one a random one (eth_hw_addr_random).
 func (m *netModel) newLink(name, kind string) *netLink {
-	l := &netLink{index: m.nextIdx, name: name, kind: kind, mtu: 1500, txqlen: 1000, flags: lxIffBroadcast | lxIffMulticast, v6off: m.v6dflt}
+	l := &netLink{index: m.nextIdx, name: name, kind: kind, mtu: 1500, txqlen: 1000, flags: lxIffBroadcast | lxIffMulticast, v6off: m.v6dflt, acceptDad: m.dadDflt}
 	m.nextIdx++
 	switch kind {
 	case "dummy":
@@ -604,7 +673,45 @@ func (m *netModel) changeFlags(l *netLink, flags uint32) lxErrno {
 		}
 	case was&lxIffUp != 0 && l.flags&lxIffUp == 0:
 		m.dropFamily(l, lxAFInet6)
+		m.flushRoutes(l.index, false)
 		l.ready = false
+	}
+	return 0
+}
+
+// flushRoutes drops the routes through link oif, as fib_sync_down_dev and
+// fib6_ifdown do as it goes down or, gone, away: its nexthops die, and the
+// routes with no other go. Going down spares an IPv4 host-scope route, whose
+// nexthop has no scope to lose (fib_disable_ip without force).
+func (m *netModel) flushRoutes(oif int32, gone bool) {
+	m.routes = slices.DeleteFunc(m.routes, func(r netRoute) bool {
+		if r.oif == oif && (gone || !r.hostNh()) {
+			nlRefund(m.used, nlRouteCost)
+			return true
+		}
+		return false
+	})
+}
+
+// hostNh is whether route r's nexthop is one a link's carrier or state does
+// not touch: an IPv4 host-scope route's (RT_SCOPE_NOWHERE), an IPv6 local
+// route's (RTF_LOCAL).
+func (r *netRoute) hostNh() bool {
+	if r.family == lxAFInet {
+		return r.scope == rtScopeHost
+	}
+	return r.rtype == rtnLocal
+}
+
+// nhFlags is the rtm_flags a dump gives route r of m: RTNH_F_LINKDOWN while
+// its link has no carrier, but on a host nexthop (hostNh).
+func (n *dnet) nhFlags(m *netModel, r *netRoute) uint32 {
+	const rtnhFLinkdown = 0x10
+	if r.hostNh() || r.oif == 0 {
+		return 0
+	}
+	if l := m.byIndex(r.oif); l != nil && !l.host && !n.carrier(m, l) {
+		return rtnhFLinkdown
 	}
 	return 0
 }
@@ -620,6 +727,11 @@ func (n *dnet) addrconf(m *netModel, l *netLink) {
 		return
 	}
 	l.ready = true
+	for i := range l.addrs {
+		if a := &l.addrs[i]; a.dadWait {
+			m.startDad(l, a) // addrconf_dad_run
+		}
+	}
 	m.seq++
 	l.llSeq = m.seq
 	if !l.loop && l.mSeq == 0 {
@@ -799,6 +911,8 @@ const (
 	ifaLocal     = 2
 	ifaLabel     = 3
 	ifaBroadcast = 4
+	ifaCacheinfo = 6
+	ifaFlagsAttr = 8
 
 	rtaDst      = 1
 	rtaOif      = 4
@@ -890,7 +1004,7 @@ func (g *dguest) nlModeled(typ, flags uint16, seq, pid uint32, rq, body []byte, 
 		}
 		out = dump(append(addrs, g.nlModelAddrs(m, seq, pid, family)...))
 	case rtmGetroute:
-		out = dump(g.nlModelRoutes(m, seq, pid, family))
+		out = dump(g.nlModelRoutes(n, m, seq, pid, family))
 	case rtmNewlink, rtmSetlink, rtmDellink, rtmNewaddr, rtmDeladdr, rtmNewroute, rtmDelroute:
 		if peerBody, ok := vethPeer(body); typ == rtmNewlink && ok {
 			// A veth pair: the primary end in this socket's namespace and the peer
@@ -1103,6 +1217,7 @@ func (n *dnet) nlConfigure(m *netModel, typ, nlFlags uint16, body []byte) lxErrn
 		for i, l := range m.links {
 			if l.index == index {
 				nlRefund(m.used, linkCost(l))
+				m.flushRoutes(index, true)
 				m.links = append(m.links[:i], m.links[i+1:]...)
 				return 0
 			}
@@ -1136,7 +1251,16 @@ func (n *dnet) nlConfigure(m *netModel, typ, nlFlags uint16, body []byte) lxErrn
 		if len(ip) == 0 || len(ip) != ipLen(fam) {
 			return lxEINVAL
 		}
-		a := netAddr{family: fam, ip: ip, prefix: prefix, scope: body[3]}
+		fl := uint32(body[2])
+		if f := at[ifaFlagsAttr]; len(f) >= 4 {
+			fl = le32(f) // IFA_FLAGS supersedes ifa_flags
+		}
+		if fam == lxAFInet6 {
+			fl &= ifaKept6
+		} else {
+			fl &^= ifaFSecondary | ifaFPermanent
+		}
+		a := netAddr{family: fam, ip: ip, prefix: prefix, scope: body[3], flags: fl}
 		if fam == lxAFInet {
 			if p := at[ifaAddress]; len(p) == 4 && string(p) != string(ip) {
 				a.peer = append([]byte(nil), p...)
@@ -1189,6 +1313,11 @@ func (n *dnet) nlConfigure(m *netModel, typ, nlFlags uint16, body []byte) lxErrn
 		}
 		if t := at[rtaTable]; len(t) >= 4 {
 			r.table = le32(t)
+		}
+		if l := m.byIndex(r.oif); typ == rtmNewroute && r.oif != 0 && l == nil {
+			return lxENODEV
+		} else if typ == rtmNewroute && l != nil && l.flags&lxIffUp == 0 && !(r.family == lxAFInet && r.hostNh()) {
+			return lxENETDOWN // fib_check_nh, fib6_nh_init: "Nexthop device is not up"
 		}
 		if typ == rtmDelroute {
 			for i, e := range m.routes {
@@ -1308,19 +1437,17 @@ func (g *dguest) nlModelAddrs(m *netModel, seq, pid uint32, family int) [][]byte
 		return append(g.nlModelAddrs(m, seq, pid, lxAFInet), g.nlModelAddrs(m, seq, pid, lxAFInet6)...)
 	}
 	var msgs [][]byte
+	now := time.Now()
 	for _, l := range m.links {
 		for _, a := range l.addrs {
 			if family != a.family {
 				continue
 			}
-			scope, fl := a.scope, byte(0x80) // IFA_F_PERMANENT
+			scope, fl := a.scope, a.ifaFlags(now)
 			if a.family == lxAFInet6 {
 				scope = scope6(a.ip)
 			}
-			if a.sec {
-				fl |= 0x01 // IFA_F_SECONDARY
-			}
-			b := []byte{byte(a.family), a.prefix, fl, scope, 0, 0, 0, 0} // struct ifaddrmsg
+			b := []byte{byte(a.family), a.prefix, byte(fl), scope, 0, 0, 0, 0} // struct ifaddrmsg
 			put32(b[4:], uint32(l.index))
 			if a.family == lxAFInet {
 				b = append(b, rtattr(ifaAddress, beBytes(a.addr4()))...)
@@ -1332,6 +1459,16 @@ func (g *dguest) nlModelAddrs(m *netModel, seq, pid uint32, family int) [][]byte
 			} else {
 				b = append(b, rtattr(ifaAddress, a.ip)...)
 			}
+			// struct ifa_cacheinfo: forever lifetimes, and when it was made
+			// and last changed in hundredths of a second since boot.
+			ci := make([]byte, 16)
+			stamp := uint32(a.born.Sub(bootTime()) / (10 * time.Millisecond))
+			put32(ci, 0xffffffff)
+			put32(ci[4:], 0xffffffff)
+			put32(ci[8:], stamp)
+			put32(ci[12:], stamp)
+			b = append(b, rtattr(ifaCacheinfo, ci)...)
+			b = append(b, rtattr(ifaFlagsAttr, le32b(fl))...)
 			msgs = append(msgs, nlMsg(rtmNewaddr, nlmFMulti, seq, pid, b))
 		}
 	}
@@ -1341,7 +1478,7 @@ func (g *dguest) nlModelAddrs(m *netModel, seq, pid uint32, family int) [][]byte
 // nlModelRoutes serializes the model's routes as RTM_NEWROUTE dump messages,
 // as inet_dump_fib and inet6_dump_fib do: IPv4's, then IPv6's, for a family
 // with no routes of its own (rtnl_dump_all).
-func (g *dguest) nlModelRoutes(m *netModel, seq, pid uint32, family int) [][]byte {
+func (g *dguest) nlModelRoutes(n *dnet, m *netModel, seq, pid uint32, family int) [][]byte {
 	var fams []int
 	switch family {
 	case lxAFInet, lxAFInet6:
@@ -1353,7 +1490,7 @@ func (g *dguest) nlModelRoutes(m *netModel, seq, pid uint32, family int) [][]byt
 	var msgs [][]byte
 	for _, f := range fams {
 		for _, r := range m.fibRoutes(f) {
-			msgs = append(msgs, nlMsg(rtmNewroute, nlmFMulti, seq, pid, r.rtmsg()))
+			msgs = append(msgs, nlMsg(rtmNewroute, nlmFMulti, seq, pid, r.rtmsg(n.nhFlags(m, &r))))
 		}
 	}
 	return msgs

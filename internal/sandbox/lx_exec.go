@@ -557,6 +557,7 @@ func (g *dguest) execFileOf(po progOpen, where namespace.Loc) (execFile, lxErrno
 		in := m.owner.above(g.cred.userns)
 		g.dfs.mu.Unlock()
 		f.nosuid = m.flags&msNosuid != 0 || m.ns != g.mntns() || !in
+		f.owner = m.owner
 	}
 	if c, ok := g.fsCred(); ok {
 		f.unread = !dacPermits(&c, f.a.Uid, f.a.Gid, f.a.Mode&0o7777, false, mayRead)

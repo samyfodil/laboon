@@ -14,13 +14,17 @@
 //   - may not create a name there, nor chown to an id, that C's user
 //     namespace does not map (EOVERFLOW);
 //   - may not open a device node on it (EACCES), nor gain ids by running a
-//     set-user-ID program from it, which it can from a superblock of its own.
+//     set-user-ID program from it, which it can from a superblock of its own;
+//   - records file capabilities there with their root id as C's user
+//     namespace names it: a revision 2 value is C's root, which it reads back
+//     as revision 3 for 1000, and a root id C does not map is EINVAL.
 #include "t.h"
 #include <sched.h>
 #include <sys/fsuid.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/xattr.h>
 
 #define D "/tmp/sut"
 
@@ -95,6 +99,26 @@ static void inside(void) {
     CHECK(e(mount("t", D "/mv", "tmpfs", 0, "uid=7")) == EINVAL, "uid= of an unmapped id");
 }
 
+struct caps3 {
+    unsigned magic, perm0, inh0, perm1, inh1, rootid;
+};
+
+static void fcaps(void) {
+    struct caps3 c = {0x02000000, 1u << 10, 0, 0, 0, 0};
+    CHECK(setxattr(D "/sun/f0", "security.capability", &c, 20, 0) == 0, "set revision 2 caps");
+    struct caps3 r = {0};
+    long n = getxattr(D "/sun/f0", "security.capability", &r, sizeof r);
+    CHECK(n == 24 && r.magic == 0x03000000 && r.rootid == 1000, "read as revision 3 for C's root: %ld %x %u", n, r.magic, r.rootid);
+    c.magic = 0x03000000;
+    c.rootid = 5;
+    CHECK(e(setxattr(D "/sun/f0", "security.capability", &c, 24, 0)) == EINVAL, "a root id C does not map");
+    c.rootid = 0;
+    CHECK(setxattr(D "/sun/f0", "security.capability", &c, 24, 0) == 0, "C's 1 is the initial 0");
+    n = getxattr(D "/sun/f0", "security.capability", &r, sizeof r);
+    CHECK(n == 20 && r.magic == 0x02000000, "read as revision 2: %ld %x", n, r.magic);
+    CHECK(removexattr(D "/sun/f0", "security.capability") == 0, "remove caps");
+}
+
 // helper joins C's mount namespace from the initial user namespace.
 static void helper(pid_t c) {
     char p[64];
@@ -116,6 +140,7 @@ static void helper(pid_t c) {
     CHECK(e(chown(D "/sun/f0", 5, -1)) == EOVERFLOW, "chown to a uid C does not map");
     CHECK(e(chown(D "/sun/f0", -1, 5)) == EOVERFLOW, "chown to a gid C does not map");
     CHECK(e(chown(D "/sun/f0", 1000, 1000)) == 0, "chown to C's root");
+    fcaps();
 
     CHECK(e(mknod(D "/sun/nul", S_IFCHR | 0666, makedev(1, 3))) == 0, "mknod on C's tmpfs");
     CHECK(e(open(D "/sun/nul", O_RDONLY)) == EACCES, "open a device on C's superblock");

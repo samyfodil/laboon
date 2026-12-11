@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"fmt"
 	"net"
+	"time"
 )
 
 // /proc/<pid>/net as Linux shows the network namespace of task t: the run's
@@ -65,8 +66,8 @@ func addrScope6(ip []byte) byte {
 // order; these are in each link's order, links in index order.
 func (g *dguest) procIfInet6(t *dguest) []byte {
 	var b bytes.Buffer
-	line := func(ip []byte, idx int, plen byte, name string) {
-		fmt.Fprintf(&b, "%x %02x %02x %02x %02x %8s\n", ip, idx, plen, addrScope6(ip), 0x80, name) // IFA_F_PERMANENT
+	line := func(ip []byte, idx int, plen byte, flags uint32, name string) {
+		fmt.Fprintf(&b, "%x %02x %02x %02x %02x %8s\n", ip, idx, plen, addrScope6(ip), byte(flags), name)
 	}
 	g.withNetModel(t, func(m *netModel, host bool) {
 		if host {
@@ -81,14 +82,15 @@ func (g *dguest) procIfInet6(t *dguest) []byte {
 						continue
 					}
 					ones, _ := ipn.Mask.Size()
-					line(ipn.IP.To16(), ifc.Index, byte(ones), ifc.Name)
+					line(ipn.IP.To16(), ifc.Index, byte(ones), ifaFPermanent, ifc.Name)
 				}
 			}
 		}
+		now := time.Now()
 		for _, l := range m.links {
 			for _, a := range l.addrs {
 				if a.family == lxAFInet6 {
-					line(a.ip, int(l.index), a.prefix, l.name)
+					line(a.ip, int(l.index), a.prefix, a.ifaFlags(now), l.name)
 				}
 			}
 		}

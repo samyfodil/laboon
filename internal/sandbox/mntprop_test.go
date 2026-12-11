@@ -279,6 +279,11 @@ func TestIfIoctl(t *testing.T) { runC(t, "ifioctl.c", "ALL OK") }
 // namespace's local table holds.
 func TestNetAddr(t *testing.T) { runC(t, "netaddr.c", "ALL OK") }
 
+// IPv6 addresses go through duplicate address detection, IFA_F_NOPREFIXROUTE
+// leaves out the prefix route, and a route through a link without carrier is
+// RTNH_F_LINKDOWN.
+func TestNetDad(t *testing.T) { runC(t, "netdad.c", "ALL OK") }
+
 // A new network namespace's lo is down and address-less and it has no IPv4
 // local table: any IPv4 address binds, but 127/8 is unreachable and ::1 no
 // address until lo comes up; SIOCSIFADDR takes an IPv6 address another link
@@ -308,6 +313,10 @@ func TestSetidExec(t *testing.T) { runC(t, "suidexec.c", "ALL OK") }
 // A superblock belongs to the user namespace it was made for, and a less
 // privileged mount namespace gets its mounts locked.
 func TestSuperblockUserns(t *testing.T) { runC(t, "suserns.c", "ALL OK") }
+
+// A new user namespace mounts proc or sysfs only where one already shows the
+// whole filesystem.
+func TestMountTooRevealing(t *testing.T) { runC(t, "revealing.c", "ALL OK") }
 
 // The auxv's AT_UID, AT_EUID, AT_GID and AT_EGID are the new image's ids and
 // AT_SECURE is set by a set-id exec, as root and as another user.

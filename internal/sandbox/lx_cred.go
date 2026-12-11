@@ -199,12 +199,14 @@ type execFile struct {
 	nnp    bool      // the task has no_new_privs
 	shared bool      // its fs struct is shared outside its thread group (LSM_UNSAFE_SHARE)
 	tracer *creds    // its ptracer_cred, nil when it is not traced
+	owner  *userNs   // the user namespace of its superblock (s_user_ns)
 }
 
-// fileCaps is get_vfs_caps_from_disk: the capabilities c gives a task whose
-// user namespace is ns, false when there are none for it (none recorded, or
-// a root id that is root of neither ns nor one above it).
-func fileCaps(c core.Fcaps, ns *userNs) (core.Fcaps, bool, lxErrno) {
+// fileCaps is get_vfs_caps_from_disk: the capabilities c, recorded on a
+// superblock of user namespace fsns, give a task whose user namespace is ns,
+// false when there are none for it (none recorded, or a root id that is root
+// of neither ns nor one above it).
+func fileCaps(c core.Fcaps, fsns, ns *userNs) (core.Fcaps, bool, lxErrno) {
 	if c.Magic == 0 {
 		return c, false, 0
 	}
@@ -214,7 +216,7 @@ func fileCaps(c core.Fcaps, ns *userNs) (core.Fcaps, bool, lxErrno) {
 	if c.Magic&core.FcapsRevisionMask != core.FcapsRevision3 {
 		c.RootID = 0
 	}
-	if !rootOwnsNs(c.RootID, ns) {
+	if k, ok := fsns.kid(c.RootID, false); !ok || !rootOwnsNs(k, ns) {
 		return c, false, 0
 	}
 	c.Permitted &= capAll
@@ -253,7 +255,7 @@ func execCreds(old *creds, f execFile, pers uint32, stack uint64) (bprm, lxErrno
 	n.capPrm = 0
 	effective, hasFcap := false, false
 	if !f.nosuid {
-		fc, ok, e := fileCaps(a.Fcaps, old.userns)
+		fc, ok, e := fileCaps(a.Fcaps, f.owner, old.userns)
 		if e != 0 {
 			return b, e
 		}

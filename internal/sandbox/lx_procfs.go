@@ -79,6 +79,7 @@ type pnode struct {
 	mayOpen func(g *dguest, write bool) lxErrno           // pFile: refuses an open, as the file's own open does
 	open    func(*dguest, *dfile) func(*dguest) []byte    // pFile: its content as an opener binds it, as a seq file its namespaces
 	owned   bool                                          // its owner and mode checked against the opener (cgroupfs)
+	empty   bool                                          // pDir: always empty, a mount point only
 	attr    func() (uid, gid, mode uint32)                // its owner and permission bits, if not root's and perm
 	chown   func(uid, gid uint32) error                   // gives an owned node another owner and group
 	netns   int32                                         // a "net:[...]" pLink: the network namespace it names
@@ -100,6 +101,12 @@ type pchild struct {
 }
 
 func pdir(kids func() []pchild) *pnode { return &pnode{kind: pDir, perm: 0o555, kids: kids} }
+
+// pempty is a directory that is always empty, a mount point the kernel keeps
+// (make_empty_dir_inode).
+func pempty() *pnode {
+	return &pnode{kind: pDir, perm: 0o555, kids: func() []pchild { return nil }, empty: true}
+}
 func pfile(gen func() []byte) *pnode {
 	return &pnode{kind: pFile, perm: 0o444, gen: func(*dguest) []byte { return gen() }}
 }

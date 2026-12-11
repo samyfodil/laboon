@@ -229,6 +229,9 @@ func NewNamespace(root FileSystem) *Namespace {
 // RootMount is the view's root mount.
 func (ns *Namespace) RootMount() *Mount { return ns.rootM }
 
+// ByID is the mount the embedder named id, or nil.
+func (ns *Namespace) ByID(id int) *Mount { return ns.byID[id] }
+
 // SetRootID names the root mount id, for locations held from other views.
 func (ns *Namespace) SetRootID(id int) {
 	delete(ns.byID, ns.rootM.ID)

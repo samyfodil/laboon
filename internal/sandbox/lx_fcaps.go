@@ -20,10 +20,11 @@ const xattrCaps = "security.capability"
 // capInode is the file a security.capability call acts on: its attributes,
 // whether its mount is read-only, and how a change reaches it.
 type capInode struct {
-	a   core.Attr
-	ro  bool
-	gp  string
-	set func(u core.AttrUpdate) lxErrno
+	a     core.Attr
+	ro    bool
+	gp    string
+	set   func(u core.AttrUpdate) lxErrno
+	owner *userNs // the user namespace its superblock belongs to (s_user_ns)
 }
 
 // capInodeOf is the file at loc, for a call by path, or the one d holds, for
@@ -38,7 +39,7 @@ func (g *dguest) capInodeOf(loc namespace.Loc, d *dfile) (capInode, lxErrno) {
 		if !ok {
 			return capInode{}, lxEOPNOTSUPP
 		}
-		return capInode{a: ci.Attr(), ro: g.descRO(d), gp: d.name(), set: func(u core.AttrUpdate) lxErrno { return g.inPlaceSetAttr(d, u) }}, 0
+		return capInode{a: ci.Attr(), ro: g.descRO(d), gp: d.name(), owner: g.descOwner(d), set: func(u core.AttrUpdate) lxErrno { return g.inPlaceSetAttr(d, u) }}, 0
 	}
 	if d != nil {
 		l, e := g.nodeAt(g.heldLoc(d.ownLoc()), d)
@@ -54,7 +55,8 @@ func (g *dguest) capInodeOf(loc namespace.Loc, d *dfile) (capInode, lxErrno) {
 	if err != nil {
 		return capInode{}, osErrno(err)
 	}
-	return capInode{a: a, ro: core.IsReadOnly(loc.FS), gp: loc.Path, set: func(u core.AttrUpdate) lxErrno {
+	m, _ := g.mountOf(loc)
+	return capInode{a: a, ro: core.IsReadOnly(loc.FS), gp: loc.Path, owner: m.owner, set: func(u core.AttrUpdate) lxErrno {
 		if err := g.setAttrAt(loc.FS, loc.Node, u); err != nil {
 			return osErrno(err)
 		}
@@ -118,7 +120,7 @@ func (g *dguest) capXattr(op uint64, ci capInode, buf uint64, size, flags int64)
 		if cur.Magic == 0 {
 			return sErr(lxENODATA)
 		}
-		v, e := capsShown(cur, cr.userns)
+		v, e := capsShown(cur, ci.owner, cr.userns)
 		if e != 0 {
 			return sErr(e)
 		}
@@ -149,9 +151,10 @@ func (g *dguest) capXattr(op uint64, ci capInode, buf uint64, size, flags int64)
 			return sErr(lxEPERM)
 		}
 		c = v
-		if c.Magic&core.FcapsRevisionMask != core.FcapsRevision2 || !cr.nsCapable(nil, capSetfcap) {
+		if c.Magic&core.FcapsRevisionMask != core.FcapsRevision2 || !cr.nsCapable(ci.owner, capSetfcap) {
 			// cap_convert_nscap: the value names its root as the writer's
-			// user namespace does, and is kept naming it as the initial one.
+			// user namespace does, and is kept naming it as the user
+			// namespace of the file's superblock does.
 			root := uint32(0)
 			if v.Magic&core.FcapsRevisionMask == core.FcapsRevision3 {
 				root = v.RootID
@@ -160,7 +163,11 @@ func (g *dguest) capXattr(op uint64, ci capInode, buf uint64, size, flags int64)
 			if !ok {
 				return sErr(lxEINVAL)
 			}
-			c = core.Fcaps{Magic: core.FcapsRevision3 | v.Magic&core.FcapsEffective, Permitted: v.Permitted, Inheritable: v.Inheritable, RootID: k}
+			r := ci.owner.view(k, false)
+			if r == noID {
+				return sErr(lxEINVAL)
+			}
+			c = core.Fcaps{Magic: core.FcapsRevision3 | v.Magic&core.FcapsEffective, Permitted: v.Permitted, Inheritable: v.Inheritable, RootID: r}
 		}
 		switch {
 		case flags&lxXattrCreate != 0 && cur.Magic != 0:
@@ -183,10 +190,11 @@ func (g *dguest) capXattr(op uint64, ci capInode, buf uint64, size, flags int64)
 	return 0
 }
 
-// capsShown is cap_inode_getsecurity: c as a reader in user namespace ns
-// sees it, naming its root as ns does (revision 3), or as revision 2 when
-// that is ns's root or one above it; EOVERFLOW when it is neither.
-func capsShown(c core.Fcaps, ns *userNs) ([]byte, lxErrno) {
+// capsShown is cap_inode_getsecurity: c, recorded on a superblock of user
+// namespace fsns, as a reader in user namespace ns sees it, naming its root
+// as ns does (revision 3), or as revision 2 when that is ns's root or one
+// above it; EOVERFLOW when it is neither.
+func capsShown(c core.Fcaps, fsns, ns *userNs) ([]byte, lxErrno) {
 	root := uint32(0)
 	switch c.Magic & core.FcapsRevisionMask {
 	case core.FcapsRevision2:
@@ -196,6 +204,10 @@ func capsShown(c core.Fcaps, ns *userNs) ([]byte, lxErrno) {
 		return nil, lxEINVAL
 	}
 	eff := c.Magic & core.FcapsEffective
+	root, ok := fsns.kid(root, false)
+	if !ok {
+		return nil, lxEOVERFLOW
+	}
 	if m := ns.view(root, false); m != noID && m != 0 {
 		c.Magic, c.RootID = core.FcapsRevision3|eff, m
 		return c.Bytes(), 0

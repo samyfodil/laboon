@@ -267,6 +267,50 @@ func disableIPv6File(netns int32, dev string) *pnode {
 		}}
 }
 
+// acceptDadFile is net/ipv6/conf/<dev>/accept_dad of netns: whether an
+// address added to the link goes through duplicate address detection
+// (startDad). all's starts 0 and default's 1, which a new link takes.
+func acceptDadFile(netns int32, dev string) *pnode {
+	return &pnode{kind: pFile, perm: 0o644, write: true,
+		gen: func(r *dguest) []byte {
+			n := r.netState()
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			m := n.linkModel(netns)
+			v := m.dadDflt // a host interface's, which laboon does not model
+			switch l := m.byName(dev); {
+			case dev == "all":
+				v = m.dadAll
+			case l != nil:
+				v = l.acceptDad
+			}
+			return []byte(strconv.Itoa(v) + "\n")
+		},
+		put: func(w *dguest, _ *opener, b []byte) lxErrno {
+			f := strings.Fields(string(b))
+			if len(f) == 0 {
+				return lxEINVAL
+			}
+			v, err := strconv.ParseInt(f[0], 10, 32)
+			if err != nil {
+				return lxEINVAL
+			}
+			n := w.netState()
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			m := n.linkModel(netns)
+			switch l := m.byName(dev); {
+			case dev == "all":
+				m.dadAll = int(v)
+			case dev == "default":
+				m.dadDflt = int(v)
+			case l != nil:
+				l.acceptDad = int(v)
+			}
+			return 0
+		}}
+}
+
 // mayBindPort refuses a bind of an INET socket of network namespace netns to
 // the address raw as Linux's inet_bind and inet6_bind: an IPv4 address, or an
 // IPv6 socket's v4-mapped one, the namespace does not have, or an IPv6
