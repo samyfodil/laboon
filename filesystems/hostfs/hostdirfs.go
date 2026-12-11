@@ -216,7 +216,11 @@ func Dir(root string) core.FileSystem {
 	if r, err := filepath.EvalSymlinks(root); err == nil {
 		root = r
 	}
-	d := NewHostDirFS(root, NewRawHostFS(root))
+	h := NewRawHostFS(root)
+	if k, ok := h.(interface{ keepLinks() }); ok {
+		k.keepLinks()
+	}
+	d := NewHostDirFS(root, h)
 	d.SetConfine(true)
 	return d
 }
@@ -576,7 +580,7 @@ func (f *HostDirFS) record(id core.NodeID, spec core.CreateSpec) {
 	if f.meta == nil {
 		return
 	}
-	sub := uint32(core.HostMode(spec.Mode, spec.Kind == core.Dir))&0o7777 != spec.Mode&0o7777
+	sub := spec.Kind != core.Symlink && uint32(core.HostMode(spec.Mode, spec.Kind == core.Dir))&0o7777 != spec.Mode&0o7777
 	dev := spec.Kind == core.Chardev || spec.Kind == core.Blockdev
 	owner := spec.Uid != 0 || spec.Gid != 0
 	if !sub && !dev && !owner {
@@ -760,6 +764,7 @@ func (n *HostNode) Stat() (core.Attr, error) {
 	}
 	if a.Kind == core.Symlink {
 		a.Target, _ = n.fs.h.hReadlink(hp)
+		a.Size = int64(len(a.Target))
 	}
 	applyMeta(&a, n.fs.meta, n.id)
 	n.fs.tmps.nlink(&a, n.id)
@@ -792,6 +797,7 @@ func (n *HostNode) statH() (core.Attr, error) {
 	a := attrFromHostStat(st)
 	if a.Kind == core.Symlink {
 		a.Target, _ = n.fs.hh.readlinkH(h)
+		a.Size = int64(len(a.Target))
 	}
 	if a.Kind == core.Dir && h.removed.Load() {
 		a.Nlink = 0 // a host may keep counting a removed directory's own names
