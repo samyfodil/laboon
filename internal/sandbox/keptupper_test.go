@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/samyfodil/laboon/core"
+	"github.com/samyfodil/laboon/filesystems/harden"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
 	"github.com/samyfodil/laboon/filesystems/memfs"
 	"github.com/samyfodil/laboon/filesystems/overlayfs"
@@ -146,4 +147,39 @@ func TestKeptUpperSidecarNotStale(t *testing.T) {
 			t.Errorf("the remade /f reads owned by %d:%d, the deleted file's owner", a.Uid, a.Gid)
 		}
 	})
+}
+
+// A DiskFS the embedder mounts below the root, hardened, keeps what the guest
+// changed in it past the run: the run persists the caller's mounts as it ends.
+func TestMountedDiskFSPersists(t *testing.T) {
+	root := memfs.NewMemFS()
+	if _, err := root.Create(root.Root(), "data", core.CreateSpec{Kind: core.Dir, Mode: 0o755}); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "f"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fs, err := newDfs(root, "", 0, nil, nil, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs.ensureBinds([]Mount{{Guest: "/data", FS: harden.HardenFS(hostfs.NewDiskFS(dir), harden.WithNoDevice())}})
+	loc, err := fs.ns.Resolve("/data/f", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid := uint32(1234)
+	if err := loc.Node.SetAttr(core.AttrUpdate{Uid: &uid, Gid: &uid}); err != nil {
+		t.Fatal(err)
+	}
+	fs.close()
+	d := hostfs.NewDiskFS(dir)
+	n, err := d.Lookup(d.Root(), "f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, err := n.Stat(); err != nil || a.Uid != 1234 {
+		t.Errorf("the mounted DiskFS reads f as uid %d %v, want 1234", a.Uid, err)
+	}
 }
