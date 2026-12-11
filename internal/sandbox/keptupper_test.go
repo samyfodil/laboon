@@ -164,13 +164,14 @@ func TestMountedDiskFSPersists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fs.ensureBinds([]Mount{{Guest: "/data", FS: harden.HardenFS(hostfs.NewDiskFS(dir), harden.WithNoDevice())}})
-	loc, err := fs.ns.Resolve("/data/f", false)
+	m := harden.HardenFS(hostfs.NewDiskFS(dir), harden.WithNoDevice())
+	fs.ensureBinds([]Mount{{Guest: "/data", FS: m}})
+	f, err := m.Lookup(m.Root(), "f")
 	if err != nil {
 		t.Fatal(err)
 	}
 	uid := uint32(1234)
-	if err := loc.Node.SetAttr(core.AttrUpdate{Uid: &uid, Gid: &uid}); err != nil {
+	if err := f.SetAttr(core.AttrUpdate{Uid: &uid, Gid: &uid}); err != nil {
 		t.Fatal(err)
 	}
 	fs.close()
