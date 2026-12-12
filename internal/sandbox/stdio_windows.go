@@ -9,6 +9,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -89,7 +90,7 @@ func stdioFiles(cfg *Config) ([3]*os.File, func(), error) {
 		wg.Add(1)
 		go func(dst io.Writer) {
 			defer wg.Done()
-			op.copyTo(dst)
+			op.copyTo(dst, nil, 0)
 		}(v.(io.Writer))
 	}
 	cfg.Stdin, cfg.Stdout, cfg.Stderr = files[0], files[1], files[2]
@@ -154,38 +155,90 @@ func (op *outPipe) close() {
 }
 
 // copyTo copies the pipe to dst until every write end is closed, or until
-// final is set: then what the pipe holds is copied and it stops.
-func (op *outPipe) copyTo(dst io.Writer) {
+// final is set: then what the pipe holds is copied and it stops, or, given
+// flushed, what it holds then is copied, flushed is closed, and what comes
+// after is read and dropped until every write end is closed or stop is set
+// (an exec's pipe, which what it left running may still hold and write).
+func (op *outPipe) copyTo(dst io.Writer, flushed chan struct{}, stop windows.Handle) {
 	defer op.close()
 	buf := make([]byte, 64<<10)
-	final := false
+	final := op.copyUntil(dst, buf, []windows.Handle{op.ev, op.final})
+	if flushed == nil {
+		if final {
+			op.drain(dst, buf, -1)
+		}
+		return
+	}
+	var held uint32
+	if final {
+		if r, _, _ := procPeekNamedPipe.Call(uintptr(op.r), 0, 0, 0, uintptr(unsafe.Pointer(&held)), 0); r != 0 {
+			op.drain(dst, buf, int(held))
+		}
+	}
+	close(flushed)
+	if final {
+		op.copyUntil(io.Discard, buf, []windows.Handle{op.ev, stop})
+	}
+}
+
+// copyUntil copies the pipe to dst until every write end is closed (false)
+// or until the second handle of wait, if there is one, is set (true).
+func (op *outPipe) copyUntil(dst io.Writer, buf []byte, wait []windows.Handle) bool {
 	for {
 		var n uint32
 		ov := windows.Overlapped{HEvent: op.ev}
 		windows.ResetEvent(op.ev)
 		err := windows.ReadFile(op.r, buf, &n, &ov)
+		stop := false
 		if err == windows.ERROR_IO_PENDING {
-			if final {
-				// Nothing left: the pipe was empty.
-				windows.CancelIoEx(op.r, &ov)
-				windows.GetOverlappedResult(op.r, &ov, &n, true)
-				if n > 0 {
-					dst.Write(buf[:n])
-				}
-				return
-			}
-			ev, _ := windows.WaitForMultipleObjects([]windows.Handle{op.ev, op.final}, false, windows.INFINITE)
+			ev, _ := windows.WaitForMultipleObjects(wait, false, windows.INFINITE)
 			if ev == windows.WAIT_OBJECT_0+1 {
 				windows.CancelIoEx(op.r, &ov)
-				final = true
+				stop = true
 			}
 			err = windows.GetOverlappedResult(op.r, &ov, &n, true)
 		}
 		if n > 0 {
 			dst.Write(buf[:n])
 		}
+		if stop {
+			return true
+		}
 		if err != nil && err != windows.ERROR_OPERATION_ABORTED && err != windows.ERROR_MORE_DATA {
-			return // every write end closed (ERROR_BROKEN_PIPE)
+			return false // every write end closed (ERROR_BROKEN_PIPE)
+		}
+	}
+}
+
+// drain copies to dst what the pipe holds: up to n bytes, or all of it for
+// n < 0.
+func (op *outPipe) drain(dst io.Writer, buf []byte, n int) {
+	for n != 0 {
+		b := buf
+		if n > 0 && n < len(b) {
+			b = b[:n]
+		}
+		var m uint32
+		ov := windows.Overlapped{HEvent: op.ev}
+		windows.ResetEvent(op.ev)
+		err := windows.ReadFile(op.r, b, &m, &ov)
+		if err == windows.ERROR_IO_PENDING {
+			// Nothing left: the pipe was empty.
+			windows.CancelIoEx(op.r, &ov)
+			windows.GetOverlappedResult(op.r, &ov, &m, true)
+			if m > 0 {
+				dst.Write(b[:m])
+			}
+			return
+		}
+		if m > 0 {
+			dst.Write(b[:m])
+		}
+		if n > 0 {
+			n -= int(m)
+		}
+		if err != nil && err != windows.ERROR_MORE_DATA {
+			return
 		}
 	}
 }

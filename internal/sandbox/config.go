@@ -7,6 +7,7 @@ package sandbox
 import (
 	"errors"
 	"io"
+	"net"
 	"sync"
 	"sync/atomic"
 
@@ -124,10 +125,16 @@ type Config struct {
 	// Net enables networking: guest sockets are proxied to host sockets.
 	// Without it the guest has loopback only, as Linux has with no network:
 	// sockets on 127.0.0.1 and ::1 reach each other inside the run, and
-	// nothing reaches the host or resolves through it.
+	// nothing reaches the host or resolves through it. With it, what the guest
+	// binds or listens on stays in the run all the same, as behind a NAT: the
+	// network reaches it only through Publish.
 	Net bool
 	// NoNet takes loopback away too: without Net, no INET socket can be made.
 	NoNet bool
+	// Publish relays each connection a host listener accepts to a guest TCP
+	// port, as docker run -p does. The run serves them from its start and
+	// closes them as it ends. It gives the guest no egress.
+	Publish []Publish
 	// AllowDomains, if non-empty, restricts egress: the supervisor answers
 	// the guest's DNS itself and resolves only these domains (and their
 	// subdomains), refusing all others, and lets the guest connect only to
@@ -175,12 +182,18 @@ type Config struct {
 	// again on their next touch, as Linux reclaims its page cache. 0 uses
 	// DefaultPageCache.
 	PageCache int64
+	// Idle starts no program: pid 1 is an init that idles until the run is
+	// killed, reaping the orphans given to it, and Control.Exec runs programs
+	// in the run. The program a Run names still makes the root of a run with
+	// no RootFS; Args and User do not apply.
+	Idle bool
 	// Control, if set, receives a handle to the running guest: its host leader
 	// pid and a way to signal its init process (Control.Pid / Control.Signal),
 	// valid while the run is live.
 	Control *Control
 
 	pagePeak *atomic.Int64 // records the most PageCache ever held, in pages (tests)
+	pub      *publisher    // serves Publish for Run
 }
 
 // DefaultPageCache is Config.PageCache's default.
@@ -194,6 +207,16 @@ const Hostname = "laboon"
 type UserID struct {
 	Uid, Gid uint32
 	Groups   []uint32
+}
+
+// Publish is a host listener whose connections a run relays to Port, a TCP
+// port the guest listens on in its first network namespace: on 127.0.0.1,
+// else on ::1, which a wildcard listener of either family covers, as Linux
+// delivers a connection to its loopback. The guest sees it come from an
+// ephemeral port of that loopback address.
+type Publish struct {
+	Listener *net.TCPListener
+	Port     uint16
 }
 
 // Mount places a FileSystem into the guest's namespace at Guest. FS is any

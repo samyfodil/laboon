@@ -314,12 +314,7 @@ func (c *CachedFS) hLink(from, to string) error {
 	return c.HostFS.hLink(from, to)
 }
 
-func (c *CachedFS) hClone(from, to string) error {
+func (c *CachedFS) hClone(from, to string, perm uint32) error {
 	defer c.made(to)
-	return c.HostFS.hClone(from, to)
-}
-
-func (c *CachedFS) hCloneFile(f *os.File, to string) error {
-	defer c.made(to)
-	return c.HostFS.hCloneFile(f, to)
+	return c.HostFS.hClone(from, to, perm)
 }

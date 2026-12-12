@@ -194,9 +194,21 @@ func sameOutput(a, b io.Writer) bool {
 // finish closes our ends of the pipes and copies out the guest's output. It
 // runs once the guest is gone, every stub and every serve loop with it, so no
 // one writes to the pipes any more and what they hold is all the output
-// there is: the copiers are stopped (a write end someone still holds would
-// keep them from seeing end of file) and the pipes drained.
+// there is.
 func (s *stdio) finish() {
+	s.stop()
+	for _, p := range s.pumps {
+		p.drain(-1)
+		p.r.Close()
+		if p.dup != nil {
+			p.dup.Close()
+		}
+	}
+}
+
+// stop closes our ends of the pipes and stops the copiers: a write end
+// someone still holds would keep them from seeing end of file.
+func (s *stdio) stop() {
 	if s.con != nil {
 		s.con.close()
 	}
@@ -210,27 +222,36 @@ func (s *stdio) finish() {
 		p.r.SetReadDeadline(time.Now())
 	}
 	s.wg.Wait()
-	buf := make([]byte, 32<<10)
 	for _, p := range s.pumps {
 		p.r.SetReadDeadline(time.Time{})
-		if rc, err := p.r.SyscallConn(); err == nil {
-			for {
-				n := 0
-				rc.Read(func(fd uintptr) bool {
-					n, _ = unix.Read(int(fd), buf)
-					return true
-				})
-				if n <= 0 {
-					break
-				}
-				if _, err := p.w.Write(buf[:n]); err != nil {
-					break
-				}
+	}
+}
+
+// drain copies what the stopped pipe holds to its writer: n bytes, or all
+// of it for n < 0.
+func (p pump) drain(n int) {
+	rc, err := p.r.SyscallConn()
+	if err != nil {
+		return
+	}
+	buf := make([]byte, 32<<10)
+	for n != 0 {
+		m := 0
+		rc.Read(func(fd uintptr) bool {
+			if n > 0 && n < len(buf) {
+				buf = buf[:n]
 			}
+			m, _ = unix.Read(int(fd), buf)
+			return true
+		})
+		if m <= 0 {
+			return
 		}
-		p.r.Close()
-		if p.dup != nil {
-			p.dup.Close()
+		if n > 0 {
+			n -= m
+		}
+		if _, err := p.w.Write(buf[:m]); err != nil {
+			return
 		}
 	}
 }

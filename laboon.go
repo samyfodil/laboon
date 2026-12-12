@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"path"
 	"strings"
@@ -34,6 +36,9 @@ import (
 // rewriter missed.
 var ErrKilled = sandbox.ErrKilled
 
+// ErrNotIdle reports an Exec into a run that WithIdle did not start.
+var ErrNotIdle = sandbox.ErrNotIdle
+
 var defaultEnv = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/"}
 
 // Run runs program and returns its exit status. The program is a host path,
@@ -47,12 +52,21 @@ var defaultEnv = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/"}
 // or errors.Is(err, context.DeadlineExceeded) holds. A guest that exits on
 // its own before the kill lands reports its own exit status.
 func Run(ctx context.Context, program string, opts ...Option) (int, error) {
-	prog, cfg, err := programConfig(program, newOptions(opts))
+	o := newOptions(opts)
+	if o.cfg.Idle {
+		return 0, errIdleRun
+	}
+	prog, cfg, err := programConfig(program, o)
+	if err == nil {
+		err = o.listen(&cfg)
+	}
 	if err != nil {
 		return 0, err
 	}
 	return sandbox.Run(ctx, prog, cfg)
 }
+
+var errIdleRun = errors.New("WithIdle applies to Start and StartImage")
 
 // RunImage runs a container from the OCI image ref (e.g. alpine:3.20) and
 // returns its exit status. The image is pulled unless an earlier pull is
@@ -61,27 +75,53 @@ func Run(ctx context.Context, program string, opts ...Option) (int, error) {
 // environment and working directory apply. Cancelling ctx ends the run as it
 // does for Run.
 func RunImage(ctx context.Context, ref string, opts ...Option) (int, error) {
-	prog, cfg, err := imageRun(ctx, ref, newOptions(opts))
+	o := newOptions(opts)
+	if o.cfg.Idle {
+		return 0, errIdleRun
+	}
+	prog, cfg, err := imageRun(ctx, ref, o)
+	if err == nil {
+		err = o.listen(&cfg)
+	}
 	if err != nil {
 		return 0, err
 	}
 	return sandbox.Run(ctx, prog, cfg)
 }
 
-// A Process is a run started by Start or StartImage.
+// A Process is a run started by Start or StartImage, or a program Exec runs
+// in one.
 type Process struct {
 	cancel  context.CancelFunc
 	control *sandbox.Control
+	pubs    []sandbox.Publish
+	ex      *sandbox.Exec // an exec's; nil for a run
+	base    *execBase     // what an exec in an idle run starts from; nil for a run that is not idle
 	started chan struct{}
 	done    chan struct{}
 	code    int
 	err     error
 }
 
+// execBase is what each exec in an idle run starts from: the run's
+// environment, working directory and user, and the root WithUser resolves in.
+type execBase struct {
+	env  []string
+	dir  string
+	user *sandbox.UserID
+	root string
+}
+
 // Start starts program as Run does and returns without waiting for it.
 // Cancelling ctx, or Kill, ends the run as cancelling Run's context does.
+// With WithIdle the program is not run: it only makes the root of a run
+// with none, as Run's does.
 func Start(ctx context.Context, program string, opts ...Option) (*Process, error) {
-	prog, cfg, err := programConfig(program, newOptions(opts))
+	o := newOptions(opts)
+	prog, cfg, err := programConfig(program, o)
+	if err == nil {
+		err = o.listen(&cfg)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -90,9 +130,14 @@ func Start(ctx context.Context, program string, opts ...Option) (*Process, error
 
 // StartImage pulls ref as RunImage does, then starts the container and
 // returns without waiting for it. Errors pulling or reading the image are
-// returned here.
+// returned here. With WithIdle the container runs neither its ENTRYPOINT nor
+// its CMD.
 func StartImage(ctx context.Context, ref string, opts ...Option) (*Process, error) {
-	prog, cfg, err := imageRun(ctx, ref, newOptions(opts))
+	o := newOptions(opts)
+	prog, cfg, err := imageRun(ctx, ref, o)
+	if err == nil {
+		err = o.listen(&cfg)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +148,14 @@ func start(ctx context.Context, prog string, cfg sandbox.Config) *Process {
 	ctx, cancel := context.WithCancel(ctx)
 	ctrl := &sandbox.Control{}
 	cfg.Control = ctrl
-	p := &Process{cancel: cancel, control: ctrl, started: make(chan struct{}), done: make(chan struct{})}
+	p := &Process{cancel: cancel, control: ctrl, pubs: cfg.Publish, started: make(chan struct{}), done: make(chan struct{})}
+	if cfg.Idle {
+		root, _ := sandbox.HostRootPath(cfg.RootFS)
+		if root == "" {
+			root = "/"
+		}
+		p.base = &execBase{env: cfg.Env, dir: cfg.Dir, user: cfg.User, root: root}
+	}
 	go func() {
 		defer cancel()
 		p.code, p.err = sandbox.Run(ctx, prog, cfg)
@@ -135,26 +187,120 @@ func (p *Process) Wait() (int, error) {
 
 // Kill kills the process and everything it started. Unless the guest
 // already exited on its own, Wait then reports 137 and an error wrapping
-// context.Canceled.
+// context.Canceled. For an exec it kills the exec's process group while its
+// program runs, and nothing once that has exited.
 func (p *Process) Kill() {
 	p.cancel()
+}
+
+// Close ends the process as Kill does and waits for it. For a run, that ends
+// every process in it and persists its filesystems, as the end of any run
+// does. It returns the error Wait would, except the kill's own.
+func (p *Process) Close() error {
+	p.Kill()
+	_, err := p.Wait()
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
 }
 
 // Pid is the host process id of the running guest's leader, for logging and
 // observability. It is 0 before the guest has started, after it has ended, or
 // on a host that does not expose it (Windows). It is a host pid, not the
-// guest's own pid 1.
+// guest's own pid 1. For an exec it is the host process its program runs in.
 func (p *Process) Pid() int {
+	if p.ex != nil {
+		return p.ex.Pid()
+	}
 	return p.control.Pid()
+}
+
+// Published is where WithPublish published guestPort: the host addresses
+// listened on, in the order of the options, each with the port the host chose
+// for a port of 0. It is known from when Start returns, and nil for a port
+// not published.
+func (p *Process) Published(guestPort int) []netip.AddrPort {
+	var out []netip.AddrPort
+	for _, q := range p.pubs {
+		if int(q.Port) == guestPort {
+			out = append(out, q.Listener.Addr().(*net.TCPAddr).AddrPort())
+		}
+	}
+	return out
 }
 
 // Signal sends sig to the guest's init process (pid 1) as a signal it can
 // handle, so SIGTERM asks the guest to shut down where Kill forces it. It
 // returns an error before the guest starts, after it has exited, or for a
 // signal the guest's Linux ABI has no number for. A zero signal reports only
-// whether the guest is still running.
+// whether the guest is still running. For an exec it is sent to the exec's
+// program; the init of an idle run takes none.
 func (p *Process) Signal(sig os.Signal) error {
+	if p.ex != nil {
+		return p.ex.Signal(sig)
+	}
 	return p.control.Signal(sig)
+}
+
+// Exec runs args in p's run, which WithIdle started, as docker exec runs a
+// command in a running container, and returns once the program runs: an
+// error reports one that could not start (not found, not executable, a
+// working directory it cannot enter). args[0] names the program, looked up on
+// its PATH unless it has a slash. Every exec shares the run's filesystems and
+// mounts, /tmp included, its network, where 127.0.0.1 reaches what another
+// exec listens on, its processes and its limits, and each starts in a session
+// and process group of its own, with no controlling terminal.
+//
+// Of the options, an exec takes the run's environment and the image's USER
+// and working directory unless WithEnv, WithEnvVar, WithUser and WithDir
+// change them, and its own standard streams (WithStdio and the like; a
+// terminal is refused); the others configure the run and do not apply.
+//
+// Cancelling ctx, or Kill on the returned Process, kills the exec's process
+// group while its program runs. What the program leaves running when it exits
+// stays, until it exits or the run ends; once Wait has returned, what it
+// writes to the exec's standard output and error is dropped. Wait reports the
+// program's exit status as for a run, and Close on p ends every exec with the
+// run.
+func (p *Process) Exec(ctx context.Context, args []string, opts ...Option) (*Process, error) {
+	if p.base == nil {
+		return nil, ErrNotIdle
+	}
+	select {
+	case <-p.started:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	o := newOptions(opts)
+	ec := sandbox.ExecConfig{
+		Args: args, Env: o.environ(p.base.env), Dir: p.base.dir, User: p.base.user,
+		Stdin: o.cfg.Stdin, Stdout: o.cfg.Stdout, Stderr: o.cfg.Stderr,
+	}
+	if o.cfg.Dir != "" {
+		ec.Dir = o.cfg.Dir
+	}
+	if o.userSet {
+		u, err := imageuser.Resolve(p.base.root, o.user)
+		if err != nil {
+			return nil, err
+		}
+		ec.User = u
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	ex, err := p.control.Exec(ctx, ec)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	q := &Process{cancel: cancel, control: p.control, ex: ex, base: p.base, started: make(chan struct{}), done: make(chan struct{})}
+	close(q.started)
+	go func() {
+		q.code, q.err = ex.Wait()
+		cancel()
+		close(q.done)
+	}()
+	return q, nil
 }
 
 func programConfig(program string, o *options) (string, sandbox.Config, error) {
@@ -195,8 +341,8 @@ func imageRun(ctx context.Context, ref string, o *options) (string, sandbox.Conf
 		return "", sandbox.Config{}, err
 	}
 	cfg, err := imageConfig(img, o)
-	if err != nil {
-		return "", sandbox.Config{}, err
+	if err != nil || cfg.Idle {
+		return "", cfg, err
 	}
 	prog, err := oci.LookPath(img.Root, cfg.Args[0], cfg.Env)
 	if err != nil {
@@ -223,7 +369,7 @@ func imageConfig(img *oci.Image, o *options) (sandbox.Config, error) {
 		cmd = o.args
 	}
 	cfg.Args = append(append([]string{}, entry...), cmd...)
-	if len(cfg.Args) == 0 {
+	if len(cfg.Args) == 0 && !cfg.Idle {
 		return sandbox.Config{}, fmt.Errorf("%s has no entrypoint or command", img.Ref)
 	}
 	base := img.Config.Env

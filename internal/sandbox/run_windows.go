@@ -105,6 +105,9 @@ func runSandbox(prog string, cfg Config, ck *ctxKill) (int, error) {
 		if prog, err = fs.bindProgram(prog); err != nil {
 			return 0, fmt.Errorf("laboon: program: %w", err)
 		}
+		if cfg.Idle {
+			prog = idleInit // the program makes the root; the init runs
+		}
 	}
 
 	stdio, wait, err := stdioFiles(&cfg)
