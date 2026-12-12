@@ -884,10 +884,13 @@ func applyMeta(a *core.Attr, meta *core.MetaStore, id core.NodeID) {
 		return
 	}
 	a.Uid, a.Gid = 0, 0
-	o, ok := meta.Get(id)
-	if !ok {
-		return
+	if o, ok := meta.Get(id); ok {
+		applyOverride(a, &o)
 	}
+}
+
+// applyOverride sets in a the guest metadata o records.
+func applyOverride(a *core.Attr, o *core.Override) {
 	if o.HasMode {
 		a.Mode = o.Mode
 	}
