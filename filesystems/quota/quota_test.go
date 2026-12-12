@@ -269,3 +269,27 @@ func TestDev(t *testing.T) {
 		t.Fatalf("freed: bytes %d inodes %d, want 0 and the root's 1", b, i)
 	}
 }
+
+// TestHostDirs proves the cap holds over each host-directory FileSystem, each
+// file charged its own size.
+func TestHostDirs(t *testing.T) {
+	for name, inner := range map[string]core.FileSystem{"Dir": hostfs.Dir(tempDir(t)), "DirFS": hostfs.NewDirFS(tempDir(t)), "DiskFS": hostfs.NewDiskFS(tempDir(t))} {
+		t.Run(name, func(t *testing.T) {
+			q, err := Wrap(inner, Options{Bytes: 4 * PageSize})
+			if err != nil {
+				t.Fatal(err)
+			}
+			buf := make([]byte, 3*PageSize)
+			_, a := create(t, q, "a")
+			defer a.Close()
+			if n, err := a.WriteAt(buf, 0); n != len(buf) || err != nil {
+				t.Fatalf("a: %d %v", n, err)
+			}
+			_, b := create(t, q, "b")
+			defer b.Close()
+			if n, err := b.WriteAt(buf, 0); n != PageSize || err != nil {
+				t.Fatalf("b past the cap: %d %v, want %d short", n, err, PageSize)
+			}
+		})
+	}
+}

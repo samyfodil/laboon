@@ -89,3 +89,45 @@ func TestDiskFSSaveDropsDeleted(t *testing.T) {
 		t.Errorf("the new f reads owned by %d:%d %v, the deleted file's owner", a.Uid, a.Gid, err)
 	}
 }
+
+// TestHostDirIdentity proves each object of a host-directory FileSystem over
+// os, a symlink included, has an identity of its own, the one every name of
+// it reports, kept across a rename.
+func TestHostDirIdentity(t *testing.T) {
+	for name, fsys := range map[string]core.WriteFileSystem{"DirFS": NewDirFS(t.TempDir()).(core.WriteFileSystem), "DiskFS": NewDiskFS(t.TempDir())} {
+		t.Run(name, func(t *testing.T) {
+			must := func(n core.Node, err error) core.Node {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+				return n
+			}
+			root := fsys.Root()
+			d := must(fsys.Create(root, "d", core.CreateSpec{Kind: core.Dir, Mode: 0o755}))
+			a := must(fsys.WriteFile(root, "a", core.CreateSpec{Mode: 0o644}, []byte("a")))
+			b := must(fsys.WriteFile(d, "b", core.CreateSpec{Mode: 0o644}, []byte("b")))
+			l := must(fsys.Link(root, "l", b))
+			s := must(fsys.Create(d, "s", core.CreateSpec{Kind: core.Symlink, Target: "b"}))
+			seen := map[core.NodeID]string{}
+			for p, n := range map[string]core.Node{"/": root, "d": d, "a": a, "d/b": b, "d/s": s} {
+				if q, ok := seen[n.ID()]; ok {
+					t.Errorf("%s and %s share identity %v", p, q, n.ID())
+				}
+				seen[n.ID()] = p
+			}
+			if l.ID() != b.ID() {
+				t.Errorf("hard link l = %v, d/b = %v", l.ID(), b.ID())
+			}
+			if n := must(fsys.Lookup(root, "a")); n.ID() != a.ID() {
+				t.Errorf("a looked up again = %v, made as %v", n.ID(), a.ID())
+			}
+			if err := fsys.Rename(root, "a", d, "a2"); err != nil {
+				t.Fatal(err)
+			}
+			if n := must(fsys.Lookup(d, "a2")); n.ID() != a.ID() {
+				t.Errorf("a renamed to d/a2 = %v, was %v", n.ID(), a.ID())
+			}
+		})
+	}
+}
