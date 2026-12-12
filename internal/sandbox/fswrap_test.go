@@ -68,11 +68,10 @@ func TestReadOnlyMountPassesOn(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(host, "d", "g"), []byte("g"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	dir := hostfs.Dir(host)
-	if _, err := dir.Create(dir.Root(), "l", core.CreateSpec{Kind: core.Symlink, Target: "d"}); err != nil {
+	if err := os.Symlink("d", filepath.Join(host, "l")); err != nil {
 		t.Fatal(err)
 	}
-	runFswrap(t, readonly.ReadOnly(dir), "ro", "/w")
+	runFswrap(t, readonly.ReadOnly(hostfs.Dir(host)), "ro", "/w")
 	if b, err := os.ReadFile(filepath.Join(host, "f")); err != nil || string(b) != "data" {
 		t.Errorf("host f: %q %v", b, err)
 	}
