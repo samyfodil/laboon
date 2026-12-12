@@ -180,7 +180,7 @@ type dnet struct {
 
 func (g *dguest) netState() *dnet {
 	g.dfs.netOnce.Do(func() {
-		n := &dnet{eg: newEgress(g.cfg), names: map[string][]byte{}, conns: map[string]*credLink{}, dnsFrom: map[string]int{}, dnsPort: map[[2]int][]byte{}, vports: map[vkey]*vport{}, vudps: map[vkey]*vport{}, vconns: map[string]vconn{}, vEphem: 32768, ipNetns: map[uint32]int32{}}
+		n := &dnet{eg: g.dfs.egressFor(g.cfg), names: map[string][]byte{}, conns: map[string]*credLink{}, dnsFrom: map[string]int{}, dnsPort: map[[2]int][]byte{}, vports: map[vkey]*vport{}, vudps: map[vkey]*vport{}, vconns: map[string]vconn{}, vEphem: 32768, ipNetns: map[uint32]int32{}}
 		if dir, err := os.MkdirTemp("/tmp", netTmpPrefix()); err == nil {
 			n.dir = dir
 		}

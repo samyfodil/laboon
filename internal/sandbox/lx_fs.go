@@ -136,6 +136,8 @@ type dfs struct {
 	ipcCap            uint64          // Config.MaxBytes, which also caps the segments' total
 	netOnce           sync.Once
 	net               *dnet // sockets' shared state, set up on first use
+	egOnce            sync.Once
+	eg                *egress // the egress policy (egressFor)
 
 	anonOnce sync.Once       // makes anonFS
 	anonFS   core.FileSystem // the run-private layer unnamed files live on (anonFile)
@@ -156,6 +158,12 @@ type dfs struct {
 	sr atomic.Pointer[sigRun] // the run's signal state, from newSigRun until its close
 
 	devs devSet // attached Config.Devices: /dev nodes and their host backings
+}
+
+// egressFor is the run's egress policy, made from cfg on first use.
+func (fs *dfs) egressFor(cfg Config) *egress {
+	fs.egOnce.Do(func() { fs.eg = newEgress(cfg) })
+	return fs.eg
 }
 
 // dproc is one live guest process in the registry: the real OS pid of its stub
