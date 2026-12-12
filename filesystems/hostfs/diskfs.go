@@ -5,6 +5,7 @@ import (
 	"path"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/samyfodil/laboon/core"
@@ -171,6 +172,28 @@ func (d *DiskFS) Create(dir core.Node, name string, spec core.CreateSpec) (core.
 		return err
 	})
 	if err != nil {
+		return nil, err
+	}
+	d.record(p, spec)
+	return d.node(p)
+}
+
+// CloneFile makes name in dir from spec sharing the blocks of src, a regular
+// file of d, as hostfs.Dir's does. It fails errors.ErrUnsupported, having made
+// nothing, where the volume cannot share them.
+func (d *DiskFS) CloneFile(dir core.Node, name string, spec core.CreateSpec, src core.Node) (core.Node, error) {
+	sn, ok := src.(*diskNode)
+	if !ok || sn.fs != d {
+		return nil, core.ErrCrossDevice
+	}
+	if spec.Kind != core.Reg || sn.kind != core.Reg {
+		return nil, syscall.EINVAL
+	}
+	p := path.Join(dir.(*diskNode).p, name)
+	from := filepath.FromSlash(clean(sn.p))
+	if err := d.at(p, func(r *os.Root, name string) error {
+		return cloneIn(r, from, name, os.FileMode(core.HostMode(spec.Mode, false))&0o777)
+	}); err != nil {
 		return nil, err
 	}
 	d.record(p, spec)

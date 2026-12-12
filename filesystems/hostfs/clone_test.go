@@ -27,6 +27,7 @@ func TestCloneFile(t *testing.T) {
 		for name, mk := range map[string]func(string) core.FileSystem{
 			"dir":  Dir,
 			"path": func(root string) core.FileSystem { return NewHostDirFS(root, struct{ HostFS }{NewRawHostFS(root)}) },
+			"disk": func(root string) core.FileSystem { return NewDiskFS(root) },
 		} {
 			t.Run(name+"/"+filepath.Base(d), func(t *testing.T) {
 				root, err := os.MkdirTemp(d, "clone")
@@ -97,5 +98,37 @@ func cloneFile(t *testing.T, f core.FileSystem, root string, must bool) {
 	}
 	if _, err := core.CloneFile(f, dir, "dst", spec, src); !errors.Is(err, fs.ErrExist) {
 		t.Errorf("a clone onto a name taken: %v, want EEXIST", err)
+	}
+}
+
+// A DiskFS clone keeps, as its Create does, what the host file cannot hold:
+// the owner and a sub-floor mode the spec names. An unsupported clone keeps
+// nothing for the name.
+func TestDiskFSCloneRecords(t *testing.T) {
+	root := t.TempDir()
+	d := NewDiskFS(root)
+	if err := os.WriteFile(filepath.Join(root, "src"), []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src, err := d.Lookup(d.Root(), "src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := d.CloneFile(d.Root(), "dst", core.CreateSpec{Kind: core.Reg, Mode: 0o400, Uid: 42, Gid: 43}, src)
+	if errors.Is(err, errors.ErrUnsupported) {
+		d.mu.Lock()
+		o := d.over["dst"]
+		d.mu.Unlock()
+		if o != nil {
+			t.Errorf("an unsupported clone left a record: %+v", *o)
+		}
+		t.Logf("the volume of %s cannot clone", root)
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, err := n.Stat(); err != nil || a.Uid != 42 || a.Gid != 43 || a.Mode&0o7777 != 0o400 {
+		t.Errorf("the clone: %d:%d %o (%v), want 42:43 400", a.Uid, a.Gid, a.Mode&0o7777, err)
 	}
 }
