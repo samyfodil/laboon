@@ -402,10 +402,12 @@ func (g *dguest) execRespawn(t *execTarget, main, interp *execSrc, mainSites, in
 	if p := fs.procs[g.pid]; p != nil {
 		p.ospid = cmd.Process.Pid
 	}
+	ending := fs.ending
 	fs.mu.Unlock()
 	fs.bindStub(cmd.Process.Pid)
-	// A kill that came while the process had no stub found nothing to kill.
-	if fs.sigs().killedBy(g.ps.tgid) != 0 {
+	// A kill that came while the process had no stub found nothing to kill,
+	// and neither did the run's teardown (killAll) if it swept then.
+	if ending || fs.sigs().killedBy(g.ps.tgid) != 0 {
 		unix.Kill(cmd.Process.Pid, unix.SIGKILL)
 	}
 	return true
