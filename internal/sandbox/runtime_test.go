@@ -140,6 +140,23 @@ func TestRuntimeMount(t *testing.T) {
 	wantErrno(t, "mount on a relative path", r.ctrl.Mount("mnt", hostfs.Dir(a)), syscall.EINVAL)
 }
 
+// TestRuntimeUnmountRunning: a mount a running program was executed from is
+// busy until the program ends, as Linux's exe_file holds its mount.
+func TestRuntimeUnmountRunning(t *testing.T) {
+	r := startRT(t, nil)
+	dir := t.TempDir()
+	copyGuest(t, filepath.Join(dir, "prog"), "runtimecfg+musl")
+	if err := r.ctrl.Mount("/mnt", hostfs.Dir(dir)); err != nil {
+		t.Fatal(err)
+	}
+	r.want(t, "spawn /mnt/prog", "spawned")
+	wantErrno(t, "unmount under a running program", r.ctrl.Unmount("/mnt", false), syscall.EBUSY)
+	r.want(t, "reap", "reaped")
+	if err := r.ctrl.Unmount("/mnt", false); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestRuntimeMountPropagation: a mount made in the run's first mount
 // namespace reaches a namespace the guest moved to only through a shared
 // mount, as Linux propagates it, and an open file in the copy there keeps the

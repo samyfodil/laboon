@@ -11,6 +11,8 @@
 //   unshare            move to a new mount namespace; "ok" or the errno name
 //   connect IP PORT    a TCP connect; "connected" or the errno name
 //   serve PORT         a child echoes each connection to 0.0.0.0:PORT in turn
+//   spawn PATH         a child runs PATH (this program) until reap; "spawned" once it has exec'd
+//   reap               kill and wait for the spawned child
 // libc: musl
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -24,6 +26,7 @@
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static const char *errname(int e) {
@@ -77,8 +80,39 @@ static void serve(int port) {
 	printf("serving\n");
 }
 
-int main(void) {
+// spawn runs path in a child and returns its pid once the exec has happened
+// (the close-on-exec pipe's write end closed), or -errno.
+static int spawn(const char *path) {
+	int p[2];
+	if (pipe2(p, O_CLOEXEC) < 0)
+		return -errno;
+	int pid = fork();
+	if (pid == 0) {
+		close(p[0]);
+		execl(path, path, "pause", (char *)NULL);
+		int e = errno;
+		write(p[1], &e, sizeof e);
+		_exit(127);
+	}
+	close(p[1]);
+	int e = 0;
+	if (pid < 0 || read(p[0], &e, sizeof e) == sizeof e) {
+		close(p[0]);
+		if (pid > 0)
+			waitpid(pid, NULL, 0);
+		return pid < 0 ? -errno : -e;
+	}
+	close(p[0]);
+	return pid;
+}
+
+int main(int argc, char **argv) {
+	if (argc > 1 && !strcmp(argv[1], "pause")) {
+		for (;;)
+			pause();
+	}
 	signal(SIGPIPE, SIG_IGN);
+	int child = -1;
 	char line[512];
 	int kept = -1;
 	while (fgets(line, sizeof line, stdin)) {
@@ -124,6 +158,14 @@ int main(void) {
 			close(s);
 		} else if (!strcmp(cmd, "serve") && a1) {
 			serve(atoi(a1));
+		} else if (!strcmp(cmd, "spawn") && a1) {
+			child = spawn(a1);
+			printf("%s\n", child > 0 ? "spawned" : errname(-child));
+		} else if (!strcmp(cmd, "reap")) {
+			kill(child, SIGKILL);
+			waitpid(child, NULL, 0);
+			child = -1;
+			printf("reaped\n");
 		} else {
 			printf("bad command\n");
 		}

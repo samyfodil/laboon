@@ -1544,7 +1544,7 @@ func (fs *dfs) mountsBusy(ms []dynMount, set map[int]bool) bool {
 	}
 	tables := map[*ftable]bool{}
 	for _, g := range fs.guests() {
-		if in(g, g.cwdRef().held()) || in(g, g.rootLoc()) {
+		if in(g, g.cwdRef().held()) || in(g, g.rootLoc()) || g.runsFrom(ms, set) {
 			return true
 		}
 		t := g.ft
@@ -1565,6 +1565,30 @@ func (fs *dfs) mountsBusy(ms []dynMount, set map[int]bool) bool {
 		}
 	}
 	return false
+}
+
+// runsFrom is whether the program g runs is a file on one of the mounts set
+// indexes in ms, as Linux's exe_file holds its mount.
+func (g *dguest) runsFrom(ms []dynMount, set map[int]bool) bool {
+	pi := g.pi
+	if pi == nil {
+		return false
+	}
+	pi.mu.Lock()
+	pin, exe := pi.exePin, pi.exe
+	if pin != nil {
+		pin.refs.Add(1)
+	}
+	pi.mu.Unlock()
+	i := -1
+	switch {
+	case pin != nil:
+		i = g.descMount(ms, pin)
+		pin.unref()
+	case strings.HasPrefix(exe, "/"):
+		i = mtop(ms, g.rootSpot(ms), path.Dir(exe))
+	}
+	return i >= 0 && set[i]
 }
 
 // sameTable is whether the mount table a is b, unchanged: every change
