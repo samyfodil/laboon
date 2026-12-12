@@ -81,9 +81,6 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 		g.ch.reply(repResult)
 		return -1
 	}
-	if r.flags&lxCloneParent != 0 && g.ps.tgid == 1 {
-		return fail(lxEINVAL)
-	}
 	idx := fs.allocSlot()
 	if idx < 0 {
 		return fail(lxEAGAIN)
@@ -417,9 +414,6 @@ func (g *dguest) cloneVMProc(r cloneReq, cfg Config) int {
 		g.ptraceSyscallExit(int64(g.ch.page.ret))
 		g.ch.reply(repResult)
 		return -1
-	}
-	if r.flags&lxCloneParent != 0 && g.ps.tgid == 1 {
-		return fail(lxEINVAL)
 	}
 	idx := fs.allocSlot()
 	if idx < 0 {

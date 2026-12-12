@@ -29,12 +29,6 @@ type liveLinkerH interface {
 	liveLinkH(h *hostHandle) (string, bool, error)
 }
 
-// unlistedLinker names the host symlinks in directory p that its listing
-// leaves out (Windows lists no reparse point).
-type unlistedLinker interface {
-	unlistedLinks(p string) ([]string, error)
-}
-
 var foldSeq atomic.Uint64
 
 // depth is how many directories below the root path p names.
@@ -85,18 +79,6 @@ func (f *HostDirFS) foldBelow(dir *HostNode, name string, n *HostNode) error {
 			}
 			if err := f.foldBelow(n, e.Name, c.(*HostNode)); err != nil {
 				return err
-			}
-		}
-		if u, ok := f.h.(unlistedLinker); ok {
-			hp, _ := f.cpath(dir, name)
-			names, err := u.unlistedLinks(hp)
-			if err != nil {
-				return err
-			}
-			for _, c := range names {
-				if err := f.foldLink(n, c, nil); err != nil {
-					return err
-				}
 			}
 		}
 	}

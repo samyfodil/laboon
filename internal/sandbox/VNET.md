@@ -102,6 +102,10 @@ control-message translation, incl. read/write (lx_net.go, msg_unix.go); sockopts
     supervisor listens on the host port and relays into the vnet — needs
     podman's `enable_port_reservation=false` so the supervisor owns the port).
     `apk add` inside a default-network container works end to end.
+    **Embedder port publishing** (`Config.Publish`, `laboon.WithPublish`):
+    a host listener the embedder chose relays into the run's first
+    namespace's loopback (publish.go), with or without `Net`; the guest's
+    accept sees a loopback client, and a reset crosses in both directions.
 
   ## TODO (remaining, niche)
   - **UDP port publishing** (`-p` for `/udp`) — datagram inbound relay.

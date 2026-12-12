@@ -353,6 +353,9 @@ func (g *dguest) sockoptValue(d *dfile, level, name int) ([]byte, lxErrno) {
 			}
 			return i32bytes(0), 0
 		case lxSoError:
+			if sk.pub.takeRst() {
+				return i32bytes(int(lxECONNRESET)), 0
+			}
 			sk.mu.Lock()
 			if s := sk.syn; s != nil && s.failed {
 				e := s.takeErr()

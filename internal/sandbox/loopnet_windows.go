@@ -8,8 +8,12 @@ import "net/netip"
 // network, only the loopback interface: INET sockets on 127.0.0.0/8 and ::1
 // reach each other inside the run and nothing else. A run with Net has the
 // host's network but, as a network namespace has, its own loopback: what goes
-// to 127.0.0.0/8, ::1 or 0.0.0.0 stays in the run, and a socket bound to a
-// wildcard takes connections and datagrams from both (loopClaim). Such a socket (loop) is
+// to 127.0.0.0/8, ::1 or 0.0.0.0 stays in the run. What binds stays in the
+// run too: a socket bound to a wildcard or an address of the host's holds its
+// port there alone (loopHold), its host socket only for what it sends to the
+// network, from a port the host picks, and a listener is the loopback's only;
+// the network reaches the run only through a port the caller publishes.
+// Such a socket (loop) is
 // served here like an AF_UNIX one, over the same queues and pairs; only its
 // names differ. A name is a bound address and port, in a table per network
 // namespace, socket type and port; a wildcard address binds all of its
@@ -257,20 +261,17 @@ func (n *dnet) loopUnbind(s *dsock) {
 	}
 }
 
-// loopClaim holds the port of s, a host socket bound to a wildcard address in
-// a run with networking, on the run's own loopback too: connections and
-// datagrams to the loopback reach it there, as a wildcard bind receives on
-// lo. n.mu is held.
-func (n *dnet) loopClaim(s *dsock) lxErrno {
-	if n.loopTaken(s, coverOf(s, s.laddr.Addr()), s.laddr.Port(), true) {
-		return lxEADDRINUSE
+// loopHold holds ap's port (0: one the loopback picks) for s, a host INET
+// socket of a run with networking that binds ap, a wildcard or an address of
+// the host's, on its family's wildcard of the run's own loopback: what binds
+// stays in the run, as behind a NAT. Its name is ap at that port. n.mu is
+// held.
+func (n *dnet) loopHold(s *dsock, ap netip.AddrPort) lxErrno {
+	if e := n.loopBindLocked(s, netip.AddrPortFrom(wildcard(s.family), ap.Port())); e != 0 {
+		return e
 	}
-	if n.loops == nil {
-		n.loops = map[loopPort][]*dsock{}
-	}
-	k := loopKey(s)
-	n.loops[k] = append(n.loops[k], s)
 	s.lo = true
+	s.name = loopAs(netip.AddrPortFrom(ap.Addr(), s.laddr.Port()), s.family)
 	return 0
 }
 

@@ -37,6 +37,9 @@ type handleHost interface {
 	unlinkAt(dir *hostHandle, name string, isDir bool) error
 	renameAt(from *hostHandle, fname string, to *hostHandle, tname string, exchange bool) error
 	linkAt(target, dir *hostHandle, name string) error
+	// cloneAt makes name in dir a file of mode perm sharing src's blocks, or
+	// fails errors.ErrUnsupported having made nothing where the volume cannot.
+	cloneAt(src, dir *hostHandle, name string, perm uint32) error
 	idAt(dir *hostHandle, name string) (core.NodeID, bool)
 }
 

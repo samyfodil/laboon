@@ -146,22 +146,21 @@ func GuestLink(t string) string {
 	return strings.Join(parts, "/")
 }
 
-// rootOverrides reads the <root>.lcmeta of a rootfs laid out for NTFS as the
-// overrides a Layer over root keeps, keyed by slash host path: an S_IFLNK
-// entry types its placeholder as a symlink, any other carries its mode, and
-// an owner other than root's is kept. It is nil for a root without one.
-func rootOverrides(root string) map[string]*core.Override {
+// rootEntries calls fn with each entry of the <root>.lcmeta of a rootfs laid
+// out for NTFS, by its guest path, as the override it gives: an S_IFLNK entry
+// types its placeholder as a symlink, any other carries its mode, and an
+// owner other than root's is kept.
+func rootEntries(root string, fn func(p string, o core.Override)) {
 	b, err := os.ReadFile(root + MetaSuffix)
 	if err != nil {
-		return nil
+		return
 	}
-	m := map[string]*core.Override{}
 	for _, line := range strings.Split(string(b), "\n") {
 		e, ok := ParseEntry(line)
 		if !ok {
 			continue
 		}
-		o := &core.Override{}
+		var o core.Override
 		if e.Mode&0o170000 == 0o120000 {
 			o.Special, o.Kind = true, core.Symlink
 		} else {
@@ -170,11 +169,23 @@ func rootOverrides(root string) map[string]*core.Override {
 		if e.Uid != 0 || e.Gid != 0 {
 			o.Uid, o.Gid, o.HasOwner = e.Uid, e.Gid, true
 		}
-		parts := strings.Split(e.Path, "/")
+		fn(e.Path, o)
+	}
+}
+
+// rootOverrides is rootEntries as the overrides a Layer over root keeps,
+// keyed by slash host path. It is nil for a root without a .lcmeta.
+func rootOverrides(root string) map[string]*core.Override {
+	var m map[string]*core.Override
+	rootEntries(root, func(p string, o core.Override) {
+		if m == nil {
+			m = map[string]*core.Override{}
+		}
+		parts := strings.Split(p, "/")
 		for i, p := range parts {
 			parts[i] = EscapeName(p)
 		}
-		m[clean(strings.Join(parts, "/"))] = o
-	}
+		m[clean(strings.Join(parts, "/"))] = &o
+	})
 	return m
 }

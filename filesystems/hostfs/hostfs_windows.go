@@ -603,10 +603,7 @@ func (fs *WinFS) hLstat(p string) (os.FileInfo, error) {
 	err := fs.openObj(p, 0, shareAll, 0, func(h windows.Handle, fi *windows.ByHandleFileInformation, _ winPlace) error {
 		st = byHandleStat(fi)
 		if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-			if !isSockHandle(h) {
-				return lxELOOP
-			}
-			st.mode = lxSIFSCK | st.mode&0o7777
+			return reparseStat(h, &st)
 		}
 		return nil
 	})
@@ -614,6 +611,22 @@ func (fs *WinFS) hLstat(p string) (os.FileInfo, error) {
 		return nil, &os.PathError{Op: "lstat", Path: p, Err: err}
 	}
 	return &winInfo{name: UnescapeName(filepath.Base(p)), st: st}, nil
+}
+
+// reparseStat types st, the stat of the reparse point h is open on: a host
+// AF_UNIX socket's name, or a symlink or junction the host made, which the
+// guest reads as a symlink. Any other reparse point is refused.
+func reparseStat(h windows.Handle, st *HostStat) error {
+	if isSockHandle(h) {
+		st.mode = lxSIFSCK | st.mode&0o7777
+		return nil
+	}
+	t, _, ok := reparseLink(h)
+	if !ok {
+		return lxELOOP
+	}
+	st.mode, st.size, st.blocks = lxSIFLNK|0o777, int64(len(t)), 0
+	return nil
 }
 
 // ioReparseTagAFUnix marks the reparse point a Winsock AF_UNIX bind leaves as
@@ -735,7 +748,12 @@ func (fs *WinFS) hReadlink(p string) (string, error) {
 			if isSockHandle(h) {
 				return lxEINVAL
 			}
-			return lxELOOP
+			t, _, ok := reparseLink(h)
+			if !ok {
+				return lxELOOP
+			}
+			s = t
+			return nil
 		}
 		if byHandleStat(fi).mode&lxSIFMT != lxSIFLNK {
 			return lxEINVAL
@@ -1107,18 +1125,28 @@ func (fs *WinFS) hLink(from, to string) error {
 	return nil
 }
 
-func (fs *WinFS) hClone(from, to string) error { return errors.ErrUnsupported }
-
-func (fs *WinFS) hCloneFile(f *os.File, to string) error {
-	out, err := fs.hOpen(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+// hClone shares from's clusters with to where their volume can (ReFS block
+// cloning); NTFS cannot.
+func (fs *WinFS) hClone(from, to string, perm uint32) error {
+	in, err := fs.hOpen(from, os.O_RDONLY, 0)
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(out, io.NewSectionReader(f, 0, 1<<62))
-	if cerr := out.Close(); err == nil {
-		err = cerr
+	defer in.Close()
+	src, err := blockSourceOf(in)
+	if err != nil {
+		return err
 	}
-	return err
+	out, err := fs.hOpen(to, os.O_RDWR|os.O_CREATE|os.O_EXCL, os.FileMode(perm&0o777))
+	if err != nil {
+		return err
+	}
+	if err := src.cloneTo(out); err != nil {
+		out.Close()
+		fs.hUnlink(to, false)
+		return err
+	}
+	return out.Close()
 }
 
 func (fs *WinFS) hTruncate(p string, n int64) error {
@@ -1211,8 +1239,7 @@ func (fs *WinFS) hReadDir(p string) ([]os.FileInfo, error) {
 			ok := windows.GetFileInformationByHandle(c, &fi) == nil
 			st := byHandleStat(&fi)
 			if ok && fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-				ok = isSockHandle(c)
-				st.mode = lxSIFSCK | st.mode&0o7777
+				ok = reparseStat(c, &st) == nil
 			}
 			windows.CloseHandle(c)
 			if ok {

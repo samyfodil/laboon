@@ -144,6 +144,8 @@ func (g *dguest) clone(r cloneReq, cfg Config) int {
 		return fail(lxEINVAL)
 	case f&lxClonePidfd != 0 && f&lxCloneThread != 0:
 		return fail(lxEINVAL)
+	case f&lxCloneParent != 0 && g.ps.tgid == 1 && g.spawn == nil:
+		return fail(lxEINVAL) // pid 1's parent is outside the run: only a program it spawns goes there
 	case f&(lxCloneNewNs|lxCloneNewUser) != 0 && f&cloneFs != 0:
 		return fail(lxEINVAL) // a new mount or user namespace cannot share the caller's root and cwd
 	case f&(lxCloneNewUser|lxCloneNewPid) != 0 && f&(lxCloneThread|lxCloneParent) != 0:

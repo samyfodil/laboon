@@ -94,15 +94,17 @@ type dsock struct {
 
 	state    int
 	closed   bool
-	virt     bool   // always false: the virtual network is served by loop sockets here (vscope)
-	loop     bool   // an INET socket of a run without networking, or of a run's own loopback (loopnet_windows.go)
-	vscope   bool   // a loop socket bound to an address of the run's virtual network, in its run-wide table
-	lo       bool   // a host INET socket bound to a wildcard, its port held on the run's own loopback too (loopClaim)
-	netns    int32  // a loop socket's network namespace
-	nsRef    nsHold // its hold on netns
-	name     []byte // guest sockaddr it is bound to (AF_UNIX), nil if none
-	peer     []byte // guest sockaddr of the peer, nil if none
-	key      any    // its entry in dnet.names (a bound AF_UNIX name)
+	virt     bool       // always false: the virtual network is served by loop sockets here (vscope)
+	loop     bool       // an INET socket of a run without networking, or of a run's own loopback (loopnet_windows.go)
+	relay    bool       // a loop socket the supervisor holds: its end of a published connection (publish_windows.go)
+	vscope   bool       // a loop socket bound to an address of the run's virtual network, in its run-wide table
+	lo       bool       // a host INET socket of a run with networking, bound: its port held on the run's own loopback (loopHold)
+	src      netip.Addr // a bound host INET socket's address on the host: what it sends to the network is from there
+	netns    int32      // a loop socket's network namespace
+	nsRef    nsHold     // its hold on netns
+	name     []byte     // guest sockaddr it is bound to (AF_UNIX), nil if none
+	peer     []byte     // guest sockaddr of the peer, nil if none
+	key      any        // its entry in dnet.names (a bound AF_UNIX name)
 	rx       sockQ
 	pair     *dsock // AF_UNIX: the connected peer (a datagram socket: where sends go)
 	peerGone bool   // AF_UNIX: the peer closed
@@ -113,7 +115,6 @@ type dsock struct {
 	pending  bool     // a nonblocking connect returned EINPROGRESS and the handshake is done: the next connect returns 0
 	backlog  []*dsock
 	maxBack  int
-	acceptE  lxErrno   // the host's accept failed: the guest's next accept takes the error
 	wq       waitQueue // its pollers
 	opts     map[[2]int][]byte
 	rcvTimeo time.Duration
@@ -128,7 +129,6 @@ type dsock struct {
 	laddr   netip.AddrPort // an inet socket's bound address before it has a host socket
 	raddr   netip.AddrPort // a connected UDP socket's peer
 	conn    net.Conn
-	ln      net.Listener
 	pc      *net.UDPConn
 	pcConn  bool // pc is connected to raddr (connect made it)
 	tx      []byte
@@ -185,6 +185,7 @@ type dnet struct {
 	mcDev   map[mcDevKey]int    // the multicast groups each interface took in, with how many loop sockets joined each there
 	nftns   map[int32]*nftState // per-netns nftables ruleset (netfilter netlink)
 	nlUsed  int                 // bytes the netlink models hold, against nlBudget
+
 }
 
 func (g *dguest) netState() *dnet {
@@ -464,6 +465,7 @@ func (s *dsock) close() {
 	if s.syn != nil {
 		s.syn.stop()
 	}
+	unread := s.rx.n > 0
 	rel := s.rx.drop()
 	if s.key != nil && n.names[s.key] == s {
 		delete(n.names, s.key)
@@ -479,15 +481,15 @@ func (s *dsock) close() {
 	if p := s.pair; p != nil && p.pair == s {
 		p.peerGone = true
 		p.rx.eof = true
+		if p.relay && (s.linger0 || unread) {
+			p.rx.err = lxECONNRESET // closed as Linux resets a TCP connection
+		}
 		n.changed(p)
 	}
-	ln, pc, conn := s.ln, s.pc, s.conn
+	pc, conn := s.pc, s.conn
 	abort := s.linger0
 	n.changed(s)
 	n.mu.Unlock()
-	if ln != nil {
-		ln.Close()
-	}
 	if pc != nil {
 		pc.Close()
 	}
@@ -762,7 +764,7 @@ func (g *dguest) bind(fd int64, addr, addrlen uint64) int64 {
 		return sErr(e)
 	}
 	n.mu.Lock()
-	bound := s.laddr.IsValid() || s.pc != nil || s.ln != nil || s.conn != nil
+	bound := s.laddr.IsValid() || s.pc != nil || s.conn != nil
 	n.mu.Unlock()
 	if bound {
 		return sErr(lxEINVAL)
@@ -774,52 +776,37 @@ func (g *dguest) bind(fd int64, addr, addrlen uint64) int64 {
 		s.nsRef.set(g.dfs, s.netns)
 		return g.loopBind(s, raw)
 	}
-	own := ap.Addr().Unmap().IsUnspecified()
-	// A port the host chooses that the run's own loopback holds is chosen
-	// again; one the guest named is taken.
-	for range 16 {
-		if s.typ == lxSockDgram {
-			pc, err := net.ListenUDP(s.hostNet(), net.UDPAddrFromAddrPort(ap))
-			if err != nil {
-				return sErr(sockErrno(err))
-			}
-			n.mu.Lock()
-			s.laddr = addrPortOf(pc.LocalAddr())
-			if own && n.loopClaim(s) != 0 {
-				s.laddr = netip.AddrPort{}
-				n.mu.Unlock()
-				pc.Close()
-				if ap.Port() != 0 {
-					return sErr(lxEADDRINUSE)
-				}
-				continue
-			}
-			n.startUDP(s, pc)
-			n.mu.Unlock()
-			return 0
+	// The port is held on the run's own loopback alone (loopHold); the host
+	// socket, for what the socket sends to the network, is bound to the
+	// address on a port the host picks. A datagram socket's is made now, so
+	// answers reach it; a stream socket's at connect.
+	src := netip.AddrPortFrom(ap.Addr(), 0)
+	var pc *net.UDPConn
+	if s.typ == lxSockDgram {
+		var err error
+		if pc, err = net.ListenUDP(s.hostNet(), net.UDPAddrFromAddrPort(src)); err != nil {
+			return sErr(sockErrno(err))
 		}
-		// A stream socket gets its host socket at listen or connect; the
-		// address is checked (and an ephemeral port chosen) now.
-		l, err := net.Listen(s.hostNet(), ap.String())
+	} else if !src.Addr().Unmap().IsUnspecified() {
+		l, err := net.Listen(s.hostNet(), src.String()) // an address of the host's
 		if err != nil {
 			return sErr(sockErrno(err))
 		}
-		port := addrPortOf(l.Addr()).Port()
 		l.Close()
-		n.mu.Lock()
-		s.laddr = netip.AddrPortFrom(ap.Addr(), port)
-		if own && n.loopClaim(s) != 0 {
-			s.laddr = netip.AddrPort{}
-			n.mu.Unlock()
-			if ap.Port() != 0 {
-				return sErr(lxEADDRINUSE)
-			}
-			continue
-		}
-		n.mu.Unlock()
-		return 0
 	}
-	return sErr(lxEADDRINUSE)
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if e := n.loopHold(s, ap); e != 0 {
+		if pc != nil {
+			pc.Close()
+		}
+		return sErr(e)
+	}
+	s.src = src.Addr()
+	if pc != nil {
+		n.startUDP(s, pc)
+	}
+	return 0
 }
 
 func (g *dguest) listen(fd int64, backlog int) int64 {
@@ -850,88 +837,25 @@ func (g *dguest) listen(fd int64, backlog int) int64 {
 		s.state, s.maxBack = skListening, backlog
 		return 0
 	}
-	if s.loop {
-		if !s.laddr.IsValid() {
-			if e := n.loopBindLocked(s, netip.AddrPortFrom(wildcard(s.family), 0)); e != 0 {
-				return sErr(e)
-			}
-		}
-		if n.loopListenTaken(s) {
-			return sErr(lxEADDRINUSE)
-		}
-		s.state, s.maxBack = skListening, backlog
-		return 0
+	if !s.inet() {
+		return sErr(lxEOPNOTSUPP)
 	}
-	at := s.laddr
-	claim := !at.IsValid() // an unbound socket listens on a wildcard
-	if !at.IsValid() {
-		at = netip.AddrPortFrom(wildcard(s.family), 0)
+	if !s.loop {
+		// A listener of a run with networking stays in the run, on its own
+		// loopback: the network reaches it only where the caller publishes a
+		// port.
+		s.lo, s.loop, s.netns = false, true, g.netns()
 	}
-	for range 16 {
-		n.mu.Unlock()
-		ln, err := net.Listen(s.hostNet(), at.String())
-		n.mu.Lock()
-		if err != nil {
-			return sErr(sockErrno(err))
+	if !s.laddr.IsValid() {
+		if e := n.loopBindLocked(s, netip.AddrPortFrom(wildcard(s.family), 0)); e != 0 {
+			return sErr(e)
 		}
-		if s.closed {
-			ln.Close()
-			return sErr(lxEBADF)
-		}
-		s.laddr = addrPortOf(ln.Addr())
-		if claim && n.loopClaim(s) != 0 {
-			ln.Close()
-			continue // a port the run's own loopback holds: choose again
-		}
-		s.ln, s.state, s.maxBack = ln, skListening, backlog
-		go n.acceptLoop(s, ln)
-		return 0
 	}
-	s.laddr = netip.AddrPort{}
-	return sErr(lxEADDRINUSE)
-}
-
-// acceptLoop moves the host's accepted connections into s's backlog, up to
-// its length. An accept the host fails (out of handles or memory: Go retries
-// an aborted connection itself) goes to the guest's next accept, as Linux
-// fails it, and the loop accepts again once that has taken the error.
-func (n *dnet) acceptLoop(s *dsock, ln net.Listener) {
-	for {
-		c, err := ln.Accept()
-		if err != nil {
-			n.mu.Lock()
-			if !s.closed && !errors.Is(err, net.ErrClosed) {
-				s.acceptE = sockErrno(err)
-				n.changed(s)
-				for !s.closed && s.acceptE != 0 {
-					n.cond.Wait()
-				}
-			}
-			closed := s.closed
-			n.mu.Unlock()
-			if closed || errors.Is(err, net.ErrClosed) {
-				return
-			}
-			continue
-		}
-		n.mu.Lock()
-		for !s.closed && len(s.backlog) >= s.maxBack {
-			n.cond.Wait()
-		}
-		if s.closed {
-			n.mu.Unlock()
-			c.Close()
-			return
-		}
-		cs := &dsock{family: s.family, typ: s.typ, proto: s.proto, n: n, cred: s.cred, maxBack: 128}
-		n.ino++
-		cs.ino = n.ino
-		cs.peer = linuxAddr(addrPortOf(c.RemoteAddr()), s.family)
-		n.startTCP(cs, c)
-		s.backlog = append(s.backlog, cs)
-		n.readyIn(s)
-		n.mu.Unlock()
+	if n.loopListenTaken(s) {
+		return sErr(lxEADDRINUSE)
 	}
+	s.state, s.maxBack = skListening, backlog
+	return 0
 }
 
 func (g *dguest) accept4(fd int64, addr, lenAddr uint64, flags int) int64 {
@@ -960,12 +884,6 @@ func (g *dguest) accept4(fd int64, addr, lenAddr uint64, flags int) int64 {
 			s.backlog = s.backlog[1:]
 			n.changed(s)
 			break
-		}
-		if e := s.acceptE; e != 0 {
-			s.acceptE = 0
-			n.cond.Broadcast()
-			n.mu.Unlock()
-			return sErr(e)
 		}
 		if d.nonblock.Load() {
 			n.mu.Unlock()
@@ -1108,6 +1026,12 @@ func (g *dguest) connect(fd int64, addr, addrlen uint64) int64 {
 	s.state, s.soErr = skConnecting, 0
 	s.peer = linuxAddr(ap, s.family)
 	local := s.laddr
+	if s.lo {
+		local = netip.AddrPortFrom(s.src, 0) // the port held is the loopback's
+		if s.src.IsUnspecified() {
+			local = netip.AddrPort{}
+		}
+	}
 	network := s.hostNet()
 	n.changed(s)
 	n.mu.Unlock()
@@ -1333,7 +1257,7 @@ func (g *dguest) sockname(fd int64, addr, lenAddr uint64, peer bool) int64 {
 			return sErr(lxENOTCONN)
 		}
 		out = s.peer
-	case s.loop:
+	case s.loop || s.lo && !peer:
 		out = s.name
 		if out == nil {
 			out = linuxAddr(netip.AddrPortFrom(wildcard(s.family), 0), s.family)
@@ -1364,8 +1288,6 @@ func (g *dguest) sockname(fd int64, addr, lenAddr uint64, peer bool) int64 {
 		switch {
 		case s.pc != nil:
 			ap = addrPortOf(s.pc.LocalAddr())
-		case s.ln != nil:
-			ap = addrPortOf(s.ln.Addr())
 		case s.conn != nil:
 			if a := addrPortOf(s.conn.LocalAddr()); a.IsValid() {
 				ap = a

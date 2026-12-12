@@ -75,6 +75,7 @@ type dsock struct {
 	mcNet      *dnet            // vnet: the run whose interfaces took its groups in
 	syn        *synSent         // vnet: a connect whose SYN a down loopback dropped (vsynStart); sk.mu
 	pending    bool             // vnet: a nonblocking connect returned EINPROGRESS and the handshake is done; the next connect returns 0
+	pub        *pubLink         // vnet: the guest's end of a published connection (publish_unix.go)
 }
 
 // vsrc is a unix datagram socket a vnet socket bound to a wildcard sends
@@ -119,6 +120,7 @@ func (s *dsock) close() {
 			vremove(s.vn.vudps, s.vk, s.vp)
 		} else {
 			vremove(s.vn.vports, s.vk, s.vp)
+			s.vn.vroomed()
 		}
 		s.vn.mu.Unlock()
 	}
@@ -169,6 +171,7 @@ type dnet struct {
 	vseq    uint64                       // vnet: the last reservation's sequence number (vport.seq)
 	ipNetns map[uint32]int32             // vnet: virtual-network address -> the namespace it is assigned to
 	pubs    map[int32]map[uint16]hostPub // vnet: realized -p publications per namespace, by host port
+	vroom   chan struct{}                // vnet: closed when a stream listener may take a connection it could not (vroomed); nil while none waits
 
 	nets   map[int32]*netModel // per-netns interface/address/route model (routing netlink)
 	nftns  map[int32]*nftState // per-netns nftables ruleset (netfilter netlink)
@@ -637,22 +640,20 @@ func (g *dguest) bind(fd int64, addr, addrlen uint64) int64 {
 		}
 		if g.hostNet() && d.sk.inet() {
 			// The run's own loopback (vlo_unix.go).
-			switch _, port, _, loop, any := vloIP(raw); {
-			case loop && hostPort(d) != 0:
+			if vloBound(d) {
 				return sErr(lxEINVAL)
-			case loop:
-				if e := g.toVlo(d); e != 0 {
-					return sErr(e)
-				}
-				if vnetStream(d) {
-					return g.vbind(d, raw)
-				}
-				return g.virtBind(d, raw)
-			case any && hostPort(d) != 0:
-				return sErr(lxEINVAL)
-			case any:
-				return g.vloBindAny(d, raw, port)
 			}
+			_, port, _, loop, any := vloIP(raw)
+			if !loop {
+				return g.vloBind(d, sa, port, any)
+			}
+			if e := g.toVlo(d); e != 0 {
+				return sErr(e)
+			}
+			if vnetStream(d) {
+				return g.vbind(d, raw)
+			}
+			return g.virtBind(d, raw)
 		}
 		if err := unix.Bind(hfd, sa); err != nil {
 			return sErr(osErrno(err))
@@ -786,14 +787,23 @@ func (g *dguest) listen(fd int64, backlog int) int64 {
 	if d.sk.typ == lxSockDgram {
 		return sErr(lxEOPNOTSUPP)
 	}
+	if g.hostNet() && d.sk.inet() {
+		// A listener stays in the run, on its own loopback (vlo_unix.go):
+		// the network reaches it only where the caller publishes a port.
+		switch {
+		case d.sk.vbound:
+			g.adoptVlo(d)
+		case hostPort(d) != 0:
+			return sErr(lxEINVAL)
+		default:
+			if e := g.toVlo(d); e != 0 {
+				return sErr(e)
+			}
+		}
+		return g.vlisten(d, backlog)
+	}
 	if backlog < 0 || backlog > 4096 {
 		backlog = 4096
-	}
-	if g.hostNet() && d.sk.inet() && hostPort(d) == 0 {
-		// An unbound socket listens on a wildcard, on the run's own loopback too.
-		if r := g.vloBindAny(d, vSockaddr(d.sk.family, 0, 0), 0); r != 0 {
-			return r
-		}
 	}
 	hb := backlog
 	if d.sk.family == lxAFUnix {
@@ -801,14 +811,6 @@ func (g *dguest) listen(fd int64, backlog int) int64 {
 	}
 	if err := unix.Listen(hostFd(d.f), hb); err != nil {
 		return sErr(osErrno(err))
-	}
-	if d.sk.vlo != nil {
-		if err := unix.Listen(vloFd(d), backlog); err != nil {
-			return sErr(osErrno(err))
-		}
-		if e := g.netState().vlistenOn(d.sk.vk, d.sk.vp); e != 0 {
-			return sErr(e)
-		}
 	}
 	d.sk.mu.Lock()
 	d.sk.listening = true
@@ -833,23 +835,16 @@ func (g *dguest) accept4(fd int64, addr, lenAddr uint64, flags int) int64 {
 	if !listening {
 		return sErr(lxEINVAL)
 	}
-	var nfd, from int
+	var nfd int
 	var sa unix.Sockaddr
-	accept := func(h int) error {
+	err := g.sockIO(d, false, d.nonblock.Load(), d.sk.timeout(false), func(h int) error {
 		var err error
 		nfd, sa, err = unix.Accept(h)
 		if err == unix.ECONNABORTED {
 			return unix.EAGAIN
 		}
-		from = h
 		return err
-	}
-	var err error
-	if d.sk.vlo != nil {
-		err = g.dualIO(d, d.nonblock.Load(), d.sk.timeout(false), accept)
-	} else {
-		err = g.sockIO(d, false, d.nonblock.Load(), d.sk.timeout(false), accept)
-	}
+	})
 	if err != nil {
 		return sErr(osErrno(err))
 	}
@@ -858,10 +853,7 @@ func (g *dguest) accept4(fd int64, addr, lenAddr uint64, flags int) int64 {
 	}
 	var nd *dfile
 	var peer []byte
-	if d.sk.vlo != nil && from == vloFd(d) {
-		nd = g.vloAccepted(d, nfd)
-		peer = nd.sk.peer
-	} else if d.sk.virt {
+	if d.sk.virt {
 		nd = g.vaccept(d, nfd)
 		peer = nd.sk.peer
 	} else {
@@ -1200,6 +1192,8 @@ func (g *dguest) sockname(fd int64, addr, lenAddr uint64, peer bool) int64 {
 		if out == nil {
 			out = sockaddrIn4(0, 0) // unbound: 0.0.0.0:0
 		}
+	case sk.vbound && !peer:
+		out = sk.name // bound on the run's own loopback (vlo_unix.go)
 	case sk.family == lxAFUnix && !peer:
 		out = sk.name
 		if out == nil {

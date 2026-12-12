@@ -163,6 +163,30 @@ The guest prints `hello from laboon` and exits successfully. It has the image's
 filesystem and no external network access. Output is connected explicitly
 because the library discards stdout and stderr by default.
 
+To run many commands in one sandbox, as `docker exec` does in a running
+container, start it with `laboon.WithIdle()` and run each with `Exec`:
+
+```go
+sb, err := laboon.StartImage(ctx, "alpine:3.20", laboon.WithIdle())
+if err != nil {
+	panic(err)
+}
+defer sb.Close()
+p, err := sb.Exec(ctx, []string{"sh", "-c", "echo hi > /tmp/note; cat /tmp/note"},
+	laboon.WithStdout(os.Stdout), laboon.WithDir("/tmp"))
+if err != nil {
+	panic(err)
+}
+code, err := p.Wait()
+```
+
+The execs share the sandbox's filesystems and `/tmp`, its network (a server
+one leaves running answers the next on `127.0.0.1`), its processes and its
+limits. Each has its own standard streams, exit status, working directory and
+environment, takes the image's `USER`, and runs in a process group of its own,
+which `Kill` or its context's end kills. `Close` ends every process and
+persists the filesystems, as the end of a run does.
+
 Use `laboon.Run` for a Linux ELF binary instead of an image. Without `WithRoot`,
 the binary is loaded from a host path and the guest's `/` is an empty private
 tree holding only that binary, so it must be static; `WithRoot` supplies a root
@@ -223,10 +247,10 @@ them. [AGENTS.md](AGENTS.md) defines these boundaries.
 
 laboon is confined by default: the guest gets loopback-only networking, no view
 of the host filesystem, and no shared memory — every grant (`WithNet`,
-`WithMount`, `WithMountReadOnly`, …) is explicit. `WithNet` reaches public
-addresses only: the host's LAN, its own addresses and cloud metadata need an
-explicit `WithAllowCIDRs`. The full set of controls and their current limits
-is in [docs/permissions-and-limits.md](docs/permissions-and-limits.md).
+`WithPublish`, `WithMount`, `WithMountReadOnly`, …) is explicit. `WithNet`
+reaches public addresses only: the host's LAN, its own addresses and cloud
+metadata need an explicit `WithAllowCIDRs`. The full set of controls and their
+current limits is in [docs/permissions-and-limits.md](docs/permissions-and-limits.md).
 
 ### Where it fits
 

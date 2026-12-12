@@ -10,6 +10,7 @@
 #   windows: stub/windows/build.sh   -> stub/windows/stub-{amd64,arm64}.bin
 #   macOS:   stub/macos/build.sh     -> stub/macos/stub.bin       (native)
 #            stub/macos/build-hvf.sh -> stub/macos/hvf_stub.bin    (HVF / VM)
+#   every host: stub/idle/build.sh   -> stub/idle/idle-{amd64,arm64}.bin (an idle run's init)
 #
 # The stub .bin files are committed, so `go build`/`go get` work without Zig.
 # `make` (and CI) rebuild them from the Zig sources with the pinned Zig ($ZIG);
@@ -22,7 +23,7 @@ GO  ?= go
 .DEFAULT_GOAL := laboon
 
 # ------------------------------------------------------------------ stubs -----
-.PHONY: stubs stubs-linux stubs-windows stubs-macos
+.PHONY: stubs stubs-linux stubs-windows stubs-macos stubs-idle
 
 stubs-linux:
 	sh stub/build.sh
@@ -37,7 +38,10 @@ stubs-macos:
 	sh stub/macos/build.sh
 	sh stub/macos/build-hvf.sh
 
-stubs: stubs-linux stubs-windows stubs-macos
+stubs-idle:
+	sh stub/idle/build.sh
+
+stubs: stubs-linux stubs-windows stubs-macos stubs-idle
 
 # -------------------------------------------------------- laboon binaries -----
 # Each binary rebuilds its platform's stubs first, so the embedded stub is never
@@ -47,19 +51,19 @@ stubs: stubs-linux stubs-windows stubs-macos
 	laboon-windows-amd64 laboon-windows-arm64 \
 	laboon-darwin-arm64
 
-laboon-linux-amd64: stubs-linux
+laboon-linux-amd64: stubs-linux stubs-idle
 	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 $(GO) build -o laboon ./cmd/laboon
 
-laboon-linux-arm64: stubs-linux
+laboon-linux-arm64: stubs-linux stubs-idle
 	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 $(GO) build -o laboon-linux-arm64 ./cmd/laboon
 
-laboon-windows-amd64: stubs-windows
+laboon-windows-amd64: stubs-windows stubs-idle
 	GOOS=windows GOARCH=amd64 $(GO) build -o laboon.exe ./cmd/laboon
 
-laboon-windows-arm64: stubs-windows
+laboon-windows-arm64: stubs-windows stubs-idle
 	GOOS=windows GOARCH=arm64 $(GO) build -o laboon-arm64.exe ./cmd/laboon
 
-laboon-darwin-arm64: stubs-macos
+laboon-darwin-arm64: stubs-macos stubs-idle
 	GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 $(GO) build -o laboon-darwin ./cmd/laboon
 
 # Host binary (default goal).
@@ -94,4 +98,4 @@ sweep: laboon-linux-amd64
 .PHONY: clean
 clean:
 	rm -f laboon laboon-linux-arm64 laboon.exe laboon-arm64.exe laboon-darwin
-	rm -f stub/*.bin stub/windows/*.bin stub/macos/*.bin
+	rm -f stub/*.bin stub/windows/*.bin stub/macos/*.bin stub/idle/*.bin

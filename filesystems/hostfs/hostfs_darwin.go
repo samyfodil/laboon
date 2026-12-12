@@ -3,6 +3,7 @@
 package hostfs
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -36,6 +37,7 @@ const HostONonblock = unix.O_NONBLOCK
 // DarwinFS is the darwin HostFS.
 type DarwinFS struct {
 	rootAbs, workAbs string
+	rootAt           string // rootAbs as it resolved when the backend was made (resolvedRoot)
 	mu               sync.Mutex
 	root             atomic.Pointer[rootDir]
 	inert            bool // the guest's symlinks keep their targets folded (inertlink.go)
@@ -45,11 +47,11 @@ type DarwinFS struct {
 func (fs *DarwinFS) keepLinks() { fs.inert = true }
 
 func NewHostFS(rootAbs, upperAbs, workAbs string) HostFS {
-	return newCachedFS(&DarwinFS{rootAbs: rootAbs, workAbs: workAbs}, rootAbs, upperAbs)
+	return newCachedFS(&DarwinFS{rootAbs: rootAbs, rootAt: resolvedRoot(rootAbs), workAbs: workAbs}, rootAbs, upperAbs)
 }
 
 // NewRawHostFS is an uncached host backend confined to root (see the linux note).
-func NewRawHostFS(root string) HostFS { return &DarwinFS{rootAbs: root} }
+func NewRawHostFS(root string) HostFS { return &DarwinFS{rootAbs: root, rootAt: resolvedRoot(root)} }
 
 // HostPath is the host path of resolved guest path gp under root.
 func HostPath(root, gp string) string { return joinClean(root, gp) }
@@ -143,7 +145,7 @@ func (fs *DarwinFS) rootFd() (int, bool) {
 	if r := fs.root.Load(); r != nil {
 		return r.fd, true
 	}
-	fd, err := unix.Open(fs.rootAbs, unix.O_SEARCH|unix.O_DIRECTORY|unix.O_CLOEXEC|fs.oAny(), 0)
+	fd, err := unix.Open(fs.rootAt, unix.O_SEARCH|unix.O_DIRECTORY|unix.O_CLOEXEC|fs.oAny(), 0)
 	if err != nil {
 		return 0, false
 	}
@@ -399,12 +401,6 @@ func FutimesOf(f *os.File, atime, mtime syscall.Timespec) error {
 	return futimens(hostFd(f), &[2]syscall.Timespec{atime, mtime})
 }
 
-func (fs *DarwinFS) hCloneFile(f *os.File, to string) error {
-	d, rel := fs.at(to)
-	defer runtime.KeepAlive(fs)
-	return unix.Fclonefileat(hostFd(f), d, rel, fs.cloneFlags()&^unix.CLONE_NOFOLLOW)
-}
-
 func (fs *DarwinFS) hLink(from, to string) error {
 	fd, frel := fs.at(from)
 	td, trel := fs.at(to)
@@ -416,11 +412,28 @@ func (fs *DarwinFS) cloneFlags() int {
 	return unix.CLONE_NOFOLLOW | cloneNofollowAny
 }
 
-func (fs *DarwinFS) hClone(from, to string) error {
+func (fs *DarwinFS) hClone(from, to string, perm uint32) error {
 	fd, frel := fs.at(from)
 	td, trel := fs.at(to)
 	defer runtime.KeepAlive(fs)
-	return unix.Clonefileat(fd, frel, td, trel, fs.cloneFlags())
+	if err := unix.Clonefileat(fd, frel, td, trel, fs.cloneFlags()|unix.CLONE_NOOWNERCOPY); err != nil {
+		return cloneErr(err)
+	}
+	if err := unix.Fchmodat(td, trel, perm&0o777, unix.AT_SYMLINK_NOFOLLOW|fs.atAny()); err != nil {
+		fs.hUnlink(to, false)
+		return err
+	}
+	return nil
+}
+
+// cloneErr is clonefile's err, errors.ErrUnsupported where the files' volume
+// cannot share blocks between them.
+func cloneErr(err error) error {
+	switch err {
+	case unix.ENOTSUP, unix.EOPNOTSUPP, unix.EXDEV:
+		return errors.ErrUnsupported
+	}
+	return err
 }
 
 func (fs *DarwinFS) hTruncate(p string, n int64) error {

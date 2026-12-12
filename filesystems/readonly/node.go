@@ -10,22 +10,84 @@ import (
 
 // roNode is a node of a read-only mount: it reads through to the wrapped node
 // and refuses every change with EROFS, as Linux refuses any change to an inode
-// reached through a read-only mount, whichever handle names it.
+// reached through a read-only mount, whichever handle names it. A node is
+// shown with the Cloner, MagicLinker and XattrNode capabilities exactly when
+// the wrapped node has them: each is told by whether a node has it.
 type roNode struct{ Node }
+
+type ro interface{ inner() Node }
+
+func (n roNode) inner() Node { return n.Node }
+
+type (
+	roNodeC struct {
+		roNode
+		cloner
+	}
+	roNodeM struct {
+		roNode
+		magic
+	}
+	roNodeX struct {
+		roNode
+		xattrs
+	}
+	roNodeCM struct {
+		roNode
+		cloner
+		magic
+	}
+	roNodeCX struct {
+		roNode
+		cloner
+		xattrs
+	}
+	roNodeMX struct {
+		roNode
+		magic
+		xattrs
+	}
+	roNodeCMX struct {
+		roNode
+		cloner
+		magic
+		xattrs
+	}
+)
 
 func wrap(n Node) Node {
 	if n == nil {
 		return nil
 	}
-	if r, ok := n.(roNode); ok {
-		return r
+	if _, ok := n.(ro); ok {
+		return n
 	}
-	return roNode{n}
+	r := roNode{n}
+	c, cok := n.(Cloner)
+	m, mok := n.(MagicLinker)
+	x, xok := n.(XattrNode)
+	switch {
+	case cok && mok && xok:
+		return roNodeCMX{r, cloner{c}, magic{m}, xattrs{x}}
+	case cok && mok:
+		return roNodeCM{r, cloner{c}, magic{m}}
+	case cok && xok:
+		return roNodeCX{r, cloner{c}, xattrs{x}}
+	case mok && xok:
+		return roNodeMX{r, magic{m}, xattrs{x}}
+	case cok:
+		return roNodeC{r, cloner{c}}
+	case mok:
+		return roNodeM{r, magic{m}}
+	case xok:
+		return roNodeX{r, xattrs{x}}
+	}
+	return r
 }
 
 func unwrap(n Node) Node {
-	if r, ok := n.(roNode); ok {
-		return r.Node
+	if r, ok := n.(ro); ok {
+		return r.inner()
 	}
 	return n
 }
@@ -51,67 +113,106 @@ func (n roNode) Open(flags int) (File, error) {
 	return wrapFile(f), nil
 }
 
-func (n roNode) CloneNode() Node {
-	if c, ok := n.Node.(Cloner); ok {
-		return roNode{c.CloneNode()}
-	}
-	return n
-}
+func (n roNode) Hold() func()    { return Hold(n.Node) }
+func (n roNode) Follow() func()  { return Follow(n.Node) }
+func (n roNode) PathBound() bool { return IsPathBound(n.Node) }
+func (n roNode) InPlace() bool   { return WritableInPlace(n.Node) }
 
-func (n roNode) MagicLink() (string, bool) {
-	if m, ok := n.Node.(MagicLinker); ok {
-		return m.MagicLink()
-	}
-	return "", false
-}
+type cloner struct{ c Cloner }
 
-func (n roNode) LinkedObject() Node {
-	if o, ok := n.Node.(ObjectLinker); ok {
+func (c cloner) CloneNode() Node { return wrap(c.c.CloneNode()) }
+
+// magic passes a magic link on, and the object it links to, if any: a link to
+// no object of its own resolves to itself.
+type magic struct{ m MagicLinker }
+
+func (m magic) MagicLink() (string, bool) { return m.m.MagicLink() }
+
+func (m magic) LinkedObject() Node {
+	if o, ok := m.m.(ObjectLinker); ok {
 		return wrap(o.LinkedObject())
 	}
-	return n
+	return wrap(m.m.(Node))
 }
 
-func (n roNode) Getxattr(name string) ([]byte, error) {
-	if x, ok := n.Node.(XattrNode); ok {
-		return x.Getxattr(name)
-	}
-	return nil, ErrXattrUnsupported
-}
+type xattrs struct{ x XattrNode }
 
-func (n roNode) Listxattr() ([]byte, error) {
-	if x, ok := n.Node.(XattrNode); ok {
-		return x.Listxattr()
-	}
-	return nil, ErrXattrUnsupported
-}
-
-func (roNode) Setxattr(string, []byte, int) error { return syscall.EROFS }
-func (roNode) Removexattr(string) error           { return syscall.EROFS }
+func (x xattrs) Getxattr(name string) ([]byte, error) { return x.x.Getxattr(name) }
+func (x xattrs) Listxattr() ([]byte, error)           { return x.x.Listxattr() }
+func (xattrs) Setxattr(string, []byte, int) error     { return syscall.EROFS }
+func (xattrs) Removexattr(string) error               { return syscall.EROFS }
 
 // roFile is a file opened through a read-only mount: reads and the host object
-// pass through, and no change reaches the file.
+// pass through, and no change reaches the file. A file is shown with the
+// Mapper, XattrFile and Dup capabilities exactly when the wrapped file has
+// them.
 type roFile struct{ File }
+
+type (
+	roFileM struct {
+		roFile
+		mapper
+	}
+	roFileX struct {
+		roFile
+		fxattrs
+	}
+	roFileD struct {
+		roFile
+		duper
+	}
+	roFileMX struct {
+		roFile
+		mapper
+		fxattrs
+	}
+	roFileMD struct {
+		roFile
+		mapper
+		duper
+	}
+	roFileXD struct {
+		roFile
+		fxattrs
+		duper
+	}
+	roFileMXD struct {
+		roFile
+		mapper
+		fxattrs
+		duper
+	}
+)
+
+type dupFile interface{ Dup() (File, error) }
+
+func wrapFile(f File) File {
+	r := roFile{f}
+	m, mok := f.(Mapper)
+	x, xok := f.(XattrFile)
+	d, dok := f.(dupFile)
+	switch {
+	case mok && xok && dok:
+		return roFileMXD{r, mapper{m}, fxattrs{x}, duper{d}}
+	case mok && xok:
+		return roFileMX{r, mapper{m}, fxattrs{x}}
+	case mok && dok:
+		return roFileMD{r, mapper{m}, duper{d}}
+	case xok && dok:
+		return roFileXD{r, fxattrs{x}, duper{d}}
+	case mok:
+		return roFileM{r, mapper{m}}
+	case xok:
+		return roFileX{r, fxattrs{x}}
+	case dok:
+		return roFileD{r, duper{d}}
+	}
+	return r
+}
 
 func (roFile) WriteAt([]byte, int64) (int, error) { return 0, syscall.EROFS }
 func (roFile) Truncate(int64) error               { return syscall.EROFS }
 func (roFile) SetAttr(AttrUpdate) error           { return syscall.EROFS }
-func (roFile) Setxattr(string, []byte, int) error { return syscall.EROFS }
-func (roFile) Removexattr(string) error           { return syscall.EROFS }
-
-func (f roFile) Getxattr(name string) ([]byte, error) {
-	if x, ok := f.File.(XattrFile); ok {
-		return x.Getxattr(name)
-	}
-	return nil, ErrXattrUnsupported
-}
-
-func (f roFile) Listxattr() ([]byte, error) {
-	if x, ok := f.File.(XattrFile); ok {
-		return x.Listxattr()
-	}
-	return nil, ErrXattrUnsupported
-}
 
 func (f roFile) StatFS() (StatFS, error) {
 	if s, ok := f.File.(FileStatFSer); ok {
@@ -125,18 +226,6 @@ func (f roFile) Sync() error {
 		return s.Sync()
 	}
 	return nil
-}
-
-func (f roFile) Dup() (File, error) {
-	d, ok := f.File.(interface{ Dup() (File, error) })
-	if !ok {
-		return nil, errors.ErrUnsupported
-	}
-	nf, err := d.Dup()
-	if err != nil {
-		return nil, err
-	}
-	return wrapFile(nf), nil
 }
 
 func (f roFile) DataSync() error {
@@ -171,54 +260,42 @@ func (f roFile) seekExtent(off int64, hole bool) (int64, error) {
 	return off, nil
 }
 
-// roMapFile is a read-only file the host can map: it lends the wrapped file's
-// object for a read mapping only, as Linux refuses a shared writable mapping
-// of a file a read-only mount opened.
-type roMapFile struct {
-	roFile
-	m Mapper
-}
-
-func (f roMapFile) WithMapping(write bool, fn func(MapObject) error) error {
-	if write {
-		return syscall.EACCES
-	}
-	return f.m.WithMapping(false, fn)
-}
-
-// roStreamFile passes an open host FIFO's stream through: a read-only mount
-// refuses no FIFO's writes, as Linux's refuses only those of regular files,
+// Stream passes an open host FIFO's stream through: a read-only mount refuses
+// no FIFO's writes, as Linux's refuses only those of regular files,
 // directories and symlinks.
-type roStreamFile struct {
-	roFile
-	s FifoStreamer
+func (f roFile) Stream() (*os.File, error) {
+	if s, ok := f.File.(FifoStreamer); ok {
+		return s.Stream()
+	}
+	return nil, errors.ErrUnsupported
 }
-
-func (f roStreamFile) Stream() (*os.File, error) { return f.s.Stream() }
-
-type roMapStreamFile struct {
-	roMapFile
-	s FifoStreamer
-}
-
-func (f roMapStreamFile) Stream() (*os.File, error) { return f.s.Stream() }
 
 func (f roFile) PinNode() func() { return PinNode(f.File) }
 
-func wrapFile(f File) File {
-	m, mok := f.(Mapper)
-	s, sok := f.(FifoStreamer)
-	switch {
-	case mok && sok:
-		return roMapStreamFile{roMapFile{roFile{f}, m}, s}
-	case mok:
-		return roMapFile{roFile{f}, m}
-	case sok:
-		return roStreamFile{roFile{f}, s}
+// mapper lends the wrapped file's object for a read mapping only, as Linux
+// refuses a shared writable mapping of a file a read-only mount opened.
+type mapper struct{ m Mapper }
+
+func (m mapper) WithMapping(write bool, fn func(MapObject) error) error {
+	if write {
+		return syscall.EACCES
 	}
-	return roFile{f}
+	return m.m.WithMapping(false, fn)
 }
 
-func (n roNode) Hold() func() { return Hold(n.Node) }
+type fxattrs struct{ x XattrFile }
 
-func (n roNode) Follow() func() { return Follow(n.Node) }
+func (x fxattrs) Getxattr(name string) ([]byte, error) { return x.x.Getxattr(name) }
+func (x fxattrs) Listxattr() ([]byte, error)           { return x.x.Listxattr() }
+func (fxattrs) Setxattr(string, []byte, int) error     { return syscall.EROFS }
+func (fxattrs) Removexattr(string) error               { return syscall.EROFS }
+
+type duper struct{ d dupFile }
+
+func (d duper) Dup() (File, error) {
+	nf, err := d.d.Dup()
+	if err != nil {
+		return nil, err
+	}
+	return wrapFile(nf), nil
+}

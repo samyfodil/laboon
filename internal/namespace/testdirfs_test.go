@@ -130,6 +130,9 @@ func (n *testDirNode) Stat() (Attr, error) {
 	if _, nlink, ok := FileID(fi); ok {
 		a.Nlink = nlink
 	}
+	if a.Nlink == 0 { // a host that carries no link count (NTFS via os.Lstat): a live object has at least one
+		a.Nlink = 1
+	}
 	if a.Kind == Symlink {
 		a.Target, _ = n.Readlink()
 	}

@@ -2,6 +2,7 @@ package hostfs
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -58,5 +59,28 @@ func TestMovedHostLinkStaysInside(t *testing.T) {
 	}
 	if fi, err := os.Lstat(filepath.Join(dir, `a\e\l`)); err != nil || fi.Mode()&os.ModeSymlink == 0 {
 		t.Errorf("host a\\e\\l = %v, %v; want the host's symlink kept", fi, err)
+	}
+}
+
+// A junction the host made reads as a symlink to its absolute host path,
+// which the guest resolves within the namespace and so never reaches.
+func TestHostJunctionIsLink(t *testing.T) {
+	dir, out := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(out, "secret"), []byte("host"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := exec.Command("cmd", "/c", "mklink", "/J", filepath.Join(dir, "j"), out).CombinedOutput(); err != nil {
+		t.Fatalf("mklink /J: %v %s", err, b)
+	}
+	ns := namespace.NewNamespace(Dir(dir))
+	l, err := ns.Resolve("/j", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := l.Node.Readlink(); err != nil || got != filepath.ToSlash(out) {
+		t.Errorf("readlink j = %q, %v; want %q", got, err, filepath.ToSlash(out))
+	}
+	if _, err := ns.Resolve("/j/secret", true); err == nil {
+		t.Error("the junction's host target was reached")
 	}
 }

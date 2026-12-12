@@ -107,6 +107,7 @@ type pstate struct {
 	seccompProg [][]byte      // installed seccomp-bpf filters, oldest first, each run on every syscall (under mu)
 	ns          *pidns        // pid namespace this process belongs to; its other namespaces are each task's (nsproxy.go)
 	cg          *cgGroup      // its cgroup; nil is the root (cgroupfs.go)
+	spawn       *spawnReq     // the exec it was forked for, in an idle run (spawn.go)
 }
 
 // newInitProc registers pid 1, the run's first process, and records its stub's
@@ -144,6 +145,12 @@ func (g *dguest) forkState(tgid, ppid, exitSignal int, flags uint64) *pstate {
 	}
 	ps.cpus.Store(p.cpus.Load())
 	ps.seccomp.Store(p.seccomp.Load())
+	if r := g.spawn; r != nil {
+		// An exec's process, which the init forks for it (spawn.go).
+		g.spawn = nil
+		ps.pgid, ps.sid, ps.cred, ps.spawn = tgid, tgid, r.cred.clone(), r
+		r.forked(tgid, ps)
+	}
 	return ps
 }
 
@@ -367,7 +374,7 @@ func (fs *dfs) processExit(ps *pstate, code int, clean bool) {
 	fs.mu.Lock()
 	ppid := ps.ppid
 	fs.mu.Unlock()
-	autoReap := sigchldIgnored(fs, ppid)
+	autoReap := ps.spawn != nil || sigchldIgnored(fs, ppid) // an exec's parent is the supervisor, outside the run
 	fs.mu.Lock()
 	switch {
 	case ps.exiting:
@@ -404,6 +411,12 @@ func (fs *dfs) processExit(ps *pstate, code int, clean bool) {
 				continue
 			}
 			wakes = append(wakes, wake{tid, p.ch, p.stop})
+		}
+	}
+	var zombies []*pstate
+	for _, c := range fs.pt {
+		if c.ppid == ps.tgid && c != ps && c.zombie && (fs.tracing == nil || !fs.tracing.owns(c)) {
+			zombies = append(zombies, c)
 		}
 	}
 	deaths := fs.orphan(ps, func(int) *creds { return &ps.cred }, func() (int, int) {
@@ -457,10 +470,16 @@ func (fs *dfs) processExit(ps *pstate, code int, clean bool) {
 	if parent != 0 {
 		childExited(fs, parent, ps.tgid, sig, status, ids)
 	}
+	for _, z := range zombies {
+		fs.reapIgnored(z)
+	}
 	fs.mu.Lock()
 	ps.told = true
 	fs.cond.Broadcast()
 	fs.mu.Unlock()
+	if ps.spawn != nil {
+		ps.spawn.exit(status)
+	}
 	if tracing != nil {
 		tracing.notifyExit(ps)
 	}
@@ -479,19 +498,32 @@ func (fs *dfs) ptraceReleased(pid int) {
 	ppid, sig, status := ps.ppid, ps.exitSignal, ps.status
 	ids := fs.childIDs(ppid, ps)
 	fs.mu.Unlock()
-	if sigchldIgnored(fs, ppid) {
-		fs.mu.Lock()
-		if fs.pt[pid] == ps && ps.ppid == ppid {
-			delete(fs.pt, pid)
-			ps.ns.deregister(pid)
-			if pp := fs.pt[ppid]; pp != nil {
-				pp.cru = pp.cru.plus(ps.ru.plus(ps.cru))
-			}
-			fs.cond.Broadcast()
-		}
-		fs.mu.Unlock()
-	}
+	fs.reapIgnored(ps)
 	childExited(fs, ppid, pid, sig, status, ids)
+}
+
+// reapIgnored reaps zombie ps if its parent ignores SIGCHLD, or is the
+// supervisor (an exec's): a zombie a tracer lets go, or one its parent's exit
+// handed to a reaper that ignores it, as Linux's reparent_leader does. The
+// caller does not hold mu.
+func (fs *dfs) reapIgnored(ps *pstate) {
+	fs.mu.Lock()
+	ppid := ps.ppid
+	fs.mu.Unlock()
+	if ps.spawn == nil && !sigchldIgnored(fs, ppid) {
+		return
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.pt[ps.tgid] != ps || ps.ppid != ppid || !ps.zombie {
+		return
+	}
+	delete(fs.pt, ps.tgid)
+	ps.ns.deregister(ps.tgid)
+	if pp := fs.pt[ppid]; pp != nil {
+		pp.cru = pp.cru.plus(ps.ru.plus(ps.cru))
+	}
+	fs.cond.Broadcast()
 }
 
 // A death is a parent-death signal to send: sig to process pid, with si.
@@ -719,6 +751,9 @@ func (fs *dfs) forgetProc(ps *pstate) {
 	}
 	fs.cond.Broadcast()
 	fs.mu.Unlock()
+	if ps.spawn != nil {
+		ps.spawn.drop(&execError{op: "fork", name: ps.spawn.argv[0], e: lxEAGAIN})
+	}
 }
 
 // execDone records a successful execve: setpgid on the process now fails with
@@ -744,6 +779,9 @@ func (g *dguest) execDone(t *execTarget) {
 	if ps.vforkDone != nil {
 		close(ps.vforkDone)
 		ps.vforkDone = nil
+	}
+	if ps.spawn != nil {
+		ps.spawn.started()
 	}
 	fs.mu.Unlock()
 }

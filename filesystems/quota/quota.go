@@ -397,6 +397,44 @@ func (q *FS) Tmpfile(dir core.Node, spec core.CreateSpec) (core.Node, core.File,
 	return n, q.wrapFile(f, in.ID(), o), nil
 }
 
+// CloneFile clones src, charged as a new file of the clone's size: the host
+// shares its blocks, but the limit is the mount's, which counts what each of
+// its files holds.
+func (q *FS) CloneFile(dir core.Node, name string, spec core.CreateSpec, src core.Node) (core.Node, error) {
+	c, ok := q.inner.(core.FileCloner)
+	if !ok {
+		return nil, errors.ErrUnsupported
+	}
+	s := unwrap(src)
+	a, err := s.Stat()
+	if err != nil {
+		return nil, err
+	}
+	data := pagesOf(a.Size)
+	q.mu.Lock()
+	err = q.takeSlots(0, data)
+	q.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	n, err := q.made(func() (core.Node, error) { return c.CloneFile(unwrap(dir), name, spec, s) })
+	if err != nil {
+		q.giveSlots(0, data)
+		return nil, err
+	}
+	in := unwrap(n)
+	if st, err := in.Stat(); err == nil {
+		a = st
+	}
+	q.mu.Lock()
+	o := q.objs[in.ID()]
+	o.pages += data
+	o.size = a.Size
+	q.recharge(o)
+	q.mu.Unlock()
+	return n, nil
+}
+
 // made makes a new object with mk, its slot and pages reserved first.
 func (q *FS) made(mk func() (core.Node, error)) (core.Node, error) {
 	q.nsMu.Lock()

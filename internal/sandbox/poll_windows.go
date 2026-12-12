@@ -53,11 +53,11 @@ func init() {
 // pollMask is the socket's Linux poll mask. n.mu is held.
 func (s *dsock) pollMask() uint16 {
 	var m uint16
-	if s.soErr != 0 {
+	if s.soErr != 0 || s.loop && s.rx.err != 0 {
 		m |= lxPollErr
 	}
 	if s.state == skListening {
-		if len(s.backlog) > 0 || s.acceptE != 0 {
+		if len(s.backlog) > 0 {
 			m |= pollInSet
 		}
 		return m

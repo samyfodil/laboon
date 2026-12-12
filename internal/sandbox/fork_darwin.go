@@ -35,9 +35,6 @@ func (g *dguest) cloneVMProc(r cloneReq, cfg Config) int {
 		g.ch.reply(repResult)
 		return -1
 	}
-	if r.flags&lxCloneParent != 0 && g.ps.tgid == 1 {
-		return fail(lxEINVAL)
-	}
 	idx := fs.allocSlot()
 	if idx < 0 {
 		return fail(lxEAGAIN)
@@ -142,11 +139,6 @@ func serveVMProc(fs *dfs, child *dguest, gpid int, cfg Config) {
 // loop's next wait receives the parent's following syscall.
 func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 	fs := g.dfs
-	if f := r.flags; f&lxCloneParent != 0 && g.ps.tgid == 1 {
-		g.ch.page.ret = errno(lxEINVAL)
-		g.ch.reply(repResult)
-		return -1
-	}
 	idx := fs.allocSlot()
 	if idx < 0 {
 		g.ch.page.ret = errno(lxEAGAIN)

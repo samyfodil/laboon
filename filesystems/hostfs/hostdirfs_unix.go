@@ -90,3 +90,19 @@ func relUnder(root, p string) (string, bool) {
 	}
 	return rel, cleanRel(rel)
 }
+
+// resolvedRoot is root with the symlinks of its own path followed, as mount(2)
+// follows a bind's source: the host's path to the directory, resolved once,
+// when the backend is made and before a guest runs. The root's descriptor is
+// opened at that path refusing any symlink, so one a guest swaps in later is
+// still refused, and nothing below the root is followed. A root that does not
+// resolve yet is kept as given.
+func resolvedRoot(root string) string {
+	if root == "" {
+		return root
+	}
+	if r, err := filepath.EvalSymlinks(root); err == nil {
+		return r
+	}
+	return root
+}

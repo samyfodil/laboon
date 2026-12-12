@@ -443,6 +443,10 @@ func (g *dguest) unixSend(s *dsock, src sendSrc, total int, dest []byte, rights 
 				p = s.pair
 			}
 			switch {
+			case s.loop && s.rx.err == lxECONNRESET:
+				s.rx.err = 0 // the reset, taken once, as Linux's sk_err
+				n.mu.Unlock()
+				return partial(sent, lxECONNRESET)
 			case s.shutWr:
 				n.mu.Unlock()
 				return partial(sent, lxEPIPE)

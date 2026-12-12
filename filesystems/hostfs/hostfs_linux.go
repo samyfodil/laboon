@@ -3,7 +3,7 @@ package hostfs
 import (
 	"bytes"
 	"encoding/binary"
-	"io"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -34,6 +34,7 @@ const HostONonblock = unix.O_NONBLOCK
 
 type LinuxFS struct {
 	rootAbs string
+	rootAt  string // rootAbs as it resolved when the backend was made (resolvedRoot)
 	mu      sync.Mutex
 	root    atomic.Pointer[rootDir]
 	inert   bool // the guest's symlinks keep their targets folded (inertlink.go)
@@ -43,13 +44,13 @@ type LinuxFS struct {
 func (fs *LinuxFS) keepLinks() { fs.inert = true }
 
 func NewHostFS(rootAbs, upperAbs, workAbs string) HostFS {
-	return newCachedFS(&LinuxFS{rootAbs: rootAbs}, rootAbs, upperAbs)
+	return newCachedFS(&LinuxFS{rootAbs: rootAbs, rootAt: resolvedRoot(rootAbs)}, rootAbs, upperAbs)
 }
 
 // NewRawHostFS is a host backend confined to root but without the overlay cache,
 // for a writable bind whose directory changes under us (the cache assumes an
 // immutable lower layer).
-func NewRawHostFS(root string) HostFS { return &LinuxFS{rootAbs: root} }
+func NewRawHostFS(root string) HostFS { return &LinuxFS{rootAbs: root, rootAt: resolvedRoot(root)} }
 
 // HostPath is the host path of resolved guest path gp under root.
 func HostPath(root, gp string) string { return joinClean(root, gp) }
@@ -65,7 +66,7 @@ func (fs *LinuxFS) rootFd() (int, bool) {
 	if r := fs.root.Load(); r != nil {
 		return r.fd, true
 	}
-	fd, err := unix.Openat2(unix.AT_FDCWD, fs.rootAbs, &unix.OpenHow{Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS})
+	fd, err := unix.Openat2(unix.AT_FDCWD, fs.rootAt, &unix.OpenHow{Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS})
 	if err != nil {
 		return 0, false
 	}
@@ -324,35 +325,36 @@ func (fs *LinuxFS) hLink(from, to string) error {
 	})
 }
 
-// hClone copies from to the new file to, sharing blocks where the filesystem
-// can (FICLONE), with its mode.
-func (fs *LinuxFS) hClone(from, to string) error {
-	f, err := fs.hOpen(from, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+func (fs *LinuxFS) hClone(from, to string, perm uint32) error {
+	in, err := fs.hOpen(from, os.O_RDONLY|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return fs.hCloneFile(f, to)
+	defer in.Close()
+	out, err := fs.hOpen(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, os.FileMode(perm&0o777))
+	if err != nil {
+		return err
+	}
+	err = unix.IoctlFileClone(hostFd(out), hostFd(in))
+	if err == nil {
+		err = unix.Fchmod(hostFd(out), perm&0o777)
+	}
+	if err != nil {
+		out.Close()
+		fs.hUnlink(to, false)
+		return cloneErr(err)
+	}
+	return out.Close()
 }
 
-func (fs *LinuxFS) hCloneFile(f *os.File, to string) error {
-	var st unix.Stat_t
-	if err := unix.Fstat(hostFd(f), &st); err != nil {
-		return err
+// cloneErr is FICLONE's err, errors.ErrUnsupported where the files' volume
+// cannot share blocks between them.
+func cloneErr(err error) error {
+	switch err {
+	case unix.EOPNOTSUPP, unix.EXDEV, unix.EINVAL, unix.ENOTTY, unix.ENOSYS:
+		return errors.ErrUnsupported
 	}
-	out, err := fs.hOpen(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, os.FileMode(st.Mode&0o7777))
-	if err != nil {
-		return err
-	}
-	if unix.IoctlFileClone(hostFd(out), hostFd(f)) != nil {
-		if _, err = io.Copy(out, io.NewSectionReader(f, 0, st.Size)); err != nil {
-			out.Close()
-			fs.hUnlink(to, false)
-			return err
-		}
-	}
-	unix.Fchmod(hostFd(out), st.Mode&0o7777)
-	return out.Close()
+	return err
 }
 
 func (fs *LinuxFS) hTruncate(p string, n int64) error {

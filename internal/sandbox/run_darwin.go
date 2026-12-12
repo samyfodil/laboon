@@ -284,6 +284,9 @@ func runSandbox(path string, cfg Config, ck *ctxKill) (int, error) {
 		if path, err = fs.bindProgram(path); err != nil {
 			return 0, fmt.Errorf("laboon: program: %w", err)
 		}
+		if cfg.Idle {
+			path = idleInit // the program makes the root; the init runs
+		}
 	}
 
 	// The guest program, its #! interpreters and its dynamic linker resolve as
