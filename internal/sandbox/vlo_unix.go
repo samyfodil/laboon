@@ -17,9 +17,11 @@ import (
 // A socket starts as a host socket. The first bind, connect or send that names
 // the loopback makes it a vnet socket (toVlo): its host fd gives way to a unix
 // one, which the epolls watching it watch instead (rewatch). A socket bound to
-// a wildcard is both: its host socket for the network, and a vnet one holding
-// the same port on the loopback (vloClaim), which accept, receive and
-// readiness take from as well, until a connect picks one of the two.
+// a wildcard, or to an address of the host's, is both: a vnet one holding its
+// port on the loopback (vloClaim), and its host socket for what it sends to
+// the network, from a port the host picks, until a connect picks one of the
+// two. What binds or listens stays in the run: nothing from the network
+// reaches a socket of the run but what answers it, as behind a NAT.
 
 // vloIP classifies a socket address for the run's own loopback: loop for
 // 127.0.0.0/8 (v4-mapped or not) or ::1, any for a wildcard; v6 for IPv6's
@@ -135,30 +137,47 @@ func freshHost(d *dfile) lxErrno {
 	return 0
 }
 
-// vloBindAny binds d, a host INET socket, to the wildcard raw names, and its
-// port on the run's own loopback too. A port the host chose that the loopback
-// holds is chosen again; one the guest named is in use.
-func (g *dguest) vloBindAny(d *dfile, raw []byte, port uint16) int64 {
-	sa, e := inetSockaddr(raw, d.sk.family, false)
-	if e != 0 {
-		return sErr(e)
-	}
-	for range 16 {
-		if err := unix.Bind(hostFd(d.f), sa); err != nil {
+// vloBind binds d, a host INET socket, to sa, a wildcard or an address of
+// the host's: its port on the run's own loopback (port 0 for one vnet picks),
+// and its host socket, for what it sends to the network, to sa's address on a
+// port the host picks.
+func (g *dguest) vloBind(d *dfile, sa unix.Sockaddr, port uint16, any bool) int64 {
+	if !any {
+		if err := unix.Bind(hostFd(d.f), withPort(sa, 0)); err != nil {
 			return sErr(osErrno(err))
 		}
-		if g.vloClaim(d, hostPort(d)) == 0 {
-			return 0
-		}
-		if e := freshHost(d); e != 0 {
-			return sErr(e)
-		}
-		if port != 0 {
-			return sErr(lxEADDRINUSE)
-		}
 	}
-	return sErr(lxEADDRINUSE)
+	if e := g.vloClaim(d, port); e != 0 {
+		if !any {
+			freshHost(d)
+		}
+		return sErr(e)
+	}
+	if !any {
+		d.sk.mu.Lock()
+		d.sk.name = linuxSockaddr(withPort(sa, d.sk.vk.port))
+		d.sk.mu.Unlock()
+	}
+	return 0
 }
+
+func withPort(sa unix.Sockaddr, port uint16) unix.Sockaddr {
+	switch a := sa.(type) {
+	case *unix.SockaddrInet4:
+		c := *a
+		c.Port = int(port)
+		return &c
+	case *unix.SockaddrInet6:
+		c := *a
+		c.Port = int(port)
+		return &c
+	}
+	return sa
+}
+
+// vloBound reports whether d, a host INET socket, is bound: on the run's own
+// loopback, or on the host by a connect or send to the network.
+func vloBound(d *dfile) bool { return d.sk.vbound || hostPort(d) != 0 }
 
 // vloClaim gives d, a host socket bound to a wildcard on port, its side of the
 // run's own loopback: a vnet socket holding the same port there. The
@@ -200,6 +219,7 @@ func (g *dguest) vloClaim(d *dfile, port uint16) lxErrno {
 	sk.mu.Lock()
 	sk.vlo = f
 	sk.vk, sk.vp, sk.vbound, sk.vudp, sk.vn, sk.unlink = k, vp, true, sk.typ != lxSockStream, n, vp.path
+	sk.name = vName(sk.family, 0, k.port, k.v6)
 	sk.mu.Unlock()
 	d.rewatch()
 	return 0
@@ -266,8 +286,7 @@ func (g *dguest) vloSide(d *dfile) bool {
 	}
 	switch {
 	case hostPort(d) == 0:
-		any := vSockaddr(d.sk.family, 0, 0)
-		return g.vloBindAny(d, any, 0) == 0
+		return g.vloClaim(d, 0) == 0
 	case hostAny(d):
 		return g.vloClaim(d, hostPort(d)) == 0
 	}
@@ -284,6 +303,8 @@ func (g *dguest) vloConnect(d *dfile, raw []byte) int64 {
 		return sErr(lxENETUNREACH) // an IPv4-mapped address, on a socket IPv6's alone
 	}
 	switch {
+	case d.sk.vbound:
+		g.adoptVlo(d)
 	case hostPort(d) == 0:
 		if e := g.toVlo(d); e != 0 {
 			return sErr(e)
@@ -291,10 +312,8 @@ func (g *dguest) vloConnect(d *dfile, raw []byte) int64 {
 	case !hostAny(d):
 		return sErr(lxECONNREFUSED)
 	default:
-		if !d.sk.vbound {
-			if e := g.vloClaim(d, hostPort(d)); e != 0 { // released by an earlier connect
-				return sErr(e)
-			}
+		if e := g.vloClaim(d, hostPort(d)); e != 0 { // released by an earlier connect
+			return sErr(e)
 		}
 		g.adoptVlo(d)
 	}
@@ -387,29 +406,6 @@ func (g *dguest) dualIO(d *dfile, nonblock bool, timeo time.Duration, op func(h 
 			return unix.Errno(e)
 		}
 	}
-}
-
-// vloAccepted is the socket an accept on d's side of the run's own loopback
-// took: a vnet socket of the loopback, at the address the listener holds
-// there, from the client's.
-func (g *dguest) vloAccepted(d *dfile, nfd int) *dfile {
-	vnetStreamBufs(nfd)
-	nd := newSockFile(nfd, d.sk.family, lxSockStream, d.sk.proto)
-	nd.sk.virt, nd.sk.netns = true, g.netns()
-	nd.sk.nsRef.set(g.dfs, nd.sk.netns)
-	c, dst := vkey{ip: 127<<24 | 1, port: d.sk.vk.port}, vkey{ip: 127<<24 | 1, port: d.sk.vk.port}
-	if vc, ok := g.netState().vpeer(nfd, nd.sk.netns); ok {
-		c = vc.src
-		if vc.dst.port != 0 {
-			dst = vc.dst
-		} else {
-			dst.v6 = c.v6
-		}
-		nd.sk.pub = vc.pub
-	}
-	nd.sk.name = vName(d.sk.family, dst.ip, dst.port, dst.v6)
-	nd.sk.peer = vName(d.sk.family, c.ip, c.port, c.v6)
-	return nd
 }
 
 // vloKept reports whether an option is one a socket of the run's own loopback

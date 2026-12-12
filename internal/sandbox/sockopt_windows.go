@@ -106,7 +106,7 @@ func (g *dguest) setsockopt(fd int64, level, name int, val uint64, vlen int64) i
 		}
 		s.linger0 = le32(b) != 0 && le32(b[4:]) == 0
 	case level == lxSolIPv6 && name == lxIPv6V6only:
-		if s.ln != nil || s.pc != nil || s.conn != nil || s.loop && s.laddr.IsValid() {
+		if s.pc != nil || s.conn != nil || s.laddr.IsValid() {
 			return sErr(lxEINVAL)
 		}
 		s.v6only = v != 0

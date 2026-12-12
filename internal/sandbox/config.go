@@ -125,7 +125,9 @@ type Config struct {
 	// Net enables networking: guest sockets are proxied to host sockets.
 	// Without it the guest has loopback only, as Linux has with no network:
 	// sockets on 127.0.0.1 and ::1 reach each other inside the run, and
-	// nothing reaches the host or resolves through it.
+	// nothing reaches the host or resolves through it. With it, what the guest
+	// binds or listens on stays in the run all the same, as behind a NAT: the
+	// network reaches it only through Publish.
 	Net bool
 	// NoNet takes loopback away too: without Net, no INET socket can be made.
 	NoNet bool
