@@ -23,26 +23,39 @@ type DiskFS struct {
 	root string
 	mu   sync.Mutex
 	over map[string]*core.Override
+	base map[string]*core.Override // the sidecar as loaded or last saved
 }
 
 // NewDiskFS presents the host directory root as a faithful writable FileSystem,
 // loading any metadata sidecar it already holds.
 func NewDiskFS(root string) *DiskFS {
 	os.MkdirAll(root, 0o755)
-	d := &DiskFS{root: root, over: map[string]*core.Override{}}
-	core.DecodeMeta(readSidecar(root), func(p string, o core.Override) {
-		oc := o
+	d := &DiskFS{root: root, over: map[string]*core.Override{}, base: decodeMeta(readSidecar(root))}
+	for p, o := range d.base {
+		oc := *o
 		d.over[p] = &oc
-	})
+	}
 	return d
 }
 
 // Save writes the metadata sidecar so a kept upper reloads the guest owners,
-// sub-floor modes and special-node kinds its host files cannot carry.
+// sub-floor modes and special-node kinds its host files cannot carry. What it
+// writes is what this DiskFS changed since it loaded or last saved, merged
+// with what other writers of the directory, in any process, saved since.
 func (d *DiskFS) Save() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return saveMeta(d.root, core.EncodeMeta(d.over))
+	m, err := mergeMeta(d.root, d.base, d.over)
+	if err != nil {
+		return err
+	}
+	d.base = m
+	d.over = make(map[string]*core.Override, len(m))
+	for p, o := range m {
+		oc := *o
+		d.over[p] = &oc
+	}
+	return nil
 }
 
 // Persist is Save, so a union over a DiskFS top persists it.

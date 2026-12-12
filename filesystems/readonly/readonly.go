@@ -19,6 +19,9 @@ func (*readOnlyFS) ReadOnlyMount() {}
 // Unwrap is the filesystem it makes read-only.
 func (r *readOnlyFS) Unwrap() FileSystem { return r.FileSystem }
 
+// Persist persists the filesystem it makes read-only.
+func (r *readOnlyFS) Persist() error { return Persist(r.FileSystem) }
+
 // UnwrapNode is the node a node of a read-only filesystem reads through to,
 // n itself for any other.
 func UnwrapNode(n Node) Node { return unwrap(n) }

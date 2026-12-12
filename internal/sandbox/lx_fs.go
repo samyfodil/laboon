@@ -641,10 +641,17 @@ func (fs *dfs) close() {
 	fs.flushSharedMem() // write back and release the MAP_SHARED backings of non-host files
 	dropIPC(fs)
 	fs.closeDevices()
+	// The guest's writers have stopped: a kept root and the caller's mounts
+	// persist what they hold only in memory. Whiteouts are already on disk
+	// (written live).
 	if fs.keepRoot {
-		// The guest's writers have stopped; the root persists what its writable
-		// layer holds only in memory. Whiteouts are already on disk (written live).
 		core.Persist(fs.overlay)
+	}
+	fs.dynMu.Lock()
+	binds := slices.Clone(fs.binds)
+	fs.dynMu.Unlock()
+	for _, b := range binds {
+		core.Persist(b.mfs)
 	}
 	fs.mu.Lock()
 	tmp := fs.tmp

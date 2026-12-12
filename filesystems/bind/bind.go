@@ -57,6 +57,9 @@ func (b *bindFS) Rename(fromDir Node, from string, toDir Node, to string) error 
 // Unwrap is the filesystem the bind presents a subtree of.
 func (b *bindFS) Unwrap() FileSystem { return b.fs }
 
+// Persist persists the filesystem the subtree is part of.
+func (b *bindFS) Persist() error { return Persist(b.fs) }
+
 // The optional capabilities forward to fs, answering as an absent capability
 // would when fs lacks one.
 

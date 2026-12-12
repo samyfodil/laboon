@@ -1,6 +1,7 @@
 // linkinside.c -- symlinks made in the directory argv[1] behave as Linux's:
 // lstat, readlink, d_type, resolution through them, a hard link to one and a
-// rename of one, and open with O_NOFOLLOW fails ELOOP.
+// rename of one, and open with O_NOFOLLOW fails ELOOP. With argv[2], the
+// host's link hm/s/l -> ../../x keeps its target in a directory moved up.
 #include "t.h"
 #include <dirent.h>
 #include <sys/stat.h>
@@ -47,6 +48,10 @@ int main(int argc, char **argv) {
     islink(at(d, "l2"), "sub/f");
     CHECK(rename(at(d, "l"), at(d, "l3")) == 0, "rename");
     islink(at(d, "l3"), "sub/f");
+    if (argc > 2) {
+        CHECK(rename(at(d, "hm/s"), at(d, "hs")) == 0, "move the host's directory up");
+        islink(at(d, "hs/l"), "../../x");
+    }
 
     DIR *dir = opendir(d);
     CHECK(dir != NULL, "opendir");

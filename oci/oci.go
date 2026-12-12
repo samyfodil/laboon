@@ -27,6 +27,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 
 	"github.com/samyfodil/laboon/filesystems/hostfs"
+	"github.com/samyfodil/laboon/internal/flock"
 )
 
 // Image is an unpacked image.
@@ -240,7 +241,7 @@ func lockImage(dir, hex string) (unlock func(), err error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	return lockFile(filepath.Join(dir, hex+".lock"))
+	return flock.Lock(filepath.Join(dir, hex+".lock"))
 }
 
 // writeAtomic writes p whole or not at all.
