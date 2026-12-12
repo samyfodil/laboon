@@ -38,6 +38,9 @@ type HostDirFS struct {
 	sidecar bool
 	baseMu  sync.Mutex
 	base    map[string]*core.Override // the sidecar as loaded or last persisted
+	// keepLinks is set for a tree shared with the host (Dir): no symlink the
+	// guest makes or moves there leads host code out of it (unmoor.go).
+	keepLinks bool
 	// making holds a lookup of a name back while a create of it runs: the host
 	// object exists before its guest metadata is recorded, and until then it
 	// would read as root's. One lock per path hash.
@@ -223,6 +226,7 @@ func Dir(root string) core.FileSystem {
 		k.keepLinks()
 	}
 	d := NewHostDirFS(root, h)
+	d.keepLinks = true
 	d.SetConfine(true)
 	return d
 }
@@ -601,8 +605,12 @@ func (f *HostDirFS) record(id core.NodeID, spec core.CreateSpec) {
 }
 
 func (f *HostDirFS) Link(dir core.Node, name string, target core.Node) (core.Node, error) {
-	defer f.changing(dir.(*HostNode))()
 	dn, tn := dir.(*HostNode), target.(*HostNode)
+	tn, err := f.unmoorLink(tn, dn)
+	if err != nil {
+		return nil, err
+	}
+	defer f.changing(dn)()
 	linked, err := f.tmps.link(tn)
 	if err != nil {
 		return nil, err
@@ -692,6 +700,18 @@ func (f *HostDirFS) rename(fd *HostNode, from string, td *HostNode, to string, e
 	if hiddenAt(fd, from) || hiddenAt(td, to) && exchange {
 		return core.NotExist("rename", from)
 	}
+	if err := f.unmoor(fd, from, td); err != nil {
+		return err
+	}
+	if exchange {
+		if err := f.unmoor(td, to, fd); err != nil {
+			return err
+		}
+	}
+	return f.move(fd, from, td, to, exchange)
+}
+
+func (f *HostDirFS) move(fd *HostNode, from string, td *HostNode, to string, exchange bool) error {
 	if !exchange {
 		f.pinOpen(td, to)
 	}
