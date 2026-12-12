@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"os"
@@ -92,17 +93,26 @@ func (sb *shBacking) readPagesLocked(p, q int64) error {
 }
 
 // copyInLocked reads [off, end) of the file into the object through a
-// buffer, zero past what the file holds. sb.mu held.
+// buffer of at most copyChunk bytes, zero past what the file holds. sb.mu
+// held.
 func (sb *shBacking) copyInLocked(off, end int64) error {
-	buf := make([]byte, end-off)
-	n, err := sb.vf.ReadAt(buf, off)
-	if err != nil && err != io.EOF {
-		return err
+	buf := make([]byte, min(end-off, copyChunk))
+	for off < end {
+		b := buf[:min(end-off, int64(len(buf)))]
+		n, err := sb.vf.ReadAt(b, off)
+		if err != nil && err != io.EOF {
+			return err
+		}
+		clear(b[n:])
+		if _, err := sb.f.WriteAt(b, off); err != nil {
+			return err
+		}
+		off += int64(len(b))
 	}
-	clear(buf[n:])
-	_, err = sb.f.WriteAt(buf, off)
-	return err
+	return nil
 }
+
+const copyChunk = 1 << 20
 
 // faultLocked makes page p ready for a guest fault: its aligned fault-around
 // window if that reads, else the page alone, so a failed speculative read of
@@ -193,12 +203,32 @@ func (sb *shBacking) truncPagesLocked(size int64) {
 	}
 }
 
+// holdBlind counts the pages of [lo, hi) a mapping holds writable whole, its
+// stores unseen, up (d 1) or down (d -1).
+func (sb *shBacking) holdBlind(lo, hi int64, d int32) {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	if sb.blind == nil {
+		sb.blind = map[int64]int32{}
+	}
+	for p := lo / bpage; p < pagesOf(hi); p++ {
+		if d < 0 && sb.blind[p] <= 0 {
+			continue
+		}
+		if sb.blind[p] += d; sb.blind[p] <= 0 {
+			delete(sb.blind, p)
+		}
+	}
+}
+
 // writeBackPagesLocked writes the dirty pages of [lo, hi), clipped to the end
 // of the file, back to it. A page stays dirty while a mapping holds it
-// writable. sb.mu held.
+// writable; one held whole (blind), whose stores are unseen, is written only
+// where it differs from the file. sb.mu held.
 func (sb *shBacking) writeBackPagesLocked(lo, hi int64) error {
 	hi = min(hi, sb.eof)
 	buf := make([]byte, 0, 1<<20)
+	var cur []byte
 	for p := max(lo, 0) / bpage; p*bpage < hi && p < int64(len(sb.pg)); {
 		if sb.pg[p]&pgDirty == 0 {
 			p++
@@ -213,7 +243,7 @@ func (sb *shBacking) writeBackPagesLocked(lo, hi int64) error {
 		if _, err := sb.f.ReadAt(b, off); err != nil && err != io.EOF {
 			return err
 		}
-		if _, err := sb.vf.WriteAt(b, off); err != nil {
+		if err := sb.writeChangedLocked(b, off, &cur); err != nil {
 			return err
 		}
 		for ; p < q; p++ {
@@ -230,5 +260,49 @@ func (sb *shBacking) writeBackPagesLocked(lo, hi int64) error {
 		}
 	}
 	sb.dirty.Store(any)
+	return nil
+}
+
+// writeChangedLocked writes b, the object's bytes at off, to the file, but
+// for its blind pages that equal the file's bytes. cur is a buffer to reuse.
+// sb.mu held.
+func (sb *shBacking) writeChangedLocked(b []byte, off int64, cur *[]byte) error {
+	p0 := off / bpage
+	blind := false
+	for p := p0; p < pagesOf(off+int64(len(b))); p++ {
+		if sb.blind[p] > 0 {
+			blind = true
+			break
+		}
+	}
+	if !blind {
+		_, err := sb.vf.WriteAt(b, off)
+		return err
+	}
+	if cap(*cur) < len(b) {
+		*cur = make([]byte, len(b))
+	}
+	c := (*cur)[:len(b)]
+	n, err := sb.vf.ReadAt(c, off)
+	if err != nil && err != io.EOF {
+		return err
+	}
+	clear(c[n:])
+	for i := 0; i < len(b); {
+		j := i
+		for j < len(b) {
+			e := min(j+int(bpage), len(b))
+			if sb.blind[p0+int64(j)/bpage] > 0 && bytes.Equal(b[j:e], c[j:e]) {
+				break
+			}
+			j = e
+		}
+		if j > i {
+			if _, err := sb.vf.WriteAt(b[i:j], off+int64(i)); err != nil {
+				return err
+			}
+		}
+		i = min(j+int(bpage), len(b))
+	}
 	return nil
 }

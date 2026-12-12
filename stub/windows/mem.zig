@@ -186,7 +186,8 @@ const Region = struct {
     wmax: bool = false, // a view (or eof) the guest may make writable: its section is, and so was the descriptor it was mapped through
     lazy: u8 = 0, // LAZY_SH or LAZY_PRIV: a view (or eof) of a non-host file's backing, filled on demand (see "lazy mappings")
     dirtied: bool = false, // LAZY_PRIV: a page holds its own copy, which mapping the view again would lose
-    paged: bool = false, // a lazy shared view made executable (protect): while writable, the supervisor holds its pages writable (holdPaged)
+    paged: bool = false, // a lazy shared view made executable (protect), or filled (lazy_faults): while writable, the supervisor holds its pages writable (holdPaged)
+    fills: u8 = 0, // the lazy kind of a view of a non-host file's backing filled when mapped (lazy_faults)
     stack: bool = false, // anon: a thread ran its code with its stack here, so its pages stay writable when they run (rewritePage)
     noexec: bool = false, // a file mapping of a file on a noexec mount: mprotect may not make it executable (Linux's VM_MAYEXEC clear)
     stk: bool = false, // anon: of the main stack, or guard pages it grows over (adoptStack)
@@ -522,13 +523,17 @@ fn allocAnon(i: usize, prot: u64) bool {
 // (wmax) is mapped writable and then given prot: Windows lets a view's
 // protection rise only to what it was mapped with.
 // A lazy view (lz) is copy-on-write for a private mapping and starts with
-// every page closed.
+// every page closed, or, where its faults would overwrite the red zone
+// (lazy_faults), filled and open.
 fn mapView(i: usize, sec: HANDLE, off: u64, prot: u64, key: u64, size: u64, wmax: bool, lz: u8) bool {
     var b: usize = regs[i].lo;
     var s: usize = @min(regs[i].hi - regs[i].lo, size - off);
     var o: i64 = @intCast(off);
+    const fill = lz != 0 and !lazy_faults;
+    if (fill and @as(i64, @bitCast(root.request(LC_PAGER, .{ key, off, PG_FILL, s, 0, 0 }))) < 0) return false;
+    const lzv: u8 = if (fill) 0 else lz;
     const cow = lz & LAZY_PRIV != 0;
-    const want = if (lz != 0) PAGE_NOACCESS else viewProt(prot);
+    const want = if (lzv != 0) PAGE_NOACCESS else if (cow) cowProt(viewProt(prot)) else viewProt(prot);
     const at: u32 = if (cow) PAGE_WRITECOPY else if (wmax) PAGE_READWRITE else viewProt(prot);
     if (NtMapViewOfSectionEx(sec, SELF, &b, &o, &s, MEM_REPLACE_PLACEHOLDER, at, null, 0) < 0) return false;
     if (at != want) {
@@ -541,10 +546,14 @@ fn mapView(i: usize, sec: HANDLE, off: u64, prot: u64, key: u64, size: u64, wmax
         }
     }
     regs[i].wmax = wmax;
-    regs[i].lazy = lz;
+    regs[i].lazy = lzv;
     regs[i].cow = cow;
-    regs[i].dirtied = false;
-    if (lz != 0) lazy_any.store(true, .monotonic);
+    // A filled copy-on-write view takes its copies with no fault to note
+    // them: one that may be written may hold some.
+    regs[i].dirtied = fill and cow and prot & PROT_WRITE != 0;
+    regs[i].paged = fill and !cow;
+    regs[i].fills = if (fill) lz else 0;
+    if (lzv != 0) lazy_any.store(true, .monotonic);
     regs[i].kind = .view;
     regs[i].file = false;
     regs[i].name = 0;
@@ -565,10 +574,10 @@ fn release(i: usize, lo: u64, hi: u64) bool {
     // Mapped again, the rest of a lazy view comes back closed: its writable
     // pages are let go, and a private one's own copies kept in memory of its
     // own (snapView).
-    if (regs[i].kind == .view and regs[i].lazy != 0) {
+    if (regs[i].kind == .view and (regs[i].lazy != 0 or regs[i].cow)) {
         if (regs[i].dirtied and (lo > regs[i].lo or hi < regs[i].hi)) {
             if (!snapView(i)) return false;
-        } else downLocked(regs[i].lo, regs[i].hi, .leave);
+        } else if (regs[i].lazy != 0) downLocked(regs[i].lo, regs[i].hi, .leave);
     }
     const r = regs[i];
     switch (r.kind) {
@@ -597,6 +606,7 @@ fn release(i: usize, lo: u64, hi: u64) bool {
                     regs[k].shm = r.shm;
                     regs[k].fh = r.fh;
                     regs[k].paged = r.paged;
+                    regs[k].fills = r.fills;
                 } else ok = false;
             }
             if (hi < r.hi) {
@@ -608,6 +618,7 @@ fn release(i: usize, lo: u64, hi: u64) bool {
                     regs[k].shm = r.shm;
                     regs[k].fh = r.fh;
                     regs[k].paged = r.paged;
+                    regs[k].fills = r.fills;
                 } else ok = false;
             }
             holdPaged(r, r.prot, 0, lo, hi);
@@ -660,9 +671,9 @@ fn toEof(k: usize, r: Region, off: u64) bool {
     regs[k].wmax = r.wmax;
     regs[k].key = r.key;
     regs[k].fh = r.fh;
-    regs[k].lazy = r.lazy;
+    regs[k].lazy = r.lazy | r.fills;
     regs[k].cow = r.cow;
-    regs[k].paged = r.paged;
+    regs[k].paged = r.paged and r.fills == 0;
     return true;
 }
 
@@ -700,7 +711,7 @@ fn eofGrow(i: usize, page: u64) bool {
     regs[k].name = r.name;
     regs[k].noexec = r.noexec;
     regs[k].fh = r.fh;
-    regs[k].paged = r.paged;
+    regs[k].paged = regs[k].paged or r.paged;
     holdPaged(regs[k], 0, r.prot, r.lo, hi);
     bornFrozen(k);
     return true;
@@ -1247,6 +1258,7 @@ fn mapSectionAt(i: usize, lo: u64, len: u64, prot: u64, r: u64, voff: u64, anon:
     regs[i].file = !anon;
     regs[i].name = name;
     regs[i].fh = fh;
+    holdPaged(regs[i], 0, prot, regs[i].lo, regs[i].hi);
     bornFrozen(i);
     root.ensureService(); // a shared view: the registry may owe this process a freeze
     return lo;
@@ -1286,10 +1298,11 @@ fn protect(lo: u64, hi: u64, prot: u64) bool {
             s = end - a;
         }
         if (regs[i].kind == .view) {
-            // A lazy private view made executable, or one with copies of
-            // its own changed in part, turns into memory of its own first.
+            // A private view of a backing made executable, or one with
+            // copies of its own changed in part, turns into memory of its own
+            // first.
             const part = a != regs[i].lo or end != regs[i].hi;
-            if (regs[i].lazy & LAZY_PRIV != 0 and (prot & PROT_EXEC != 0 or (regs[i].dirtied and part))) {
+            if (regs[i].cow and (prot & PROT_EXEC != 0 or (regs[i].dirtied and part))) {
                 if (!snapView(i)) return false;
                 continue;
             }
@@ -1322,7 +1335,8 @@ fn protect(lo: u64, hi: u64, prot: u64) bool {
             } else holdPaged(regs[k], regs[k].prot, prot, a, end);
             b = a;
             s = end - a;
-            if (NtProtectVirtualMemory(SELF, &b, &s, viewProt(prot), &old) < 0) return false;
+            if (NtProtectVirtualMemory(SELF, &b, &s, if (regs[k].cow) cowProt(viewProt(prot)) else viewProt(prot), &old) < 0) return false;
+            if (regs[k].cow and prot & PROT_WRITE != 0) regs[k].dirtied = true;
             regs[k].prot = prot;
             refreeze(a, end);
             bornFrozen(k);
@@ -1490,14 +1504,14 @@ fn moveView(old: u64, oldlen: u64, newlen: u64, flags: u64, newaddr: u64) u64 {
         lo = freeSpan(newlen + guard(newlen), PAGE) orelse newArea(newlen + guard(newlen)) orelse return neg(ENOMEM);
     }
     const k = carve(lo, lo + newlen) orelse return neg(ENOMEM);
-    if (!placeView(k, lo, newlen, sec, size, off, &r) or (r.lazy & LAZY_PRIV != 0 and !carryCopies(old, @min(oldlen, newlen), lo))) {
+    if (!placeView(k, lo, newlen, sec, size, off, &r) or (r.cow and !carryCopies(old, @min(oldlen, newlen), lo))) {
         _ = unmapRange(lo, lo + newlen);
         return neg(ENOMEM);
     }
     // MREMAP_DONTUNMAP leaves the old range mapped: a shared one as it is,
     // a private one showing the file again, its own copies gone with the
     // move.
-    if (flags & MREMAP_DONTUNMAP == 0 or r.lazy & LAZY_PRIV != 0) {
+    if (flags & MREMAP_DONTUNMAP == 0 or r.cow) {
         _ = unmapRange(old, old + oldlen);
         if (flags & MREMAP_DONTUNMAP != 0) {
             const k2 = carve(old, old + oldlen) orelse return lo;
@@ -1543,7 +1557,7 @@ fn placeView(k: usize, lo: u64, len: u64, sec: HANDLE, size: u64, voff: u64, r: 
         if (!toEof(if (vlen != 0) k + 1 else k, r.*, voff + vlen)) return false;
     }
     if (vlen == 0) return true;
-    if (!mapView(k, sec, voff, r.prot, r.key, size, r.wmax, r.lazy)) return false;
+    if (!mapView(k, sec, voff, r.prot, r.key, size, r.wmax, r.lazy | r.fills)) return false;
     regs[k].file = r.file;
     regs[k].name = r.name;
     regs[k].noexec = r.noexec;
@@ -2318,6 +2332,13 @@ pub fn iovLen(iov: u64, cnt: u64) ?u64 {
 pub const LC_PAGER: u64 = 0x4c430040; // (key, file offset, op, length) -> PG_BUS, or the ready run around the offset
 const LAZY_SH: u8 = 1;
 const LAZY_PRIV: u8 = 2;
+// lazy_faults is whether a lazy view is left to fault its first touches.
+// Windows dispatches an exception on the guest's stack, so on x86-64 it
+// overwrites the red zone below rsp that Linux code keeps live values in:
+// there mapView fills a lazy view's range first and maps it open, a private
+// one copy-on-write and a shared one held writable while it may be written
+// (paged), and the kernel pages both from the backing.
+const lazy_faults = @import("builtin").cpu.arch != .x86_64;
 const PG_READ: u64 = 0; // fill the page's window
 const PG_WRITE: u64 = 1; // fill it and hold the page writable
 const PG_FILL: u64 = 2; // fill [offset, offset+length)
@@ -2588,6 +2609,15 @@ fn downLocked(lo: u64, hi: u64, to: Down) void {
 // lo on, after a truncate cut the file there: a touch of one faults SIGBUS,
 // and a private copy there is gone, as on Linux. The lock is held.
 fn lazyRange(key: u64, lo: u64, hi: u64, how: u64) u64 {
+    // A filled shared view keeps its pages writable, held for as long as it
+    // may be written: it answers 1, its hold kept.
+    if (how == 1) {
+        for (regs[0..nreg]) |r| {
+            if (r.kind != .view or !r.paged or r.key != key or r.prot & PROT_WRITE == 0) continue;
+            if (r.off < hi and r.off + (r.hi - r.lo) > lo) return 1;
+        }
+    }
+    const kept = how == 2 and cutFilled(key, up(lo));
     if (how == 0) {
         for (regs[0..nreg]) |r| {
             if ((r.kind != .view and !r.hot) or !r.file or r.key != key) continue;
@@ -2613,7 +2643,34 @@ fn lazyRange(key: u64, lo: u64, hi: u64, how: u64) u64 {
             a = b;
         }
     }
-    return 0;
+    return @intFromBool(kept);
+}
+
+// cutFilled makes each filled view of the file with key that reaches past
+// file offset from lazy again, as the views a truncate cuts are: lazyRange
+// then closes its pages from there, where a touch faults SIGBUS, or fills the
+// page anew if the file has grown back. The supervisor has let go of the
+// holds past from (cutAcross); a shared one's pages before it stay held, as
+// a lazy view's open writable pages are. An executable one is left filled,
+// and reported: it keeps its holds. The lock is held.
+fn cutFilled(key: u64, from: u64) bool {
+    var kept = false;
+    for (regs[0..nreg]) |*r| {
+        if (r.fills == 0 or r.kind != .view or r.key != key) continue;
+        if (from >= r.off + (r.hi - r.lo)) continue;
+        if (r.prot & PROT_EXEC != 0) {
+            kept = kept or (r.paged and r.prot & PROT_WRITE != 0);
+            continue;
+        }
+        for (frozen[0..nfrozen]) |*f| {
+            if (f.page >= r.lo and f.page < r.hi and f.raw == 0) f.raw = viewProt(r.prot);
+        }
+        r.lazy = r.fills;
+        r.fills = 0;
+        r.paged = false;
+        lazy_any.store(true, .monotonic);
+    }
+    return kept;
 }
 
 // snapView turns lazy private view i into anonymous memory holding what it
@@ -2810,6 +2867,7 @@ fn mapPiece(k: usize, r: Region, off: u64) bool {
     regs[k].shm = r.shm;
     regs[k].fh = r.fh;
     regs[k].paged = r.paged;
+    regs[k].fills = r.fills;
     bornFrozen(k);
     return true;
 }
@@ -2818,7 +2876,7 @@ fn mapPiece(k: usize, r: Region, off: u64) bool {
 // hot page runs.
 fn bornFrozen(k: usize) void {
     const r = regs[k];
-    if (r.kind != .view or r.prot & PROT_WRITE == 0 or r.lazy & LAZY_PRIV != 0) return;
+    if (r.kind != .view or r.prot & PROT_WRITE == 0 or r.cow) return;
     for (regs[0..nreg]) |h| {
         if (h.hot and h.key == r.key) freezeIn(k, h.off);
     }
@@ -2893,7 +2951,7 @@ fn refreeze(lo: u64, hi: u64) void {
 // except.
 fn freezeViews(key: u64, soff: u64, except: u64) void {
     for (regs[0..nreg], 0..) |r, k| {
-        if (r.kind != .view or r.key != key or r.prot & PROT_WRITE == 0 or r.lazy & LAZY_PRIV != 0) continue;
+        if (r.kind != .view or r.key != key or r.prot & PROT_WRITE == 0 or r.cow) continue;
         if (soff < r.off or soff >= r.off + (r.hi - r.lo)) continue;
         const v = r.lo + (soff - r.off);
         if (v == except) continue;

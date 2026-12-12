@@ -44,6 +44,7 @@ type shBacking struct {
 	lazy  bool            // filled on demand, page by page (pager.go); else filled whole when made
 	pg    []uint8         // per page: pgReady, pgDirty (lazy)
 	wopen map[int64]int32 // per page: the mappings holding it writable (lazy)
+	blind map[int64]int32 // per page: those of wopen held whole, with no store seen (pgOpHold)
 
 	fs     *dfs                  // the run it is a backing of
 	pc     *pageCache            // the run's budget its ready pages count against (lazy)

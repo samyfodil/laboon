@@ -288,7 +288,7 @@ func (g *dguest) sharedBackingDarwin(d *dfile) (*shBacking, lxErrno) {
 	}
 	sb.ro, sb.lazy = ro, true
 	sb.closePast = func(off int64) {
-		fs.pc.noForks(func() { sb.askStubs(sb.stubUsers(nil), off, 1<<62, lazyCut) })
+		fs.pc.noForks(func() { sb.cutAcross(off) })
 	}
 	sb.reserve(1) // as above
 	fs.putBacking(id, sb)
