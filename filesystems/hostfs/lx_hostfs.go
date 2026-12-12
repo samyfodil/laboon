@@ -56,8 +56,9 @@ type HostFS interface {
 	hChmod(p string, mode uint32) error
 	hUtimes(p string, atime, mtime syscall.Timespec) error
 	hLink(from, to string) error
-	hClone(from, to string) error
-	hCloneFile(f *os.File, to string) error
+	// hClone makes to a file of mode perm sharing from's blocks, or fails
+	// errors.ErrUnsupported having made nothing where the volume cannot.
+	hClone(from, to string, perm uint32) error
 	hTruncate(p string, n int64) error
 	hStatfs(dir string) (core.StatFS, error)
 	hReadDir(p string) ([]os.FileInfo, error)

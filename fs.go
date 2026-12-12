@@ -52,6 +52,9 @@ type (
 	XattrFile = core.XattrFile
 	// WriteFileSystem is a FileSystem whose file content can be written in bulk.
 	WriteFileSystem = core.WriteFileSystem
+	// FileCloner is the optional capability of a FileSystem that makes a file
+	// share another's blocks (a reflink) where its volume can.
+	FileCloner = core.FileCloner
 )
 
 // The kinds a Kind takes.
