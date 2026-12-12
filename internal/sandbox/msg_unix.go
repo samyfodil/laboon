@@ -80,6 +80,9 @@ func (g *dguest) sendIov(d *dfile, iovs [][2]uint64, dest, ctl []byte, flags uin
 	if e, ok := g.vsynIO(d, true, d.nonblock.Load() || flags&lxMsgDontwait != 0); ok {
 		return sErr(e)
 	}
+	if e, ok := sk.pub.sendErr(); ok {
+		return sErr(e)
+	}
 	if sk.sp != nil && sk.sp.peerClosed(sk.side) {
 		return sErr(lxEPIPE)
 	}
@@ -335,13 +338,17 @@ func claimToken(fd int, run *dnet, peek bool) *dfile {
 // flight to it, in the messages it holds and in those of the connections
 // waiting in its listen queue, are released, as Linux's unix_release_sock
 // purges them. A listener's connections are taken off its queue here and
-// released by drop once it is closed (see closing).
+// released by drop once it is closed (see closing). The guest's end of a
+// published connection tells its relay whether it closes with a reset.
 func (d *dfile) dropQueued() queuedConns {
 	var q queuedConns
 	if d.sk == nil {
 		return q
 	}
 	q.held, d.sk.held = d.sk.held, nil
+	if d.f != nil {
+		d.sk.pub.closing(hostFd(d.f))
+	}
 	if d.sk.family != lxAFUnix || d.sk.adopted || d.f == nil {
 		return q
 	}
@@ -817,6 +824,9 @@ func (g *dguest) recvInto(d *dfile, iovs [][2]uint64, oobCap int, flags uint32) 
 	r, e := g.recv(d, n, oobCap, flags)
 	if e != 0 {
 		return r, 0, e
+	}
+	if len(r.data) == 0 && n > 0 && d.sk.pub.takeRst() {
+		return r, 0, lxECONNRESET // at its end, a reset the connection took
 	}
 	if d.sk.nl != nil {
 		g.netlinkReceived(d, n)

@@ -7,6 +7,7 @@ package sandbox
 import (
 	"errors"
 	"io"
+	"net"
 	"sync"
 	"sync/atomic"
 
@@ -128,6 +129,10 @@ type Config struct {
 	Net bool
 	// NoNet takes loopback away too: without Net, no INET socket can be made.
 	NoNet bool
+	// Publish relays each connection a host listener accepts to a guest TCP
+	// port, as docker run -p does. The run serves them from its start and
+	// closes them as it ends. It gives the guest no egress.
+	Publish []Publish
 	// AllowDomains, if non-empty, restricts egress: the supervisor answers
 	// the guest's DNS itself and resolves only these domains (and their
 	// subdomains), refusing all others, and lets the guest connect only to
@@ -181,6 +186,7 @@ type Config struct {
 	Control *Control
 
 	pagePeak *atomic.Int64 // records the most PageCache ever held, in pages (tests)
+	pub      *publisher    // serves Publish for Run
 }
 
 // DefaultPageCache is Config.PageCache's default.
@@ -194,6 +200,16 @@ const Hostname = "laboon"
 type UserID struct {
 	Uid, Gid uint32
 	Groups   []uint32
+}
+
+// Publish is a host listener whose connections a run relays to Port, a TCP
+// port the guest listens on in its first network namespace: on 127.0.0.1,
+// else on ::1, which a wildcard listener of either family covers, as Linux
+// delivers a connection to its loopback. The guest sees it come from an
+// ephemeral port of that loopback address.
+type Publish struct {
+	Listener *net.TCPListener
+	Port     uint16
 }
 
 // Mount places a FileSystem into the guest's namespace at Guest. FS is any
