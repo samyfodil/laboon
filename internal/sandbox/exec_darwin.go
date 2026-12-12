@@ -70,7 +70,7 @@ func (g *dguest) execve(dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	// stub can't map it (the __PAGEZERO wall), and the in-place reload below is a
 	// native-stub operation, so such a target always forces a fresh stub of the
 	// right kind -- the per-exec backend handoff.
-	target := backendFor(main, g.cfg)
+	target := backendFor(main)
 	if target == backendHvf && !hvfAvailable() {
 		return fail(lxENOEXEC)
 	}
@@ -180,12 +180,12 @@ func (g *dguest) execSrcHead(s execSrc) ([]byte, lxErrno) {
 // the run's stdio.
 type runInfo struct {
 	stub, hvfStub, chanPath string // stub = the guest's map+rewrite stub; hvfStub = VM (HVF)
-	rosettaStub             string // the Rosetta host's launcher (Config.RosettaHost), else empty
+	rosettaStub             string // the Rosetta host's launcher where Rosetta is present, else empty
 	x64                     bool   // the guest is x86-64 (runs in the x86-64 stub, under Rosetta on Apple Silicon)
 	pgid                    int
 	stdin, stdout, stderr   *os.File
-	mainGone                func(error) // pid 1's stub is gone: the run is over
-	pool                    stubPool
+	mainGone                func(error)         // pid 1's stub is gone: the run is over
+	pool, rpool             stubPool            // parked native and Rosetta host stubs
 	sites                   map[[32]byte]string // exec site files by content, under dfs.mu
 	life                    *os.File            // the stubs' fd 4: EOF when the supervisor is gone
 	broker                  *broker             // the stubs' bootstrap port: their mailboxes, for fork
@@ -332,8 +332,8 @@ func (g *dguest) execRespawn(t *execTarget, main, interp *execSrc, mainSites, in
 	var cmd *stubCmd
 	var mp *memProc
 	var err error
-	if target == backendNative { // the pool holds native stubs only; another target spawns fresh
-		if p := fs.takePooled(); p != nil {
+	if pool := fs.poolFor(target); pool != nil {
+		if p := fs.takePooled(pool); p != nil {
 			link := imgLink{mp: p.mp}
 			host, herr := link.add(main)
 			interpHost, ierr := link.add(interp)

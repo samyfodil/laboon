@@ -402,14 +402,14 @@ func runSandbox(path string, cfg Config, ck *ctxKill) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	entry := backendFor(&prog, cfg) // native for an x86-64 guest: it maps+rewrites, no HVF VM
+	entry := backendFor(&prog) // native for an x86-64 guest: it maps+rewrites, no HVF VM
 	entryHvf := entry == backendHvf
 	if entryHvf && !hvfAvailable() {
 		return 0, errNoHvf
 	}
 	stubPath := guestStub
 	var rosettaStub string
-	if rosettaHost(cfg) {
+	if rosettaHost() {
 		if rosettaStub, err = signedRosettaStub(); err != nil {
 			return 0, err
 		}
@@ -507,7 +507,7 @@ func runSandbox(path string, cfg Config, ck *ctxKill) (int, error) {
 	ips.hvf, ips.rosetta = entryHvf, entry == backendRosetta
 	fs.noteStub(cmd.Process.Pid)
 	fs.run = &runInfo{
-		stub: guestStub, hvfStub: hvfStub, rosettaStub: rosettaStub, x64: guestX64, chanPath: chanFile.Name(), pgid: cmd.Process.Pid,
+		stub: guestStub, hvfStub: hvfStub, rosettaStub: rosettaStub, pool: stubPool{stub: guestStub}, rpool: stubPool{stub: rosettaStub}, x64: guestX64, chanPath: chanFile.Name(), pgid: cmd.Process.Pid,
 		stdin: stdin, stdout: stdout, stderr: stderr,
 		life: lifeR, broker: brk,
 	}

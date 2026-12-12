@@ -36,7 +36,7 @@ func TestPtraceKillExitHeld(t *testing.T) {
 				needHvf(t)
 			}
 			var out bytes.Buffer
-			code, err := Run(context.Background(), exe, Config{Args: []string{exe, "killexit"}, RootFS: HostRoot(root), Stdout: &out, Stderr: &out, RosettaHost: rosetta})
+			code, err := Run(context.Background(), exe, Config{Args: []string{exe, "killexit"}, RootFS: HostRoot(root), Stdout: &out, Stderr: &out})
 			if err != nil || code != 0 || !strings.HasSuffix(out.String(), "OK\n") {
 				t.Fatalf("code=%d err=%v out=%q", code, err, out.String())
 			}

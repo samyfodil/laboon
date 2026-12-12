@@ -1659,6 +1659,24 @@ fn clear(lo: u64, hi: u64) bool {
     return true;
 }
 
+// clearPast is the first address from lo on where n bytes overlap nothing
+// taken, such as the islands placed past the program's end, so the break
+// goes where the layout alone puts it rather than where Darwin would.
+fn clearPast(lo: u64, n: u64) u64 {
+    var at = lo;
+    var moved = true;
+    while (moved) {
+        moved = false;
+        for (taken.items) |e| {
+            if (e.lo < at + n and e.hi > at) {
+                at = rdUp(e.hi);
+                moved = true;
+            }
+        }
+    }
+    return at;
+}
+
 // pick is where n bytes the guest leaves unplaced go, as get_unmapped_area
 // puts them: at the hint when it is free, else by the layout's search, a
 // private anonymous mapping a whole number of huge pages long on a huge-page
@@ -3090,7 +3108,8 @@ fn brk(addr: u64) u64 {
     lock.lock();
     defer lock.unlock();
     if (brk_base == 0) {
-        const at = if (brk_hint != 0) brk_hint else GUEST_BASE;
+        var at = if (brk_hint != 0) brk_hint else GUEST_BASE;
+        if (inLow(at, at + BRK_RESERVE)) at = clearPast(at, BRK_RESERVE);
         const own = inLow(at, at + BRK_RESERVE) and clear(at, at + BRK_RESERVE);
         const r = sys(SYS_mmap, at, BRK_RESERVE, 0, D_PRIVATE | D_ANON | D_NORESERVE | (if (own) D_FIXED else 0), @bitCast(@as(i64, -1)), 0);
         if (r < 0) return 0;

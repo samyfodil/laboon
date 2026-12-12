@@ -27,7 +27,7 @@ func TestArgOuts(t *testing.T) {
 		{[]string{"argouts", "exec", "/argexec_nopie+musl"}, "argexec fails=0"},
 	} {
 		if len(c.args) > 1 {
-			needHvf(t)
+			needLowGuest(t)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		var out bytes.Buffer

@@ -4,6 +4,7 @@ package sandbox
 
 import (
 	"errors"
+	"os"
 	"runtime"
 	"sync"
 	"unsafe"
@@ -12,8 +13,8 @@ import (
 	"github.com/samyfodil/laboon/stub/macos"
 )
 
-// The Rosetta host (Config.RosettaHost) runs an arm64 guest that needsHvf
-// without the hypervisor. An arm64 Mach-O always has a 4 GiB __PAGEZERO, but
+// The Rosetta host runs an arm64 guest that needsHvf without the hypervisor,
+// wherever Rosetta is installed, which is faster per call than a VM exit. An arm64 Mach-O always has a 4 GiB __PAGEZERO, but
 // an x86-64 one need not, and inside an x86-64 process running under Rosetta,
 // arm64 code mapped with MAP_TRANSLATED_ALLOW_EXECUTE runs natively. So the
 // stub is an x86-64 launcher (stub/macos/rlaunch.zig), patched as the x86-64
@@ -32,11 +33,25 @@ const (
 	rosettaBoxMagic = 0x524f5345_54544121
 )
 
+// rosettaPresent reports whether Rosetta is installed, looked up once since
+// it does not change while laboon runs. Only an arm64 supervisor can set an
+// arm64 thread state on the launcher, so an x86-64 one never uses it.
+var rosettaPresent = sync.OnceValue(func() bool {
+	if runtime.GOARCH != "arm64" {
+		return false
+	}
+	_, err := os.Stat("/Library/Apple/usr/libexec/oah/libRosettaRuntime")
+	return err == nil
+})
+
+// hvfHook, when set, runs a guest that needsHvf in the hypervisor though
+// Rosetta is present, so tests reach the fallback.
+var hvfHook bool
+
 // rosettaHost reports whether a guest that needsHvf runs in the Rosetta host
-// rather than the hypervisor: asked for, and an arm64 supervisor (only it can
-// set an arm64 thread state on the launcher).
-func rosettaHost(cfg Config) bool {
-	return cfg.RosettaHost && runtime.GOARCH == "arm64"
+// rather than the hypervisor: wherever Rosetta is present.
+func rosettaHost() bool {
+	return !hvfHook && rosettaPresent()
 }
 
 // backend is the stub a guest program runs in.
@@ -49,12 +64,12 @@ const (
 )
 
 // backendFor picks the stub for a program: the native one, unless it needsHvf,
-// then the Rosetta host when cfg asks for it, else the hypervisor.
-func backendFor(s *execSrc, cfg Config) backend {
+// then the Rosetta host where Rosetta is present, else the hypervisor.
+func backendFor(s *execSrc) backend {
 	if !needsHvf(s) {
 		return backendNative
 	}
-	if rosettaHost(cfg) {
+	if rosettaHost() {
 		return backendRosetta
 	}
 	return backendHvf
