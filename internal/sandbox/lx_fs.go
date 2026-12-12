@@ -379,7 +379,7 @@ func (fs *dfs) baseOf(home string, f core.FileSystem) core.FileSystem {
 func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 	fs.ensureBinds(g.cfg.Mounts)
 	fs.dynMu.Lock()
-	binds, dm := fs.binds, fs.dynMounts
+	dm := fs.dynMounts
 	fs.dynMu.Unlock()
 	nsID := g.mntns()
 	// The kernel filesystems are there whether or not the image has their mount
@@ -519,11 +519,6 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 	}
 	for _, i := range orphans {
 		place(i, ns.RootMount())
-	}
-	for _, b := range binds {
-		if !slices.ContainsFunc(dm, func(m dynMount) bool { return m.ns == nsID && m.base && m.mfs == b.mfs }) {
-			ns.MountShadow(b.at, b.mfs) // a Config.Mounts bind made after the base mounts
-		}
 	}
 	// A path from the namespace root starts at the root of the mount on "/"
 	// that g's root is on or below.
