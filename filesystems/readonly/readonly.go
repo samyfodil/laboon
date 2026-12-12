@@ -12,10 +12,11 @@ import (
 // (create, link, remove, rename), and a node's or an open file's attributes,
 // content or extended attributes — while lookups and reads pass through.
 // It passes on every optional capability of fs, its nodes and its files that
-// reads or reaches what is there; one that makes or changes something is
-// refused with EROFS, a writable mapping with EACCES, and a union's layer is
-// named read-only. A file's Allocator, Appender and AppendSetter are not
-// passed on: they act only on a file open for writing, which it never opens.
+// reads or reaches what is there; one that makes or changes something (a
+// clone among them) is refused with EROFS, a writable mapping with EACCES,
+// and a union's layer is named read-only. A file's Allocator, Appender and
+// AppendSetter are not passed on: they act only on a file open for writing,
+// which it never opens.
 func ReadOnly(fs FileSystem) FileSystem {
 	return pass.Wrap(&readOnlyFS{FileSystem: fs}, fs, true, true)
 }
@@ -72,6 +73,10 @@ func (*readOnlyFS) RenameExchange(Node, string, Node, string) error { return sys
 func (*readOnlyFS) Tmpfile(Node, CreateSpec) (Node, File, error) { return nil, nil, syscall.EROFS }
 
 func (*readOnlyFS) WriteFile(Node, string, CreateSpec, []byte) (Node, error) {
+	return nil, syscall.EROFS
+}
+
+func (*readOnlyFS) CloneFile(Node, string, CreateSpec, Node) (Node, error) {
 	return nil, syscall.EROFS
 }
 

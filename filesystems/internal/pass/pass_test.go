@@ -66,6 +66,10 @@ func (f *full) WriteFile(core.Node, string, core.CreateSpec, []byte) (core.Node,
 	f.hit("WriteFile")
 	return nil, errInner
 }
+func (f *full) CloneFile(core.Node, string, core.CreateSpec, core.Node) (core.Node, error) {
+	f.hit("CloneFile")
+	return nil, errInner
+}
 
 func answer(err error) string {
 	for _, e := range []struct {
@@ -167,6 +171,12 @@ var capabilities = []capability{
 			return answer(err)
 		})
 	}, "inner", "nil", true},
+	{"CloneFile", func(w core.FileSystem, n core.Node) (string, bool) {
+		return as(w, func(c core.FileCloner) string {
+			_, err := c.CloneFile(n, "c", core.CreateSpec{Kind: core.Reg, Mode: 0o644}, n)
+			return answer(err)
+		})
+	}, "inner", "unsupported", true},
 }
 
 type wrapper struct {

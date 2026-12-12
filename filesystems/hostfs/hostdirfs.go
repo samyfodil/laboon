@@ -650,6 +650,64 @@ func (f *HostDirFS) linkH(dir, target *HostNode, name, p string) (core.Node, err
 	return f.handleNode(f.childPath(dir, name), h), nil
 }
 
+// CloneFile makes name in dir from spec sharing the blocks of src, a regular
+// file of f: FICLONE on Linux, clonefile on darwin, block cloning on ReFS. It
+// fails errors.ErrUnsupported, having made nothing, where the volume cannot
+// share them (ext4, NTFS).
+func (f *HostDirFS) CloneFile(dir core.Node, name string, spec core.CreateSpec, src core.Node) (core.Node, error) {
+	dn := dir.(*HostNode)
+	sn, ok := src.(*HostNode)
+	if !ok || sn.fs != f {
+		return nil, core.ErrCrossDevice
+	}
+	if spec.Kind != core.Reg || sn.kind != core.Reg {
+		return nil, syscall.EINVAL
+	}
+	defer f.changing(dn)()
+	p := path.Join(dn.p, name)
+	hm := uint32(core.HostMode(spec.Mode, false))
+	var n core.Node
+	var err error
+	if dn.ref != nil && sn.ref != nil {
+		n, err = f.cloneH(dn, sn, name, p, hm)
+	} else {
+		l := f.makingLock(p)
+		l.Lock()
+		defer l.Unlock()
+		hp, r := f.cpath(dn, name)
+		if err = f.h.hClone(f.npath(sn), hp, hm); err == nil {
+			n, err = f.nodeVia(p, r)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	f.record(n.ID(), spec)
+	return n, nil
+}
+
+func (f *HostDirFS) cloneH(dir, src *HostNode, name, p string, hm uint32) (core.Node, error) {
+	d, err := dir.handle()
+	if err != nil {
+		return nil, err
+	}
+	defer d.unref()
+	s, err := src.handle()
+	if err != nil {
+		return nil, err
+	}
+	defer s.unref()
+	l := makingLockH(d, name)
+	l.Lock()
+	defer l.Unlock()
+	h, err := f.inDir(d, func() error { return f.hh.cloneAt(s, d, name, hm) }, name)
+	if err != nil {
+		return nil, err
+	}
+	defer h.unref()
+	return f.handleNode(f.childPath(dir, name), h), nil
+}
+
 func (f *HostDirFS) Remove(dir core.Node, name string, isDir bool) error {
 	dn := dir.(*HostNode)
 	if hiddenAt(dn, name) {

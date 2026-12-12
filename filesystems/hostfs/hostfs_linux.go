@@ -3,7 +3,7 @@ package hostfs
 import (
 	"bytes"
 	"encoding/binary"
-	"io"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -325,35 +325,36 @@ func (fs *LinuxFS) hLink(from, to string) error {
 	})
 }
 
-// hClone copies from to the new file to, sharing blocks where the filesystem
-// can (FICLONE), with its mode.
-func (fs *LinuxFS) hClone(from, to string) error {
-	f, err := fs.hOpen(from, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+func (fs *LinuxFS) hClone(from, to string, perm uint32) error {
+	in, err := fs.hOpen(from, os.O_RDONLY|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return fs.hCloneFile(f, to)
+	defer in.Close()
+	out, err := fs.hOpen(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, os.FileMode(perm&0o777))
+	if err != nil {
+		return err
+	}
+	err = unix.IoctlFileClone(hostFd(out), hostFd(in))
+	if err == nil {
+		err = unix.Fchmod(hostFd(out), perm&0o777)
+	}
+	if err != nil {
+		out.Close()
+		fs.hUnlink(to, false)
+		return cloneErr(err)
+	}
+	return out.Close()
 }
 
-func (fs *LinuxFS) hCloneFile(f *os.File, to string) error {
-	var st unix.Stat_t
-	if err := unix.Fstat(hostFd(f), &st); err != nil {
-		return err
+// cloneErr is FICLONE's err, errors.ErrUnsupported where the files' volume
+// cannot share blocks between them.
+func cloneErr(err error) error {
+	switch err {
+	case unix.EOPNOTSUPP, unix.EXDEV, unix.EINVAL, unix.ENOTTY, unix.ENOSYS:
+		return errors.ErrUnsupported
 	}
-	out, err := fs.hOpen(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, os.FileMode(st.Mode&0o7777))
-	if err != nil {
-		return err
-	}
-	if unix.IoctlFileClone(hostFd(out), hostFd(f)) != nil {
-		if _, err = io.Copy(out, io.NewSectionReader(f, 0, st.Size)); err != nil {
-			out.Close()
-			fs.hUnlink(to, false)
-			return err
-		}
-	}
-	unix.Fchmod(hostFd(out), st.Mode&0o7777)
-	return out.Close()
+	return err
 }
 
 func (fs *LinuxFS) hTruncate(p string, n int64) error {

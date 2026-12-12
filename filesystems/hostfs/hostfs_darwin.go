@@ -3,6 +3,7 @@
 package hostfs
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -400,12 +401,6 @@ func FutimesOf(f *os.File, atime, mtime syscall.Timespec) error {
 	return futimens(hostFd(f), &[2]syscall.Timespec{atime, mtime})
 }
 
-func (fs *DarwinFS) hCloneFile(f *os.File, to string) error {
-	d, rel := fs.at(to)
-	defer runtime.KeepAlive(fs)
-	return unix.Fclonefileat(hostFd(f), d, rel, fs.cloneFlags()&^unix.CLONE_NOFOLLOW)
-}
-
 func (fs *DarwinFS) hLink(from, to string) error {
 	fd, frel := fs.at(from)
 	td, trel := fs.at(to)
@@ -417,11 +412,28 @@ func (fs *DarwinFS) cloneFlags() int {
 	return unix.CLONE_NOFOLLOW | cloneNofollowAny
 }
 
-func (fs *DarwinFS) hClone(from, to string) error {
+func (fs *DarwinFS) hClone(from, to string, perm uint32) error {
 	fd, frel := fs.at(from)
 	td, trel := fs.at(to)
 	defer runtime.KeepAlive(fs)
-	return unix.Clonefileat(fd, frel, td, trel, fs.cloneFlags())
+	if err := unix.Clonefileat(fd, frel, td, trel, fs.cloneFlags()|unix.CLONE_NOOWNERCOPY); err != nil {
+		return cloneErr(err)
+	}
+	if err := unix.Fchmodat(td, trel, perm&0o777, unix.AT_SYMLINK_NOFOLLOW|fs.atAny()); err != nil {
+		fs.hUnlink(to, false)
+		return err
+	}
+	return nil
+}
+
+// cloneErr is clonefile's err, errors.ErrUnsupported where the files' volume
+// cannot share blocks between them.
+func cloneErr(err error) error {
+	switch err {
+	case unix.ENOTSUP, unix.EOPNOTSUPP, unix.EXDEV:
+		return errors.ErrUnsupported
+	}
+	return err
 }
 
 func (fs *DarwinFS) hTruncate(p string, n int64) error {

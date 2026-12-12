@@ -173,3 +173,23 @@ func Tmpfile(fs FileSystem, dir Node, spec CreateSpec) (Node, File, error) {
 	}
 	return t.Tmpfile(dir, spec)
 }
+
+// A FileCloner is a FileSystem that can make a regular file share the blocks
+// of another, as Linux's FICLONE, darwin's clonefile and ReFS's block cloning
+// do: CloneFile makes name in dir from spec, a regular file, with the content
+// of src, a regular file of this filesystem, without copying it. Where the
+// volume cannot share blocks it fails errors.ErrUnsupported and makes nothing,
+// for the caller to copy the content itself.
+type FileCloner interface {
+	CloneFile(dir Node, name string, spec CreateSpec, src Node) (Node, error)
+}
+
+// CloneFile clones src to name in dir where fs can (FileCloner), else fails
+// errors.ErrUnsupported.
+func CloneFile(fs FileSystem, dir Node, name string, spec CreateSpec, src Node) (Node, error) {
+	c, ok := fs.(FileCloner)
+	if !ok {
+		return nil, errors.ErrUnsupported
+	}
+	return c.CloneFile(dir, name, spec, src)
+}

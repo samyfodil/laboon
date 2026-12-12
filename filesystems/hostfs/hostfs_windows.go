@@ -1125,18 +1125,28 @@ func (fs *WinFS) hLink(from, to string) error {
 	return nil
 }
 
-func (fs *WinFS) hClone(from, to string) error { return errors.ErrUnsupported }
-
-func (fs *WinFS) hCloneFile(f *os.File, to string) error {
-	out, err := fs.hOpen(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+// hClone shares from's clusters with to where their volume can (ReFS block
+// cloning); NTFS cannot.
+func (fs *WinFS) hClone(from, to string, perm uint32) error {
+	in, err := fs.hOpen(from, os.O_RDONLY, 0)
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(out, io.NewSectionReader(f, 0, 1<<62))
-	if cerr := out.Close(); err == nil {
-		err = cerr
+	defer in.Close()
+	src, err := blockSourceOf(in)
+	if err != nil {
+		return err
 	}
-	return err
+	out, err := fs.hOpen(to, os.O_RDWR|os.O_CREATE|os.O_EXCL, os.FileMode(perm&0o777))
+	if err != nil {
+		return err
+	}
+	if err := src.cloneTo(out); err != nil {
+		out.Close()
+		fs.hUnlink(to, false)
+		return err
+	}
+	return out.Close()
 }
 
 func (fs *WinFS) hTruncate(p string, n int64) error {

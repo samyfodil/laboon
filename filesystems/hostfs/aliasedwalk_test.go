@@ -52,9 +52,8 @@ func (f foldFS) hTruncate(p string, n int64) error        { return f.HostFS.hTru
 func (f foldFS) hStatfs(dir string) (core.StatFS, error)  { return f.HostFS.hStatfs(f.fold(dir)) }
 func (f foldFS) hReadDir(p string) ([]os.FileInfo, error) { return f.HostFS.hReadDir(f.fold(p)) }
 func (f foldFS) hLink(from, to string) error              { return f.HostFS.hLink(f.fold(from), f.fold(to)) }
-func (f foldFS) hClone(from, to string) error             { return f.HostFS.hClone(f.fold(from), f.fold(to)) }
-func (f foldFS) hCloneFile(file *os.File, to string) error {
-	return f.HostFS.hCloneFile(file, f.fold(to))
+func (f foldFS) hClone(from, to string, perm uint32) error {
+	return f.HostFS.hClone(f.fold(from), f.fold(to), perm)
 }
 func (f foldFS) hUtimes(p string, a, m syscall.Timespec) error {
 	return f.HostFS.hUtimes(f.fold(p), a, m)
