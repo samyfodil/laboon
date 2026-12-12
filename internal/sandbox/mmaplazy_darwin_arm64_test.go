@@ -8,6 +8,7 @@ func BenchmarkMmapLazyFaultHvf(b *testing.B) {
 	if !hvfAvailable() {
 		b.Skip(errNoHvf)
 	}
+	inHvf(b)
 	benchLazyFault(b, "mmaplazy4k")
 }
 
@@ -26,7 +27,7 @@ func TestMmapLazyHvf(t *testing.T) {
 // page past the file's end inside the backing's last page faults SIGBUS, and
 // the pages a touch opens are those the supervisor filled.
 func TestMmapLazyRosetta(t *testing.T) {
-	testMmapLazy4k(t, func(c *Config) { c.RosettaHost = true })
+	testMmapLazy4k(t, func(*Config) {})
 }
 
 func testMmapLazy4k(t *testing.T, set func(*Config)) {

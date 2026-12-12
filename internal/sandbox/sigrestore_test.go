@@ -29,6 +29,9 @@ func TestSigRestoreMask(t *testing.T) {
 	}
 	for _, r := range runs {
 		t.Run(r.name, func(t *testing.T) {
+			if !r.rosetta {
+				inHvf(t)
+			}
 			root, out := guestRoot(t, r.guest)
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
@@ -58,7 +61,7 @@ func TestSigRestoreMask(t *testing.T) {
 			}
 			defer func() { sigTakeHook = nil }()
 			var o bytes.Buffer
-			code, err := Run(ctx, out, Config{Args: []string{"sigrestore"}, Stdout: &o, Stderr: &o, RootFS: HostRoot(root), RosettaHost: r.rosetta})
+			code, err := Run(ctx, out, Config{Args: []string{"sigrestore"}, Stdout: &o, Stderr: &o, RootFS: HostRoot(root)})
 			if err != nil || code != 0 || !strings.Contains(o.String(), "sigrestore: ok") {
 				t.Fatalf("code = %d, err = %v, out:\n%s", code, err, o.String())
 			}

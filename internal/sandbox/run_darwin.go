@@ -402,14 +402,14 @@ func runSandbox(path string, cfg Config, ck *ctxKill) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	entry := backendFor(&prog, cfg) // native for an x86-64 guest: it maps+rewrites, no HVF VM
+	entry := backendFor(&prog) // native for an x86-64 guest: it maps+rewrites, no HVF VM
 	entryHvf := entry == backendHvf
 	if entryHvf && !hvfAvailable() {
 		return 0, errNoHvf
 	}
 	stubPath := guestStub
 	var rosettaStub string
-	if rosettaHost(cfg) {
+	if rosettaHost() {
 		if rosettaStub, err = signedRosettaStub(); err != nil {
 			return 0, err
 		}

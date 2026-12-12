@@ -18,9 +18,12 @@ import (
 func earlyKickCheck(t *testing.T, name string, rosetta bool) {
 	stubSpawnHook = func(pid int) { unix.Kill(pid, kickSignal) }
 	defer func() { stubSpawnHook = nil }()
+	if !rosetta {
+		inHvf(t)
+	}
 	root, exe := guestRoot(t, name)
 	var out bytes.Buffer
-	code, err := Run(context.Background(), exe, Config{Args: []string{"hello", "world"}, Stdout: &out, Stderr: &out, RootFS: HostRoot(root), RosettaHost: rosetta})
+	code, err := Run(context.Background(), exe, Config{Args: []string{"hello", "world"}, Stdout: &out, Stderr: &out, RootFS: HostRoot(root)})
 	if err != nil || code != 7 || !strings.Contains(out.String(), "argv[1]=world") {
 		t.Fatalf("code=%d err=%v out=%q", code, err, out.String())
 	}

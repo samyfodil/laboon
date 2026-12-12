@@ -18,9 +18,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// The Rosetta host (Config.RosettaHost) exists only for an arm64 supervisor on
-// macOS, which is why these tests build for darwin/arm64 alone. Elsewhere the
-// option does nothing and the non-PIE tests cover the hypervisor.
+// The Rosetta host exists only for an arm64 supervisor on macOS, which is why
+// these tests build for darwin/arm64 alone. It is the default wherever Rosetta
+// is installed; the tests named Hvf cover the hypervisor it falls back to.
 
 // TestRosettaHostHello runs a static non-PIE program linked at 0x400000 in
 // the Rosetta host: stdio, the break, mmap and exit_group.
@@ -28,7 +28,7 @@ func TestRosettaHostHello(t *testing.T) {
 	for _, name := range []string{"hello_nopie"} {
 		root, exe := guestRoot(t, name)
 		var out bytes.Buffer
-		code, err := Run(context.Background(), exe, Config{Args: []string{"hello", "world"}, Stdout: &out, Stderr: &out, RootFS: HostRoot(root), RosettaHost: true})
+		code, err := Run(context.Background(), exe, Config{Args: []string{"hello", "world"}, Stdout: &out, Stderr: &out, RootFS: HostRoot(root)})
 		if err != nil || code != 7 || !strings.Contains(out.String(), "hello from hello on Linux laboon, argv[1]=world") {
 			t.Fatalf("%s: code=%d err=%v out=%q", name, code, err, out.String())
 		}
@@ -41,7 +41,7 @@ func TestRosettaHostHello(t *testing.T) {
 func TestRosettaHostBackstop(t *testing.T) {
 	root, exe := guestRoot(t, "hello_nopie")
 	var out bytes.Buffer
-	code, err := Run(context.Background(), exe, Config{Args: []string{"hello"}, Stdout: &out, Stderr: &out, RootFS: HostRoot(root), RosettaHost: true, NoRewrite: true})
+	code, err := Run(context.Background(), exe, Config{Args: []string{"hello"}, Stdout: &out, Stderr: &out, RootFS: HostRoot(root), NoRewrite: true})
 	if !errors.Is(err, ErrKilled) {
 		t.Fatalf("code=%d err=%v out=%q, want ErrKilled", code, err, out.String())
 	}
@@ -54,7 +54,7 @@ func TestRosettaHostThreads(t *testing.T) {
 	for _, args := range [][]string{{"futexq4k"}, {"futexq4k", "shared"}} {
 		root, prog := guestRoot(t, args[0])
 		var out bytes.Buffer
-		code, err := Run(context.Background(), prog, Config{Args: args, Stdout: &out, Stderr: &out, RootFS: HostRoot(root), RosettaHost: true})
+		code, err := Run(context.Background(), prog, Config{Args: args, Stdout: &out, Stderr: &out, RootFS: HostRoot(root)})
 		if err != nil || code != 0 || !strings.Contains(out.String(), "done fails=0") {
 			t.Fatalf("%v: code=%d err=%v\n%s", args, code, err, out.String())
 		}
@@ -67,7 +67,7 @@ func TestRosettaHostThreads(t *testing.T) {
 func TestRosettaHostExecStack(t *testing.T) {
 	root, prog := guestRoot(t, "execstack4k")
 	var out bytes.Buffer
-	code, err := Run(context.Background(), prog, Config{Args: []string{"execstack"}, Stdout: &out, Stderr: &out, RootFS: HostRoot(root), RosettaHost: true})
+	code, err := Run(context.Background(), prog, Config{Args: []string{"execstack"}, Stdout: &out, Stderr: &out, RootFS: HostRoot(root)})
 	if err != nil || code != 0 || out.String() != "execstack ok\n" {
 		t.Fatalf("code=%d err=%v\n%s", code, err, out.String())
 	}
@@ -83,13 +83,13 @@ func TestRosettaHostThreadEndsFirst(t *testing.T) {
 	defer func() { rosettaThreadEndsHook = false }()
 	root, prog := guestRoot(t, "execstack4k")
 	var out bytes.Buffer
-	code, err := Run(context.Background(), prog, Config{Args: []string{"execstack"}, Stdout: &out, Stderr: &out, RootFS: HostRoot(root), RosettaHost: true})
+	code, err := Run(context.Background(), prog, Config{Args: []string{"execstack"}, Stdout: &out, Stderr: &out, RootFS: HostRoot(root)})
 	if err != nil || code != 0 || out.String() != "execstack ok\n" {
 		t.Fatalf("execstack: code=%d err=%v\n%s", code, err, out.String())
 	}
 	root, exe := guestRoot(t, "ptrace")
 	out.Reset()
-	code, err = Run(context.Background(), exe, Config{Args: []string{exe, "events"}, Stdout: &out, Stderr: &out, RootFS: HostRoot(root), RosettaHost: true})
+	code, err = Run(context.Background(), exe, Config{Args: []string{exe, "events"}, Stdout: &out, Stderr: &out, RootFS: HostRoot(root)})
 	if err != nil || code != 0 || !strings.HasSuffix(out.String(), "OK\n") {
 		t.Fatalf("ptrace events: code=%d err=%v out=%q", code, err, out.String())
 	}
@@ -114,7 +114,7 @@ func TestRosettaHostForkExec(t *testing.T) {
 		{"/argouts", []string{"argouts", "exec", "/argexec_nopie+musl"}, []string{"argexec fails=0"}, 0},
 	} {
 		var out bytes.Buffer
-		code, err := Run(context.Background(), c.exe, Config{Args: c.args, Stdout: &out, Stderr: &out, RootFS: HostRoot(root), RosettaHost: true})
+		code, err := Run(context.Background(), c.exe, Config{Args: c.args, Stdout: &out, Stderr: &out, RootFS: HostRoot(root)})
 		ok := err == nil && code == c.code
 		for _, w := range c.want {
 			ok = ok && strings.Contains(out.String(), w)
@@ -128,7 +128,7 @@ func TestRosettaHostForkExec(t *testing.T) {
 // TestRosettaHostPtrace runs the ptrace guest in the Rosetta host: a tracer
 // reads and sets the registers at a breakpoint's stop, and steps from it.
 func TestRosettaHostPtrace(t *testing.T) {
-	testPtrace(t, func(c *Config) { c.RosettaHost = true })
+	testPtrace(t, func(*Config) {})
 }
 
 // TestRosettaHostStartSignals starts Rosetta host programs side by side while
@@ -162,7 +162,7 @@ func TestRosettaHostStartSignals(t *testing.T) {
 			defer wg.Done()
 			for range 4 {
 				var out bytes.Buffer
-				code, err := Run(context.Background(), exe, Config{Args: []string{"hello", "world"}, Stdout: &out, Stderr: &out, RootFS: HostRoot(root), RosettaHost: true})
+				code, err := Run(context.Background(), exe, Config{Args: []string{"hello", "world"}, Stdout: &out, Stderr: &out, RootFS: HostRoot(root)})
 				if err != nil || code != 7 {
 					errs <- fmt.Sprintf("code=%d err=%v out=%q", code, err, out.String())
 					return
@@ -206,7 +206,7 @@ func TestRosettaHostLifelineAtStart(t *testing.T) {
 	}
 	defer func() { stubSpawnHook, lifelineHook, rosettaHandoffHook = nil, nil, nil }()
 	root, exe := guestRoot(t, "hello_nopie")
-	code, err := Run(context.Background(), exe, Config{Args: []string{"hello"}, RootFS: HostRoot(root), RosettaHost: true})
+	code, err := Run(context.Background(), exe, Config{Args: []string{"hello"}, RootFS: HostRoot(root)})
 	if !exited {
 		t.Fatalf("the launcher outlived its lifeline (code=%d err=%v)", code, err)
 	}
