@@ -263,6 +263,9 @@ func (w *Rewriter) exitTrampoline(code []byte, vaddr uint64, ins, sc int) {
 		return
 	}
 	t := append(w.tramp, code[ins:sc]...)
+	if !relocRun(t[at:], vaddr+uint64(ins), w.base+at) {
+		return
+	}
 	t = append(t, 0x65, 0x48, 0x8b, 0x24, 0x25)
 	t = binary.LittleEndian.AppendUint32(t, w.exitSlot)
 	t = append(t, 0x65, 0xff, 0x24, 0x25)
@@ -343,7 +346,7 @@ type tail struct {
 
 func (t *tail) add(in x86inst, off int) {
 	switch {
-	case !in.movable:
+	case !in.movable && !in.relocRip:
 		t.long = -1
 	case in.len >= 5:
 		t.long = off
@@ -480,8 +483,10 @@ func (w *Rewriter) emit(code []byte, vaddr uint64, ins, sc int) (uint64, bool) {
 		return 0, false // area full: the ud2 path still works
 	}
 	after := vaddr + uint64(sc) + 2
-	t := w.tramp
-	t = append(t, code[ins:sc]...)
+	t := append(w.tramp, code[ins:sc]...)
+	if !relocRun(t[at:], vaddr+uint64(ins), w.base+at) {
+		return 0, false // a RIP-relative operand out of the area's reach: the ud2 path still works
+	}
 	if w.tpSlot != 0 {
 		t = append(t, 0x48, 0x8d, 0x0d) // lea rcx, [rip+disp32]
 		t = binary.LittleEndian.AppendUint32(t, uint32(int32(after-(w.base+uint64(len(t))+4))))

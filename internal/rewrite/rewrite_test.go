@@ -101,12 +101,45 @@ func TestPatchRun(t *testing.T) {
 	// stays on the trap.
 	code = []byte{
 		0xb8, 0xe4, 0x00, 0x00, 0x00, // mov eax, 228
-		0x48, 0x8d, 0x35, 0, 0, 0, 0, // lea rsi, [rip]
+		0xc5, 0xfe, 0x6f, 0x05, 0, 0, 0, 0, // vmovdqu ymm0, [rip]
 		0x48, 0x89, 0xde, // mov rsi, rbx
 		0x0f, 0x05, // syscall
 	}
 	if p := Analyze(code); len(p.Sites) != 1 || p.Sites[0].Steal != 0 {
 		t.Fatalf("plan = %+v", p)
+	}
+
+	// A legacy RIP-relative instruction moves, its displacement re-encoded
+	// for the trampoline: musl's rt_sigprocmask is lea rsi, [rip+set]; syscall.
+	code = []byte{
+		0x31, 0xff, // xor edi, edi
+		0x48, 0x8d, 0x35, 0x10, 0, 0, 0, // lea rsi, [rip+0x10]
+		0x0f, 0x05, // syscall
+		0xc3, // ret
+	}
+	p := Analyze(code)
+	if len(p.Sites) != 1 || p.Sites[0].Steal != 7 {
+		t.Fatalf("plan = %+v", p)
+	}
+	w = New(base, 4096, 0x6f0000001234)
+	w.Apply(p, code, vaddr)
+	if w.Fast != 1 || code[2] != 0xe9 {
+		t.Fatalf("fast = %d, code = % x", w.Fast, code)
+	}
+	moved := w.Trampolines()[headerSize:]
+	if !bytes.Equal(moved[:3], []byte{0x48, 0x8d, 0x35}) {
+		t.Fatalf("stolen run = % x", moved[:7])
+	}
+	if got := base + headerSize + 7 + uint64(int32(binary.LittleEndian.Uint32(moved[3:]))); got != vaddr+9+0x10 {
+		t.Fatalf("moved lea reaches %#x, want %#x", got, vaddr+9+0x10)
+	}
+
+	// One whose target the area cannot reach stays on the trap.
+	code = []byte{0x48, 0x8d, 0x35, 0x10, 0, 0, 0, 0x0f, 0x05}
+	w = New(vaddr+1<<32, 4096, 0x6f0000001234)
+	w.Apply(Analyze(code), code, vaddr)
+	if w.Fast != 0 || code[0] != 0x48 || code[8] != 0x0b {
+		t.Fatalf("fast = %d, code = % x", w.Fast, code)
 	}
 }
 
