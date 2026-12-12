@@ -190,7 +190,7 @@ type dnet struct {
 
 func (g *dguest) netState() *dnet {
 	g.dfs.netOnce.Do(func() {
-		n := &dnet{eg: newEgress(g.cfg), bus: make(chan struct{}), names: map[any]*dsock{}}
+		n := &dnet{eg: g.dfs.egressFor(g.cfg), bus: make(chan struct{}), names: map[any]*dsock{}}
 		n.cond = sync.NewCond(&n.mu)
 		g.dfs.net = n
 		g.dfs.netReady.Store(n)

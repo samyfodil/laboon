@@ -1477,39 +1477,129 @@ func (g *dguest) umount2(tgtAddr, flags uint64) int64 {
 	if !g.mayMount() {
 		return sErr(lxEPERM)
 	}
+	return sErr(g.umountAt(root, flags))
+}
+
+// umountAt is umount2 of the mount the walk found root on, in g's mount
+// namespace. Without MNT_DETACH, a mount that a task still uses is busy, as
+// Linux's propagate_mount_busy finds it: one with an open file, a working
+// directory or a root in it (mountsBusy). With MNT_DETACH it goes at once,
+// and what was open in it stays usable, as after Linux's lazy unmount.
+func (g *dguest) umountAt(root namespace.Loc, flags uint64) lxErrno {
 	fs := g.dfs
-	fs.dynMu.Lock()
-	idx := -1
-	if root.Node != nil {
-		if idx = rootOf(fs.dynMounts, g.mntns(), root); idx >= 0 {
-			idx = stackTop(fs.dynMounts, idx)
-		}
-	}
-	if idx >= 0 && fs.dynMounts[idx].base && fs.dynMounts[idx].at == fs.dynMounts[idx].home {
-		idx = -1 // a view's own mount where it puts it stays
-	}
-	if idx >= 0 && fs.dynMounts[idx].lock&lockMnt != 0 {
-		fs.dynMu.Unlock()
-		return sErr(lxEINVAL) // a mount a less privileged namespace got may not uncover what it covers
-	}
-	var dropped []dynMount
-	busy := false
-	if idx >= 0 {
+	detach := flags&mntDetach != 0
+	for {
+		fs.dynMu.Lock()
 		ms := fs.dynMounts
-		if busy = flags&mntDetach == 0 && hasChild(ms, ms[idx].id, nil); !busy {
-			set := umountSet(ms, idx, flags&mntDetach != 0)
-			fs.dynMounts, dropped = dropRecs(ms, func(i int, _ dynMount) bool { return set[i] })
+		idx := -1
+		if root.Node != nil {
+			if idx = rootOf(ms, g.mntns(), root); idx >= 0 {
+				idx = stackTop(ms, idx)
+			}
 		}
-	}
-	fs.dynMu.Unlock()
-	switch {
-	case busy:
-		return sErr(lxEBUSY)
-	case idx >= 0:
+		if idx >= 0 && ms[idx].base && ms[idx].at == ms[idx].home && !fs.isBind(ms[idx].mfs) {
+			idx = -1 // a view's own mount where it puts it stays
+		}
+		switch {
+		case idx < 0:
+			fs.dynMu.Unlock()
+			return lxEINVAL // nothing mounted here
+		case ms[idx].lock&lockMnt != 0:
+			fs.dynMu.Unlock()
+			return lxEINVAL // a mount a less privileged namespace got may not uncover what it covers
+		case !detach && hasChild(ms, ms[idx].id, nil):
+			fs.dynMu.Unlock()
+			return lxEBUSY
+		}
+		set := umountSet(ms, idx, detach)
+		fs.dynMu.Unlock()
+		// The tasks' tables are read without dynMu, which a task holding
+		// them may take; a table that changed meanwhile is looked at again.
+		if !detach && fs.mountsBusy(ms, set) {
+			return lxEBUSY
+		}
+		fs.dynMu.Lock()
+		if !sameTable(fs.dynMounts, ms) {
+			fs.dynMu.Unlock()
+			continue
+		}
+		var dropped []dynMount
+		fs.dynMounts, dropped = dropRecs(ms, func(i int, _ dynMount) bool { return set[i] })
+		fs.dynMu.Unlock()
 		fs.released(dropped) // every view rebuilds without them, with what they covered back
 		return 0
 	}
-	return sErr(lxEINVAL) // nothing mounted here
+}
+
+// mountsBusy is whether a task uses one of the mounts set indexes in ms, as
+// Linux's propagate_mount_busy finds a mount's references: a task's open file
+// in it, or its working directory or root there.
+func (fs *dfs) mountsBusy(ms []dynMount, set map[int]bool) bool {
+	in := func(g *dguest, l namespace.Loc) bool {
+		if l.Node == nil {
+			return false
+		}
+		i := g.mountIn(ms, l)
+		return i >= 0 && set[i]
+	}
+	tables := map[*ftable]bool{}
+	for _, g := range fs.guests() {
+		if in(g, g.cwdRef().held()) || in(g, g.rootLoc()) || g.runsFrom(ms, set) {
+			return true
+		}
+		t := g.ft
+		if t == nil || tables[t] {
+			continue
+		}
+		tables[t] = true
+		t.mu.Lock()
+		open := make([]*dfile, 0, len(t.fds))
+		for _, d := range t.fds {
+			open = append(open, d)
+		}
+		t.mu.Unlock()
+		for _, d := range open {
+			if i := g.descMount(ms, d); i >= 0 && set[i] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// runsFrom is whether the program g runs is a file on one of the mounts set
+// indexes in ms, as Linux's exe_file holds its mount.
+func (g *dguest) runsFrom(ms []dynMount, set map[int]bool) bool {
+	pi := g.pi
+	if pi == nil {
+		return false
+	}
+	pi.mu.Lock()
+	pin, exe := pi.exePin, pi.exe
+	if pin != nil {
+		pin.refs.Add(1)
+	}
+	pi.mu.Unlock()
+	i := -1
+	switch {
+	case pin != nil:
+		i = g.descMount(ms, pin)
+		pin.unref()
+	case strings.HasPrefix(exe, "/"):
+		i = mtop(ms, g.rootSpot(ms), path.Dir(exe))
+	}
+	return i >= 0 && set[i]
+}
+
+// sameTable is whether the mount table a is b, unchanged: every change
+// makes a new one.
+func sameTable(a, b []dynMount) bool {
+	return len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0])
+}
+
+// isBind is whether mfs is a Config.Mounts filesystem. dynMu held.
+func (fs *dfs) isBind(mfs core.FileSystem) bool {
+	return mfs != nil && slices.ContainsFunc(fs.binds, func(b dynMount) bool { return b.mfs == mfs })
 }
 
 // tmpLayer makes a fresh writable filesystem: a confined host directory under

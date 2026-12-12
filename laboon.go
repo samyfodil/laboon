@@ -25,6 +25,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 
 	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/internal/imageuser"
@@ -94,9 +95,11 @@ func RunImage(ctx context.Context, ref string, opts ...Option) (int, error) {
 type Process struct {
 	cancel  context.CancelFunc
 	control *sandbox.Control
-	pubs    []sandbox.Publish
-	ex      *sandbox.Exec // an exec's; nil for a run
-	base    *execBase     // what an exec in an idle run starts from; nil for a run that is not idle
+	run     *Process // the run an exec is in; nil for a run
+	pubMu   sync.Mutex
+	pubs    []sandbox.Publish // a run's published ports, under pubMu
+	ex      *sandbox.Exec     // an exec's; nil for a run
+	base    *execBase         // what an exec in an idle run starts from; nil for a run that is not idle
 	started chan struct{}
 	done    chan struct{}
 	code    int
@@ -216,13 +219,17 @@ func (p *Process) Pid() int {
 	return p.control.Pid()
 }
 
-// Published is where WithPublish published guestPort: the host addresses
-// listened on, in the order of the options, each with the port the host chose
-// for a port of 0. It is known from when Start returns, and nil for a port
-// not published.
+// Published is where WithPublish and Publish published guestPort: the host
+// addresses listened on, in the order published, each with the port the host
+// chose for a port of 0, less those Unpublish removed. It is known from when
+// Start returns, and nil for a port not published. For an exec it is its
+// run's.
 func (p *Process) Published(guestPort int) []netip.AddrPort {
+	r := p.runOf()
+	r.pubMu.Lock()
+	defer r.pubMu.Unlock()
 	var out []netip.AddrPort
-	for _, q := range p.pubs {
+	for _, q := range r.pubs {
 		if int(q.Port) == guestPort {
 			out = append(out, q.Listener.Addr().(*net.TCPAddr).AddrPort())
 		}
@@ -293,7 +300,7 @@ func (p *Process) Exec(ctx context.Context, args []string, opts ...Option) (*Pro
 		cancel()
 		return nil, err
 	}
-	q := &Process{cancel: cancel, control: p.control, ex: ex, base: p.base, started: make(chan struct{}), done: make(chan struct{})}
+	q := &Process{cancel: cancel, control: p.control, run: p.runOf(), ex: ex, base: p.base, started: make(chan struct{}), done: make(chan struct{})}
 	close(q.started)
 	go func() {
 		q.code, q.err = ex.Wait()
