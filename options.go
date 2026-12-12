@@ -401,24 +401,33 @@ func WithStrictRewrite() Option {
 // listen opens the host listeners of o's WithPublish options into cfg.
 func (o *options) listen(cfg *sandbox.Config) error {
 	for _, p := range o.pubs {
-		ap, err := netip.ParseAddrPort(p.host)
-		if err == nil && (p.port < 1 || p.port > 65535) {
-			err = fmt.Errorf("guest port %d out of range", p.port)
-		}
-		var l *net.TCPListener
-		if err == nil {
-			l, err = net.ListenTCP("tcp", net.TCPAddrFromAddrPort(ap))
-		}
+		pp, err := listenPublish(p.host, p.port)
 		if err != nil {
 			for _, q := range cfg.Publish {
 				q.Listener.Close()
 			}
 			cfg.Publish = nil
-			return fmt.Errorf("publish %s: %w", p.host, err)
+			return err
 		}
-		cfg.Publish = append(cfg.Publish, sandbox.Publish{Listener: l, Port: uint16(p.port)})
+		cfg.Publish = append(cfg.Publish, pp)
 	}
 	return nil
+}
+
+// listenPublish listens on host to publish the guest's TCP port port.
+func listenPublish(host string, port int) (sandbox.Publish, error) {
+	ap, err := netip.ParseAddrPort(host)
+	if err == nil && (port < 1 || port > 65535) {
+		err = fmt.Errorf("guest port %d out of range", port)
+	}
+	var l *net.TCPListener
+	if err == nil {
+		l, err = net.ListenTCP("tcp", net.TCPAddrFromAddrPort(ap))
+	}
+	if err != nil {
+		return sandbox.Publish{}, fmt.Errorf("publish %s: %w", host, err)
+	}
+	return sandbox.Publish{Listener: l, Port: uint16(port)}, nil
 }
 
 // environ is base with o's environment options applied.
