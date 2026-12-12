@@ -184,8 +184,8 @@ type runInfo struct {
 	x64                     bool   // the guest is x86-64 (runs in the x86-64 stub, under Rosetta on Apple Silicon)
 	pgid                    int
 	stdin, stdout, stderr   *os.File
-	mainGone                func(error) // pid 1's stub is gone: the run is over
-	pool                    stubPool
+	mainGone                func(error)         // pid 1's stub is gone: the run is over
+	pool, rpool             stubPool            // parked native and Rosetta host stubs
 	sites                   map[[32]byte]string // exec site files by content, under dfs.mu
 	life                    *os.File            // the stubs' fd 4: EOF when the supervisor is gone
 	broker                  *broker             // the stubs' bootstrap port: their mailboxes, for fork
@@ -332,8 +332,8 @@ func (g *dguest) execRespawn(t *execTarget, main, interp *execSrc, mainSites, in
 	var cmd *stubCmd
 	var mp *memProc
 	var err error
-	if target == backendNative { // the pool holds native stubs only; another target spawns fresh
-		if p := fs.takePooled(); p != nil {
+	if pool := fs.poolFor(target); pool != nil {
+		if p := fs.takePooled(pool); p != nil {
 			link := imgLink{mp: p.mp}
 			host, herr := link.add(main)
 			interpHost, ierr := link.add(interp)

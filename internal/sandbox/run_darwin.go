@@ -507,7 +507,7 @@ func runSandbox(path string, cfg Config, ck *ctxKill) (int, error) {
 	ips.hvf, ips.rosetta = entryHvf, entry == backendRosetta
 	fs.noteStub(cmd.Process.Pid)
 	fs.run = &runInfo{
-		stub: guestStub, hvfStub: hvfStub, rosettaStub: rosettaStub, x64: guestX64, chanPath: chanFile.Name(), pgid: cmd.Process.Pid,
+		stub: guestStub, hvfStub: hvfStub, rosettaStub: rosettaStub, pool: stubPool{stub: guestStub}, rpool: stubPool{stub: rosettaStub}, x64: guestX64, chanPath: chanFile.Name(), pgid: cmd.Process.Pid,
 		stdin: stdin, stdout: stdout, stderr: stderr,
 		life: lifeR, broker: brk,
 	}
