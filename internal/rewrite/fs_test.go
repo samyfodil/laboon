@@ -328,3 +328,22 @@ func TestFSIsland(t *testing.T) {
 		t.Fatal("a 4-byte instruction took an island")
 	}
 }
+
+// A syscall with no run to steal, the first instruction of a function after
+// int3 padding, reaches its trampoline through a cave on a host whose entry
+// keeps off the guest's stack (SegmentSlot), rather than trapping.
+func TestCaveSegmentSlot(t *testing.T) {
+	code := []byte{0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0x0f, 0x05, 0xc3}
+	p := AnalyzeEntriesFS(code, []int{7}, nil, nil)
+	if len(p.Sites) != 1 || p.Sites[0].Steal != 0 || p.Sites[0].Cave == 0 {
+		t.Fatalf("plan = %+v", p)
+	}
+	w := New(0x300000, 4096, 0)
+	w.SegmentSlot(0x1678)
+	w.EntrySlot(0x1680)
+	w.Apply(p, code, 0x401000)
+	cave := 7 + int(p.Sites[0].Cave)
+	if w.Fast != 1 || code[7] != 0xeb || int(int8(code[8])) != cave-9 || code[cave] != 0xe9 {
+		t.Fatalf("fast = %d, code = % x", w.Fast, code)
+	}
+}

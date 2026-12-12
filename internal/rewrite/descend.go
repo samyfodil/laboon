@@ -315,9 +315,10 @@ func trapCaves(code []byte) []int {
 	return out
 }
 
-// assignFSCaves gives each %fs site too short for the jmp, with no run to
-// steal, the nearest cave a two-byte jmp at it reaches that no syscall site
-// or other %fs site took.
+// assignFSCaves gives each %fs site too short for the jmp with no run to
+// steal, then each syscall site with no run, the nearest cave a two-byte jmp
+// at it reaches that no other site took: a host that patches only the %fs
+// sites (darwin) finds them as before syscall sites had caves here.
 func assignFSCaves(fs []FSSite, sites []Site, caves []int) {
 	slices.Sort(caves)
 	caves = slices.Compact(caves)
@@ -335,17 +336,8 @@ func assignFSCaves(fs []FSSite, sites []Site, caves []int) {
 		}
 		return true
 	}
-	for _, s := range sites {
-		if s.Cave != 0 {
-			take(int(s.Off) + int(s.Cave))
-		}
-	}
-	for i := range fs {
-		s := &fs[i]
-		if s.Len >= 5 || s.Steal != 0 {
-			continue
-		}
-		from := int(s.Off) + 2
+	nearest := func(off int) int {
+		from := off + 2
 		best := -1
 		j, _ := slices.BinarySearch(caves, from-128)
 		for ; j < len(caves) && caves[j] <= from+127; j++ {
@@ -355,7 +347,23 @@ func assignFSCaves(fs []FSSite, sites []Site, caves []int) {
 		}
 		if best >= 0 {
 			take(best)
-			s.Cave = int16(best - int(s.Off))
+		}
+		return best
+	}
+	for i := range fs {
+		s := &fs[i]
+		if s.Len >= 5 || s.Steal != 0 {
+			continue
+		}
+		if c := nearest(int(s.Off)); c >= 0 {
+			s.Cave = int16(c - int(s.Off))
+		}
+	}
+	for i := range sites {
+		if s := &sites[i]; s.Steal == 0 {
+			if c := nearest(int(s.Off)); c >= 0 {
+				s.Cave = int16(c - int(s.Off))
+			}
 		}
 	}
 }

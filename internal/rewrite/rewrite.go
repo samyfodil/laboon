@@ -189,9 +189,12 @@ func (w *Rewriter) Apply(p Plan, code []byte, vaddr uint64) {
 		}
 		code[off], code[off+1] = 0x0f, 0x0b
 		w.Sites = append(w.Sites, vaddr+uint64(off))
-		if s.Steal == 0 && s.Cave != 0 && w.spSlot != 0 {
+		if s.Steal == 0 && s.Cave != 0 && (w.spSlot != 0 || w.tpSlot != 0) {
+			fast := w.Fast
 			w.caveTrampoline(code, vaddr, off, off+int(s.Cave))
-			continue
+			if w.Fast > fast || w.spSlot != 0 {
+				continue
+			}
 		}
 		if s.Steal == 0 && w.tpSlot != 0 {
 			w.afterTrampoline(code, vaddr, off)
@@ -451,8 +454,8 @@ func (w *Rewriter) trampoline(code []byte, vaddr uint64, ins, sc int) {
 // Only the syscall's own bytes change where code runs, so a branch anywhere
 // else runs what it always did, and a restart, which resumes at the syscall,
 // takes the trampoline again. The trampoline services on the per-thread
-// stack (GsAnchor), never the guest's, so it is safe for a thread's exit,
-// whose number it cannot see.
+// stack (GsAnchor, or the entry SegmentSlot's host keeps), never the guest's,
+// so it is safe for a thread's exit, whose number it cannot see.
 func (w *Rewriter) caveTrampoline(code []byte, vaddr uint64, sc, cave int) {
 	r := cave - (sc + 2)
 	if cave < 0 || cave+5 > len(code) || r < -128 || r > 127 {

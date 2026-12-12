@@ -124,7 +124,9 @@ func is8bitRegOp(opcode []byte) bool {
 // SegmentSlot makes the rewriter target a host whose guest thread pointer
 // lives at %gs:tp rather than in the FS base: syscall trampolines jump to the
 // entry with the resume address in rcx, and an instruction stolen into a
-// trampoline is never %fs-relative.
+// trampoline is never %fs-relative. That entry writes nothing at the guest's
+// stack pointer, so a site with no run reaches it through a cave, its number
+// unseen, as an exit's may be.
 func (w *Rewriter) SegmentSlot(tp uint32) {
 	w.tpSlot = tp
 }
