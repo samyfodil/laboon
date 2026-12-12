@@ -88,27 +88,16 @@ func (g *dguest) pagerServe(id, off, op, n uint64) int64 {
 		g.dfs.settle()
 		return (o - b*bpage) | (end-o)<<32
 	case pgOpFill:
-		// The stub maps the filled pages open after this returns: they are
-		// opened, and held as a touch's are, or a reclaim before the view is
-		// mapped could drop one it then shows as a hole.
 		sb.mu.Lock()
-		if err := sb.fillLocked(o, o+int64(n)); err != nil {
-			sb.mu.Unlock()
+		err := sb.fillLocked(o, o+int64(n))
+		sb.mu.Unlock()
+		if err != nil {
 			return sErr(lxEIO)
 		}
-		pp := pagePin{sb, o / bpage, min(pagesOf(o+int64(n)), int64(len(sb.pg)))}
-		for q := pp.lo; q < pp.hi; q++ {
-			sb.opened(q)
-		}
-		sb.pins = append(sb.pins, pp)
-		sb.mu.Unlock()
-		g.pins = append(g.pins, pp)
 	case pgOpLet:
 		m.hold(id, sb, o, o+int64(n), -1)
-		sb.holdBlind(o, o+int64(n), -1)
 	case pgOpHold:
 		m.hold(id, sb, o, o+int64(n), 1)
-		sb.holdBlind(o, o+int64(n), 1)
 	}
 	return 0
 }
@@ -295,16 +284,16 @@ func (g *dguest) pinLazy(lz *errLazy) {
 // hold writable read-only again, as msync's write-back does in the caller's:
 // a later store there asks to hold its page again, marking it dirty. Each
 // lets its holds go first, so a store that races the re-arm holds its page
-// anew; one that cannot re-arm (stopped), or keeps pages writable (a filled
-// shared view, stub/windows/mem.zig), takes them back. sb.mu not held.
+// anew; one that cannot re-arm (stopped) takes them back, its pages still
+// writable. sb.mu not held.
 func (sb *shBacking) rearmAcross(skip *memProc, lo, hi int64) {
 	sb.askLetting(skip, lo, hi, lazyRearm, lo/bpage, pagesOf(hi))
 }
 
 // cutAcross closes the pages of sb from off on in every address space that
 // maps it, after a truncate cut the file there (lazyCut): their holds go
-// first, and come back where a stub keeps pages open (one it cannot ask, or
-// a filled executable view). sb.mu not held.
+// first, and come back where a stub keeps pages open (one it cannot ask).
+// sb.mu not held.
 func (sb *shBacking) cutAcross(off int64) {
 	sb.askLetting(nil, off, 1<<62, lazyCut, pagesOf(off), 1<<62)
 }
