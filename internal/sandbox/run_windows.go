@@ -106,7 +106,6 @@ func runSandbox(prog string, cfg Config, ck *ctxKill) (int, error) {
 			return 0, fmt.Errorf("laboon: program: %w", err)
 		}
 	}
-	seedLowerOwners(fs)
 
 	stdio, wait, err := stdioFiles(&cfg)
 	if err != nil {
