@@ -232,10 +232,14 @@ func Dir(root string) core.FileSystem {
 }
 
 // RootfsDir is Dir over a root laboon laid out itself, such as a build stage's
-// root: what its host files cannot hold (a symlink kept as a placeholder file,
-// a guest mode or owner) is read from the root's sidecar, as for a guest root.
+// root or an image's: what its host files cannot hold (a symlink kept as a
+// placeholder file, a guest mode or owner) is read from the root's sidecar,
+// and from the <root>.lcmeta of an image unpacked for NTFS, as for a guest
+// root. The sidecar, which the guest's changes go to, wins.
 func RootfsDir(root string) core.FileSystem {
 	d := Dir(root).(*HostDirFS)
+	id := d.sidecarIDs()
+	rootEntries(root, func(p string, o core.Override) { d.applyMeta(id, p, o) })
 	d.LoadSidecar()
 	return d
 }
@@ -1259,23 +1263,26 @@ func (f *HostDirFS) LoadSidecar() {
 	f.base = decodeMeta(b)
 	f.baseMu.Unlock()
 	id := f.sidecarIDs()
-	core.DecodeMeta(b, func(p string, o core.Override) {
-		n, ok := id(p)
-		if !ok {
-			return
+	core.DecodeMeta(b, func(p string, o core.Override) { f.applyMeta(id, p, o) })
+}
+
+// applyMeta keeps o, read from a sidecar, for the file at guest path p.
+func (f *HostDirFS) applyMeta(id func(string) (core.NodeID, bool), p string, o core.Override) {
+	n, ok := id(p)
+	if !ok {
+		return
+	}
+	if o.Special && o.Kind == core.Symlink {
+		// A placeholder holding a symlink's target, where the host keeps no
+		// symlinks: the host backend types it, and serves it as one.
+		if t, ok := f.h.(interface{ hTypeSymlink(core.NodeID) }); ok {
+			t.hTypeSymlink(n)
+			o.Special, o.Kind = false, 0
 		}
-		if o.Special && o.Kind == core.Symlink {
-			// A placeholder holding a symlink's target, where the host keeps no
-			// symlinks: the host backend types it, and serves it as one.
-			if t, ok := f.h.(interface{ hTypeSymlink(core.NodeID) }); ok {
-				t.hTypeSymlink(n)
-				o.Special, o.Kind = false, 0
-			}
-		}
-		if !o.Empty() {
-			f.meta.Update(n, func(d *core.Override) { *d = o })
-		}
-	})
+	}
+	if !o.Empty() {
+		f.meta.Update(n, func(d *core.Override) { *d = o })
+	}
 }
 
 // idLister is a HostFS that finds the identities of many names in a tree more
