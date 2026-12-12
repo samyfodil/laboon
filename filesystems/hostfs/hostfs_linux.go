@@ -155,6 +155,12 @@ func (fs *LinuxFS) hLstat(p string) (os.FileInfo, error) {
 func (fs *LinuxFS) hLstatBeneath(p string) (os.FileInfo, error) { return fs.hLstat(p) }
 
 func (fs *LinuxFS) hReadlink(p string) (string, error) {
+	s, err := fs.hostReadlink(p)
+	return guestTarget(s), err
+}
+
+// hostReadlink is what the symlink p holds on the host.
+func (fs *LinuxFS) hostReadlink(p string) (string, error) {
 	var s string
 	err := fs.atParent(p, func(d int, base string) error {
 		for n := 256; ; n *= 2 {
@@ -164,7 +170,7 @@ func (fs *LinuxFS) hReadlink(p string) (string, error) {
 				return err
 			}
 			if m < n {
-				s = guestTarget(string(b[:m]))
+				s = string(b[:m])
 				return nil
 			}
 		}

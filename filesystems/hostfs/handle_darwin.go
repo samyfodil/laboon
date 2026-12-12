@@ -279,6 +279,12 @@ func (fs *DarwinFS) statH(h *hostHandle) (os.FileInfo, error) {
 }
 
 func (fs *DarwinFS) readlinkH(h *hostHandle) (string, error) {
+	s, err := fs.hostReadlinkH(h)
+	return guestTarget(s), err
+}
+
+// hostReadlinkH is what the symlink h holds on the host.
+func (fs *DarwinFS) hostReadlinkH(h *hostHandle) (string, error) {
 	if h.fd >= 0 {
 		return "", unix.EINVAL
 	}
@@ -304,7 +310,7 @@ func (fs *DarwinFS) readlinkH(h *hostHandle) (string, error) {
 		s, err = read(func(b []byte) (int, error) { return unix.Readlinkat(dir, name, b) })
 		return err
 	})
-	return guestTarget(s), err
+	return s, err
 }
 
 // withObject runs op on a descriptor of h's object itself, a non-directory
@@ -581,4 +587,14 @@ func (fs *DarwinFS) linkAt(target, dir *hostHandle, name string) error {
 		}
 		return nil
 	})
+}
+
+func (fs *DarwinFS) liveLink(p string) (string, bool, error) {
+	h, err := fs.hostReadlink(p)
+	return h, live(h), err
+}
+
+func (fs *DarwinFS) liveLinkH(hd *hostHandle) (string, bool, error) {
+	h, err := fs.hostReadlinkH(hd)
+	return h, live(h), err
 }

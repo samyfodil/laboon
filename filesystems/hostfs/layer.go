@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/samyfodil/laboon/core"
+	"github.com/samyfodil/laboon/internal/flock"
 )
 
 // Layer is one overlay layer, backed by a host directory (aufs/overlayfs style):
@@ -24,7 +25,8 @@ type Layer struct {
 
 	mu   sync.Mutex
 	over map[string]*core.Override
-	wh   map[string]bool // whiteout index: deleted paths, mirrored by on-disk .wh. markers
+	base map[string]*core.Override // the sidecar as loaded or last saved
+	wh   map[string]bool           // whiteout index: deleted paths, mirrored by on-disk .wh. markers
 }
 
 // NewLayer makes a layer backed by the host directory dir (created if absent).
@@ -38,14 +40,25 @@ func NewLayer(dir string) (*Layer, error) {
 // Dir is the layer's host directory.
 func (l *Layer) Dir() string { return l.dir }
 
-// SaveMeta writes the override map to the layer's sidecar file, so the guest
-// owner, mode and special-node metadata persist with the directory. A map that
-// records nothing removes the sidecar, whose entries would otherwise describe
-// files since deleted to any file later made at their names.
+// SaveMeta writes the layer's changes to its override map to the sidecar
+// file, so the guest owner, mode and special-node metadata persist with the
+// directory. A sidecar left recording nothing is removed, as its entries would
+// otherwise describe files since deleted to any file later made at their
+// names.
 func (l *Layer) SaveMeta() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return saveMeta(l.dir, core.EncodeMeta(l.over))
+	return l.saveFrom(l.base)
+}
+
+// saveFrom merges into the sidecar what the override map changes from base,
+// which becomes the sidecar as written. l.mu is held.
+func (l *Layer) saveFrom(base map[string]*core.Override) error {
+	m, err := mergeMeta(l.dir, base, l.over)
+	if err == nil {
+		l.base = m
+	}
+	return err
 }
 
 // SaveOverrides writes the metadata sidecar in dir from m (slash paths relative
@@ -53,39 +66,78 @@ func (l *Layer) SaveMeta() error {
 // it to carry owners and special mode bits a non-root host cannot set on the
 // unpacked files. Nothing is written when m records no override.
 func SaveOverrides(dir string, m map[string]*core.Override) error {
-	b := core.EncodeMeta(m)
-	if len(b) == 0 {
+	if len(core.EncodeMeta(m)) == 0 {
 		return nil
 	}
-	return writeMeta(dir, b)
+	_, err := mergeMeta(dir, nil, m)
+	return err
 }
 
-// saveMeta makes b dir's sidecar, the whole of what dir's metadata records:
-// when b records nothing, dir keeps no sidecar.
-func saveMeta(dir string, b []byte) error {
-	if len(b) != 0 {
-		return writeMeta(dir, b)
-	}
+// metaLock is the file every writer of a directory's sidecar, in any process,
+// takes its turn on.
+const metaLock = core.TmpfilePrefix + "meta.lock"
+
+// mergeMeta writes into dir's sidecar, as it is when its lock is taken, what
+// now changes from base, the sidecar as the writer read it: a record another
+// writer made since stays, and one this writer dropped goes. Both maps are
+// keyed by path, as the sidecar is. It is the sidecar's whole map as written;
+// one left recording nothing is removed.
+func mergeMeta(dir string, base, now map[string]*core.Override) (map[string]*core.Override, error) {
 	r, err := os.OpenRoot(dir)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer r.Close()
-	if err := r.Remove(core.MetaFileName); err != nil && !os.IsNotExist(err) {
-		return err
+	if fi, err := r.Lstat(metaLock); err == nil && !fi.Mode().IsRegular() {
+		if err := r.RemoveAll(metaLock); err != nil {
+			return nil, err
+		}
 	}
-	return nil
+	lf, err := r.OpenFile(metaLock, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	unlock, err := flock.Hold(lf)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	m := decodeMeta(readSidecarAt(r))
+	kept := func(o *core.Override) bool { return o != nil && !o.Empty() }
+	for p, o := range now {
+		if b := base[p]; kept(o) && (b == nil || *b != *o) {
+			oc := *o
+			m[p] = &oc
+		}
+	}
+	for p := range base {
+		if !kept(now[p]) {
+			delete(m, p)
+		}
+	}
+	return m, replaceMeta(r, core.EncodeMeta(m))
 }
 
-// writeMeta writes dir's sidecar. An image's own entry of the sidecar's name,
-// a symlink say, is replaced, never followed out of dir.
-func writeMeta(dir string, b []byte) error {
-	r, err := os.OpenRoot(dir)
-	if err != nil {
+// replaceMeta makes b the sidecar in r at once, so a reader sees the old one
+// or the new one whole; b empty removes it. An image's own entry of the
+// sidecar's name, a symlink say, is replaced, never followed out of r.
+func replaceMeta(r *os.Root, b []byte) error {
+	if len(b) == 0 {
+		if err := r.RemoveAll(core.MetaFileName); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	tmp := core.TmpfilePrefix + "meta.new"
+	if err := writeRegular(r, tmp, b, 0o600); err != nil {
 		return err
 	}
-	defer r.Close()
-	return writeRegular(r, core.MetaFileName, b, 0o600)
+	if fi, err := r.Lstat(core.MetaFileName); err == nil && !fi.Mode().IsRegular() {
+		if err := r.RemoveAll(core.MetaFileName); err != nil {
+			return err
+		}
+	}
+	return r.Rename(tmp, core.MetaFileName)
 }
 
 // writeRegular writes name in r as a regular file. Whatever else holds the
@@ -107,6 +159,10 @@ func readSidecar(dir string) []byte {
 		return nil
 	}
 	defer r.Close()
+	return readSidecarAt(r)
+}
+
+func readSidecarAt(r *os.Root) []byte {
 	if fi, err := r.Lstat(core.MetaFileName); err != nil || !fi.Mode().IsRegular() {
 		return nil
 	}
@@ -120,10 +176,21 @@ func (l *Layer) loadMeta() {
 	if b == nil {
 		return
 	}
+	l.base = decodeMeta(b)
+	for p, o := range l.base {
+		oc := *o
+		l.over[p] = &oc
+	}
+}
+
+// decodeMeta is the sidecar b as a path-keyed map.
+func decodeMeta(b []byte) map[string]*core.Override {
+	m := map[string]*core.Override{}
 	core.DecodeMeta(b, func(p string, o core.Override) {
 		oc := o
-		l.over[p] = &oc
+		m[p] = &oc
 	})
+	return m
 }
 
 func split(p string) []string {

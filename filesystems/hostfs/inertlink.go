@@ -70,3 +70,9 @@ func symlinkTarget(inert bool, t string) (string, error) {
 	}
 	return hostTarget(t)
 }
+
+// live is whether a host symlink holding h is one host code follows by a
+// relative target: not folded, not absolute.
+func live(h string) bool {
+	return guestTarget(h) == h && !strings.HasPrefix(h, "/")
+}

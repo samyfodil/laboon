@@ -72,6 +72,12 @@ func (fs *LinuxFS) statH(h *hostHandle) (os.FileInfo, error) {
 }
 
 func (fs *LinuxFS) readlinkH(h *hostHandle) (string, error) {
+	s, err := fs.hostReadlinkH(h)
+	return guestTarget(s), err
+}
+
+// hostReadlinkH is what the symlink h holds on the host.
+func (fs *LinuxFS) hostReadlinkH(h *hostHandle) (string, error) {
 	for n := 256; ; n *= 2 {
 		b := make([]byte, n)
 		m, err := unix.Readlinkat(h.fd, "", b)
@@ -79,7 +85,7 @@ func (fs *LinuxFS) readlinkH(h *hostHandle) (string, error) {
 			return "", err
 		}
 		if m < n {
-			return guestTarget(string(b[:m])), nil
+			return string(b[:m]), nil
 		}
 	}
 }
@@ -341,4 +347,14 @@ func (fs *LinuxFS) linkAt(target, dir *hostHandle, name string) error {
 		return err
 	}
 	return unix.EPERM
+}
+
+func (fs *LinuxFS) liveLink(p string) (string, bool, error) {
+	h, err := fs.hostReadlink(p)
+	return h, live(h), err
+}
+
+func (fs *LinuxFS) liveLinkH(hd *hostHandle) (string, bool, error) {
+	h, err := fs.hostReadlinkH(hd)
+	return h, live(h), err
 }
