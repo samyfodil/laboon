@@ -193,7 +193,7 @@ func (d *DiskFS) unlinked(p string) {
 func (d *DiskFS) moved(from, to string) {
 	var nms []*openName
 	for p, nm := range d.open.at {
-		if p == from || strings.HasPrefix(p, from+"/") {
+		if atOrBelow(p, from) {
 			delete(d.open.at, p)
 			nms = append(nms, nm)
 		}
@@ -363,12 +363,28 @@ func (d *DiskFS) Rename(fromDir core.Node, from string, toDir core.Node, to stri
 	d.mu.Lock()
 	d.unlinked(tp)
 	d.moved(fp, tp)
-	if o := d.over[fp]; o != nil {
-		delete(d.over, fp)
-		d.over[tp] = o
+	// What was at tp is replaced, and fp takes its records, and those of
+	// what is under it, to tp.
+	moved := map[string]*core.Override{}
+	for p, o := range d.over {
+		if atOrBelow(p, tp) {
+			delete(d.over, p)
+		}
+		if atOrBelow(p, fp) {
+			moved[tp+p[len(fp):]] = o
+			delete(d.over, p)
+		}
+	}
+	for p, o := range moved {
+		d.over[p] = o
 	}
 	d.mu.Unlock()
 	return nil
+}
+
+// atOrBelow reports whether p is dir or a path below it.
+func atOrBelow(p, dir string) bool {
+	return p == dir || strings.HasPrefix(p, dir+"/")
 }
 
 func (n *diskNode) ID() core.NodeID { return n.id }
