@@ -421,6 +421,15 @@ fn fsPrefixed(ip: [*]const u8) bool {
     return false;
 }
 
+// resumeTp gives the thread its FS base back on its way back from a
+// syscall, where a wait most often rescheduled it: an %fs access the
+// rewriter left then runs without faulting for it (fsFault), whose
+// exception frame would land in the guest's red zone.
+pub fn resumeTp() void {
+    const tp = tebLoad(SLOT_TP);
+    if (tp != 0 and rdfsbase() != tp) wrfsbase(tp);
+}
+
 fn fsFault(c: *win.CONTEXT) bool {
     const tp = tebLoad(SLOT_TP);
     if (tp == 0 or rdfsbase() == tp) return false;

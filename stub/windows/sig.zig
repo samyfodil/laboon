@@ -695,6 +695,7 @@ fn isRestart(r: u64) bool {
 // what is pending (never returning, via continueWith) or returns r for the
 // fast path. null is never returned: a restart re-issues the syscall itself.
 pub fn afterSyscall(t: *const Trap, r: u64) u64 {
+    A.resumeTp();
     const s = tl();
     if (!s.ready) return r;
     if (@as(i64, @bitCast(r)) == -EPIPE and A.epipeRaises(t)) raiseSelf(SIGPIPE, SI_USER);
