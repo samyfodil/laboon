@@ -34,6 +34,7 @@ const HostONonblock = unix.O_NONBLOCK
 
 type LinuxFS struct {
 	rootAbs string
+	rootAt  string // rootAbs as it resolved when the backend was made (resolvedRoot)
 	mu      sync.Mutex
 	root    atomic.Pointer[rootDir]
 	inert   bool // the guest's symlinks keep their targets folded (inertlink.go)
@@ -43,13 +44,13 @@ type LinuxFS struct {
 func (fs *LinuxFS) keepLinks() { fs.inert = true }
 
 func NewHostFS(rootAbs, upperAbs, workAbs string) HostFS {
-	return newCachedFS(&LinuxFS{rootAbs: rootAbs}, rootAbs, upperAbs)
+	return newCachedFS(&LinuxFS{rootAbs: rootAbs, rootAt: resolvedRoot(rootAbs)}, rootAbs, upperAbs)
 }
 
 // NewRawHostFS is a host backend confined to root but without the overlay cache,
 // for a writable bind whose directory changes under us (the cache assumes an
 // immutable lower layer).
-func NewRawHostFS(root string) HostFS { return &LinuxFS{rootAbs: root} }
+func NewRawHostFS(root string) HostFS { return &LinuxFS{rootAbs: root, rootAt: resolvedRoot(root)} }
 
 // HostPath is the host path of resolved guest path gp under root.
 func HostPath(root, gp string) string { return joinClean(root, gp) }
@@ -65,7 +66,7 @@ func (fs *LinuxFS) rootFd() (int, bool) {
 	if r := fs.root.Load(); r != nil {
 		return r.fd, true
 	}
-	fd, err := unix.Openat2(unix.AT_FDCWD, fs.rootAbs, &unix.OpenHow{Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS})
+	fd, err := unix.Openat2(unix.AT_FDCWD, fs.rootAt, &unix.OpenHow{Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS})
 	if err != nil {
 		return 0, false
 	}

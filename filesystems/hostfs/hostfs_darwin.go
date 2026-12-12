@@ -37,6 +37,7 @@ const HostONonblock = unix.O_NONBLOCK
 // DarwinFS is the darwin HostFS.
 type DarwinFS struct {
 	rootAbs, workAbs string
+	rootAt           string // rootAbs as it resolved when the backend was made (resolvedRoot)
 	mu               sync.Mutex
 	root             atomic.Pointer[rootDir]
 	inert            bool // the guest's symlinks keep their targets folded (inertlink.go)
@@ -46,11 +47,11 @@ type DarwinFS struct {
 func (fs *DarwinFS) keepLinks() { fs.inert = true }
 
 func NewHostFS(rootAbs, upperAbs, workAbs string) HostFS {
-	return newCachedFS(&DarwinFS{rootAbs: rootAbs, workAbs: workAbs}, rootAbs, upperAbs)
+	return newCachedFS(&DarwinFS{rootAbs: rootAbs, rootAt: resolvedRoot(rootAbs), workAbs: workAbs}, rootAbs, upperAbs)
 }
 
 // NewRawHostFS is an uncached host backend confined to root (see the linux note).
-func NewRawHostFS(root string) HostFS { return &DarwinFS{rootAbs: root} }
+func NewRawHostFS(root string) HostFS { return &DarwinFS{rootAbs: root, rootAt: resolvedRoot(root)} }
 
 // HostPath is the host path of resolved guest path gp under root.
 func HostPath(root, gp string) string { return joinClean(root, gp) }
@@ -144,7 +145,7 @@ func (fs *DarwinFS) rootFd() (int, bool) {
 	if r := fs.root.Load(); r != nil {
 		return r.fd, true
 	}
-	fd, err := unix.Open(fs.rootAbs, unix.O_SEARCH|unix.O_DIRECTORY|unix.O_CLOEXEC|fs.oAny(), 0)
+	fd, err := unix.Open(fs.rootAt, unix.O_SEARCH|unix.O_DIRECTORY|unix.O_CLOEXEC|fs.oAny(), 0)
 	if err != nil {
 		return 0, false
 	}
