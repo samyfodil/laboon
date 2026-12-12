@@ -96,6 +96,7 @@ type dsock struct {
 	closed   bool
 	virt     bool   // always false: the virtual network is served by loop sockets here (vscope)
 	loop     bool   // an INET socket of a run without networking, or of a run's own loopback (loopnet_windows.go)
+	relay    bool   // a loop socket the supervisor holds: its end of a published connection (publish_windows.go)
 	vscope   bool   // a loop socket bound to an address of the run's virtual network, in its run-wide table
 	lo       bool   // a host INET socket bound to a wildcard, its port held on the run's own loopback too (loopClaim)
 	netns    int32  // a loop socket's network namespace
@@ -464,6 +465,7 @@ func (s *dsock) close() {
 	if s.syn != nil {
 		s.syn.stop()
 	}
+	unread := s.rx.n > 0
 	rel := s.rx.drop()
 	if s.key != nil && n.names[s.key] == s {
 		delete(n.names, s.key)
@@ -479,6 +481,9 @@ func (s *dsock) close() {
 	if p := s.pair; p != nil && p.pair == s {
 		p.peerGone = true
 		p.rx.eof = true
+		if p.relay && (s.linger0 || unread) {
+			p.rx.err = lxECONNRESET // closed as Linux resets a TCP connection
+		}
 		n.changed(p)
 	}
 	ln, pc, conn := s.ln, s.pc, s.conn

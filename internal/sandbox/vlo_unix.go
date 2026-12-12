@@ -398,13 +398,14 @@ func (g *dguest) vloAccepted(d *dfile, nfd int) *dfile {
 	nd.sk.virt, nd.sk.netns = true, g.netns()
 	nd.sk.nsRef.set(g.dfs, nd.sk.netns)
 	c, dst := vkey{ip: 127<<24 | 1, port: d.sk.vk.port}, vkey{ip: 127<<24 | 1, port: d.sk.vk.port}
-	if src, to, ok := g.netState().vpeer(nfd, nd.sk.netns); ok {
-		c = src
-		if to.port != 0 {
-			dst = to
+	if vc, ok := g.netState().vpeer(nfd, nd.sk.netns); ok {
+		c = vc.src
+		if vc.dst.port != 0 {
+			dst = vc.dst
 		} else {
 			dst.v6 = c.v6
 		}
+		nd.sk.pub = vc.pub
 	}
 	nd.sk.name = vName(d.sk.family, dst.ip, dst.port, dst.v6)
 	nd.sk.peer = vName(d.sk.family, c.ip, c.port, c.v6)

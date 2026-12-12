@@ -232,10 +232,14 @@ func Dir(root string) core.FileSystem {
 }
 
 // RootfsDir is Dir over a root laboon laid out itself, such as a build stage's
-// root: what its host files cannot hold (a symlink kept as a placeholder file,
-// a guest mode or owner) is read from the root's sidecar, as for a guest root.
+// root or an image's: what its host files cannot hold (a symlink kept as a
+// placeholder file, a guest mode or owner) is read from the root's sidecar,
+// and from the <root>.lcmeta of an image unpacked for NTFS, as for a guest
+// root. The sidecar, which the guest's changes go to, wins.
 func RootfsDir(root string) core.FileSystem {
 	d := Dir(root).(*HostDirFS)
+	id := d.sidecarIDs()
+	rootEntries(root, func(p string, o core.Override) { d.applyMeta(id, p, o) })
 	d.LoadSidecar()
 	return d
 }
@@ -650,6 +654,64 @@ func (f *HostDirFS) linkH(dir, target *HostNode, name, p string) (core.Node, err
 	return f.handleNode(f.childPath(dir, name), h), nil
 }
 
+// CloneFile makes name in dir from spec sharing the blocks of src, a regular
+// file of f: FICLONE on Linux, clonefile on darwin, block cloning on ReFS. It
+// fails errors.ErrUnsupported, having made nothing, where the volume cannot
+// share them (ext4, NTFS).
+func (f *HostDirFS) CloneFile(dir core.Node, name string, spec core.CreateSpec, src core.Node) (core.Node, error) {
+	dn := dir.(*HostNode)
+	sn, ok := src.(*HostNode)
+	if !ok || sn.fs != f {
+		return nil, core.ErrCrossDevice
+	}
+	if spec.Kind != core.Reg || sn.kind != core.Reg {
+		return nil, syscall.EINVAL
+	}
+	defer f.changing(dn)()
+	p := path.Join(dn.p, name)
+	hm := uint32(core.HostMode(spec.Mode, false))
+	var n core.Node
+	var err error
+	if dn.ref != nil && sn.ref != nil {
+		n, err = f.cloneH(dn, sn, name, p, hm)
+	} else {
+		l := f.makingLock(p)
+		l.Lock()
+		defer l.Unlock()
+		hp, r := f.cpath(dn, name)
+		if err = f.h.hClone(f.npath(sn), hp, hm); err == nil {
+			n, err = f.nodeVia(p, r)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	f.record(n.ID(), spec)
+	return n, nil
+}
+
+func (f *HostDirFS) cloneH(dir, src *HostNode, name, p string, hm uint32) (core.Node, error) {
+	d, err := dir.handle()
+	if err != nil {
+		return nil, err
+	}
+	defer d.unref()
+	s, err := src.handle()
+	if err != nil {
+		return nil, err
+	}
+	defer s.unref()
+	l := makingLockH(d, name)
+	l.Lock()
+	defer l.Unlock()
+	h, err := f.inDir(d, func() error { return f.hh.cloneAt(s, d, name, hm) }, name)
+	if err != nil {
+		return nil, err
+	}
+	defer h.unref()
+	return f.handleNode(f.childPath(dir, name), h), nil
+}
+
 func (f *HostDirFS) Remove(dir core.Node, name string, isDir bool) error {
 	dn := dir.(*HostNode)
 	if hiddenAt(dn, name) {
@@ -886,10 +948,13 @@ func applyMeta(a *core.Attr, meta *core.MetaStore, id core.NodeID) {
 		return
 	}
 	a.Uid, a.Gid = 0, 0
-	o, ok := meta.Get(id)
-	if !ok {
-		return
+	if o, ok := meta.Get(id); ok {
+		applyOverride(a, &o)
 	}
+}
+
+// applyOverride sets in a the guest metadata o records.
+func applyOverride(a *core.Attr, o *core.Override) {
 	if o.HasMode {
 		a.Mode = o.Mode
 	}
@@ -1256,23 +1321,26 @@ func (f *HostDirFS) LoadSidecar() {
 	f.base = decodeMeta(b)
 	f.baseMu.Unlock()
 	id := f.sidecarIDs()
-	core.DecodeMeta(b, func(p string, o core.Override) {
-		n, ok := id(p)
-		if !ok {
-			return
+	core.DecodeMeta(b, func(p string, o core.Override) { f.applyMeta(id, p, o) })
+}
+
+// applyMeta keeps o, read from a sidecar, for the file at guest path p.
+func (f *HostDirFS) applyMeta(id func(string) (core.NodeID, bool), p string, o core.Override) {
+	n, ok := id(p)
+	if !ok {
+		return
+	}
+	if o.Special && o.Kind == core.Symlink {
+		// A placeholder holding a symlink's target, where the host keeps no
+		// symlinks: the host backend types it, and serves it as one.
+		if t, ok := f.h.(interface{ hTypeSymlink(core.NodeID) }); ok {
+			t.hTypeSymlink(n)
+			o.Special, o.Kind = false, 0
 		}
-		if o.Special && o.Kind == core.Symlink {
-			// A placeholder holding a symlink's target, where the host keeps no
-			// symlinks: the host backend types it, and serves it as one.
-			if t, ok := f.h.(interface{ hTypeSymlink(core.NodeID) }); ok {
-				t.hTypeSymlink(n)
-				o.Special, o.Kind = false, 0
-			}
-		}
-		if !o.Empty() {
-			f.meta.Update(n, func(d *core.Override) { *d = o })
-		}
-	})
+	}
+	if !o.Empty() {
+		f.meta.Update(n, func(d *core.Override) { *d = o })
+	}
 }
 
 // idLister is a HostFS that finds the identities of many names in a tree more

@@ -154,8 +154,12 @@ func (n *dnet) vsource(netns int32, dst uint32, v6 bool) (uint32, bool) {
 }
 
 // vconn is what a connecting vnet stream records for its accept: the address
-// it connects from and the one it connects to.
-type vconn struct{ src, dst vkey }
+// it connects from and the one it connects to, and for a published
+// connection what its relay and the guest's socket share.
+type vconn struct {
+	src, dst vkey
+	pub      *pubLink
+}
 
 // scopeOf maps a bind/connect address to its registry scope and key-ip, or
 // ok=false if the address is off loopback, the virtual network and the
@@ -582,6 +586,9 @@ func (g *dguest) vlisten(d *dfile, backlog int) int64 {
 	sk.mu.Lock()
 	sk.listening = true
 	sk.mu.Unlock()
+	n.mu.Lock()
+	n.vroomed()
+	n.mu.Unlock()
 	return 0
 }
 
@@ -1517,16 +1524,17 @@ func (g *dguest) vaccept(listener *dfile, nfd int) *dfile {
 	// path (a connecting socket binds its vnet address before it connects). If the
 	// client bound no vnet path, fall back to a plausible peer on the same scope.
 	c := vkey{ip: 127<<24 | 1, port: k.port}
-	src, dst, ok := g.netState().vpeer(nfd, listener.sk.netns)
+	vc, ok := g.netState().vpeer(nfd, listener.sk.netns)
 	if ok {
-		c = src
+		c = vc.src
 	} else if k.scope == vnetGlobal {
 		c.ip = 0 // an unidentified client on the virtual network
 	}
 	nd.sk.peer = vName(fam, c.ip, c.port, c.v6)
-	if dst.port != 0 {
+	if dst := vc.dst; dst.port != 0 {
 		nd.sk.name = vName(fam, dst.ip, dst.port, dst.v6) // the address the client connected to
 	}
+	nd.sk.pub = vc.pub
 	return nd
 }
 
@@ -1536,36 +1544,33 @@ func (g *dguest) vaccept(listener *dfile, nfd int) *dfile {
 // (vconns). For a client that recorded none, the address its path names, and
 // no destination (dst.port 0); a client on a wildcard connected from the
 // loopback in netns, else from its namespace's address on the virtual
-// network. ok is false when the client bound no such path.
-func (n *dnet) vpeer(nfd int, netns int32) (src, dst vkey, ok bool) {
+// network. ok is false when the client bound no such path. The accept took
+// a connection off the listener's queue, which wakes a published connection
+// waiting for room there.
+func (n *dnet) vpeer(nfd int, netns int32) (c vconn, ok bool) {
 	sa, err := unix.Getpeername(nfd)
-	if err != nil {
-		return vkey{}, vkey{}, false
-	}
-	ua, is := sa.(*unix.SockaddrUnix)
-	if !is || ua.Name == "" {
-		return vkey{}, vkey{}, false
-	}
 	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.vroomed()
+	ua, is := sa.(*unix.SockaddrUnix)
+	if err != nil || !is || ua.Name == "" {
+		return vconn{}, false
+	}
 	for path, c := range n.vconns {
 		if filepath.Base(path) == filepath.Base(ua.Name) {
 			delete(n.vconns, path)
-			n.mu.Unlock()
-			return c.src, c.dst, true
+			return c, true
 		}
 	}
-	n.mu.Unlock()
 	k, ok := vPathAddr(ua.Name, "vnet")
 	if ok && k.ip == 0 {
 		k.ip = 127<<24 | 1
 		if k.scope != netns {
 			k.v6 = false
-			n.mu.Lock()
 			if a, has := n.netnsAddr(k.scope); has {
 				k.ip = a
 			}
-			n.mu.Unlock()
 		}
 	}
-	return k, vkey{}, ok
+	return vconn{src: k}, ok
 }

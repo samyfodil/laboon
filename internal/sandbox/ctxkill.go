@@ -32,6 +32,8 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 		}
 	}
 	k := watchCtx(ctx, ending)
+	cfg.pub = startPublish(cfg.Publish)
+	defer cfg.pub.close()
 	code, err := runSandbox(prog, cfg, k)
 	return k.result(code, err)
 }

@@ -22,8 +22,22 @@ allowlist does not. The host's loopback is never reachable. A denied connect or
 send fails with `EPERM`, as a host firewall's does, so it is not mistaken for a
 closed port.
 
-`WithNoNet()` removes loopback too when `WithNet` is absent. The current Windows
-exception is that guest `AF_INET` sockets require `WithNet`, even for loopback.
+`WithPublish(hostAddr, guestPort)` publishes a guest TCP port on a host
+address, as `docker run -p 127.0.0.1:8080:80` does, with or without
+`WithNet`: laboon listens on `hostAddr` for the length of the run and relays
+each connection to whatever the guest listens on at `guestPort` in its first
+network namespace, on `127.0.0.1`, else `::1` (a wildcard listener of either
+family takes it). The guest accepts the connection as one from its own
+loopback, at an ephemeral port, on a socket of its loopback, never a host
+socket; the supervisor relays it. Port 0 picks a
+free host port, which `Process.Published` reports once `Start` returns. A
+connection that finds no listener in the guest is reset, as Docker's proxy
+ends one it has nowhere to forward. Publishing is inbound only and gives the
+guest no egress. Any host address can be published on: loopback keeps the
+server to the host, a wildcard such as `0.0.0.0` opens it to the network.
+UDP is not published.
+
+`WithNoNet()` removes loopback too when `WithNet` is absent.
 
 ## Filesystem
 

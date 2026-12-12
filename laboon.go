@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"path"
 	"strings"
@@ -55,6 +57,9 @@ func Run(ctx context.Context, program string, opts ...Option) (int, error) {
 		return 0, errIdleRun
 	}
 	prog, cfg, err := programConfig(program, o)
+	if err == nil {
+		err = o.listen(&cfg)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -75,6 +80,9 @@ func RunImage(ctx context.Context, ref string, opts ...Option) (int, error) {
 		return 0, errIdleRun
 	}
 	prog, cfg, err := imageRun(ctx, ref, o)
+	if err == nil {
+		err = o.listen(&cfg)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -86,6 +94,7 @@ func RunImage(ctx context.Context, ref string, opts ...Option) (int, error) {
 type Process struct {
 	cancel  context.CancelFunc
 	control *sandbox.Control
+	pubs    []sandbox.Publish
 	ex      *sandbox.Exec // an exec's; nil for a run
 	base    *execBase     // what an exec in an idle run starts from; nil for a run that is not idle
 	started chan struct{}
@@ -108,7 +117,11 @@ type execBase struct {
 // With WithIdle the program is not run: it only makes the root of a run
 // with none, as Run's does.
 func Start(ctx context.Context, program string, opts ...Option) (*Process, error) {
-	prog, cfg, err := programConfig(program, newOptions(opts))
+	o := newOptions(opts)
+	prog, cfg, err := programConfig(program, o)
+	if err == nil {
+		err = o.listen(&cfg)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -120,7 +133,11 @@ func Start(ctx context.Context, program string, opts ...Option) (*Process, error
 // returned here. With WithIdle the container runs neither its ENTRYPOINT nor
 // its CMD.
 func StartImage(ctx context.Context, ref string, opts ...Option) (*Process, error) {
-	prog, cfg, err := imageRun(ctx, ref, newOptions(opts))
+	o := newOptions(opts)
+	prog, cfg, err := imageRun(ctx, ref, o)
+	if err == nil {
+		err = o.listen(&cfg)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -131,7 +148,7 @@ func start(ctx context.Context, prog string, cfg sandbox.Config) *Process {
 	ctx, cancel := context.WithCancel(ctx)
 	ctrl := &sandbox.Control{}
 	cfg.Control = ctrl
-	p := &Process{cancel: cancel, control: ctrl, started: make(chan struct{}), done: make(chan struct{})}
+	p := &Process{cancel: cancel, control: ctrl, pubs: cfg.Publish, started: make(chan struct{}), done: make(chan struct{})}
 	if cfg.Idle {
 		root, _ := sandbox.HostRootPath(cfg.RootFS)
 		if root == "" {
@@ -197,6 +214,20 @@ func (p *Process) Pid() int {
 		return p.ex.Pid()
 	}
 	return p.control.Pid()
+}
+
+// Published is where WithPublish published guestPort: the host addresses
+// listened on, in the order of the options, each with the port the host chose
+// for a port of 0. It is known from when Start returns, and nil for a port
+// not published.
+func (p *Process) Published(guestPort int) []netip.AddrPort {
+	var out []netip.AddrPort
+	for _, q := range p.pubs {
+		if int(q.Port) == guestPort {
+			out = append(out, q.Listener.Addr().(*net.TCPAddr).AddrPort())
+		}
+	}
+	return out
 }
 
 // Signal sends sig to the guest's init process (pid 1) as a signal it can
