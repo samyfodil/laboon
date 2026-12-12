@@ -65,6 +65,9 @@ type hardenFS struct {
 	confined   bool
 }
 
+// Persist persists the filesystem it hardens.
+func (h *hardenFS) Persist() error { return Persist(h.FileSystem) }
+
 func (h *hardenFS) Create(dir Node, name string, spec CreateSpec) (Node, error) {
 	switch spec.Kind {
 	case Symlink:

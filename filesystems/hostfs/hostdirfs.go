@@ -36,6 +36,8 @@ type HostDirFS struct {
 	// sidecar is set once the tree's guest metadata is read from its sidecar
 	// (LoadSidecar); Persist writes it back there. A host bind keeps none.
 	sidecar bool
+	baseMu  sync.Mutex
+	base    map[string]*core.Override // the sidecar as loaded or last persisted
 	// keepLinks is set for a tree shared with the host (Dir): no symlink the
 	// guest makes or moves there leads host code out of it (unmoor.go).
 	keepLinks bool
@@ -1250,6 +1252,9 @@ func (f *HostDirFS) LoadSidecar() {
 	if err != nil {
 		return
 	}
+	f.baseMu.Lock()
+	f.base = decodeMeta(b)
+	f.baseMu.Unlock()
 	id := f.sidecarIDs()
 	core.DecodeMeta(b, func(p string, o core.Override) {
 		n, ok := id(p)
@@ -1318,7 +1323,15 @@ func (f *HostDirFS) Persist() error {
 	if err := l.Persist(f.meta); err != nil {
 		return err
 	}
-	return l.SaveMeta()
+	f.baseMu.Lock()
+	defer f.baseMu.Unlock()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := l.saveFrom(f.base); err != nil {
+		return err
+	}
+	f.base = l.base
+	return nil
 }
 
 // ImageDir is the host directory fs presents as it is, when fs is a host
