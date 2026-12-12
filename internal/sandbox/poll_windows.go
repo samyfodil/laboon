@@ -57,7 +57,7 @@ func (s *dsock) pollMask() uint16 {
 		m |= lxPollErr
 	}
 	if s.state == skListening {
-		if len(s.backlog) > 0 || s.acceptE != 0 {
+		if len(s.backlog) > 0 {
 			m |= pollInSet
 		}
 		return m

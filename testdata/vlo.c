@@ -1,12 +1,15 @@
 // vlo: a run with networking has its own loopback, as a network namespace
-// has. A listener on a wildcard takes connections both from the run's own
-// loopback and from the network (the host connecting to its port), on one
-// port; a datagram socket on a wildcard receives from the run's loopback; and
-// a service on the host's 127.0.0.1 is out of reach.
-// Usage: vlo <port> <hostport>: listen on port, which the host connects to
-// once "ready" is printed; hostport is a host service's on 127.0.0.1.
+// has. A listener on a wildcard takes connections from the run's own
+// loopback, and none from the network (the host connecting to its port): what
+// listens stays in the run, as behind a NAT. A datagram socket on a wildcard
+// receives from the run's loopback; and a service on the host's 127.0.0.1 is
+// out of reach.
+// Usage: vlo <port> <hostport>: listen on port, which the host tries to
+// connect to once "ready" is printed, closing the guest's input after;
+// hostport is a host service's on 127.0.0.1.
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -68,9 +71,15 @@ int main(int argc, char **argv) {
 	waitpid(pid, &st, 0);
 	CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "the loopback client failed: %#x", st);
 
-	// From the network: the host connects to the port.
+	// From the network: nothing reaches it.
 	printf("ready\n");
-	takes(l, "host", NULL);
+	char in[16];
+	while (read(0, in, sizeof in) > 0)
+		;
+	fcntl(l, F_SETFL, O_NONBLOCK);
+	errno = 0;
+	int a = accept(l, NULL, NULL);
+	CHECK(a < 0 && errno == EAGAIN, "a connection from the network: %d %s", a, strerror(errno));
 	close(l);
 
 	// A datagram socket on a wildcard receives from the run's own loopback.

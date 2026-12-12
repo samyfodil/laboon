@@ -435,8 +435,8 @@ func TestVforkShare(t *testing.T) {
 
 // TestOwnLoopback: a run with networking has its own loopback, as a network
 // namespace has (testdata/vlo.c): a listener on a wildcard takes connections
-// from it and from the host on one port, a datagram socket on a wildcard
-// receives from it, and a service on the host's 127.0.0.1 is out of reach.
+// from it and none from the host, a datagram socket on a wildcard receives
+// from it, and a service on the host's 127.0.0.1 is out of reach.
 func TestOwnLoopback(t *testing.T) {
 	root, bin := guestRoot(t, "vlo")
 	svc, err := net.Listen("tcp", "127.0.0.1:0")
@@ -451,13 +451,14 @@ func TestOwnLoopback(t *testing.T) {
 	port := strconv.Itoa(free.Addr().(*net.TCPAddr).Port)
 	free.Close()
 	pr, pw := io.Pipe()
+	inR, inW := io.Pipe()
 	done := make(chan struct{})
 	var code int
 	var runErr error
 	go func() {
 		defer close(done)
 		args := []string{"vlo", port, strconv.Itoa(svc.Addr().(*net.TCPAddr).Port)}
-		code, runErr = Run(context.Background(), bin, Config{Args: args, Stdout: pw, Stderr: pw, RootFS: HostRoot(root), Net: true})
+		code, runErr = Run(context.Background(), bin, Config{Args: args, Stdin: inR, Stdout: pw, Stderr: pw, RootFS: HostRoot(root), Net: true})
 		pw.Close()
 	}()
 	var out strings.Builder
@@ -465,13 +466,11 @@ func TestOwnLoopback(t *testing.T) {
 	for sc.Scan() {
 		out.WriteString(sc.Text() + "\n")
 		if sc.Text() == "ready" {
-			c, err := net.Dial("tcp", "127.0.0.1:"+port)
-			if err != nil {
-				t.Errorf("the host's connect to the guest's listener: %v", err)
-				continue
+			if c, err := net.Dial("tcp", "127.0.0.1:"+port); err == nil {
+				c.Close()
+				t.Errorf("the host reached the guest's listener")
 			}
-			c.Write([]byte("host"))
-			c.Close()
+			inW.Close()
 		}
 	}
 	<-done

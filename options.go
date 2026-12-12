@@ -194,7 +194,9 @@ func WithMaxTasks(n int) Option {
 // Without it the guest has loopback only, as Linux has with no network. The
 // guest reaches public addresses only: private, CGNAT, link-local (cloud
 // metadata), multicast and the host's own addresses are refused with EPERM
-// unless WithAllowCIDRs covers them.
+// unless WithAllowCIDRs covers them. It is egress alone: what the guest binds
+// or listens on stays in the run, as behind a NAT, and the network reaches it
+// only through WithPublish.
 func WithNet() Option {
 	return func(o *options) { o.cfg.Net = true }
 }
