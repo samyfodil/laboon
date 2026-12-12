@@ -50,8 +50,7 @@ func (f *dirFS) node(p string) (core.Node, error) {
 	if err != nil {
 		return nil, &fs.PathError{Op: "lookup", Path: p, Err: fs.ErrNotExist}
 	}
-	id, _ := core.StatID(fi)
-	return &dirNode{fs: f, p: p, kind: kindOf2(fi), id: id}, nil
+	return &dirNode{fs: f, p: p, kind: kindOf2(fi), id: pathID(f.root, p, fi)}, nil
 }
 
 func (f *dirFS) Root() core.Node { n, _ := f.node(""); return n }

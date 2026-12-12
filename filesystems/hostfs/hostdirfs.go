@@ -1303,11 +1303,27 @@ func HostKind(fi os.FileInfo) core.Kind {
 func (f *HostDirFS) SetMeta(store *core.MetaStore) { f.meta = store }
 func (f *HostDirFS) SetConfine(b bool)             { f.confine = b }
 
+// A rootMetaHost is a HostFS that keeps a root's metadata beside it, as the
+// Windows host keeps an image's <root>.lcmeta: hRootMeta loads it into the
+// host's own tables, as for a run's root, and hands over its owners.
+type rootMetaHost interface {
+	hRootMeta(root string, own func(id core.NodeID, uid, gid uint32))
+}
+
 // LoadSidecar reads the metadata sidecar at the root of f's tree (the owners,
 // modes and special kinds an image's host files cannot hold) into f's store,
 // keyed by each file's identity as f's own nodes report it.
 func (f *HostDirFS) LoadSidecar() {
 	f.sidecar = true
+	f.loadSidecar()
+	if r, ok := f.h.(rootMetaHost); ok {
+		r.hRootMeta(f.root, func(id core.NodeID, uid, gid uint32) {
+			f.meta.Update(id, func(o *core.Override) { o.Uid, o.Gid, o.HasOwner = uid, gid, true })
+		})
+	}
+}
+
+func (f *HostDirFS) loadSidecar() {
 	h, err := f.h.hOpen(f.hp(core.MetaFileName), os.O_RDONLY, 0)
 	if err != nil {
 		return

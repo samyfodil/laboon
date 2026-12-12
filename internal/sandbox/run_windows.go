@@ -109,7 +109,6 @@ func runSandbox(prog string, cfg Config, ck *ctxKill) (int, error) {
 			prog = idleInit // the program makes the root; the init runs
 		}
 	}
-	seedLowerOwners(fs)
 
 	stdio, wait, err := stdioFiles(&cfg)
 	if err != nil {
