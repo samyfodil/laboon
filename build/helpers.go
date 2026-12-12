@@ -127,22 +127,7 @@ func applyChown(l *hostfs.Layer, uid, gid uint32) { l.SetOwnerAll(uid, gid) }
 // dstFSWrite creates name under dir with the given mode and writes data, using
 // the backend's bulk WriteFile when it offers one. For COPY/ADD heredoc bodies.
 func dstFSWrite(fsys core.FileSystem, dir core.Node, name string, mode uint32, data []byte) (core.Node, error) {
-	if wfs, ok := fsys.(core.WriteFileSystem); ok {
-		return wfs.WriteFile(dir, name, core.CreateSpec{Kind: core.Reg, Mode: mode}, data)
-	}
-	n, err := fsys.Create(dir, name, core.CreateSpec{Kind: core.Reg, Mode: mode})
-	if err != nil {
-		return nil, err
-	}
-	f, err := n.Open(os.O_WRONLY)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := f.WriteAt(data, 0); err != nil {
-		f.Close()
-		return nil, err
-	}
-	return n, f.Close()
+	return core.WriteFile(fsys, dir, name, core.CreateSpec{Kind: core.Reg, Mode: mode}, data)
 }
 
 // copyThroughVFS copies the source path src (resolved within srcNS) to the

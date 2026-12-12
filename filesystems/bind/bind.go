@@ -7,6 +7,7 @@ import (
 	"syscall"
 
 	. "github.com/samyfodil/laboon/core"
+	"github.com/samyfodil/laboon/filesystems/internal/pass"
 )
 
 // Bind presents the subtree rooted at root (a node of fs) as its own
@@ -25,18 +26,15 @@ type bindFS struct {
 // MNT_READONLY. The bind holds root for as long as it lives, as a mount pins
 // its root dentry: it stays the directory it was bound from, whatever is
 // renamed onto or away from that directory's name.
+//
+// It passes on every optional capability fs has. A bind's root is another
+// directory than fs's, so where fs versions its directories, the bind's
+// versions move on a change anywhere in fs.
 func Bind(fs FileSystem, root Node) FileSystem {
 	b := &bindFS{fs: fs, root: root}
 	runtime.AddCleanup(b, func(release func()) { release() }, Hold(root))
-	if IsReadOnly(fs) {
-		return readOnlyBind{b}
-	}
-	return b
+	return pass.Wrap(b, fs, IsReadOnly(fs), false)
 }
-
-type readOnlyBind struct{ *bindFS }
-
-func (readOnlyBind) ReadOnlyMount() {}
 
 func (b *bindFS) Root() Node                                 { return b.root }
 func (b *bindFS) Lookup(dir Node, name string) (Node, error) { return b.fs.Lookup(dir, name) }
@@ -57,9 +55,6 @@ func (b *bindFS) Rename(fromDir Node, from string, toDir Node, to string) error 
 // Unwrap is the filesystem the bind presents a subtree of.
 func (b *bindFS) Unwrap() FileSystem { return b.fs }
 
-// Persist persists the filesystem the subtree is part of.
-func (b *bindFS) Persist() error { return Persist(b.fs) }
-
 // The optional capabilities forward to fs, answering as an absent capability
 // would when fs lacks one.
 
@@ -73,6 +68,38 @@ func (b *bindFS) StatFS(n Node) (StatFS, error) {
 
 func (b *bindFS) Tmpfile(dir Node, spec CreateSpec) (Node, File, error) {
 	return Tmpfile(b.fs, dir, spec)
+}
+
+func (b *bindFS) WriteFile(dir Node, name string, spec CreateSpec, data []byte) (Node, error) {
+	return WriteFile(b.fs, dir, name, spec, data)
+}
+
+func (b *bindFS) LookupPath(dir Node, rel string) (Node, error) {
+	l, ok := b.fs.(PathLooker)
+	if !ok {
+		return nil, ErrStepwise
+	}
+	return l.LookupPath(dir, rel)
+}
+
+func (b *bindFS) Layer(n Node) (FileSystem, Node) {
+	l, ok := b.fs.(Layered)
+	if !ok {
+		return nil, nil
+	}
+	return l.Layer(n)
+}
+
+func (b *bindFS) Persist() error { return Persist(b.fs) }
+
+func (b *bindFS) Confined() bool {
+	c, ok := b.fs.(Confined)
+	return ok && c.Confined()
+}
+
+func (b *bindFS) LooseNames() bool {
+	l, ok := b.fs.(LooseNames)
+	return ok && l.LooseNames()
 }
 
 func (b *bindFS) RenameExchange(fromDir Node, from string, toDir Node, to string) error {
