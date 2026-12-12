@@ -130,6 +130,15 @@ func WithDir(dir string) Option {
 	return func(o *options) { o.cfg.Dir = dir }
 }
 
+// WithIdle starts a run that runs no program of its own, for Process.Exec
+// to run programs in: its pid 1 is an init that idles until the run is closed,
+// reaping the orphans given to it. Start's program still makes the root of a
+// run with none; StartImage runs neither the image's ENTRYPOINT nor its CMD.
+// It applies to Start and StartImage.
+func WithIdle() Option {
+	return func(o *options) { o.cfg.Idle = true }
+}
+
 // WithTrace logs one line per guest syscall to w.
 func WithTrace(w io.Writer) Option {
 	return func(o *options) { o.cfg.Trace = w }

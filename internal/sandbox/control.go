@@ -14,16 +14,18 @@ import (
 // the run is a safe no-op (ESRCH), never a use of freed state. The zero value is
 // ready; pass a *Control in Config.Control to receive the handle.
 type Control struct {
-	mu    sync.Mutex
-	pid   int                 // the leader the run ended with
-	pidOf func() int          // the leader now, while the run is up
-	send  func(sig int) error // nil until the guest starts and once it ends
-	up    chan struct{}       // closed once the guest starts; made on first use
+	mu     sync.Mutex
+	pid    int                 // the leader the run ended with
+	pidOf  func() int          // the leader now, while the run is up
+	send   func(sig int) error // nil until the guest starts and once it ends
+	spawns *spawner            // an idle run's, while it is up (Exec)
+	idle   bool                // the run was started idle
+	up     chan struct{}       // closed once the guest starts; made on first use
 }
 
-func (c *Control) publish(pidOf func() int, send func(int) error) {
+func (c *Control) publish(pidOf func() int, send func(int) error, spawns *spawner) {
 	c.mu.Lock()
-	c.pidOf, c.send = pidOf, send
+	c.pidOf, c.send, c.spawns, c.idle = pidOf, send, spawns, spawns != nil
 	if up := c.upLocked(); !isClosed(up) {
 		close(up)
 	}
@@ -54,13 +56,27 @@ func (c *Control) Started() <-chan struct{} {
 	return c.upLocked()
 }
 
+// ending tells an idle run's execs the run is ending, before its kill.
+func (c *Control) ending() {
+	c.mu.Lock()
+	sp := c.spawns
+	c.mu.Unlock()
+	if sp != nil {
+		sp.stop()
+	}
+}
+
 func (c *Control) revoke() {
 	c.mu.Lock()
 	if c.pidOf != nil {
 		c.pid, c.pidOf = c.pidOf(), nil
 	}
-	c.send = nil
+	sp := c.spawns
+	c.send, c.spawns = nil, nil
 	c.mu.Unlock()
+	if sp != nil {
+		sp.stop()
+	}
 }
 
 // Pid is the host process-group leader of the run, or 0 before it starts. It is
@@ -123,9 +139,14 @@ func (fs *dfs) signalGuest1(sig int) error {
 // one, so each Run adds only a one-line call. pidOf reports the run's host
 // leader.
 func publishControl(cfg Config, pidOf func() int, fs *dfs) {
-	if cfg.Control != nil {
-		cfg.Control.publish(pidOf, fs.signalGuest1)
+	if cfg.Control == nil {
+		return
 	}
+	var sp *spawner
+	if cfg.Idle {
+		sp = fs.spawns
+	}
+	cfg.Control.publish(pidOf, fs.signalGuest1, sp)
 }
 
 // initOspid is the host process the guest's init runs in now: an exec into a

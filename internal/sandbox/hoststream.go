@@ -17,14 +17,15 @@ import (
 // filesystem: the run's stdio pipe or the caller's own stdio stream, or a
 // pipe or device received over a host socket. Its bytes, readiness and
 // identity are the host descriptor's (d.f), which only this implementation
-// touches; a run's stdio reads also ask the stdin feed (stdioRead).
+// touches; a run's or an exec's stdio reads also ask the stdin feed
+// (stdioRead).
 type hostStreamOps struct{ streamOps }
 
 func (hostStreamOps) read(g *dguest, d *dfile, v [][2]uint64, ask int64) int64 {
 	if badLen(v) {
 		return sErr(lxEINVAL)
 	}
-	if d.stub < 0 {
+	if d.stub < 0 && d.feed == nil {
 		return g.readHost(d, v, min(iovTotal(v), ioChunk))
 	}
 	var total int64

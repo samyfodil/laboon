@@ -108,6 +108,8 @@ type dfs struct {
 	backSlot func(int) bool        // backs a slot's pages of the shared region, nil where they back themselves
 	hops     hopTable              // each stub process's host-op entry (Linux)
 	exited   map[int]chan struct{} // host pid -> closed once that stub process has ended (watchStub)
+	spawns   *spawner              // the programs an idle run's init forks (spawn.go)
+	idleRun  bool                  // Config.Idle: pid 1 is the idle init
 	nextPid  int
 	initNs   *pidns          // the host pid namespace (id 0, identity)
 	nextNsID int             // next pid-namespace id
@@ -187,6 +189,7 @@ func newDfs(rootFS core.FileSystem, upper string, disk uint64, mem []byte, done 
 		pt:       map[int]*pstate{},
 	}
 	fs.cond = sync.NewCond(&fs.mu)
+	fs.spawns = &spawner{fs: fs, live: map[*spawnReq]struct{}{}}
 	fs.cgroups = newCGStore(fs)
 	if disk > 0 {
 		fs.disk = quota.NewBudget(disk)
@@ -634,6 +637,7 @@ func (fs *dfs) ensureBinds(mounts []Mount) {
 }
 
 func (fs *dfs) close() {
+	fs.spawns.end()
 	fs.flushSharedMem() // write back and release the MAP_SHARED backings of non-host files
 	dropIPC(fs)
 	fs.closeDevices()
@@ -907,6 +911,7 @@ type dguest struct {
 	pdeath int                     // under dfs.mu: the signal its parent's death sends it (PR_SET_PDEATHSIG), Linux's task->pdeath_signal
 	nsp    atomic.Pointer[nsproxy] // its namespaces: shared with the tasks it made or was made with until one unshares
 	nsGone bool                    // under dfs.mu: it exited, and holds nsp no longer
+	spawn  *spawnReq               // an idle run's init: the program its next fork is (spawn.go)
 	traced atomic.Bool
 
 	shmMu   sync.Mutex
@@ -1224,7 +1229,7 @@ func (t *ftable) share() *ftable {
 
 func newDguest(fs *dfs, ch *hostChan, mem []byte, slot int, cfg Config) *dguest {
 	g := &dguest{dfs: fs, cfg: cfg, ch: ch, mem: mem, slot: slot, ft: newFtable(), pfs: newProcFs(), pi: fs.pst.boot}
-	fs.ipcCap = cfg.MaxBytes
+	fs.ipcCap, fs.idleRun = cfg.MaxBytes, cfg.Idle
 	cfg.pub.serve(fs)
 	n := &nsproxy{uts: &fs.uts, ipc: fs.rootIPC()}
 	fs.mu.Lock()
@@ -1265,7 +1270,13 @@ func (g *dguest) child(ch *hostChan, slot, pid int, ft *ftable) *dguest {
 // CLONE_FS, which shares them, so a chroot there reaches this process too.
 // cloneThread builds threads directly via child().
 func (g *dguest) fork(ch *hostChan, slot, pid int, flags uint64) *dguest {
-	c := g.child(ch, slot, pid, g.ft.clone())
+	var ft *ftable
+	if g.spawn != nil {
+		ft = g.spawn.table(g.ft)
+	} else {
+		ft = g.ft.clone()
+	}
+	c := g.child(ch, slot, pid, ft)
 	c.pi = g.pi.forked()
 	c.rseqReg = g.rseqReg
 	if g.pfs != nil && flags&cloneFs == 0 {

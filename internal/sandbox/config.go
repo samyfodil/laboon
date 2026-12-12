@@ -182,6 +182,11 @@ type Config struct {
 	// again on their next touch, as Linux reclaims its page cache. 0 uses
 	// DefaultPageCache.
 	PageCache int64
+	// Idle starts no program: pid 1 is an init that idles until the run is
+	// killed, reaping the orphans given to it, and Control.Exec runs programs
+	// in the run. The program a Run names still makes the root of a run with
+	// no RootFS; Args and User do not apply.
+	Idle bool
 	// Control, if set, receives a handle to the running guest: its host leader
 	// pid and a way to signal its init process (Control.Pid / Control.Signal),
 	// valid while the run is live.

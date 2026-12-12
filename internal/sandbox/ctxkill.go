@@ -21,7 +21,17 @@ const cancelCode = 128 + 9
 // context.Cause(ctx). A guest that exits before the kill lands reports its
 // own exit status.
 func Run(ctx context.Context, prog string, cfg Config) (int, error) {
-	k := watchCtx(ctx)
+	var ending func()
+	if cfg.Idle {
+		cfg = idleConfig(cfg)
+		if cfg.RootFS != nil {
+			prog = idleInit
+		}
+		if cfg.Control != nil {
+			ending = cfg.Control.ending
+		}
+	}
+	k := watchCtx(ctx, ending)
 	cfg.pub = startPublish(cfg.Publish)
 	defer cfg.pub.close()
 	code, err := runSandbox(prog, cfg, k)
@@ -30,8 +40,9 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 
 // ctxKill ends a run when its context ends, and records whether it did.
 type ctxKill struct {
-	ctx  context.Context
-	stop func() bool
+	ctx    context.Context
+	stop   func() bool
+	ending func() // before the kill: what an idle run's execs learn of it
 
 	mu      sync.Mutex
 	kill    func() // ends the run; nil until the run has a stub to end
@@ -40,8 +51,8 @@ type ctxKill struct {
 	settled bool   // the outcome is known; the context's end no longer counts
 }
 
-func watchCtx(ctx context.Context) *ctxKill {
-	k := &ctxKill{ctx: ctx}
+func watchCtx(ctx context.Context, ending func()) *ctxKill {
+	k := &ctxKill{ctx: ctx, ending: ending}
 	k.stop = context.AfterFunc(ctx, k.fire)
 	return k
 }
@@ -62,6 +73,9 @@ func (k *ctxKill) fire() {
 // end runs the kill under mu, so settle sees whether it ran.
 func (k *ctxKill) end() {
 	if k.kill != nil {
+		if k.ending != nil {
+			k.ending()
+		}
 		k.kill()
 		k.killed = true
 	}
