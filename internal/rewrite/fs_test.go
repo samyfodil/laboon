@@ -70,7 +70,7 @@ func TestPatchFSRun(t *testing.T) {
 		0x64, 0x4d, 0x8b, 0x36, // mov r14, fs:[r14]
 		0xc3,
 	}
-	for _, sites := range [][]FSSite{AnalyzeFS(code), AnalyzeEntriesFS(code, []int{0}, nil).FS} {
+	for _, sites := range [][]FSSite{AnalyzeFS(code), AnalyzeEntriesFS(code, []int{0}, nil, nil).FS} {
 		c := bytes.Clone(code)
 		if len(sites) != 1 || sites[0] != (FSSite{7, 4, 7, 0}) {
 			t.Fatalf("sites = %v", sites)
@@ -112,7 +112,7 @@ func TestPatchFSRipRun(t *testing.T) {
 	}
 	const vaddr, base = 0x401000, 0x300000
 	const got uint64 = vaddr + 7 + 0x1000
-	for _, sites := range [][]FSSite{AnalyzeFS(code), AnalyzeEntriesFS(code, []int{0}, nil).FS} {
+	for _, sites := range [][]FSSite{AnalyzeFS(code), AnalyzeEntriesFS(code, []int{0}, nil, nil).FS} {
 		c := bytes.Clone(code)
 		if len(sites) != 1 || sites[0] != (FSSite{7, 4, 7, 0}) {
 			t.Fatalf("sites = %v", sites)
@@ -152,7 +152,7 @@ func TestPatchFSCave(t *testing.T) {
 		0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, // padding
 		0xc3, // 21: ret
 	}
-	p := AnalyzeEntriesFS(code, []int{0}, nil)
+	p := AnalyzeEntriesFS(code, []int{0}, nil, nil)
 	if len(p.FS) != 1 || p.FS[0] != (FSSite{5, 4, 0, 8}) {
 		t.Fatalf("fs = %v", p.FS)
 	}
@@ -228,7 +228,7 @@ func TestFSGoBinary(t *testing.T) {
 				ents = append(ents, int(e-p.Vaddr))
 			}
 		}
-		plan := AnalyzeEntriesFS(code, ents, SegmentRanges(text, p.Vaddr, p.Filesz))
+		plan := AnalyzeEntriesFS(code, ents, SegmentRanges(text, p.Vaddr, p.Filesz), nil)
 		w := New(0x100000, plan.TrampBytes(), 0)
 		w.SegmentSlot(0x1678)
 		for _, a := range w.PatchFS(code, p.Vaddr, plan.FS) {
@@ -282,7 +282,7 @@ func TestDescentFS(t *testing.T) {
 		0x64, 0x8b, 0x03, // mov eax, fs:[rbx]
 		0xc3,
 	}
-	p := AnalyzeEntriesFS(code, []int{0}, nil)
+	p := AnalyzeEntriesFS(code, []int{0}, nil, nil)
 	if len(p.FS) != 2 || p.FS[0] != (FSSite{0, 9, 0, 0}) || p.FS[1] != (FSSite{20, 3, 0, 0}) {
 		t.Fatalf("descent fs = %v", p.FS)
 	}
