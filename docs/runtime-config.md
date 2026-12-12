@@ -13,7 +13,7 @@ func (p *Process) Mount(guest string, fs FileSystem) error
 func (p *Process) Unmount(guest string, flags UnmountFlags) error // UnmountDetach
 func (p *Process) Publish(hostAddr string, guestPort int) (netip.AddrPort, error)
 func (p *Process) Unpublish(at netip.AddrPort) error
-func (p *Process) SetEgress(e Egress) error // Egress{Domains, CIDRs, Ports}
+func (p *Process) SetEgress(opts ...Option) error // WithAllowDomains, WithAllowCIDRs, WithAllowPorts
 ```
 
 Each waits for the run to start (`Started`) and returns `ESRCH` once it has

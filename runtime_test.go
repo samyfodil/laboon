@@ -116,8 +116,11 @@ func TestProcessRuntimeErrors(t *testing.T) {
 	if got := do("read /nowhere/f"); got != "ENOENT" {
 		t.Fatalf("read: %q", got)
 	}
-	if err := p.SetEgress(Egress{CIDRs: []string{"10.0.0.0/8"}}); !errors.Is(err, ErrNoNet) {
+	if err := p.SetEgress(WithAllowCIDRs("10.0.0.0/8")); !errors.Is(err, ErrNoNet) {
 		t.Fatalf("SetEgress without WithNet: %v", err)
+	}
+	if err := p.SetEgress(WithAllowPorts(443), WithDir("/")); err == nil || errors.Is(err, ErrNoNet) {
+		t.Fatalf("SetEgress with an option that is not egress: %v", err)
 	}
 	var pe *fs.PathError
 	if err := p.Mount("/nowhere", NewMemFS()); !errors.As(err, &pe) || !errors.Is(err, fs.ErrNotExist) {
@@ -136,7 +139,7 @@ func TestProcessRuntimeErrors(t *testing.T) {
 	if _, err := p.Publish("127.0.0.1:0", 80); !errors.Is(err, syscall.ESRCH) {
 		t.Fatalf("Publish after the run: %v", err)
 	}
-	if err := p.SetEgress(Egress{}); !errors.Is(err, syscall.ESRCH) {
+	if err := p.SetEgress(); !errors.Is(err, syscall.ESRCH) {
 		t.Fatalf("SetEgress after the run: %v", err)
 	}
 }

@@ -1,8 +1,10 @@
 package laboon
 
 import (
+	"errors"
 	"net"
 	"net/netip"
+	"reflect"
 	"slices"
 
 	"github.com/samyfodil/laboon/internal/sandbox"
@@ -11,6 +13,8 @@ import (
 // ErrNoNet reports an egress change in a run that WithNet did not start.
 var ErrNoNet = sandbox.ErrNoNet
 
+var errNotEgress = errors.New("laboon: SetEgress takes only WithAllowDomains, WithAllowCIDRs and WithAllowPorts")
+
 // UnmountFlags change what Unmount does, as umount2(2)'s flags.
 type UnmountFlags int
 
@@ -18,15 +22,6 @@ type UnmountFlags int
 // goes at once, with the mounts on it, and what is open in it stays usable
 // until closed.
 const UnmountDetach UnmountFlags = 1
-
-// Egress is a run's outbound allowlist: the policy WithAllowDomains,
-// WithAllowCIDRs and WithAllowPorts set when the run starts. Empty fields
-// allow what WithNet allows alone.
-type Egress struct {
-	Domains []string // the domains, and their subdomains, the guest may resolve and connect to
-	CIDRs   []string // the networks it may connect to directly, internal ones included
-	Ports   []int    // the destination ports it may connect to
-}
 
 // runOf is the run p is or runs in.
 func (p *Process) runOf() *Process {
@@ -111,14 +106,25 @@ func (p *Process) Unpublish(at netip.AddrPort) error {
 	return nil
 }
 
-// SetEgress replaces the run's egress allowlist, which WithAllowDomains,
-// WithAllowCIDRs and WithAllowPorts set at its start, as a firewall rule change
-// does: each connection and DNS lookup the guest makes from then on is
-// decided by e, and connections already made stay. An address a lookup
-// resolved before stays reachable only while its name is still allowed. It
-// returns ErrNoNet for a run without WithNet, an error for a CIDR that does
-// not parse or a port out of range, which changes nothing, and ESRCH once the
-// run has ended. For an exec it changes its run's.
-func (p *Process) SetEgress(e Egress) error {
-	return p.up().control.SetEgress(e.Domains, e.CIDRs, e.Ports)
+// SetEgress replaces the run's egress allowlist with the one opts give, as
+// WithAllowDomains, WithAllowCIDRs and WithAllowPorts give it at the start:
+// no option leaves what WithNet allows alone. As a firewall rule change, it
+// decides each connection and DNS lookup the guest makes from then on, and
+// connections already made stay. An address a lookup resolved before stays
+// reachable only while its name is still allowed. It returns ErrNoNet for a
+// run without WithNet, and an error, changing nothing, for an option that is
+// not one of those three, a CIDR that does not parse or a port out of range;
+// ESRCH once the run has ended. For an exec it changes its run's.
+func (p *Process) SetEgress(opts ...Option) error {
+	var e options
+	for _, opt := range opts {
+		var one options
+		opt(&one)
+		one.cfg.AllowDomains, one.cfg.AllowCIDRs, one.cfg.AllowPorts = nil, nil, nil
+		if !reflect.DeepEqual(one, options{}) {
+			return errNotEgress
+		}
+		opt(&e)
+	}
+	return p.up().control.SetEgress(e.cfg.AllowDomains, e.cfg.AllowCIDRs, e.cfg.AllowPorts)
 }
