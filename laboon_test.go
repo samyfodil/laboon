@@ -26,7 +26,7 @@ func TestOptionsApply(t *testing.T) {
 		WithNet(), WithAllowDomains("a.com"), WithAllowDomains("b.com"),
 		WithAllowCIDRs("10.0.0.0/8"), WithAllowPorts(443, 80),
 		WithCache(c), WithNoRewrite(),
-		WithPull(), WithImageCacheDir("/cache"), WithMaxImageSize(1 << 20),
+		WithPull(), WithImageCacheDir("/cache"), WithMaxImageSize(1 << 20), WithImageSources("a.io/library", "b.io/lib"),
 		WithPlatform("linux/arm64"),
 	})
 	want := sandbox.Config{
@@ -42,7 +42,7 @@ func TestOptionsApply(t *testing.T) {
 	if !reflect.DeepEqual(o.cfg, want) {
 		t.Fatalf("cfg = %+v\nwant %+v", o.cfg, want)
 	}
-	if o.pull != (oci.Options{CacheDir: "/cache", MaxSize: 1 << 20, Refresh: true}) || o.platform != "linux/arm64" {
+	if !reflect.DeepEqual(o.pull, oci.Options{CacheDir: "/cache", MaxSize: 1 << 20, Refresh: true, Sources: []string{"a.io/library", "b.io/lib"}}) || o.platform != "linux/arm64" {
 		t.Fatalf("pull = %+v, platform %q", o.pull, o.platform)
 	}
 	o = newOptions([]Option{WithStdio(&in, &out, &errw)})

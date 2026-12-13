@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
 	"os"
 	"path"
 	"path/filepath"
@@ -36,6 +37,9 @@ type Image struct {
 	Digest string // config digest; identifies the unpacked contents
 	Root   string // rootfs directory
 	Config Config
+	// Source is the reference the image was pulled as: Ref, or Ref at one of
+	// Options.Sources. It is empty for an image Store placed.
+	Source string
 	img    v1.Image // the image's layers, for FS() -- composes without extraction
 }
 
@@ -60,6 +64,16 @@ type Options struct {
 	// Arch is the image's Linux architecture, "amd64" or "arm64". Empty
 	// means the host's: the sandbox runs guests of its own architecture.
 	Arch string
+	// Sources are where an official Docker Hub image named without a
+	// registry ("alpine:3.20", "library/alpine") is pulled from, tried in
+	// order. Each is a registry and path prefix standing for
+	// docker.io/library, such as "public.ecr.aws/docker/library" or
+	// "mirror.gcr.io/library". A source that fails for any reason passes the
+	// pull to the next. Whichever serves it, the image is cached under the
+	// ref asked for. Empty means Docker Hub alone; an image that names a
+	// registry, or a Docker Hub image that is not an official one, is pulled
+	// from where it names alone.
+	Sources []string
 }
 
 // Pull fetches ref for linux/<opt.Arch> and unpacks it, reusing a previous
@@ -88,12 +102,39 @@ func Pull(ctx context.Context, ref string, opt Options) (*Image, error) {
 			return out, nil
 		}
 	}
-	img, err := remote.Image(r,
-		remote.WithContext(ctx),
-		remote.WithAuthFromKeychain(authn.DefaultKeychain),
-		remote.WithPlatform(v1.Platform{OS: "linux", Architecture: arch}))
+	refs, err := sourceRefs(ref, r, opt.Sources)
 	if err != nil {
-		return nil, fmt.Errorf("pull %s: %w", ref, err)
+		return nil, err
+	}
+	var img v1.Image
+	var src name.Reference
+	var errs []error
+	for i, s := range refs {
+		ro := []remote.Option{
+			remote.WithContext(ctx),
+			remote.WithAuthFromKeychain(authn.DefaultKeychain),
+			remote.WithPlatform(v1.Platform{OS: "linux", Architecture: arch}),
+		}
+		if i < len(refs)-1 {
+			// A source that limits requests does so for a while: the next is
+			// asked at once rather than this one again.
+			ro = append(ro, remote.WithRetryStatusCodes(retryNotLimited...))
+		}
+		img, err = remote.Image(s, ro...)
+		if err == nil {
+			src = s
+			break
+		}
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("pull %s: %w", ref, err)
+		}
+		if len(refs) > 1 {
+			err = fmt.Errorf("%s: %w", s, err)
+		}
+		errs = append(errs, err)
+	}
+	if src == nil {
+		return nil, fmt.Errorf("pull %s: %w", ref, errors.Join(errs...))
 	}
 	cf, err := img.ConfigFile()
 	if err != nil {
@@ -102,7 +143,57 @@ func Pull(ctx context.Context, ref string, opt Options) (*Image, error) {
 	if cf.OS != "linux" || cf.Architecture != arch {
 		return nil, fmt.Errorf("%s is %s/%s, need linux/%s", ref, cf.OS, cf.Architecture, arch)
 	}
-	return store(dir, refFile, ref, refetchImage{img, ctx}, opt.MaxSize)
+	out, err := store(dir, refFile, ref, refetchImage{img, ctx}, opt.MaxSize)
+	if err != nil {
+		return nil, err
+	}
+	out.Source = src.String()
+	return out, writeAtomic(filepath.Join(dir, strings.TrimPrefix(out.Digest, "sha256:"), "source"), []byte(out.Source+"\n"))
+}
+
+// retryNotLimited is go-containerregistry's default retry status codes less
+// 429.
+var retryNotLimited = []int{
+	http.StatusRequestTimeout,
+	http.StatusInternalServerError,
+	http.StatusBadGateway,
+	http.StatusServiceUnavailable,
+	http.StatusGatewayTimeout,
+	499,
+	522,
+}
+
+// sourceRefs is where Pull looks for ref: at each source when ref names an
+// official Docker Hub image without a registry, else at ref alone.
+func sourceRefs(ref string, r name.Reference, sources []string) ([]name.Reference, error) {
+	if len(sources) == 0 || !official(ref) {
+		return []name.Reference{r}, nil
+	}
+	sep := ":"
+	if _, ok := r.(name.Digest); ok {
+		sep = "@"
+	}
+	repo := path.Base(r.Context().RepositoryStr())
+	out := make([]name.Reference, 0, len(sources))
+	for _, s := range sources {
+		sr, err := name.ParseReference(strings.TrimSuffix(s, "/") + "/" + repo + sep + r.Identifier())
+		if err != nil {
+			return nil, fmt.Errorf("image source %q: %w", s, err)
+		}
+		out = append(out, sr)
+	}
+	return out, nil
+}
+
+// official reports whether ref, as written, names an official Docker Hub
+// image without naming a registry: "alpine:3.20" or "library/alpine".
+func official(ref string) bool {
+	n, _, _ := strings.Cut(ref, "@")
+	first, rest, ok := strings.Cut(n, "/")
+	if !ok {
+		return true
+	}
+	return first == "library" && !strings.Contains(rest, "/")
 }
 
 // Store places a locally built image in the cache under ref, so laboon runs it
@@ -222,6 +313,9 @@ func local(dir, refFile, ref string) (*Image, error) {
 	out := &Image{Ref: ref, Digest: "sha256:" + h, Root: filepath.Join(dir, h, "rootfs")}
 	if err := json.Unmarshal(b, &out.Config); err != nil {
 		return nil, err
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, h, "source")); err == nil {
+		out.Source = strings.TrimSpace(string(b))
 	}
 	if im, err := loadLayoutImage(dir, h); err == nil {
 		out.img = im // the layers, for FS(); absent on a pre-layout cache entry

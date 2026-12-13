@@ -43,8 +43,10 @@ func buildCmd(args []string) {
 	fs.Var(&buildArgs, "build-arg", "set a build-time ARG as NAME=VALUE, or NAME to take it from the environment (repeatable)")
 	noCache := fs.Bool("no-cache", false, "do not reuse cached layers from previous builds")
 	cacheDir := fs.String("cache", "", "build layer cache directory (default: <user cache>/laboon/build)")
+	var sources mountList
+	fs.Var(&sources, "image-source", imageSourceUsage)
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: laboon build [-t name:tag] [-f Dockerfile] [-o image.tar] [--platform P] [--target stage] [--net] [--build-arg NAME=VALUE] [--no-cache] [context]")
+		fmt.Fprintln(os.Stderr, "usage: laboon build [-t name:tag] [-f Dockerfile] [-o image.tar] [--platform P] [--target stage] [--net] [--build-arg NAME=VALUE] [--image-source R] [--no-cache] [context]")
 		fs.PrintDefaults()
 	}
 	fs.Parse(args)
@@ -95,7 +97,7 @@ func buildCmd(args []string) {
 	plans := planCache()
 	h, err := build.Build(ctx, f, build.Options{
 		Context: ctxDir, Tag: *tag, Platform: *platform, Output: *out, Target: *target, Net: *net,
-		Store: true, BuildArgs: bargs, Cache: cache, Plans: plans, Stdout: os.Stderr, Stderr: os.Stderr,
+		Store: true, BuildArgs: bargs, Sources: imageSources(sources), Cache: cache, Plans: plans, Stdout: os.Stderr, Stderr: os.Stderr,
 	})
 	plans.Sync()
 	if err != nil {
@@ -103,6 +105,22 @@ func buildCmd(args []string) {
 		os.Exit(1)
 	}
 	fmt.Printf("built %s\n%s\nrun it: laboon -image %s\nwrote %s (docker load -i %s)\n", *tag, h, *tag, *out, *out)
+}
+
+// defaultImageSources is where the CLI pulls an official image named without a
+// registry: Docker Hub, then the copies of the official images AWS and Google
+// publish, so Docker Hub's anonymous pull limit does not stop a run.
+var defaultImageSources = []string{"docker.io/library", "public.ecr.aws/docker/library", "mirror.gcr.io/library"}
+
+const imageSourceUsage = "pull an official image named without a registry from this registry and path prefix, in place of docker.io/library (repeatable, tried in order; replaces the default: " +
+	"docker.io/library, public.ecr.aws/docker/library, mirror.gcr.io/library)"
+
+// imageSources is the -image-source list, or the default without one.
+func imageSources(l mountList) []string {
+	if len(l) == 0 {
+		return defaultImageSources
+	}
+	return l
 }
 
 // mountList collects repeated -mount/-v flags.
@@ -145,6 +163,8 @@ func main() {
 	var envVars mountList
 	flag.Var(&envVars, "env", "set a guest environment variable as KEY=VALUE (repeatable), on top of the image's environment")
 	flag.Var(&envVars, "e", "alias for -env")
+	var sources mountList
+	flag.Var(&sources, "image-source", "with -image: "+imageSourceUsage)
 	allowDomains := flag.String("allow-domains", "", "with -net: comma-separated egress allowlist; the sandbox resolves only these domains (and subdomains) and lets the guest connect only to the addresses it resolved")
 	allowCIDRs := flag.String("allow-cidrs", "", "with -net: comma-separated CIDR networks the guest may also connect to directly; the only way to reach private, link-local or the host's own addresses")
 	allowPorts := flag.String("allow-ports", "", "with -net: comma-separated destination ports the guest may connect to (others refused)")
@@ -267,6 +287,7 @@ func main() {
 		if flag.NArg() > 0 {
 			opts = append(opts, laboon.WithArgs(flag.Args()...))
 		}
+		opts = append(opts, laboon.WithImageSources(imageSources(sources)...))
 		p, err = laboon.StartImage(ctx, *image, opts...)
 	} else {
 		if flag.NArg() < 1 {
