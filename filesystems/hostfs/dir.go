@@ -75,6 +75,8 @@ func (l *Layer) ApplyTo(root string) error {
 		switch {
 		case base == core.MetaFileName:
 			return nil // internal sidecar
+		case name == core.SnapshotDir:
+			return filepath.SkipDir
 		case base == core.OpaqueMarker:
 			r.RemoveAll(filepath.FromSlash(parent))
 			dst.removeOverride(parent)

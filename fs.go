@@ -55,6 +55,12 @@ type (
 	// FileCloner is the optional capability of a FileSystem that makes a file
 	// share another's blocks (a reflink) where its volume can.
 	FileCloner = core.FileCloner
+	// Snapshotter is the optional capability of a FileSystem that gives a
+	// read-only, point-in-time view of itself, as a DiskFS does.
+	Snapshotter = core.Snapshotter
+	// Snapshot is a read-only, point-in-time FileSystem: an Overlay lower
+	// that stays as it was while the filesystem it was taken of changes.
+	Snapshot = core.Snapshot
 )
 
 // The kinds a Kind takes.
@@ -80,7 +86,9 @@ func NewDirFS(root string) FileSystem { return hostfs.NewDirFS(root) }
 
 // NewDiskFS presents the host directory root as a faithful writable FileSystem
 // (guest owner, sub-floor mode and special-node kind kept in a sidecar), the
-// on-disk writable top of a copy-on-write composition over an image.
+// on-disk writable top of a copy-on-write composition over an image. It is a
+// Snapshotter: its snapshot can be the lower of another Overlay while it
+// keeps changing.
 func NewDiskFS(root string) FileSystem { return hostfs.NewDiskFS(root) }
 
 // Overlay unions layers into one copy-on-write FileSystem (aufs/overlayfs style):

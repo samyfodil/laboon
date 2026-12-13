@@ -58,14 +58,17 @@ const (
 	// TmpfilePrefix starts the name a backend stages an unnamed file under,
 	// in its root, where the host cannot make one with no name.
 	TmpfilePrefix = ".lc-tmpfile-"
+	// SnapshotDir holds, in a DiskFS's root, what its snapshots still need of
+	// files changed since they were taken.
+	SnapshotDir = ".lc-snap"
 )
 
 // Internal reports whether a directory entry name is a vfs artifact — a whiteout
-// or opaque marker, the metadata sidecar, or a staged unnamed file — and so is part of neither the
-// guest-visible filesystem nor the image. A directory listing over a layer
-// directory filters these out.
+// or opaque marker, the metadata sidecar, a staged unnamed file, or snapshot
+// storage — and so is part of neither the guest-visible filesystem nor the
+// image. A directory listing over a layer directory filters these out.
 func Internal(name string) bool {
-	return name == MetaFileName || strings.HasPrefix(name, WhiteoutPrefix) || strings.HasPrefix(name, TmpfilePrefix)
+	return name == MetaFileName || name == SnapshotDir || strings.HasPrefix(name, WhiteoutPrefix) || strings.HasPrefix(name, TmpfilePrefix)
 }
 
 // ErrLoop is returned when a path meets too many symlinks, or a symlink the

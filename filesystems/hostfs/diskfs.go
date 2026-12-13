@@ -28,6 +28,15 @@ type DiskFS struct {
 	open openNames
 	over map[string]*core.Override
 	base map[string]*core.Override // the sidecar as loaded or last saved
+
+	// Snapshots (disksnap.go), and what is being written other than through
+	// a call to the DiskFS: files open for writing and those a shared writable
+	// mapping was made of, by host inode. Guarded by mu; keepMu orders the
+	// keeping of files for snapshots.
+	snaps   []*DiskSnapshot
+	wopen   map[uint64]int
+	wmapped map[uint64]bool
+	keepMu  sync.Mutex
 }
 
 // openNames are the names DiskFS's open files find their records under. Open
@@ -50,7 +59,7 @@ type openName struct {
 // loading any metadata sidecar it already holds.
 func NewDiskFS(root string) *DiskFS {
 	os.MkdirAll(root, 0o755)
-	d := &DiskFS{root: root, over: map[string]*core.Override{}, base: decodeMeta(readSidecar(root))}
+	d := &DiskFS{root: root, over: map[string]*core.Override{}, base: decodeMeta(readSidecar(root)), wopen: map[uint64]int{}, wmapped: map[uint64]bool{}}
 	for p, o := range d.base {
 		oc := *o
 		d.over[p] = &oc
@@ -223,6 +232,9 @@ type diskNode struct {
 
 func (d *DiskFS) node(p string) (core.Node, error) {
 	p = clean(p)
+	if reserved(p) {
+		return nil, core.NotExist("lookup", p)
+	}
 	fi, err := d.lstat(p)
 	if err != nil {
 		return nil, core.NotExist("lookup", p)
@@ -264,12 +276,20 @@ func (d *DiskFS) ReadDir(dir core.Node) ([]core.Dirent, error) {
 	if err != nil {
 		return nil, err
 	}
-	isMeta := func(name string) bool { return name == core.MetaFileName }
-	return dirents(d.root, dir.(*diskNode).p, ents, isMeta), nil
+	atRoot := clean(dir.(*diskNode).p) == ""
+	hide := func(name string) bool {
+		return name == core.MetaFileName || atRoot && name == core.SnapshotDir
+	}
+	return dirents(d.root, dir.(*diskNode).p, ents, hide), nil
 }
 
 func (d *DiskFS) Create(dir core.Node, name string, spec core.CreateSpec) (core.Node, error) {
 	p := path.Join(dir.(*diskNode).p, name)
+	if reserved(p) {
+		return nil, syscall.EPERM
+	}
+	d.open.mv.RLock()
+	defer d.open.mv.RUnlock()
 	err := d.at(p, func(r *os.Root, name string) error {
 		r.MkdirAll(filepath.Dir(name), 0o755)
 		switch spec.Kind {
@@ -306,6 +326,11 @@ func (d *DiskFS) CloneFile(dir core.Node, name string, spec core.CreateSpec, src
 		return nil, syscall.EINVAL
 	}
 	p := path.Join(dir.(*diskNode).p, name)
+	if reserved(p) {
+		return nil, syscall.EPERM
+	}
+	d.open.mv.RLock()
+	defer d.open.mv.RUnlock()
 	from := filepath.FromSlash(clean(sn.p))
 	if err := d.at(p, func(r *os.Root, name string) error {
 		return cloneIn(r, from, name, os.FileMode(core.HostMode(spec.Mode, false))&0o777)
@@ -318,6 +343,19 @@ func (d *DiskFS) CloneFile(dir core.Node, name string, spec core.CreateSpec, src
 
 func (d *DiskFS) WriteFile(dir core.Node, name string, spec core.CreateSpec, data []byte) (core.Node, error) {
 	p := path.Join(dir.(*diskNode).p, name)
+	if reserved(p) {
+		return nil, syscall.EPERM
+	}
+	d.open.mv.RLock()
+	defer d.open.mv.RUnlock()
+	// What is there is written over in place, or, if it is not a regular
+	// file, removed with everything below it.
+	if err := d.keep(p); err != nil {
+		return nil, err
+	}
+	if err := d.keepTree(p); err != nil {
+		return nil, err
+	}
 	if err := d.at(p, func(r *os.Root, name string) error {
 		r.MkdirAll(filepath.Dir(name), 0o755)
 		return writeRegular(r, name, data, os.FileMode(core.HostMode(spec.Mode, false))&0o777)
@@ -353,6 +391,11 @@ func (d *DiskFS) record(p string, spec core.CreateSpec) {
 
 func (d *DiskFS) Link(dir core.Node, name string, target core.Node) (core.Node, error) {
 	p := path.Join(dir.(*diskNode).p, name)
+	if reserved(p) {
+		return nil, syscall.EPERM
+	}
+	d.open.mv.RLock()
+	defer d.open.mv.RUnlock()
 	if err := d.at(p, func(r *os.Root, name string) error {
 		return r.Link(filepath.FromSlash(clean(target.(*diskNode).p)), name)
 	}); err != nil {
@@ -365,8 +408,14 @@ func (d *DiskFS) Remove(dir core.Node, name string, isDir bool) error {
 	p := clean(path.Join(dir.(*diskNode).p, name))
 	d.open.mv.Lock()
 	defer d.open.mv.Unlock()
-	if err := d.at(p, func(r *os.Root, name string) error { return r.Remove(name) }); err != nil {
+	moved, _, err := d.keepGone(p)
+	if err != nil {
 		return err
+	}
+	if !moved {
+		if err := d.at(p, func(r *os.Root, name string) error { return r.Remove(name) }); err != nil {
+			return err
+		}
 	}
 	d.mu.Lock()
 	d.unlinked(p)
@@ -378,17 +427,32 @@ func (d *DiskFS) Remove(dir core.Node, name string, isDir bool) error {
 func (d *DiskFS) Rename(fromDir core.Node, from string, toDir core.Node, to string) error {
 	fp := clean(path.Join(fromDir.(*diskNode).p, from))
 	tp := clean(path.Join(toDir.(*diskNode).p, to))
+	if reserved(fp) || reserved(tp) {
+		return syscall.EPERM
+	}
 	d.open.mv.Lock()
 	defer d.open.mv.Unlock()
+	undo := func() {}
+	if fp != tp {
+		_, u, err := d.keepGone(tp)
+		if err != nil {
+			return err
+		}
+		if u != nil {
+			undo = u
+		}
+	}
 	if err := d.at(tp, func(r *os.Root, name string) error {
 		return r.Rename(filepath.FromSlash(fp), name)
 	}); err != nil {
+		undo()
 		return err
 	}
 	if fp == tp {
 		return nil
 	}
 	d.mu.Lock()
+	d.renamed(fp, tp)
 	d.unlinked(tp)
 	d.moved(fp, tp)
 	// What was at tp is replaced, and fp takes its records, and those of
@@ -423,8 +487,24 @@ func (n *diskNode) Stat() (core.Attr, error) {
 	if err != nil {
 		return core.Attr{}, err
 	}
-	// The same attributes an open file's fstat reports (diskFile.Stat), so a
-	// path and a descriptor agree, as ldconfig's cache requires of them.
+	a := hostAttr(fi)
+	if a.Kind == core.Symlink {
+		t, _ := n.Readlink()
+		withTarget(&a, t)
+	}
+	n.fs.mu.Lock()
+	if o := n.fs.over[clean(n.p)]; o != nil {
+		applyOverride(&a, o)
+	}
+	n.fs.mu.Unlock()
+	return a, nil
+}
+
+// hostAttr is what a DiskFS reports of a host file from its lstat fi, before
+// its record and a symlink's target: the same attributes an open file's fstat
+// reports (diskFile.Stat), so a path and a descriptor agree, as ldconfig's
+// cache requires of them.
+func hostAttr(fi os.FileInfo) core.Attr {
 	var a core.Attr
 	if st, ok := StatOf(fi); ok {
 		a = attrFromHostStat(st)
@@ -439,20 +519,19 @@ func (n *diskNode) Stat() (core.Attr, error) {
 	if a.Nlink == 0 { // a host that carries no link count (NTFS via os.Lstat): a live file has at least one
 		a.Nlink = 1
 	}
-	if a.Kind == core.Symlink {
-		// Sized by its target, as Linux sizes one; an NTFS link reports 0.
-		a.Target, _ = n.Readlink()
-		a.Size = int64(len(a.Target))
-	}
-	n.fs.mu.Lock()
-	if o := n.fs.over[clean(n.p)]; o != nil {
-		applyOverride(&a, o)
-	}
-	n.fs.mu.Unlock()
-	return a, nil
+	return a
+}
+
+// withTarget gives a's symlink its target t, sized by it as Linux sizes one;
+// an NTFS link reports 0.
+func withTarget(a *core.Attr, t string) {
+	a.Target = t
+	a.Size = int64(len(t))
 }
 
 func (n *diskNode) SetAttr(u core.AttrUpdate) error {
+	n.fs.open.mv.RLock()
+	defer n.fs.open.mv.RUnlock()
 	if u.Mode != nil {
 		floored := uint32(core.HostMode(*u.Mode, n.kind == core.Dir)) & 0o7777
 		if err := n.fs.at(n.p, func(r *os.Root, name string) error {
@@ -496,6 +575,12 @@ func (n *diskNode) Readlink() (string, error) {
 func (n *diskNode) Open(flags int) (core.File, error) {
 	n.fs.open.mv.RLock()
 	defer n.fs.open.mv.RUnlock()
+	write := flags&(os.O_WRONLY|os.O_RDWR|os.O_TRUNC) != 0 && n.kind == core.Reg
+	if write {
+		if err := n.fs.keep(n.p); err != nil {
+			return nil, err
+		}
+	}
 	var f *os.File
 	err := n.fs.at(n.p, func(r *os.Root, name string) error {
 		var err error
@@ -505,7 +590,16 @@ func (n *diskNode) Open(flags int) (core.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return diskFile{hostFile: hostFile{File: f}, fs: n.fs, open: n.fs.opened(n.p), dir: n.kind == core.Dir}, nil
+	df := diskFile{hostFile: hostFile{File: f}, fs: n.fs, open: n.fs.opened(n.p), dir: n.kind == core.Dir}
+	if write {
+		if ino, _, ok := fileIdentOf(f); ok {
+			df.wino, df.w = ino, true
+			n.fs.mu.Lock()
+			n.fs.wopen[ino]++
+			n.fs.mu.Unlock()
+		}
+	}
+	return df, nil
 }
 
 // recorded reports whether u sets anything DiskFS records rather than the
@@ -523,6 +617,8 @@ type diskFile struct {
 	fs   *DiskFS
 	open *openName
 	dir  bool
+	w    bool   // opened for writing,
+	wino uint64 // the host inode it writes
 }
 
 func (f diskFile) Stat() (core.Info, error) {
@@ -541,6 +637,8 @@ func (f diskFile) Stat() (core.Info, error) {
 }
 
 func (f diskFile) SetAttr(u core.AttrUpdate) error {
+	f.fs.open.mv.RLock()
+	defer f.fs.open.mv.RUnlock()
 	if u.Mode != nil || u.Atime != nil || u.Mtime != nil {
 		if err := f.hostFile.SetAttr(core.AttrUpdate{Mode: u.Mode, Atime: u.Atime, Mtime: u.Mtime}); err != nil {
 			return err
@@ -566,6 +664,9 @@ func (f diskFile) Dup() (core.File, error) {
 	}
 	f.fs.mu.Lock()
 	f.open.refs++
+	if f.w {
+		f.fs.wopen[f.wino]++
+	}
 	f.fs.mu.Unlock()
 	f.hostFile = hostFile{File: h}
 	return f, nil
@@ -574,9 +675,28 @@ func (f diskFile) Dup() (core.File, error) {
 func (f diskFile) Close() error {
 	err := f.hostFile.Close()
 	if !errors.Is(err, os.ErrClosed) {
+		if f.w {
+			f.fs.mu.Lock()
+			if f.fs.wopen[f.wino]--; f.fs.wopen[f.wino] <= 0 {
+				delete(f.fs.wopen, f.wino)
+			}
+			f.fs.mu.Unlock()
+		}
 		f.fs.closed(f.open)
 	}
 	return err
+}
+
+// WithMapping marks a file a shared writable mapping is made of as written
+// from then on, since the mapping outlives the descriptor and writes past the
+// DiskFS: a snapshot taken later keeps it at once.
+func (f diskFile) WithMapping(write bool, fn func(obj core.MapObject) error) error {
+	if write && f.w {
+		f.fs.mu.Lock()
+		f.fs.wmapped[f.wino] = true
+		f.fs.mu.Unlock()
+	}
+	return f.hostFile.WithMapping(write, fn)
 }
 
 // lchtimesIn sets the times of the symlink name itself, opened relative to its

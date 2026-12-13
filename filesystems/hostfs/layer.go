@@ -701,8 +701,8 @@ func (l *Layer) Entries(p string) (entries []core.Entry, opaque, ok bool) {
 	for _, e := range ents {
 		name := e.Name()
 		switch {
-		case name == core.MetaFileName:
-			// internal sidecar, not a layer entry
+		case name == core.MetaFileName, name == core.SnapshotDir:
+			// internal sidecar or snapshot store, not a layer entry
 		case name == core.OpaqueMarker:
 			opaque = true
 		case strings.HasPrefix(name, core.WhiteoutPrefix):
