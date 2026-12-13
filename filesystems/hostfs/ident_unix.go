@@ -28,10 +28,11 @@ func (layerIdents) pathDevIno(_ string, fi os.FileInfo) (dev, ino uint64) {
 }
 
 // pathID is the identity of the file at slash path p below the host directory
-// root, which fi, its lstat, describes.
+// root, which fi, its lstat, describes: the identity an open file's fstat
+// reports, its device in Linux's encoding.
 func pathID(_, _ string, fi os.FileInfo) core.NodeID {
-	id, _ := core.StatID(fi)
-	return id
+	dev, ino := HostDevIno(fi)
+	return core.NodeID{Dev: dev, Ino: ino}
 }
 
 // hostSymlinks reports that a layer holds a symlink as a host symlink, and
