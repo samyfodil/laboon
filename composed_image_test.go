@@ -13,10 +13,10 @@ import (
 )
 
 // TestComposedImageRoot proves a root composed over a pulled image, as
-// Overlay(ReadOnly(RootfsDir(image)), upper) with a DiskFS upper, is the
-// image's root from the first run: its symlinks are links (alpine's /bin/sh),
-// the libraries one run copies into the upper the next loads, and a quota on
-// the upper caps it.
+// Overlay(ReadOnly(RootfsDir(image)), upper) with a DiskFS or MemFS upper, is
+// the image's root from the first run: its symlinks are links (alpine's
+// /bin/sh), the libraries one run copies into the upper the next loads, and a
+// quota on the upper caps it.
 func TestComposedImageRoot(t *testing.T) {
 	if os.Getenv("LABOON_NET_TESTS") == "" {
 		t.Skip("set LABOON_NET_TESTS=1 to pull from Docker Hub")
@@ -36,13 +36,18 @@ func TestComposedImageRoot(t *testing.T) {
 		return out.String()
 	}
 	const copyLibs = `mkdir /libs && cp /sbin/apk $(/lib/ld-musl-*.so.1 --list /sbin/apk 2>&1 | awk '/=>/{print $3}') /libs/`
-	t.Run("libraries", func(t *testing.T) {
-		root := Overlay(ReadOnly(hostfs.RootfsDir(img.Root)), NewDiskFS(t.TempDir()))
-		run(t, root, copyLibs)
-		if out := run(t, root, "LD_LIBRARY_PATH=/libs /libs/apk --version"); !strings.HasPrefix(out, "apk-tools ") {
-			t.Fatalf("apk over the libraries copied: %q", out)
-		}
-	})
+	for name, upper := range map[string]func() FileSystem{
+		"libraries":       func() FileSystem { return NewDiskFS(t.TempDir()) },
+		"libraries+memfs": NewMemFS,
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := Overlay(ReadOnly(hostfs.RootfsDir(img.Root)), upper())
+			run(t, root, copyLibs)
+			if out := run(t, root, "LD_LIBRARY_PATH=/libs /libs/apk --version"); !strings.HasPrefix(out, "apk-tools ") {
+				t.Fatalf("apk over the libraries copied: %q", out)
+			}
+		})
+	}
 	t.Run("quota", func(t *testing.T) {
 		q, err := quota.Wrap(NewDiskFS(t.TempDir()), quota.Options{Bytes: 32 << 20})
 		if err != nil {
