@@ -38,6 +38,7 @@ type Options struct {
 	Store     bool              // also place the image in the oci cache, so laboon -image <tag> runs it
 	BuildArgs map[string]string // --build-arg values, overriding ARG defaults
 	CacheDir  string            // oci image cache; empty uses the default
+	Sources   []string          // where FROM pulls an official image named without a registry (oci.Options.Sources)
 	Cache     Cache             // build layer cache; nil disables step caching
 	Plans     *rewrite.Cache    // RUN steps' rewrite plans (laboon.NewCache); nil keeps them in memory for this process
 	Stdout    io.Writer         // RUN step output
@@ -241,7 +242,7 @@ func buildStage(ctx context.Context, opt Options, work string, idx int, st stage
 		}
 		baseID = "scratch/" + arch
 	default: // a pulled image
-		img, err := oci.Pull(ctx, st.from, oci.Options{CacheDir: opt.CacheDir, Arch: arch})
+		img, err := oci.Pull(ctx, st.from, oci.Options{CacheDir: opt.CacheDir, Arch: arch, Sources: opt.Sources})
 		if err != nil {
 			return nil, fmt.Errorf("build: FROM %s: %w", st.from, err)
 		}

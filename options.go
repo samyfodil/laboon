@@ -330,6 +330,19 @@ func WithPlatform(platform string) Option {
 	return func(o *options) { o.platform = platform }
 }
 
+// WithImageSources sets where an official Docker Hub image named without a
+// registry, such as "alpine:3.20", is pulled from, tried in order until one
+// serves it. Each source is a registry and path prefix standing for
+// docker.io/library: "docker.io/library", "public.ecr.aws/docker/library",
+// "mirror.gcr.io/library" or a registry of one's own. Whichever serves it, the
+// image is cached under the name asked for. An image pinned by digest is taken
+// only with that digest; for a tag, the order is the order of trust. Without
+// it, such images come from Docker Hub alone, and an image that names its
+// registry is always pulled from that registry.
+func WithImageSources(sources ...string) Option {
+	return func(o *options) { o.pull.Sources = append([]string(nil), sources...) }
+}
+
 // WithImageCacheDir sets where images are unpacked (the user cache directory
 // by default).
 func WithImageCacheDir(dir string) Option {
