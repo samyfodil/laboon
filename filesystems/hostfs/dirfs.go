@@ -64,11 +64,7 @@ func (f *dirFS) ReadDir(dir core.Node) ([]core.Dirent, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make([]core.Dirent, 0, len(ents))
-	for _, e := range ents {
-		out = append(out, core.Dirent{Name: e.Name(), Kind: kindOfDirEntry(e)})
-	}
-	return out, nil
+	return dirents(f.root, dir.(*dirNode).p, ents, nil), nil
 }
 
 func (f *dirFS) Create(dir core.Node, name string, spec core.CreateSpec) (core.Node, error) {

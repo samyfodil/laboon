@@ -131,3 +131,78 @@ func TestHostDirIdentity(t *testing.T) {
 		})
 	}
 }
+
+// A listed entry carries the inode its node reports, never 0, which glibc's
+// readdir skips as deleted (#170).
+func TestReadDirInodes(t *testing.T) {
+	for name, fs := range map[string]core.FileSystem{"DiskFS": NewDiskFS(t.TempDir()), "DirFS": NewDirFS(t.TempDir())} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := fs.Create(fs.Root(), "a", core.CreateSpec{Kind: core.Reg, Mode: 0o644}); err != nil {
+				t.Fatal(err)
+			}
+			d, err := fs.Create(fs.Root(), "d", core.CreateSpec{Kind: core.Dir, Mode: 0o755})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fs.Create(d, "b", core.CreateSpec{Kind: core.Reg, Mode: 0o644}); err != nil {
+				t.Fatal(err)
+			}
+			for _, dir := range []core.Node{fs.Root(), d} {
+				ents, err := fs.ReadDir(dir)
+				if err != nil || len(ents) == 0 {
+					t.Fatalf("ReadDir: %v %v", ents, err)
+				}
+				for _, e := range ents {
+					n, err := fs.Lookup(dir, e.Name)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if e.Ino == 0 || e.Ino != n.ID().Ino {
+						t.Errorf("%s: d_ino %d, node ino %d", e.Name, e.Ino, n.ID().Ino)
+					}
+				}
+			}
+		})
+	}
+}
+
+// A DiskFS reports the statfs of the host filesystem it is on, so an overlay
+// with a DiskFS top reports it too (#170).
+func TestDiskFSStatFS(t *testing.T) {
+	var d core.FileSystem = NewDiskFS(t.TempDir())
+	sf, ok := d.(core.StatFSer)
+	if !ok {
+		t.Fatal("DiskFS has no StatFS")
+	}
+	s, err := sf.StatFS(d.Root())
+	if err != nil || s.Bsize == 0 || s.Blocks == 0 {
+		t.Fatalf("StatFS = %+v, %v", s, err)
+	}
+}
+
+// A DiskFS node's stat and its open file's fstat agree, as glibc's ldconfig
+// requires: it keys its cache on a path's stat and inserts the fstat (#170).
+func TestDiskFSStatMatchesFstat(t *testing.T) {
+	d := NewDiskFS(t.TempDir())
+	n, err := d.WriteFile(d.Root(), "lib.so", core.CreateSpec{Kind: core.Reg, Mode: 0o4755}, []byte("elf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := n.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := n.Open(os.O_RDONLY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	i, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := i.Attr()
+	if a.Ctime == 0 || a.Ctime != b.Ctime || a.Mtime != b.Mtime || a.Size != b.Size || a.Mode != b.Mode || n.ID() != i.ID() {
+		t.Fatalf("stat %+v %v\nfstat %+v %v", a, n.ID(), b, i.ID())
+	}
+}

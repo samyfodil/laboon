@@ -243,6 +243,17 @@ func (d *DiskFS) Lookup(dir core.Node, name string) (core.Node, error) {
 	return d.node(path.Join(dir.(*diskNode).p, name))
 }
 
+// StatFS reports the host filesystem that holds the DiskFS's directory, every
+// node of which is on it.
+func (d *DiskFS) StatFS(core.Node) (core.StatFS, error) {
+	f, err := os.Open(d.root)
+	if err != nil {
+		return core.StatFS{}, err
+	}
+	defer f.Close()
+	return FstatfsOf(f)
+}
+
 func (d *DiskFS) ReadDir(dir core.Node) ([]core.Dirent, error) {
 	var ents []os.DirEntry
 	err := d.at(dir.(*diskNode).p, func(r *os.Root, name string) error {
@@ -253,14 +264,8 @@ func (d *DiskFS) ReadDir(dir core.Node) ([]core.Dirent, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make([]core.Dirent, 0, len(ents))
-	for _, e := range ents {
-		if e.Name() == core.MetaFileName {
-			continue // the sidecar is internal, not a guest entry
-		}
-		out = append(out, core.Dirent{Name: e.Name(), Kind: kindOfDirEntry(e)})
-	}
-	return out, nil
+	isMeta := func(name string) bool { return name == core.MetaFileName }
+	return dirents(d.root, dir.(*diskNode).p, ents, isMeta), nil
 }
 
 func (d *DiskFS) Create(dir core.Node, name string, spec core.CreateSpec) (core.Node, error) {
@@ -418,9 +423,18 @@ func (n *diskNode) Stat() (core.Attr, error) {
 	if err != nil {
 		return core.Attr{}, err
 	}
-	a := core.Attr{Kind: kindOf2(fi), Mode: uint32(fi.Mode().Perm()), Size: fi.Size(), Mtime: fi.ModTime().UnixNano()}
-	if _, nlink, ok := core.FileID(fi); ok {
-		a.Nlink = nlink
+	// The same attributes an open file's fstat reports (diskFile.Stat), so a
+	// path and a descriptor agree, as ldconfig's cache requires of them.
+	var a core.Attr
+	if st, ok := StatOf(fi); ok {
+		a = attrFromHostStat(st)
+		a.Uid, a.Gid = 0, 0
+	} else {
+		mtime := fi.ModTime().UnixNano()
+		a = core.Attr{Kind: kindOf2(fi), Mode: uint32(fi.Mode().Perm()), Size: fi.Size(), Atime: mtime, Mtime: mtime, Ctime: mtime}
+		if _, nlink, ok := core.FileID(fi); ok {
+			a.Nlink = nlink
+		}
 	}
 	if a.Nlink == 0 { // a host that carries no link count (NTFS via os.Lstat): a live file has at least one
 		a.Nlink = 1

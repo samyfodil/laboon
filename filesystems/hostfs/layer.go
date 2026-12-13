@@ -726,6 +726,31 @@ func readDirAt(r *os.Root, name string) ([]os.DirEntry, error) {
 	return ents, err
 }
 
+// dirents is ents, listed from the directory at slash path dir below the host
+// directory root, as entries that each carry the inode its node reports
+// (pathID): glibc's readdir skips an entry whose d_ino is 0. An entry gone
+// since it was listed is left out, and so is one hide names.
+func dirents(root, dir string, ents []os.DirEntry, hide func(string) bool) []core.Dirent {
+	if abs, err := filepath.Abs(root); err == nil {
+		root = abs
+	}
+	l := newLayerIdents(root)
+	defer l.close()
+	out := make([]core.Dirent, 0, len(ents))
+	for _, e := range ents {
+		if hide != nil && hide(e.Name()) {
+			continue
+		}
+		fi, err := e.Info()
+		if err != nil {
+			continue
+		}
+		_, ino := l.pathDevIno(filepath.Join(root, filepath.FromSlash(path.Join(dir, e.Name()))), fi)
+		out = append(out, core.Dirent{Name: e.Name(), Kind: kindOfDirEntry(e), Ino: ino})
+	}
+	return out
+}
+
 func kindOf(e os.DirEntry) core.Kind {
 	switch {
 	case e.IsDir():
