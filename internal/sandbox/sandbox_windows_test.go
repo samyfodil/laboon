@@ -291,8 +291,8 @@ func TestWindowsMmapAreas(t *testing.T) {
 }
 
 // TestWindowsLowerMeta reads the lower layer's POSIX metadata from
-// <root>.lcmeta, which the image extractor writes: modes and a symlink stored
-// as a file holding its target.
+// <root>.lcmeta, which the image extractor writes: modes, owners and a
+// symlink stored as a file holding its target.
 func TestWindowsLowerMeta(t *testing.T) {
 	bb, err := os.ReadFile(filepath.Join(busyboxRoot(t), "bin", "busybox"))
 	if err != nil {
@@ -306,7 +306,7 @@ func TestWindowsLowerMeta(t *testing.T) {
 		{Name: "tmp/", Typeflag: tar.TypeDir, Mode: 0o1777},
 		{Name: "bin/busybox", Typeflag: tar.TypeReg, Mode: 0o755, Size: int64(len(bb))},
 		{Name: "bin/sh", Typeflag: tar.TypeSymlink, Linkname: "busybox", Mode: 0o777},
-		{Name: "etc/hostname", Typeflag: tar.TypeReg, Mode: 0o644, Size: 10},
+		{Name: "etc/hostname", Typeflag: tar.TypeReg, Mode: 0o644, Size: 10, Uid: 7, Gid: 8},
 	} {
 		if err := tw.WriteHeader(h); err != nil {
 			t.Fatal(err)
@@ -334,6 +334,7 @@ func TestWindowsLowerMeta(t *testing.T) {
 	}{
 		{[]string{"readlink", "/bin/sh"}, "busybox\n"},
 		{[]string{"stat", "-c", "%a %F", "/etc/hostname", "/bin/busybox", "/tmp", "/bin/sh"}, "644 regular file\n755 regular file\n1777 directory\n777 symbolic link\n"},
+		{[]string{"stat", "-c", "%u:%g", "/etc/hostname", "/bin/busybox"}, "7:8\n0:0\n"},
 		{[]string{"sh", "-c", "echo via-symlink"}, "via-symlink\n"},
 	} {
 		if code, out, errs := winRun(t, root, c.args...); code != 0 || out != c.stdout {

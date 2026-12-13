@@ -31,19 +31,21 @@ func stubsOf(t *testing.T, chanPath string) []string {
 }
 
 // orphanCheck runs the calling test again as a helper supervisor whose guest
-// runs testdata/<name>.c with args (in the Rosetta host if rosetta), waits
+// runs testdata/<name>.c with args (in the Rosetta host if rosetta, else in
+// the hypervisor if it needsHvf), waits
 // until at least want stubs share its channel file, SIGKILLs it and fails
 // unless they all exit.
 func orphanCheck(t *testing.T, want int, rosetta bool, name string, args ...string) {
 	if root := os.Getenv("LC_ORPHAN_ROOT"); root != "" {
-		Run(context.Background(), "/"+name, Config{RootFS: HostRoot(root), Args: append([]string{"/" + name}, args...), RosettaHost: os.Getenv("LC_ORPHAN_ROSETTA") != ""})
+		hvfHook = os.Getenv("LC_ORPHAN_HVF") != ""
+		Run(context.Background(), "/"+name, Config{RootFS: HostRoot(root), Args: append([]string{"/" + name}, args...)})
 		return
 	}
 	root, _ := guestRoot(t, name)
 	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$")
 	cmd.Env = append(os.Environ(), "LC_ORPHAN_ROOT="+root)
-	if rosetta {
-		cmd.Env = append(cmd.Env, "LC_ORPHAN_ROSETTA=1")
+	if !rosetta {
+		cmd.Env = append(cmd.Env, "LC_ORPHAN_HVF=1")
 	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)

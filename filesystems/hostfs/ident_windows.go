@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/samyfodil/laboon/core"
 )
 
 // layerIdents reads the identity of the files under a layer directory from
@@ -70,6 +72,20 @@ func fileIdentOf(f *os.File) (id uint64, nlink uint64, ok bool) {
 		return 0, 0, false
 	}
 	return handleKey(&fi).id, uint64(fi.NumberOfLinks), true
+}
+
+// pathID is the identity of the file at slash path p below the host directory
+// root: its volume serial and file id, which an os.FileInfo here does not
+// carry.
+func pathID(root, p string, _ os.FileInfo) core.NodeID {
+	root, err := filepath.Abs(root)
+	if err != nil {
+		return core.NodeID{}
+	}
+	l := newLayerIdents(root)
+	defer l.close()
+	dev, ino := l.pathDevIno(filepath.Join(root, filepath.FromSlash(p)), nil)
+	return core.NodeID{Dev: dev, Ino: ino}
 }
 
 // hostSymlinks reports that a layer holds a symlink as a host symlink, and

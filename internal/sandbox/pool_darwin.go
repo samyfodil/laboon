@@ -12,14 +12,16 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// stubPool keeps stubs started ahead of need, already set up and
-// sandboxed and parked on a slot of its own, so an execve that needs a fresh
-// stub (execRespawn) skips process creation, dyld and Seatbelt setup. The
-// pool fills on the first such exec and refills after each one it serves; two
-// parked stubs cover back-to-back execs, as in a shell loop.
+// stubPool keeps stubs of one binary started ahead of need, already set up
+// and sandboxed and parked on a slot of its own, so an execve that needs a
+// fresh stub (execRespawn) or a fork skips process creation, dyld and Seatbelt
+// setup, and for the Rosetta host's launcher its translation and handoff too.
+// The pool fills on the first such exec or fork and refills after each one it
+// serves; two parked stubs cover back-to-back execs, as in a shell loop.
 const poolSize = 2
 
 type stubPool struct {
+	stub     string // the binary its stubs run
 	mu       sync.Mutex
 	ready    []*pooledStub
 	starting bool
@@ -36,9 +38,8 @@ type pooledStub struct {
 	released bool // its pool slot went back to the run (assign): not ours to end
 }
 
-// fillPool tops the pool up to poolSize parked stubs in the background.
-func (fs *dfs) fillPool() {
-	pool := &fs.run.pool
+// fillPool tops pool up to poolSize parked stubs in the background.
+func (fs *dfs) fillPool(pool *stubPool) {
 	pool.mu.Lock()
 	if pool.starting || len(pool.ready) >= poolSize {
 		pool.mu.Unlock()
@@ -50,7 +51,7 @@ func (fs *dfs) fillPool() {
 	go func() {
 		defer fs.wg.Done()
 		for {
-			p := fs.startPooled(fs.run.stub)
+			p := fs.startPooled(pool.stub, pool)
 			pool.mu.Lock()
 			if p != nil {
 				pool.ready = append(pool.ready, p)
@@ -65,9 +66,9 @@ func (fs *dfs) fillPool() {
 	}()
 }
 
-// startPooled starts a pooled stub of the given binary and waits for it to
-// park, or returns nil.
-func (fs *dfs) startPooled(stub string) *pooledStub {
+// startPooled starts a pooled stub of the given binary, for pool if not nil,
+// and waits for it to park, or returns nil.
+func (fs *dfs) startPooled(stub string, pool *stubPool) *pooledStub {
 	idx := fs.allocSlot()
 	if idx < 0 {
 		return nil
@@ -103,17 +104,18 @@ func (fs *dfs) startPooled(stub string) *pooledStub {
 			ch.end() // a wait on the pool slot (for its ready, or an assign's ack) returns
 		}
 		p.mu.Unlock()
-		pool := &fs.run.pool
-		pool.mu.Lock()
 		parked := false
-		for i, q := range pool.ready {
-			if q == p {
-				pool.ready = append(pool.ready[:i], pool.ready[i+1:]...)
-				parked = true
-				break
+		if pool != nil {
+			pool.mu.Lock()
+			for i, q := range pool.ready {
+				if q == p {
+					pool.ready = append(pool.ready[:i], pool.ready[i+1:]...)
+					parked = true
+					break
+				}
 			}
+			pool.mu.Unlock()
 		}
-		pool.mu.Unlock()
 		if parked {
 			unix.Close(mp.sock)
 			fs.freeSlot(idx) // died waiting for work
@@ -140,9 +142,21 @@ func (fs *dfs) startPooled(stub string) *pooledStub {
 	return p
 }
 
-// takePooled hands out a parked stub (nil if none) and starts its successor.
-func (fs *dfs) takePooled() *pooledStub {
-	pool := &fs.run.pool
+// poolFor is the pool of stubs for backend b: nil for the hypervisor's,
+// which are not pooled.
+func (fs *dfs) poolFor(b backend) *stubPool {
+	switch b {
+	case backendNative:
+		return &fs.run.pool
+	case backendRosetta:
+		return &fs.run.rpool
+	}
+	return nil
+}
+
+// takePooled hands out a parked stub of pool (nil if none) and starts its
+// successor.
+func (fs *dfs) takePooled(pool *stubPool) *pooledStub {
 	pool.mu.Lock()
 	var p *pooledStub
 	if n := len(pool.ready); n > 0 {
@@ -150,7 +164,7 @@ func (fs *dfs) takePooled() *pooledStub {
 		pool.ready = pool.ready[:n-1]
 	}
 	pool.mu.Unlock()
-	fs.fillPool()
+	fs.fillPool(pool)
 	return p
 }
 

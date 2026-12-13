@@ -51,11 +51,16 @@ type fileKey struct {
 // winMeta is the side table, shared by every Run in the process: file ids are
 // unique per volume and NTFS bumps an id's sequence number on reuse.
 var winMeta struct {
-	mu     sync.Mutex
-	m      map[fileKey]uint32
-	own    map[fileKey][2]uint32 // lower files' owners, when not root
-	loaded map[string]bool       // lower roots whose .lcmeta is in m
-	times  map[fileKey]setTime   // the exact times a guest last set
+	mu    sync.Mutex
+	m     map[fileKey]uint32
+	roots map[string]*lowerRoot // lower roots whose .lcmeta is in m, or going in
+	times map[fileKey]setTime   // the exact times a guest last set
+}
+
+// lowerRoot is a lower root's .lcmeta, loaded once.
+type lowerRoot struct {
+	once sync.Once
+	own  map[fileKey][2]uint32 // its files' owners, when not root
 }
 
 // setTime is the atime and mtime a guest set on a file, to the nanosecond, and
@@ -151,23 +156,29 @@ const fileFlagsReparseBackup = windows.FILE_FLAG_BACKUP_SEMANTICS | windows.FILE
 
 var extPath = ExtPath
 
-// loadLowerMeta reads <root>.lcmeta (winfs.go): each entry's mode, and
-// its owner when it is not root's.
-func (fs *WinFS) loadLowerMeta() {
+// loadLowerMeta reads <root>.lcmeta (winfs.go) once: each entry's mode into
+// the side table, and its owner, when it is not root's, into the root's own.
+func (fs *WinFS) loadLowerMeta() *lowerRoot {
 	root := fs.rootAbs
 	winMeta.mu.Lock()
-	done := winMeta.loaded[root]
-	if winMeta.loaded == nil {
-		winMeta.loaded = map[string]bool{}
+	r := winMeta.roots[root]
+	if r == nil {
+		if winMeta.roots == nil {
+			winMeta.roots = map[string]*lowerRoot{}
+		}
+		r = &lowerRoot{}
+		winMeta.roots[root] = r
 	}
-	winMeta.loaded[root] = true
 	winMeta.mu.Unlock()
-	if done {
-		return
-	}
+	r.once.Do(func() { r.own = fs.readLowerMeta() })
+	return r
+}
+
+func (fs *WinFS) readLowerMeta() map[fileKey][2]uint32 {
+	root := fs.rootAbs
 	f, err := os.Open(root + MetaSuffix)
 	if err != nil {
-		return
+		return nil
 	}
 	defer f.Close()
 	var rk fileKey
@@ -175,7 +186,7 @@ func (fs *WinFS) loadLowerMeta() {
 		rk = handleKey(fi)
 		return nil
 	}) != nil {
-		return
+		return nil
 	}
 	cache := lowerMetaCache(root, f, rk)
 	ents, ok := readMetaCache(cache)
@@ -183,17 +194,28 @@ func (fs *WinFS) loadLowerMeta() {
 		ents = fs.scanLowerMeta(f)
 		writeMetaCache(cache, ents)
 	}
+	var own map[fileKey][2]uint32
 	for _, e := range ents {
 		k := fileKey{rk.vol, e.id}
 		metaSet(k, e.mode)
 		if e.uid != 0 || e.gid != 0 {
-			winMeta.mu.Lock()
-			if winMeta.own == nil {
-				winMeta.own = map[fileKey][2]uint32{}
+			if own == nil {
+				own = map[fileKey][2]uint32{}
 			}
-			winMeta.own[k] = [2]uint32{e.uid, e.gid}
-			winMeta.mu.Unlock()
+			own[k] = [2]uint32{e.uid, e.gid}
 		}
+	}
+	return own
+}
+
+// hRootMeta loads the .lcmeta of root, when root is fs's lower root, as
+// NewHostFS does, and hands own each non-root owner it holds.
+func (fs *WinFS) hRootMeta(root string, own func(id core.NodeID, uid, gid uint32)) {
+	if root == "" || root != fs.rootAbs {
+		return
+	}
+	for k, o := range fs.loadLowerMeta().own {
+		own(core.NodeID{Dev: uint64(k.vol), Ino: k.id}, o[0], o[1])
 	}
 }
 
@@ -1291,16 +1313,4 @@ func AnonFile(dir, prefix string) (*os.File, error) {
 		return nil, &os.PathError{Op: "open", Path: p, Err: err}
 	}
 	return os.NewFile(uintptr(h), p), nil
-}
-
-// LowerOwners returns the lower layer's non-root owners from the shared sidecar,
-// keyed by [volume, file id], for a consumer that seeds them into its own table.
-func LowerOwners() map[[2]uint64][2]uint32 {
-	winMeta.mu.Lock()
-	defer winMeta.mu.Unlock()
-	out := make(map[[2]uint64][2]uint32, len(winMeta.own))
-	for k, o := range winMeta.own {
-		out[[2]uint64{uint64(k.vol), k.id}] = o
-	}
-	return out
 }

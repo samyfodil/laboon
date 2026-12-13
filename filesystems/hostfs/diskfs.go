@@ -227,7 +227,7 @@ func (d *DiskFS) node(p string) (core.Node, error) {
 	if err != nil {
 		return nil, core.NotExist("lookup", p)
 	}
-	id, _ := core.StatID(fi)
+	id := pathID(d.root, p, fi)
 	k := kindOf2(fi)
 	d.mu.Lock()
 	if o := d.over[p]; o != nil && o.Special {

@@ -21,11 +21,14 @@ type Control struct {
 	spawns *spawner            // an idle run's, while it is up (Exec)
 	idle   bool                // the run was started idle
 	up     chan struct{}       // closed once the guest starts; made on first use
+	fs     *dfs                // the run, while it is up (runtime.go)
+	cfg    Config              // the run's configuration
 }
 
-func (c *Control) publish(pidOf func() int, send func(int) error, spawns *spawner) {
+func (c *Control) publish(pidOf func() int, send func(int) error, spawns *spawner, fs *dfs, cfg Config) {
 	c.mu.Lock()
 	c.pidOf, c.send, c.spawns, c.idle = pidOf, send, spawns, spawns != nil
+	c.fs, c.cfg = fs, cfg
 	if up := c.upLocked(); !isClosed(up) {
 		close(up)
 	}
@@ -72,7 +75,7 @@ func (c *Control) revoke() {
 		c.pid, c.pidOf = c.pidOf(), nil
 	}
 	sp := c.spawns
-	c.send, c.spawns = nil, nil
+	c.send, c.spawns, c.fs = nil, nil, nil
 	c.mu.Unlock()
 	if sp != nil {
 		sp.stop()
@@ -146,7 +149,7 @@ func publishControl(cfg Config, pidOf func() int, fs *dfs) {
 	if cfg.Idle {
 		sp = fs.spawns
 	}
-	cfg.Control.publish(pidOf, fs.signalGuest1, sp)
+	cfg.Control.publish(pidOf, fs.signalGuest1, sp, fs, cfg)
 }
 
 // initOspid is the host process the guest's init runs in now: an exec into a

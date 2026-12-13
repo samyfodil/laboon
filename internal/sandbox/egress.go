@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -22,13 +23,14 @@ import (
 // the domain allowlist. That is the policy chokepoint plain pass-through
 // sockets lack.
 type egress struct {
+	pmu          sync.RWMutex // guards the policy, which setPolicy replaces while the run runs
 	allowDomains []string     // empty = all
 	allowCIDRs   []*net.IPNet // networks the guest may dial without resolving
 	allowPorts   []int        // destination ports allowed (empty = all)
 	hostAddrs    []net.IP     // the host's own interface addresses, internal like its loopback
 
 	mu     sync.Mutex
-	pinned map[string]time.Time // resolved IP -> expiry
+	pinned map[string]map[string]time.Time // resolved IP -> each name it was resolved for -> expiry
 
 	inflight chan struct{} // a slot per DNS lookup in flight (answerAsync)
 }
@@ -62,6 +64,16 @@ func newEgress(cfg Config) *egress {
 		}
 	}
 	return e
+}
+
+// setPolicy replaces the allowlists, as a firewall rule change does: it
+// decides each connect and lookup from then on, and leaves the connections
+// already made alone. An address pinned by a lookup stays connectable only
+// while its name is still allowed.
+func (e *egress) setPolicy(domains []string, cidrs []*net.IPNet, ports []int) {
+	e.pmu.Lock()
+	e.allowDomains, e.allowCIDRs, e.allowPorts = domains, cidrs, ports
+	e.pmu.Unlock()
 }
 
 // cgnat is the shared address space (RFC 6598) carrier NAT and VPN overlays
@@ -127,11 +139,17 @@ func embedded4(ip net.IP) []net.IP {
 // domainAllowed reports whether name may be resolved. An empty allowlist
 // permits everything; otherwise name must equal or be a subdomain of an entry.
 func (e *egress) domainAllowed(name string) bool {
-	if len(e.allowDomains) == 0 {
+	e.pmu.RLock()
+	defer e.pmu.RUnlock()
+	return domainIn(e.allowDomains, name)
+}
+
+func domainIn(domains []string, name string) bool {
+	if len(domains) == 0 {
 		return true
 	}
 	name = strings.ToLower(strings.TrimSuffix(name, "."))
-	for _, d := range e.allowDomains {
+	for _, d := range domains {
 		d = strings.ToLower(strings.TrimSuffix(d, "."))
 		if name == d || strings.HasSuffix(name, "."+d) {
 			return true
@@ -140,23 +158,33 @@ func (e *egress) domainAllowed(name string) bool {
 	return false
 }
 
-// pin records an IP the guest resolved through us, so a later connect to it
-// is permitted under the egress policy.
-func (e *egress) pin(ip string) {
+// pin records an IP the guest resolved through us for name, so a later
+// connect to it is permitted under the egress policy while name is allowed.
+func (e *egress) pin(ip, name string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := time.Now()
 	if e.pinned == nil {
-		e.pinned = map[string]time.Time{}
+		e.pinned = map[string]map[string]time.Time{}
 	}
 	if len(e.pinned) >= 8192 { // bound growth: sweep expired entries
-		for k, exp := range e.pinned {
-			if now.After(exp) {
+		for k, names := range e.pinned {
+			for n, exp := range names {
+				if now.After(exp) {
+					delete(names, n)
+				}
+			}
+			if len(names) == 0 {
 				delete(e.pinned, k)
 			}
 		}
 	}
-	e.pinned[ip] = now.Add(pinTTL)
+	names := e.pinned[ip]
+	if names == nil {
+		names = map[string]time.Time{}
+		e.pinned[ip] = names
+	}
+	names[strings.ToLower(name)] = now.Add(pinTTL)
 }
 
 // connectAllowed reports whether the egress policy permits connecting to
@@ -171,19 +199,13 @@ func (e *egress) connectAllowed(ip net.IP, port int) bool {
 	if ip.IsLoopback() || ip.IsUnspecified() {
 		return false
 	}
-	if len(e.allowPorts) > 0 {
-		ok := false
-		for _, p := range e.allowPorts {
-			if p == port {
-				ok = true
-				break
-			}
-		}
-		if !ok {
-			return false
-		}
+	e.pmu.RLock()
+	domains, cidrs, ports := e.allowDomains, e.allowCIDRs, e.allowPorts
+	e.pmu.RUnlock()
+	if len(ports) > 0 && !slices.Contains(ports, port) {
+		return false
 	}
-	for _, n := range e.allowCIDRs {
+	for _, n := range cidrs {
 		if n.Contains(ip) {
 			return true
 		}
@@ -191,13 +213,18 @@ func (e *egress) connectAllowed(ip net.IP, port int) bool {
 	if e.internal(ip) {
 		return false
 	}
-	if len(e.allowDomains) == 0 && len(e.allowCIDRs) == 0 {
+	if len(domains) == 0 && len(cidrs) == 0 {
 		return true
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	exp, ok := e.pinned[ip.String()]
-	return ok && time.Now().Before(exp)
+	now := time.Now()
+	for name, exp := range e.pinned[ip.String()] {
+		if now.Before(exp) && domainIn(domains, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // answer builds the reply to a DNS query datagram per the policy, resolving
@@ -256,7 +283,7 @@ func (e *egress) answer(query []byte, lookup func(network, name string) ([]net.I
 			// reachable through an explicit CIDR, the loopback never. The answer
 			// still carries the address, so split-horizon names keep working.
 			if !e.internal(ip) {
-				e.pin(ip.String())
+				e.pin(ip.String(), name)
 			}
 			rh := dnsmessage.ResourceHeader{Name: q.Name, Class: dnsmessage.ClassINET, TTL: 30}
 			if v4 := ip.To4(); v4 != nil && q.Type == dnsmessage.TypeA {

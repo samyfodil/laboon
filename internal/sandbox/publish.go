@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,30 +20,64 @@ import (
 // guest holds only its own socket, which its accept made. A connection that
 // finds no listener, or comes before the guest starts or after it ends, is
 // reset, as Docker's proxy ends a connection it has nowhere to forward. A
-// reset is carried across in both directions, as TCP's RST.
+// reset is carried across in both directions, as TCP's RST. Control.Publish
+// and Control.Unpublish add and remove listeners while the run runs.
 
 type publisher struct {
-	ls   []*net.TCPListener
 	fs   atomic.Pointer[dfs] // the run, once its guest is made
 	stop chan struct{}       // closed as the run ends
 	wg   sync.WaitGroup      // the accept loops
 
 	mu    sync.Mutex
 	ended bool
+	ls    []Publish                 // the listeners serving, in the order published
 	conns map[*net.TCPConn]struct{} // the host ends of the relays in flight
 }
 
 func startPublish(ps []Publish) *publisher {
-	if len(ps) == 0 {
-		return nil
-	}
 	p := &publisher{stop: make(chan struct{}), conns: map[*net.TCPConn]struct{}{}}
 	for _, pp := range ps {
-		p.ls = append(p.ls, pp.Listener)
-		p.wg.Add(1)
-		go p.accept(pp.Listener, pp.Port)
+		p.add(pp)
 	}
 	return p
+}
+
+// add serves pp until remove or the run's end, reporting false once the
+// run has ended.
+func (p *publisher) add(pp Publish) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ended {
+		return false
+	}
+	p.ls = append(p.ls, pp)
+	p.wg.Add(1)
+	go p.accept(pp.Listener, pp.Port)
+	return true
+}
+
+// remove stops serving the listener l and closes it, as removing a DNAT rule
+// stops new connections: the relays it already made go on. It reports false
+// for a listener not served.
+func (p *publisher) remove(l *net.TCPListener) bool {
+	p.mu.Lock()
+	i := slices.IndexFunc(p.ls, func(q Publish) bool { return q.Listener == l })
+	if i >= 0 {
+		p.ls = slices.Delete(p.ls, i, i+1)
+	}
+	p.mu.Unlock()
+	if i < 0 {
+		return false
+	}
+	l.Close()
+	return true
+}
+
+// list is the listeners served now, in the order published.
+func (p *publisher) list() []Publish {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.ls)
 }
 
 // serve points p at the run fs, whose guest is about to start.
@@ -102,12 +137,16 @@ func (p *publisher) close() {
 		return
 	}
 	close(p.stop)
-	for _, l := range p.ls {
-		l.Close()
+	p.mu.Lock()
+	p.ended = true
+	ls := p.ls
+	p.ls = nil
+	p.mu.Unlock()
+	for _, l := range ls {
+		l.Listener.Close()
 	}
 	p.wg.Wait()
 	p.mu.Lock()
-	p.ended = true
 	for hc := range p.conns {
 		hc.SetReadDeadline(time.Unix(1, 0)) // a deadline already past ends the read in progress
 	}

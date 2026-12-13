@@ -248,9 +248,9 @@ func needsHvf(s *execSrc) bool {
 	return false
 }
 
-// errNoHvf is a run whose guest needsHvf on a host without Hypervisor.framework,
-// such as a virtual machine that does not nest it.
-var errNoHvf = errors.New("the guest needs Hypervisor.framework (a non-PIE or 4 KiB-page arm64 binary), which this host does not offer")
+// errNoHvf is a run whose guest needsHvf on a host with neither Rosetta nor
+// Hypervisor.framework, such as a virtual machine that does not nest it.
+var errNoHvf = errors.New("the guest (a non-PIE or 4 KiB-page arm64 binary) needs Rosetta or Hypervisor.framework, and this host has neither")
 
 // hvfAvailable reports whether this host offers Hypervisor.framework.
 var hvfAvailable = sync.OnceValue(func() bool {

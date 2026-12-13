@@ -136,6 +136,8 @@ type dfs struct {
 	ipcCap            uint64          // Config.MaxBytes, which also caps the segments' total
 	netOnce           sync.Once
 	net               *dnet // sockets' shared state, set up on first use
+	egOnce            sync.Once
+	eg                *egress // the egress policy (egressFor)
 
 	anonOnce sync.Once       // makes anonFS
 	anonFS   core.FileSystem // the run-private layer unnamed files live on (anonFile)
@@ -156,6 +158,12 @@ type dfs struct {
 	sr atomic.Pointer[sigRun] // the run's signal state, from newSigRun until its close
 
 	devs devSet // attached Config.Devices: /dev nodes and their host backings
+}
+
+// egressFor is the run's egress policy, made from cfg on first use.
+func (fs *dfs) egressFor(cfg Config) *egress {
+	fs.egOnce.Do(func() { fs.eg = newEgress(cfg) })
+	return fs.eg
 }
 
 // dproc is one live guest process in the registry: the real OS pid of its stub
@@ -379,7 +387,7 @@ func (fs *dfs) baseOf(home string, f core.FileSystem) core.FileSystem {
 func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 	fs.ensureBinds(g.cfg.Mounts)
 	fs.dynMu.Lock()
-	binds, dm := fs.binds, fs.dynMounts
+	dm := fs.dynMounts
 	fs.dynMu.Unlock()
 	nsID := g.mntns()
 	// The kernel filesystems are there whether or not the image has their mount
@@ -519,11 +527,6 @@ func (fs *dfs) guestNS(g *dguest) *namespace.Namespace {
 	}
 	for _, i := range orphans {
 		place(i, ns.RootMount())
-	}
-	for _, b := range binds {
-		if !slices.ContainsFunc(dm, func(m dynMount) bool { return m.ns == nsID && m.base && m.mfs == b.mfs }) {
-			ns.MountShadow(b.at, b.mfs) // a Config.Mounts bind made after the base mounts
-		}
 	}
 	// A path from the namespace root starts at the root of the mount on "/"
 	// that g's root is on or below.
