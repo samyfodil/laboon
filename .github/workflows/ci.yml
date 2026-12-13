@@ -231,6 +231,9 @@ jobs:
             watch=$!
             wait $pid || code=$?
             kill $watch 2>/dev/null || true
+            # Crash reports of stubs that died, for the log artifact.
+            mkdir -p crash
+            cp ~/Library/Logs/DiagnosticReports/*.ips crash/ 2>/dev/null || true
           fi
           grep -E '^(--- FAIL|FAIL|ok|PASS|panic)|^\s+\S+_test\.go:[0-9]+:' test.log | head -200
           echo "passed: $(grep -c '^--- PASS' test.log)"
@@ -251,6 +254,7 @@ jobs:
           path: |
             internal/sandbox/test.log
             internal/sandbox/hang.txt
+            internal/sandbox/crash
           retention-days: 7
 
   build:
