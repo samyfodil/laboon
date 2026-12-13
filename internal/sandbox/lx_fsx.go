@@ -1008,7 +1008,7 @@ func (g *dguest) symlinkat(targetAddr uint64, ndfd int64, naddr uint64) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
-	if _, err := g.create(ploc, np, core.CreateSpec{Kind: core.Symlink, Target: target}); err != nil {
+	if _, err := g.create(ploc, np, core.CreateSpec{Kind: core.Symlink, Target: target, Mode: 0o777}); err != nil {
 		return sErr(osErrno(err))
 	}
 	g.notify(np, inCreate, 0)
