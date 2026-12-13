@@ -13,10 +13,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// The run's terminal. When the caller's stdio is a host terminal, or a
-// Terminal is passed with WithTerminal, the guest's terminal fds are one
-// supervisor terminal (tty.go), /dev/pts/0, whose output goes to that terminal
-// and whose input comes from it. The guest's termios, window size and job
+// The run's terminal. When the caller's stdio is a host terminal, the guest's
+// terminal fds are one supervisor terminal (tty.go), /dev/pts/0, whose output
+// goes to that terminal and whose input comes from it. The guest's termios, window size and job
 // control live in laboon's line discipline, so they never reach the caller's
 // terminal, and a guest that dies in raw mode leaves nothing behind. A host
 // terminal is only written to, unless the run may take it over (HostTerminal):
@@ -34,8 +33,7 @@ type console struct {
 	hostOut bool       // the host terminal, not taken over, does output processing itself
 	ws      [4]uint16
 	size    func() ([4]uint16, bool)
-	winch   chan os.Signal // host SIGWINCH, for a host terminal
-	resizes <-chan WinSize // a Resizer Terminal's sizes
+	winch   chan os.Signal // host SIGWINCH, for a terminal taken over
 	restore func()
 
 	stopped   atomic.Bool
@@ -48,17 +46,6 @@ type console struct {
 
 func newConsole() *console {
 	return &console{quit: make(chan struct{}), done: make(chan struct{})}
-}
-
-// terminalConsole serves a WithTerminal Terminal as the guest's terminal.
-func terminalConsole(t Terminal) *console {
-	c := newConsole()
-	c.fds = [3]bool{true, true, true}
-	c.out, c.in, c.stopIn = t, t.Read, func() { t.Close() }
-	if r, ok := t.(Resizer); ok {
-		c.resizes = r.Resizes()
-	}
-	return c
 }
 
 // hostConsole serves the caller's host terminal files (tty[i] set for each
@@ -238,16 +225,6 @@ func (c *console) watchSize(d *ttyDev) {
 			if ws, ok := c.size(); ok {
 				d.setWinsize(ws)
 			}
-		case w, ok := <-c.resizes:
-			if !ok {
-				c.resizes = nil
-				continue
-			}
-			d.mu.Lock()
-			ws := d.ld.ws
-			d.mu.Unlock()
-			ws[0], ws[1] = w.Rows, w.Cols
-			d.setWinsize(ws)
 		}
 	}
 }

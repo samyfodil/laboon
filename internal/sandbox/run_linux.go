@@ -127,7 +127,7 @@ func runSandbox(prog string, cfg Config, ck *ctxKill) (int, error) {
 		return 0, err
 	}
 	defer std.finish()
-	fs.feed, fs.con, fs.stdReg = std.feed, std.con, std.reg
+	fs.feed, fs.con, fs.tcon, fs.stdReg = std.feed, std.con, std.term, std.reg
 	cfg.Stdin, cfg.Stdout, cfg.Stderr = std.files[0], std.files[1], std.files[2]
 
 	// The stub execs from its fd 6, which it closes at start with every fd
@@ -236,6 +236,9 @@ func runSandbox(prog string, cfg Config, ck *ctxKill) (int, error) {
 	fs.addProc(1, &dproc{ospid: cmd.Process.Pid, ch: ch, ps: dg.ps, g: dg})
 	defer dg.release()
 	fs.attachConsole(dg, fs.con)
+	if fs.tcon != nil {
+		fs.tcon.attach(dg, dg.ft, 1)
+	}
 	// A stub reaped before pid 1 was registered found nothing to end.
 	select {
 	case <-done:

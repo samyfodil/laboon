@@ -257,7 +257,8 @@ type (
 // reads t for the program's input and writes the program's output to t, so a
 // confined interactive shell (or any program) is driven through t — a net.Conn,
 // a websocket adapter, a pair of pipes. It overrides WithStdio. A t that also
-// implements the Resizer interface is told the window size.
+// implements the Resizer interface is told the window size. Passed to
+// Process.Exec, it gives that exec a terminal of its own.
 func WithTerminal(t sandbox.Terminal) Option {
 	return func(o *options) { o.cfg.Terminal = t }
 }

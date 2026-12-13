@@ -78,6 +78,15 @@ pieces do the work:
   applies window sizes. Interactive job control (`^Z`/`fg`) is limited on this
   path.
 
+  `Exec` in an idle sandbox takes `WithTerminal` too, for a shell into a running
+  sandbox, as `docker exec -it` gives one. Each exec gets a terminal of its own,
+  `/dev/pts/N`. It is the exec session's controlling terminal, so `^C` stops the
+  foreground job and not the shell. Closing `t` ends the shell and its jobs:
+
+  ```go
+  p, err := sb.Exec(ctx, []string{"/bin/sh"}, laboon.WithTerminal(conn))
+  ```
+
 A program whose `WithStdio` files are the caller's terminal also runs on
 laboon's own terminal, but laboon never changes or reads the caller's terminal
 unless `WithHostTerminal()` lets it: then the terminal is raw for the run, its

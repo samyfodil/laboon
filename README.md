@@ -184,7 +184,9 @@ The execs share the sandbox's filesystems and `/tmp`, its network (a server
 one leaves running answers the next on `127.0.0.1`), its processes and its
 limits. Each has its own standard streams, exit status, working directory and
 environment, takes the image's `USER`, and runs in a process group of its own,
-which `Kill` or its context's end kills. `Close` ends every process and
+which `Kill` or its context's end kills. With `WithTerminal` an exec runs on a
+terminal of its own, so an interactive shell into the sandbox works as with
+`docker exec -it`. `Close` ends every process and
 persists the filesystems, as the end of a run does.
 
 Use `laboon.Run` for a Linux ELF binary instead of an image. Without `WithRoot`,
