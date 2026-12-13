@@ -207,7 +207,31 @@ jobs:
           bin=../../bins/sandbox-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.ext }}
           chmod +x "$bin"
           code=0
-          "$bin" -test.v -test.timeout=170m > test.log 2>&1 || code=$?
+          if [ "${{ matrix.os }}" != darwin ]; then
+            "$bin" -test.v -test.timeout=170m > test.log 2>&1 || code=$?
+          else
+            "$bin" -test.v -test.timeout=170m > test.log 2>&1 &
+            pid=$!
+            # A test whose log stops for 20 minutes is hung: record what every
+            # thread of its stubs is doing, for the log artifact.
+            (
+              last=; quiet=0
+              while kill -0 $pid 2>/dev/null; do
+                sleep 60
+                now=$(wc -c < test.log)
+                if [ "$now" = "$last" ]; then quiet=$((quiet + 1)); else quiet=0; last=$now; fi
+                if [ $quiet -eq 20 ]; then
+                  for c in $(pgrep -P $pid); do
+                    ps -o pid=,command= -p $c || true
+                    sudo sample $c 2 -mayDie || true
+                  done > hang.txt 2>&1
+                fi
+              done
+            ) > /dev/null 2>&1 &
+            watch=$!
+            wait $pid || code=$?
+            kill $watch 2>/dev/null || true
+          fi
           grep -E '^(--- FAIL|FAIL|ok|PASS|panic)|^\s+\S+_test\.go:[0-9]+:' test.log | head -200
           echo "passed: $(grep -c '^--- PASS' test.log)"
           exit $code
@@ -224,7 +248,9 @@ jobs:
         if: failure()
         with:
           name: log-${{ matrix.os }}-${{ matrix.arch }}
-          path: internal/sandbox/test.log
+          path: |
+            internal/sandbox/test.log
+            internal/sandbox/hang.txt
           retention-days: 7
 
   build:
