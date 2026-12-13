@@ -206,3 +206,18 @@ func TestDiskFSStatMatchesFstat(t *testing.T) {
 		t.Fatalf("stat %+v %v\nfstat %+v %v", a, n.ID(), b, i.ID())
 	}
 }
+
+func TestDiskFSSymlinkSize(t *testing.T) {
+	d := NewDiskFS(t.TempDir())
+	n, err := d.Create(d.Root(), "l", core.CreateSpec{Kind: core.Symlink, Mode: 0o777, Target: "/etc/hosts"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := n.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Size != int64(len("/etc/hosts")) || a.Target != "/etc/hosts" {
+		t.Fatalf("symlink size %d target %q, want %d /etc/hosts", a.Size, a.Target, len("/etc/hosts"))
+	}
+}

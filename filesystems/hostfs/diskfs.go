@@ -440,7 +440,9 @@ func (n *diskNode) Stat() (core.Attr, error) {
 		a.Nlink = 1
 	}
 	if a.Kind == core.Symlink {
+		// Sized by its target, as Linux sizes one; an NTFS link reports 0.
 		a.Target, _ = n.Readlink()
+		a.Size = int64(len(a.Target))
 	}
 	n.fs.mu.Lock()
 	if o := n.fs.over[clean(n.p)]; o != nil {
