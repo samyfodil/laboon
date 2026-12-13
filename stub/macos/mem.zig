@@ -1551,6 +1551,8 @@ pub fn reset() void {
     vmflags.reset();
     if (brk_base != 0) _ = sys(SYS_munmap, brk_base, BRK_RESERVE, 0, 0, 0, 0);
     brk_base = 0;
+    brk_cur = 0;
+    brk_end = 0;
     wroteMaps();
 }
 

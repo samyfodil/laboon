@@ -362,6 +362,9 @@ func (n *memNode) Stat() (Attr, error) {
 		if n.nlink == 0 {
 			a.Nlink = 0 // removed
 		}
+	case Symlink:
+		a.Size = int64(len(n.tgt))
+		a.Nlink = uint64(n.nlink)
 	default:
 		a.Nlink = uint64(n.nlink)
 	}
