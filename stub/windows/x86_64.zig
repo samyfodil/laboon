@@ -125,6 +125,7 @@ pub fn readyAux(a: *[6]u64) void {
     a[2] = @intFromPtr(&lc_sig_redirect);
     a[3] = @intFromPtr(&thread.lc_sig_apc);
     a[4] = @truncate(tebLoad(0x48));
+    a[5] = @intFromPtr(&lc_fault_entry);
 }
 
 const EINVAL: u64 = @bitCast(@as(i64, -22));
@@ -421,6 +422,15 @@ fn fsPrefixed(ip: [*]const u8) bool {
     return false;
 }
 
+// resumeTp gives the thread its FS base back on its way back from a
+// syscall, where a wait most often rescheduled it: an %fs access the
+// rewriter left then runs without faulting for it (fsFault), whose
+// exception frame would land in the guest's red zone.
+pub fn resumeTp() void {
+    const tp = tebLoad(SLOT_TP);
+    if (tp != 0 and rdfsbase() != tp) wrfsbase(tp);
+}
+
 fn fsFault(c: *win.CONTEXT) bool {
     const tp = tebLoad(SLOT_TP);
     if (tp == 0 or rdfsbase() == tp) return false;
@@ -544,18 +554,109 @@ pub fn onException(ep: *win.EXCEPTION_POINTERS) callconv(win.WINAPI) i32 {
     ), c.Rsp);
     const r = if (guest) lc_on_stub(@ptrCast(ep), &faultHandleOnStub) else faultHandle(ep);
     sig.faultLeave();
-    // A guest fault's resume goes through the return gate so it wipes the
-    // handler's stack dirt (and delivers any pending signal); a stub-code fault
-    // only when a signal is pending. When the resume stays off the gate (it is
-    // already staged, runs an instruction out of line, or crashes), drop the
-    // dirt floor so a later gate pass never wipes live stack.
+    finishFault(c, r, guest);
+    return r;
+}
+
+// finishFault readies c, a fault's context, to resume. A guest fault's resume
+// goes through the return gate so it wipes the handler's stack dirt (and
+// delivers any pending signal); a stub-code fault only when a signal is
+// pending. When the resume stays off the gate (it is already staged, runs an
+// instruction out of line, or crashes), drop the dirt floor so a later gate
+// pass never wipes live stack.
+fn finishFault(c: *win.CONTEXT, r: i32, guest: bool) void {
     const staged = c.Rip == @intFromPtr(&lc_guest_return);
     if (r == -1 and guest and !staged and !ool.inSlot(stub.curSlot(), c.Rip)) {
         prepareGuestReturn(c);
     } else if (!staged) {
         sig.clearDirt();
     }
-    return r;
+}
+
+// The supervisor is this stub's debugger (sandbox/faultdbg_windows_amd64.go)
+// and sees a guest thread's fault before Windows writes the exception frame
+// below the guest's rsp, over the red zone x86-64 Linux code keeps live values
+// in. It moves the thread to lc_fault_entry on its stub stack, changing only
+// rip, rsp and rflags, and leaves those and the exception record at
+// sig.handoffPtr. The handler then runs there as onException runs it, and the
+// guest resumes from here: nothing is written below its rsp.
+const Handoff = extern struct {
+    rip: u64,
+    rsp: u64,
+    eflags: u64,
+    _pad: u64,
+    rec: [152]u8,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(win.EXCEPTION_RECORD) == 152);
+    asm (
+        \\.globl lc_fault_entry
+        \\lc_fault_entry:
+        \\  push %rax
+        \\  push %rdi
+        \\  push %rsi
+        \\  push %rdx
+        \\  push %rcx
+        \\  push %r8
+        \\  push %r9
+        \\  push %r10
+        \\  push %r11
+        \\  push %rbx
+        \\  push %rbp
+        \\  push %r12
+        \\  push %r13
+        \\  push %r14
+        \\  push %r15
+        \\  mov %rsp, %rbx
+        \\  sub $512, %rsp
+        \\  and $-16, %rsp
+        \\  fxsave64 (%rsp)
+        \\  mov %rsp, %rdx
+        \\  cld
+        \\  mov %rbx, %rcx
+        \\  sub $32, %rsp
+        \\  call lc_fault_serve
+        \\  ud2
+    );
+}
+extern fn lc_fault_entry() callconv(.Naked) void;
+
+extern "ntdll" fn NtContinue(ctx: *win.CONTEXT, alert: u8) callconv(win.WINAPI) i32;
+extern "ntdll" fn NtRaiseException(rec: *win.EXCEPTION_RECORD, ctx: *win.CONTEXT, first: u8) callconv(win.WINAPI) i32;
+
+// lc_fault_serve handles the fault the debugger handed over, with the guest's
+// registers in f and fx, and resumes the guest. A fault the handler leaves to
+// Windows is raised again as unhandled, which ends the process as it would
+// have.
+export fn lc_fault_serve(f: *const Frame, fx: [*]const u8) callconv(win.WINAPI) noreturn {
+    const h: *const Handoff = @ptrFromInt(sig.handoffPtr());
+    var rec: win.EXCEPTION_RECORD = undefined;
+    @memcpy(@as([*]u8, @ptrCast(&rec))[0..152], h.rec[0..]);
+    var w: win.CONTEXT = undefined;
+    RtlCaptureContext(&w);
+    w.Rax = f.rax; w.Rbx = f.rbx; w.Rcx = f.rcx; w.Rdx = f.rdx;
+    w.Rsi = f.rsi; w.Rdi = f.rdi; w.Rbp = f.rbp;
+    w.R8 = f.r8; w.R9 = f.r9; w.R10 = f.r10; w.R11 = f.r11;
+    w.R12 = f.r12; w.R13 = f.r13; w.R14 = f.r14; w.R15 = f.r15;
+    w.Rip = h.rip;
+    w.Rsp = h.rsp;
+    w.EFlags = @truncate(h.eflags);
+    @memcpy(@as(*[512]u8, @ptrCast(&w.DUMMYUNIONNAME.FltSave)), fx[0..512]);
+    w.MxCsr = std.mem.readInt(u32, fx[24..28], .little);
+    var ep = win.EXCEPTION_POINTERS{ .ExceptionRecord = &rec, .ContextRecord = &w };
+    sig.clearDirt();
+    const guest = sig.inGuest();
+    sig.faultEnter();
+    const r = faultHandle(&ep);
+    sig.faultLeave();
+    finishFault(&w, r, guest);
+    if (r == -1) {
+        if (w.Rip == @intFromPtr(&lc_guest_return)) lc_guest_return();
+        _ = NtContinue(&w, 0);
+    }
+    _ = NtRaiseException(&rec, &w, 0);
+    stub.die(0xE0000014);
 }
 
 fn faultHandle(ep: *win.EXCEPTION_POINTERS) i32 {

@@ -50,34 +50,10 @@ func AnalyzeFS(code []byte) []FSSite {
 		if in.fsMem {
 			sites = append(sites, fsSite(off, in, &t))
 		}
-		t.add(fsMove(in), off)
+		t.add(in, off)
 		off += in.len
 	}
 	return sites
-}
-
-// fsMove is in as a run moved into an %fs island takes it: a legacy
-// RIP-relative instruction moves too, its displacement re-encoded for where
-// the island puts it (relocRun).
-func fsMove(in x86inst) x86inst {
-	if in.relocRip {
-		in.movable = true
-	}
-	return in
-}
-
-// fsRunOK reports whether b is a run AnalyzeFS would have an %fs site steal.
-func fsRunOK(b []byte) bool {
-	t := tail{long: -1}
-	for off := 0; off < len(b); {
-		in := x86decode(b[off:])
-		if !in.ok {
-			return false
-		}
-		t.add(fsMove(in), off)
-		off += in.len
-	}
-	return t.long == 0 && t.end == len(b)
 }
 
 // relocRun re-encodes the RIP-relative displacements of the run b, which
@@ -148,7 +124,9 @@ func is8bitRegOp(opcode []byte) bool {
 // SegmentSlot makes the rewriter target a host whose guest thread pointer
 // lives at %gs:tp rather than in the FS base: syscall trampolines jump to the
 // entry with the resume address in rcx, and an instruction stolen into a
-// trampoline is never %fs-relative.
+// trampoline is never %fs-relative. That entry writes nothing at the guest's
+// stack pointer, so a site with no run reaches it through a cave, its number
+// unseen, as an exit's may be.
 func (w *Rewriter) SegmentSlot(tp uint32) {
 	w.tpSlot = tp
 }
@@ -166,7 +144,7 @@ func (w *Rewriter) PatchFS(code []byte, vaddr uint64, sites []FSSite) (left []ui
 			ok = w.fsJmp(code, vaddr, off, off, n)
 		case run > 0 && run <= off:
 			r := code[off-run : off]
-			ok = fsRunOK(r) && !anyInst(r, hasFS) && w.fsJmp(code, vaddr, off-run, off, n)
+			ok = runOK(r) && !anyInst(r, hasFS) && w.fsJmp(code, vaddr, off-run, off, n)
 		case s.Cave != 0:
 			ok = w.fsCave(code, vaddr, off, n, off+int(s.Cave))
 		}

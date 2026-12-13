@@ -582,7 +582,7 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 	}
 	cw.sp = &stubProc{proc: h}
 	cw.st = w.st.forked(h)
-	if err := cch.setProc(h); err != nil {
+	if err := cch.setProc(h); err != nil || faultDebug(h, cw.st, fs.sigs()) != nil {
 		windows.TerminateProcess(h, 128+9)
 		cw.sp.close()
 		abandon()

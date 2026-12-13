@@ -37,6 +37,9 @@ type Descender struct {
 	// FS, when set, also records the %fs-relative instructions decoded.
 	FS      bool
 	fsSites []FSSite
+	// data reads the image around code, where a jump table may be (Data);
+	// nil follows no jump table out of code.
+	data Data
 	// decode is the length/flow decoder trace uses; x86decode in production,
 	// swapped for the disassembler oracle in the differential test.
 	decode func([]byte) x86inst
@@ -83,7 +86,7 @@ func (d *Descender) Run() []Site {
 // queuing the targets of direct branches as it goes.
 func (d *Descender) trace(off int) {
 	t := tail{long: -1}
-	ft := tail{long: -1} // the runs an %fs site may steal, which take RIP-relative code too (fsMove)
+	var hist []int
 	for off >= 0 && off < len(d.code) && !d.visited[off] {
 		// endbr64/endbr32 (CET function prologues) are the 4-byte no-op
 		// f3 0f 1e fa/fb; skip them whole (the 0f 1e form is easy to
@@ -93,7 +96,6 @@ func (d *Descender) trace(off int) {
 				d.visited[off+i] = true
 			}
 			t.long = -1
-			ft.long = -1
 			off += n
 			continue
 		}
@@ -116,17 +118,23 @@ func (d *Descender) trace(off int) {
 		}
 		d.setsSP = d.setsSP || in.setsSP
 		if d.FS && in.fsMem {
-			d.fsSites = append(d.fsSites, fsSite(off, in, &ft))
+			d.fsSites = append(d.fsSites, fsSite(off, in, &t))
 		}
 		if in.relOK {
 			d.AddEntry(off + in.len + in.rel)
 		}
+		if len(hist) == histLen {
+			hist = append(hist[:0], hist[1:]...)
+		}
+		hist = append(hist, off)
 		if in.terminates {
+			for _, c := range jumpTable(d.code, hist, d.data) {
+				d.AddEntry(c)
+			}
 			d.ends = append(d.ends, off+in.len)
 			return
 		}
 		t.add(in, off)
-		ft.add(fsMove(in), off)
 		off += in.len
 	}
 	if d.cut > 0 && off >= len(d.code) {
@@ -141,7 +149,7 @@ func (d *Descender) trace(off int) {
 // parts of code scav lists, its executable sections (Scavenge), for the
 // syscalls of functions no entry names.
 func AnalyzeEntries(code []byte, entries []int, scav [][2]int) Plan {
-	d := descendAll(code, entries, scav, false)
+	d := descendAll(code, entries, scav, false, nil)
 	assignCaves(d.sites, d.caves())
 	return Plan{Sites: d.sites}
 }
@@ -164,7 +172,7 @@ func AnonSites(code []byte, roots []int) (sites, exits []int) {
 // whether the code decoded moves the stack somewhere new: loads the stack
 // pointer from neither itself nor the frame pointer.
 func AnonPlan(code []byte, roots []int) (sites []Site, exits []int, setsSP bool) {
-	d := descendAll(code, roots, [][2]int{{0, len(code)}}, false)
+	d := descendAll(code, roots, [][2]int{{0, len(code)}}, false, nil)
 	sites = slices.Clone(d.sites)
 	slices.SortFunc(sites, func(a, b Site) int { return int(a.Off) - int(b.Off) })
 	return sites, d.exits, d.setsSP
@@ -204,9 +212,10 @@ func AnalyzeWindow(code []byte, roots []int, spans [][2]int, midway bool, cut in
 
 // descendAll descends from entries, then sweeps scav and descends from what
 // the sweep accepts, until a sweep accepts nothing more.
-func descendAll(code []byte, entries []int, scav [][2]int, fs bool) *Descender {
+func descendAll(code []byte, entries []int, scav [][2]int, fs bool, data Data) *Descender {
 	d := NewDescender(code)
 	d.FS = fs
+	d.data = data
 	for _, e := range entries {
 		d.AddEntry(e)
 	}
@@ -306,9 +315,10 @@ func trapCaves(code []byte) []int {
 	return out
 }
 
-// assignFSCaves gives each %fs site too short for the jmp, with no run to
-// steal, the nearest cave a two-byte jmp at it reaches that no syscall site
-// or other %fs site took.
+// assignFSCaves gives each %fs site too short for the jmp with no run to
+// steal, then each syscall site with no run, the nearest cave a two-byte jmp
+// at it reaches that no other site took: a host that patches only the %fs
+// sites (darwin) finds them as before syscall sites had caves here.
 func assignFSCaves(fs []FSSite, sites []Site, caves []int) {
 	slices.Sort(caves)
 	caves = slices.Compact(caves)
@@ -326,17 +336,8 @@ func assignFSCaves(fs []FSSite, sites []Site, caves []int) {
 		}
 		return true
 	}
-	for _, s := range sites {
-		if s.Cave != 0 {
-			take(int(s.Off) + int(s.Cave))
-		}
-	}
-	for i := range fs {
-		s := &fs[i]
-		if s.Len >= 5 || s.Steal != 0 {
-			continue
-		}
-		from := int(s.Off) + 2
+	nearest := func(off int) int {
+		from := off + 2
 		best := -1
 		j, _ := slices.BinarySearch(caves, from-128)
 		for ; j < len(caves) && caves[j] <= from+127; j++ {
@@ -346,7 +347,23 @@ func assignFSCaves(fs []FSSite, sites []Site, caves []int) {
 		}
 		if best >= 0 {
 			take(best)
-			s.Cave = int16(best - int(s.Off))
+		}
+		return best
+	}
+	for i := range fs {
+		s := &fs[i]
+		if s.Len >= 5 || s.Steal != 0 {
+			continue
+		}
+		if c := nearest(int(s.Off)); c >= 0 {
+			s.Cave = int16(c - int(s.Off))
+		}
+	}
+	for i := range sites {
+		if s := &sites[i]; s.Steal == 0 {
+			if c := nearest(int(s.Off)); c >= 0 {
+				s.Cave = int16(c - int(s.Off))
+			}
 		}
 	}
 }
@@ -383,9 +400,10 @@ func padLen(b []byte) int {
 
 // AnalyzeEntriesFS is AnalyzeEntries that also finds the %fs-relative
 // instructions descent decodes, in offset order (a sweep's are left alone:
-// one it misses faults, which the host serves).
-func AnalyzeEntriesFS(code []byte, entries []int, scav [][2]int) Plan {
-	d := descendAll(code, entries, scav, true)
+// one it misses faults, which the host serves). Descent follows the jump
+// tables data holds into their cases.
+func AnalyzeEntriesFS(code []byte, entries []int, scav [][2]int, data Data) Plan {
+	d := descendAll(code, entries, scav, true, data)
 	p := Plan{Sites: d.sites, FS: d.fsSites}
 	assignFSCaves(p.FS, p.Sites, append(d.caves(), trapCaves(code)...))
 	slices.SortFunc(p.Sites, func(a, b Site) int { return cmp.Compare(a.Off, b.Off) })

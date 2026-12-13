@@ -25,7 +25,7 @@ type x86inst struct {
 	fsMem      bool // a %fs-segment memory operand
 	ripMem     bool // a RIP-relative memory operand (not relocatable)
 	dispAt     int  // where its 32-bit displacement starts, ripMem
-	relocRip   bool // not movable only for its RIP-relative operand, in a legacy encoding
+	relocRip   bool // not movable only for its RIP-relative operand, in a legacy encoding: a run takes it, re-encoded (relocRun)
 	destAX     bool // destination is the AX/EAX/RAX accumulator (scavenge heuristic)
 	setsSP     bool // loads the stack pointer from neither itself nor the frame pointer
 }

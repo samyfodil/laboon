@@ -330,12 +330,13 @@ func (l *lru) put(key [32]byte, p Plan, maxN, maxBytes int) {
 // steal uint8, cave int16) records follow the syscall sites. Versions 1 and 2
 // predate stealing a run before a syscall, 3 and 4 caves, 6 a run or a cave
 // for an %fs instruction, 5 and 7 a vzeroupper without a ModRM (their plans
-// miss the syscall sites after one); their plans are recomputed. A change to either
+// miss the syscall sites after one), 8 and 9 a run with a RIP-relative
+// instruction before a syscall; their plans are recomputed. A change to either
 // version also moves the directory plans are kept in (diskGen), so files of
 // an old format are deleted, once no build uses them, rather than kept.
 const (
-	planVersion   = 8
-	planVersionFS = 9
+	planVersion   = 10
+	planVersionFS = 11
 )
 
 func encodePlan(p Plan) []byte {

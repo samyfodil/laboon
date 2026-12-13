@@ -287,25 +287,40 @@ func (g *dguest) pinLazy(lz *errLazy) {
 // anew; one that cannot re-arm (stopped) takes them back, its pages still
 // writable. sb.mu not held.
 func (sb *shBacking) rearmAcross(skip *memProc, lo, hi int64) {
+	sb.askLetting(skip, lo, hi, lazyRearm, lo/bpage, pagesOf(hi))
+}
+
+// cutAcross closes the pages of sb from off on in every address space that
+// maps it, after a truncate cut the file there (lazyCut): their holds go
+// first, and come back where a stub keeps pages open (one it cannot ask).
+// sb.mu not held.
+func (sb *shBacking) cutAcross(off int64) {
+	sb.askLetting(nil, off, 1<<62, lazyCut, pagesOf(off), 1<<62)
+}
+
+// askLetting asks each stub that maps sb but skip to do how to [lo, hi),
+// letting go of the pages [p, q) it holds writable first, and taking them
+// back if it answers that it kept some. sb.mu not held.
+func (sb *shBacking) askLetting(skip *memProc, lo, hi int64, how uint64, p, q int64) {
 	for _, u := range sb.stubUsers(skip) {
 		let := map[int64]int32{}
 		u.m.mu.Lock()
-		for p, c := range u.m.held[u.id] {
-			if p >= lo/bpage && p < pagesOf(hi) {
-				sb.openWritable(p, -c)
-				delete(u.m.held[u.id], p)
-				let[p] = c
+		for pg, c := range u.m.held[u.id] {
+			if pg >= p && pg < q {
+				sb.openWritable(pg, -c)
+				delete(u.m.held[u.id], pg)
+				let[pg] = c
 			}
 		}
 		u.m.mu.Unlock()
-		if !sb.askStubs([]stubUser{u}, lo, hi, lazyRearm) || len(let) == 0 {
+		if !sb.askStubs([]stubUser{u}, lo, hi, how) || len(let) == 0 {
 			continue
 		}
 		u.m.mu.Lock()
 		if h := u.m.held[u.id]; h != nil {
-			for p, c := range let {
-				h[p] += c
-				sb.openWritable(p, c)
+			for pg, c := range let {
+				h[pg] += c
+				sb.openWritable(pg, c)
 			}
 		}
 		u.m.mu.Unlock()

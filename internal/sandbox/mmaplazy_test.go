@@ -303,3 +303,12 @@ func benchLazyFault(b *testing.B, name string) {
 		b.ReportMetric(t/float64(b.N), kind+"-ns/fault")
 	}
 }
+
+// A first touch of a page of a non-host file's mapping, a load or a store,
+// shared or private, leaves what the guest keeps below its stack pointer as
+// it was (testdata/redzone.c): on Windows the host's exception frame would
+// overwrite the x86-64 red zone, so no touch there may fault. The file covers
+// the guest's 16 pages at any page size, since a touch past its end is SIGBUS.
+func TestMmapLazyRedZone(t *testing.T) {
+	runMmapGuest(t, guestPath(t, "redzone"), patternFS(16*65536/4096), "REDZONE-OK")
+}

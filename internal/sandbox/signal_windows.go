@@ -121,8 +121,12 @@ type winStub struct {
 	chanBase uint64
 	redirect uintptr
 	apc      uintptr
+	fault    uintptr // x86-64: lc_fault_entry, where the debugger moves a guest fault (faultdbg_windows_amd64.go)
 	mu       sync.Mutex
 	code     [][2]uint64
+	// ctxMu makes a thread's context steal (wakeThread) and the debugger's
+	// fault move take turns, each from reading the context to setting it.
+	ctxMu sync.Mutex
 }
 
 // forked returns the record of a fork child of this stub: the same entry
@@ -130,7 +134,7 @@ type winStub struct {
 func (st *winStub) forked(proc windows.Handle) *winStub {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	return &winStub{proc: proc, chanBase: st.chanBase, redirect: st.redirect, apc: st.apc, code: append([][2]uint64(nil), st.code...)}
+	return &winStub{proc: proc, chanBase: st.chanBase, redirect: st.redirect, apc: st.apc, fault: st.fault, code: append([][2]uint64(nil), st.code...)}
 }
 
 // addCode records code mapped at run time (a shared library and its
@@ -291,6 +295,8 @@ func (sr *sigRun) wakeThread(t *sigThread) {
 		return
 	}
 	defer windows.ResumeThread(h)
+	st.ctxMu.Lock()
+	defer st.ctxMu.Unlock()
 
 	// SuspendThread returns before the thread has stopped; GetThreadContext
 	// waits for it. Only then do its flags say what it is doing.

@@ -326,6 +326,13 @@ pub fn tracePtr() usize {
     return @intFromPtr(thr()) + 256;
 }
 
+// handoffPtr is where the supervisor's debugger leaves a guest fault it moved
+// to the stub stack, at offset 0xc00 of this thread's record (sandbox's
+// dbgHandoffOff): the faulting rip, rsp and rflags, then the exception record.
+pub fn handoffPtr() usize {
+    return @intFromPtr(thr()) + 0xc00;
+}
+
 fn procOf(t: *Thread) *Proc {
     return @ptrCast(@alignCast(g_area + @as(usize, @atomicLoad(u32, &t.proc, .acquire)) * STRIDE + PROC_OFF));
 }
@@ -695,6 +702,7 @@ fn isRestart(r: u64) bool {
 // what is pending (never returning, via continueWith) or returns r for the
 // fast path. null is never returned: a restart re-issues the syscall itself.
 pub fn afterSyscall(t: *const Trap, r: u64) u64 {
+    A.resumeTp();
     const s = tl();
     if (!s.ready) return r;
     if (@as(i64, @bitCast(r)) == -EPIPE and A.epipeRaises(t)) raiseSelf(SIGPIPE, SI_USER);

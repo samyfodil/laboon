@@ -225,6 +225,8 @@ const MSG_NOSIGNAL: u64 = 0x4000;
 // epipeRaises tells whether an EPIPE from the call raises SIGPIPE: always for
 // write and writev, unless MSG_NOSIGNAL for sendto (flags in x3) and sendmsg
 // (flags in x2).
+pub fn resumeTp() void {}
+
 pub fn epipeRaises(t: *const Trap) bool {
     return switch (t.nr) {
         NR.write, NR.writev => true,

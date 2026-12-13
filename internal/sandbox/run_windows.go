@@ -365,8 +365,11 @@ func (r *procRun) boot(dg *dguest, src imageSrc, argv, env []string, execfn stri
 	// The stub reports its channel-slot base and the signal-delivery entry
 	// points; the supervisor reaches a thread through them, redirecting it only
 	// while it runs guest code.
-	w.st = &winStub{proc: sp.proc, chanBase: reported[1], redirect: uintptr(reported[2]), apc: uintptr(reported[3]), code: ranges}
+	w.st = &winStub{proc: sp.proc, chanBase: reported[1], redirect: uintptr(reported[2]), apc: uintptr(reported[3]), fault: uintptr(reported[5]), code: ranges}
 	winSetThread(fs.sigs(), dg.pid, dupThread(sp.thread), w.st)
+	if err := faultDebug(sp.proc, w.st, fs.sigs()); err != nil {
+		return w, err
+	}
 	if err := w.mapImage(img, true); err != nil {
 		return w, err
 	}

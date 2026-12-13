@@ -11,14 +11,15 @@ import (
 
 // imageSalt names the image analysis in cache keys; change it whenever
 // analyzeImageFS would give a different plan for the same file.
-const imageSalt = "x86-image-fs-4"
+const imageSalt = "x86-image-fs-5"
 
 // analyzeImageFS plans f's executable segments: recursive descent from its
 // function entries, so data in its text (V8's embedded builtins, a
 // .rodata sharing the segment) is never decoded as code, then a sweep of its
 // executable sections for the syscalls of functions no entry names
-// (rewrite.AnalyzeEntriesFS). %fs sites in code that only an indirect branch
-// reaches are left to the stub's fault handler.
+// (rewrite.AnalyzeEntriesFS), descent following the jump tables it reads in
+// the image. %fs sites in code that only another indirect branch reaches are
+// left to the stub's fault handler.
 func analyzeImageFS(f *elf.File, base uint64) (rewrite.Plan, error) {
 	var out rewrite.Plan
 	var eh, sym []uint64
@@ -49,7 +50,7 @@ func analyzeImageFS(f *elf.File, base uint64) (rewrite.Plan, error) {
 				ents = append(ents, int(e-p.Vaddr))
 			}
 		}
-		sp := rewrite.AnalyzeEntriesFS(seg, ents, rewrite.SegmentRanges(text, p.Vaddr, p.Filesz))
+		sp := rewrite.AnalyzeEntriesFS(seg, ents, rewrite.SegmentRanges(text, p.Vaddr, p.Filesz), imageData(f, p.Vaddr))
 		d := uint32(p.Vaddr - base)
 		for _, s := range sp.Sites {
 			s.Off += d
@@ -61,4 +62,23 @@ func analyzeImageFS(f *elf.File, base uint64) (rewrite.Plan, error) {
 		}
 	}
 	return out, nil
+}
+
+// imageData reads f's loaded bytes at an offset from vaddr, for the jump
+// tables of the code there.
+func imageData(f *elf.File, vaddr uint64) rewrite.Data {
+	return func(off int64, n int) []byte {
+		at := int64(vaddr) + off
+		for _, p := range f.Progs {
+			if p.Type != elf.PT_LOAD || at < int64(p.Vaddr) || at+int64(n) > int64(p.Vaddr+p.Filesz) {
+				continue
+			}
+			b := make([]byte, n)
+			if _, err := p.ReadAt(b, at-int64(p.Vaddr)); err != nil {
+				return nil
+			}
+			return b
+		}
+		return nil
+	}
 }
