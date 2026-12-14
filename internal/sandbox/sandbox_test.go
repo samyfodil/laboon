@@ -788,6 +788,18 @@ func TestWaitReapsOnlyOwnChildren(t *testing.T) {
 	}
 }
 
+// An mmap hint is advice: one anywhere, where the host keeps its own memory
+// too, places the mapping elsewhere rather than failing it, as V8's random
+// hints need.
+func TestMmapHint(t *testing.T) {
+	root, out := guestRoot(t, "mmaphint")
+	var o bytes.Buffer
+	code, err := Run(context.Background(), out, Config{RootFS: HostRoot(root), Args: []string{"mmaphint"}, Stdout: &o, Stderr: &o})
+	if err != nil || code != 0 || !strings.Contains(o.String(), " 0 failed") {
+		t.Fatalf("code=%d err=%v out=%q", code, err, o.String())
+	}
+}
+
 func TestMemCap(t *testing.T) {
 	for _, name := range []string{"eatmem", "eatmem_nopie"} {
 		t.Run(name, func(t *testing.T) {
