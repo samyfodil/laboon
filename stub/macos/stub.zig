@@ -1348,7 +1348,6 @@ fn threadExitFinish(ctid: u64, code: u64) callconv(.C) noreturn {
         _ = mem.handle(NR_MUNMAP, &f);
         g_unmap = .{ 0, 0 };
     }
-    const last = g_threads.fetchSub(1, .seq_cst) == 1;
     if (ctid != 0) {
         @atomicStore(u32, @as(*u32, @ptrFromInt(ctid)), 0, .seq_cst);
         _ = futex.wake(ctid, 1); // as Linux's exit does
@@ -1360,8 +1359,10 @@ fn threadExitFinish(ctid: u64, code: u64) callconv(.C) noreturn {
     ch.args[0] = code;
     chan.postReq(ch);
     // The last guest thread (its leader exited first) ends the process, as
-    // on Linux: life.zig's thread would keep it.
-    if (last) _exit(@intCast(code & 0xff));
+    // on Linux: life.zig's thread would keep it. A thread counts itself out
+    // only once its notice is posted, so the one that ends the process knows
+    // every other thread's notice is in.
+    if (g_threads.fetchSub(1, .seq_cst) == 1) _exit(@intCast(code & 0xff));
     pthread_exit(null);
 }
 
