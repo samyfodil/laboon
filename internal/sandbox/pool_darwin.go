@@ -178,12 +178,7 @@ func (p *pooledStub) assignFork(fs *dfs, idx, parent, gpid int) bool {
 	put64(sc[8:], uint64(parent))
 	put64(sc[16:], uint64(gpid))
 	p.ch.reply(repForkChild)
-	err := p.ch.wait()
-	p.mu.Lock()
-	p.released = true
-	p.mu.Unlock()
-	fs.freeSlot(p.slot)
-	return err == nil && p.ch.page.kind == msgHostRet
+	return p.acked(fs)
 }
 
 var jobSeq atomic.Uint64
@@ -210,10 +205,17 @@ func (p *pooledStub) assign(fs *dfs, fields []string) bool {
 	copy(sc, path)
 	sc[len(path)] = 0
 	p.ch.reply(repExec)
-	err = p.ch.wait()
+	return p.acked(fs)
+}
+
+// acked waits for the stub's ack of an assignment and gives the pool slot
+// back to the run. The ack is read first: once freed, the slot may be a new
+// pooled stub's, which clears it.
+func (p *pooledStub) acked(fs *dfs) bool {
+	ok := p.ch.wait() == nil && p.ch.page.kind == msgHostRet
 	p.mu.Lock()
 	p.released = true
 	p.mu.Unlock()
 	fs.freeSlot(p.slot)
-	return err == nil && p.ch.page.kind == msgHostRet
+	return ok
 }
