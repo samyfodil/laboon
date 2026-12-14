@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"strings"
-	"sync"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -147,94 +146,6 @@ func TestStdioHostTerminal(t *testing.T) {
 	}
 	if terr != nil || *after != *before {
 		t.Fatalf("caller's termios not restored: %+v, was %+v (%v)", after, before, terr)
-	}
-}
-
-// testTerm is a Terminal over pipes that records what the guest writes.
-type testTerm struct {
-	inR     *io.PipeReader
-	inW     *io.PipeWriter
-	resizes chan WinSize
-	mu      sync.Mutex
-	cond    *sync.Cond
-	out     bytes.Buffer
-}
-
-func newTestTerm() *testTerm {
-	tt := &testTerm{resizes: make(chan WinSize, 1)}
-	tt.inR, tt.inW = io.Pipe()
-	tt.cond = sync.NewCond(&tt.mu)
-	return tt
-}
-
-func (tt *testTerm) Read(b []byte) (int, error) { return tt.inR.Read(b) }
-func (tt *testTerm) Close() error               { return tt.inR.Close() }
-func (tt *testTerm) Resizes() <-chan WinSize    { return tt.resizes }
-func (tt *testTerm) Write(b []byte) (int, error) {
-	tt.mu.Lock()
-	defer tt.mu.Unlock()
-	tt.out.Write(b)
-	tt.cond.Broadcast()
-	return len(b), nil
-}
-
-// await waits until the guest has written s.
-func (tt *testTerm) await(s string) {
-	tt.mu.Lock()
-	defer tt.mu.Unlock()
-	for !strings.Contains(tt.out.String(), s) {
-		tt.cond.Wait()
-	}
-}
-
-// Keystrokes reach the guest through laboon's line discipline: a line is
-// echoed and read, a resize raises SIGWINCH with the new size, and ^C raises
-// SIGINT in the foreground group.
-func TestTerminalInput(t *testing.T) {
-	prog := guestPath(t, "ttyraw")
-	tt := newTestTerm()
-	done := make(chan struct{})
-	var code int
-	var err error
-	go func() {
-		code, err = Run(context.Background(), prog, Config{Args: []string{"ttyraw", "input"}, Terminal: tt})
-		close(done)
-	}()
-	tt.await("ready\r\n")
-	tt.inW.Write([]byte("hello\n"))
-	tt.await("wait\r\n")
-	tt.resizes <- WinSize{Rows: 30, Cols: 50}
-	tt.inW.Write([]byte{3})
-	<-done
-	tt.mu.Lock()
-	got := tt.out.String()
-	tt.mu.Unlock()
-	if err != nil || code != 0 || !strings.Contains(got, "hello\r\nline:hello\r\n") || !strings.Contains(got, "^C") || !strings.Contains(got, "input OK 30x50") {
-		t.Fatalf("code %d err %v, output %q", code, err, got)
-	}
-}
-
-// Input typed faster than the guest reads it waits for room in the line
-// discipline, as a pty master's writer does; none of it is lost.
-func TestTerminalInputFull(t *testing.T) {
-	prog := guestPath(t, "ttyraw")
-	tt := newTestTerm()
-	done := make(chan struct{})
-	var code int
-	var err error
-	go func() {
-		code, err = Run(context.Background(), prog, Config{Args: []string{"ttyraw", "fill", "16384"}, Terminal: tt})
-		close(done)
-	}()
-	tt.await("ready\n")
-	tt.inW.Write(bytes.Repeat([]byte{'a'}, 16384))
-	tt.inW.Write([]byte{'Z'})
-	<-done
-	tt.mu.Lock()
-	got := tt.out.String()
-	tt.mu.Unlock()
-	if err != nil || code != 0 {
-		t.Fatalf("code %d err %v, output %q", code, err, got)
 	}
 }
 

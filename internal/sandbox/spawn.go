@@ -72,10 +72,17 @@ type ExecConfig struct {
 	// The standard streams, as Config's: a regular *os.File is the guest's
 	// open file, any other reader or writer is joined to it through a pipe
 	// the supervisor copies, and a nil reader or a nil or io.Discard writer is
-	// the null device. A terminal is refused: an exec has none.
+	// the null device. A host terminal is refused: the caller's terminal is
+	// never a guest's.
 	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer
+	// Terminal, when set, replaces the three: the program runs on a new
+	// terminal of the run, /dev/pts/N, as Config.Terminal's, its session's
+	// controlling terminal with its group in the foreground. The Terminal
+	// ending its input hangs the terminal up (SIGHUP and SIGCONT to the
+	// foreground group) and kills every process of the program's session.
+	Terminal Terminal
 }
 
 // ErrNotIdle reports an Exec into a run that Config.Idle did not start.
@@ -257,11 +264,15 @@ func newSpawnReq(ec ExecConfig) (*spawnReq, error) {
 	if env == nil {
 		env = []string{}
 	}
-	return &spawnReq{
+	r := &spawnReq{
 		argv: ec.Args, env: env, paths: spawnPaths(ec.Args[0], env), dir: ec.Dir,
 		cred: initCreds(ec.User), io: x,
 		ready: make(chan struct{}), exited: make(chan struct{}), done: make(chan struct{}),
-	}, nil
+	}
+	if c := x.terminal(); c != nil {
+		c.hangup = r.hangup
+	}
+	return r, nil
 }
 
 // spawnPaths are the paths the child tries for program name, as execvp does:
@@ -329,17 +340,21 @@ func (r *spawnReq) encode(base uint64) []byte {
 	return b
 }
 
-// table is the fd table of the request's child, forked by the init whose
-// table is from: its standard streams at 0-2, under from's limit.
-func (r *spawnReq) table(from *ftable) *ftable {
+// table is the fd table of the request's child pid, forked by the init g: its
+// standard streams at 0-2, under g's limit. A terminal is attached here, its
+// session and foreground group the child's own.
+func (r *spawnReq) table(g *dguest, pid int) *ftable {
 	t := newFtable()
-	from.mu.Lock()
-	t.max = from.max
-	from.mu.Unlock()
+	g.ft.mu.Lock()
+	t.max = g.ft.max
+	g.ft.mu.Unlock()
 	for fd, d := range r.io.files() {
 		if d != nil {
 			t.installAt(fd, d)
 		}
+	}
+	if c := r.io.terminal(); c != nil {
+		c.attach(g, t, pid)
 	}
 	return t
 }
@@ -431,6 +446,21 @@ func (r *spawnReq) kill() {
 	}
 	fs := r.sp.fs
 	for _, p := range fs.pidsInPgrp(pid) {
+		procSignal(fs, p, sigKILL, sigInfo{code: siKernel})
+	}
+}
+
+// hangup ends the session of the request's process once its Terminal is gone:
+// its jobs, in groups of their own, go with it.
+func (r *spawnReq) hangup() {
+	r.mu.Lock()
+	pid := r.pid
+	r.mu.Unlock()
+	if pid == 0 {
+		return
+	}
+	fs := r.sp.fs
+	for _, p := range fs.pidsInSession(pid) {
 		procSignal(fs, p, sigKILL, sigInfo{code: siKernel})
 	}
 }

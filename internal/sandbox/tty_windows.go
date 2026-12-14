@@ -32,8 +32,14 @@ func (g *dguest) ttyWait(d *ttyDev, dl deadline) lxErrno {
 	return g.wait(d.n, dl)
 }
 
+// changed is the channel d's next change closes. d.mu is held.
+func (d *ttyDev) changed() <-chan struct{} { return d.n.bus }
+
+// ttyHub is a new terminal's hub.
+func (g *dguest) ttyHub() *ttyHub { return &ttyHub{n: g.netState()} }
+
 func (g *dguest) newTTY(in *ptsInst) (*ttyDev, lxErrno) {
-	return in.newDev(g.dfs, &ttyHub{n: g.netState()}, -1), 0
+	return in.newDev(g.dfs, g.ttyHub(), -1), 0
 }
 
 func (g *dguest) ttyLstat(gp string) (os.FileInfo, lxErrno, bool) { return nil, 0, false }

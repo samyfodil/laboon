@@ -257,12 +257,21 @@ func (p *Process) Signal(sig os.Signal) error {
 // its PATH unless it has a slash. Every exec shares the run's filesystems and
 // mounts, /tmp included, its network, where 127.0.0.1 reaches what another
 // exec listens on, its processes and its limits, and each starts in a session
-// and process group of its own, with no controlling terminal.
+// and process group of its own, with no controlling terminal unless
+// WithTerminal gives it one.
 //
 // Of the options, an exec takes the run's environment and the image's USER
 // and working directory unless WithEnv, WithEnvVar, WithUser and WithDir
-// change them, and its own standard streams (WithStdio and the like; a
-// terminal is refused); the others configure the run and do not apply.
+// change them, and its own standard streams (WithStdio and the like; the
+// caller's own terminal is refused) or WithTerminal; the others configure the
+// run and do not apply. With WithTerminal the exec runs on a new terminal of
+// the run, /dev/pts/N, bridged to t as a run's program is: it is the
+// controlling terminal of the exec's session, with its process group in the
+// foreground, so a shell has job control and ^C, ^Z and ^\ typed into t
+// signal the foreground group. Each exec's terminal is its own. t ending its
+// input hangs the terminal up (SIGHUP and SIGCONT to its foreground group) and
+// kills every process of the exec's session, its jobs included; t is closed
+// once the exec's program has exited.
 //
 // Cancelling ctx, or Kill on the returned Process, kills the exec's process
 // group while its program runs. What the program leaves running when it exits
@@ -282,7 +291,7 @@ func (p *Process) Exec(ctx context.Context, args []string, opts ...Option) (*Pro
 	o := newOptions(opts)
 	ec := sandbox.ExecConfig{
 		Args: args, Env: o.environ(p.base.env), Dir: p.base.dir, User: p.base.user,
-		Stdin: o.cfg.Stdin, Stdout: o.cfg.Stdout, Stderr: o.cfg.Stderr,
+		Stdin: o.cfg.Stdin, Stdout: o.cfg.Stdout, Stderr: o.cfg.Stderr, Terminal: o.cfg.Terminal,
 	}
 	if o.cfg.Dir != "" {
 		ec.Dir = o.cfg.Dir

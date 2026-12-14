@@ -86,8 +86,11 @@ func (ts *termState) close() {
 	ts.all = nil
 	ts.mu.Unlock()
 	for d := range all {
-		if d.con != nil {
-			d.con.close()
+		d.mu.Lock()
+		con := d.con
+		d.mu.Unlock()
+		if con != nil {
+			con.close()
 		}
 		d.free()
 	}

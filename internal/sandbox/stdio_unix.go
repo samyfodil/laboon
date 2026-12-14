@@ -15,8 +15,8 @@ import (
 // stdio gives the guest files for its standard fds that the supervisor owns,
 // so that it can close, dup and redirect them like any other (a shell's
 // background job reopens fd 0 on /dev/null) and never acts on the caller's
-// descriptors. A terminal (a host one, or a WithTerminal Terminal) is the
-// run's console, a supervisor terminal (console_unix.go). A regular file is
+// descriptors. A host terminal is the run's console (console_unix.go), a
+// WithTerminal Terminal its own supervisor terminal (termcon.go). A regular file is
 // the guest's open file, served by the supervisor on a duplicate of its own
 // (inheritedFile), and the stub's fd is /dev/null. Other output is joined to
 // its writer through a pipe and a copier; so is a stdin reader that is not a
@@ -31,7 +31,8 @@ type stdio struct {
 	pumps []pump      // the output copiers
 	wg    sync.WaitGroup
 	feed  *stdinFeed // the copier of a stdin reader that is not a file
-	con   *console   // the run's terminal, if its stdio has one
+	con   *console   // the host terminal among the stdio, if any
+	term  *termConsole
 }
 
 // pump copies the guest's output from r, a pipe's read end, to w. A caller's
@@ -56,8 +57,10 @@ func (p pump) copy() {
 func newStdio(cfg Config) (*stdio, error) {
 	s := &stdio{}
 	var tty [3]*os.File
+	var conFds [3]bool // the stdio fds the terminal is
 	if cfg.Terminal != nil {
-		s.con = terminalConsole(cfg.Terminal)
+		s.term = newTermConsole(cfg.Terminal)
+		conFds = [3]bool{true, true, true}
 	} else {
 		found := false
 		for i, v := range []any{cfg.Stdin, cfg.Stdout, cfg.Stderr} {
@@ -70,7 +73,7 @@ func newStdio(cfg Config) (*stdio, error) {
 			if err != nil {
 				return nil, err
 			}
-			s.con = c
+			s.con, conFds = c, c.fds
 		}
 	}
 	null := func(fd int, flag int) error {
@@ -102,7 +105,7 @@ func newStdio(cfg Config) (*stdio, error) {
 		s.files[0] = pr
 		s.own = append(s.own, pr)
 	}
-	if s.files[0] == nil && s.feed == nil || s.con != nil && s.con.fds[0] {
+	if s.files[0] == nil && s.feed == nil || conFds[0] {
 		s.files[0] = nil
 		if err := null(0, os.O_RDONLY); err != nil {
 			s.finish()
@@ -111,7 +114,7 @@ func newStdio(cfg Config) (*stdio, error) {
 	}
 	for i, w := range []io.Writer{cfg.Stdout, cfg.Stderr} {
 		fd := i + 1
-		if discarded(w) || s.con != nil && s.con.fds[fd] {
+		if discarded(w) || conFds[fd] {
 			if err := null(fd, os.O_WRONLY); err != nil {
 				s.finish()
 				return nil, err
@@ -126,7 +129,7 @@ func newStdio(cfg Config) (*stdio, error) {
 			}
 			continue
 		}
-		if fd == 2 && sameOutput(cfg.Stdout, cfg.Stderr) && !s.con.has(1) {
+		if fd == 2 && sameOutput(cfg.Stdout, cfg.Stderr) && !conFds[1] {
 			// One pipe keeps the order of the two streams.
 			s.files[2] = s.files[1]
 			continue
@@ -211,6 +214,9 @@ func (s *stdio) finish() {
 func (s *stdio) stop() {
 	if s.con != nil {
 		s.con.close()
+	}
+	if s.term != nil {
+		s.term.close()
 	}
 	if s.feed != nil {
 		s.feed.stop()

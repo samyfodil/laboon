@@ -24,6 +24,7 @@ type execIO struct {
 	flushed []chan struct{}
 	stop    windows.Handle // ends the copiers' reading once detached (end)
 	copiers sync.WaitGroup
+	term    *termConsole
 }
 
 func newExecIO(ec ExecConfig) (*execIO, error) {
@@ -32,6 +33,10 @@ func newExecIO(ec ExecConfig) (*execIO, error) {
 		return nil, os.NewSyscallError("CreateEvent", err)
 	}
 	x := &execIO{stop: stop}
+	if ec.Terminal != nil {
+		x.term = newTermConsole(ec.Terminal)
+		ec.Stdin, ec.Stdout, ec.Stderr = nil, nil, nil
+	}
 	for i, v := range []any{ec.Stdin, ec.Stdout, ec.Stderr} {
 		if f, ok := v.(*os.File); ok && f != nil {
 			if hostIsTTY(f) {
@@ -86,6 +91,9 @@ func newExecIO(ec ExecConfig) (*execIO, error) {
 	return x, nil
 }
 
+// terminal is the exec's Terminal, if it has one.
+func (x *execIO) terminal() *termConsole { return x.term }
+
 // files are new descriptions of the streams, for a child's fds 0-2.
 func (x *execIO) files() [3]*dfile {
 	var out [3]*dfile
@@ -100,6 +108,9 @@ func (x *execIO) files() [3]*dfile {
 // running, is read and dropped until every writer is gone or the run ends
 // (end).
 func (x *execIO) detach() {
+	if x.term != nil {
+		x.term.close()
+	}
 	for _, f := range x.mine {
 		f.Close()
 	}

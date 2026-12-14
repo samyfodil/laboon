@@ -461,7 +461,7 @@ func runSandbox(path string, cfg Config, ck *ctxKill) (int, error) {
 		return 0, err
 	}
 	defer std.finish()
-	fs.feed, fs.con, fs.stdReg = std.feed, std.con, std.reg
+	fs.feed, fs.con, fs.tcon, fs.stdReg = std.feed, std.con, std.term, std.reg
 	stdin, stdout, stderr := std.files[0], std.files[1], std.files[2]
 	cfg.Stdin, cfg.Stdout, cfg.Stderr = stdin, stdout, stderr
 	mp, linkEnd, err := newMemProc()
@@ -621,6 +621,9 @@ func serve(ch *channel, fs *dfs, mp *memProc, cfg Config) (code int, own bool, e
 	fs.bindStub(g.ps.ospid)
 	defer g.release()
 	fs.attachConsole(g, fs.con)
+	if fs.tcon != nil {
+		fs.tcon.attach(g, g.ft, 1)
+	}
 	if err := g.applyInitDir(cfg); err != nil {
 		return 0, true, err
 	}

@@ -48,7 +48,8 @@ type dfs struct {
 	keepRoot  bool            // the root's writable layer is the caller's, kept after the run
 	tmpDir    string          // the run's temp directory (newRunTmp)
 	feed      *stdinFeed      // the run's stdin, when it is a reader that is not a file
-	con       *console        // the run's terminal, when its stdio has one (unix)
+	con       *console        // the run's host terminal, when its stdio has one (unix)
+	tcon      *termConsole    // the run's WithTerminal Terminal
 	stdReg    [3]*os.File     // the caller's stdio files that are regular files, which the stub does not hold (unix)
 	emptyOnce sync.Once
 	shmOnce   sync.Once
@@ -1275,7 +1276,7 @@ func (g *dguest) child(ch *hostChan, slot, pid int, ft *ftable) *dguest {
 func (g *dguest) fork(ch *hostChan, slot, pid int, flags uint64) *dguest {
 	var ft *ftable
 	if g.spawn != nil {
-		ft = g.spawn.table(g.ft)
+		ft = g.spawn.table(g, pid)
 	} else {
 		ft = g.ft.clone()
 	}

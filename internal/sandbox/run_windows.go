@@ -110,6 +110,9 @@ func runSandbox(prog string, cfg Config, ck *ctxKill) (int, error) {
 		}
 	}
 
+	if cfg.Terminal != nil {
+		cfg.Stdin, cfg.Stdout, cfg.Stderr = nil, nil, nil
+	}
 	stdio, wait, err := stdioFiles(&cfg)
 	if err != nil {
 		return 0, err
@@ -162,6 +165,10 @@ func runSandbox(prog string, cfg Config, ck *ctxKill) (int, error) {
 	fs.addProc(1, &dproc{ch: ch, ps: dg.ps, g: dg})
 	defer dg.release()
 	fs.attachConsole(dg)
+	if cfg.Terminal != nil {
+		fs.tcon = newTermConsole(cfg.Terminal)
+		fs.tcon.attach(dg, dg.ft, 1)
+	}
 	defer fs.term.close()
 
 	defer ck.settle()

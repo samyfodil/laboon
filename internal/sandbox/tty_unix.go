@@ -82,6 +82,15 @@ func (g *dguest) waitOn(mu sync.Locker, ch <-chan struct{}, dl deadline) lxErrno
 	return 0
 }
 
+// changed is the channel d's next change closes. d.mu is held.
+func (d *ttyDev) changed() <-chan struct{} { return d.bus }
+
+// ttyHub is a new terminal's hub.
+func (g *dguest) ttyHub() *ttyHub {
+	h, _ := newTTYHub()
+	return h
+}
+
 func (g *dguest) newTTY(in *ptsInst) (*ttyDev, lxErrno) {
 	h, e := newTTYHub()
 	if e != 0 {
