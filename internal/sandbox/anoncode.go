@@ -41,15 +41,20 @@ type anonCode struct {
 	seed  maphash.Seed
 	pages map[uint64]*anonPage
 	x64   bool // the code is x86-64's, the guest's (g.abi), not the supervisor's
+	// seen is the pages read as other pages' entries in this call, hashed
+	// as entries are (0: unreadable).
+	seen map[uint64]uint64
 }
 
 type anonPage struct {
 	hash    uint64  // the page as analyzed; 0 before
+	ran     []int   // where a thread was about to run it, as last analyzed
 	setsSP  bool    // its code moves the stack somewhere new (rewrite.AnonPlan)
 	patched []int   // its trap sites
 	steal   []uint8 // each one's run a trampoline can take (x86-64), else 0
 	stolen  []anonStolen
 	entries []anonEntry
+	checked int // of entries, those it was last analyzed with
 }
 
 // anonStolen is an instruction the stub replaced with a jump to a
@@ -77,16 +82,13 @@ func (a *anonCode) sites(dg *dguest, ps, page, pc uint64, read func(addr uint64,
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.x64 = dg.abi().x64
-	sites, gained, ok := a.analyze(ps, page, pc, read, insnEnd)
+	clear(a.seen)
+	gained, ok := a.analyze(ps, page, pc, read, insnEnd)
 	if !ok {
 		return sErr(lxEFAULT), false
 	}
-	var again []uint64
-	for _, q := range gained {
-		if a.pages[q].hash != 0 {
-			again = append(again, q) // already ran: rewritten again with the new entry
-		}
-	}
+	again := a.again(ps, page, gained, read)
+	sites := a.pages[page].patched
 	sc := dg.scratch()
 	if 4*(len(sites)+1)+8*len(again) > len(sc) {
 		return sErr(lxENOMEM), false
@@ -110,6 +112,7 @@ func (a *anonCode) learn(dg *dguest, ps uint64, n int, read func(addr uint64, b 
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.x64 = dg.abi().x64
+	clear(a.seen)
 	pcs := make(map[uint64]uint64, n)
 	work := make([]uint64, 0, n)
 	for i := range n {
@@ -121,12 +124,12 @@ func (a *anonCode) learn(dg *dguest, ps uint64, n int, read func(addr uint64, b 
 	for _, p := range work {
 		queued[p] = true
 	}
-	var again []uint64
+	var ran []uint64
 	for len(work) > 0 {
 		page := work[0]
 		work = work[1:]
 		queued[page] = false
-		_, gained, ok := a.analyze(ps, page, pcs[page], read, insnEnd)
+		gained, ok := a.analyze(ps, page, pcs[page], read, insnEnd)
 		if !ok {
 			continue
 		}
@@ -136,11 +139,12 @@ func (a *anonCode) learn(dg *dguest, ps uint64, n int, read func(addr uint64, b 
 					queued[q] = true
 					work = append(work, q)
 				}
-			} else if a.pages[q].hash != 0 {
-				again = append(again, q)
+			} else {
+				ran = append(ran, q)
 			}
 		}
 	}
+	again := a.again(ps, 0, ran, read)
 	if 4+8*len(again) > len(sc) {
 		return sErr(lxENOMEM)
 	}
@@ -149,46 +153,94 @@ func (a *anonCode) learn(dg *dguest, ps uint64, n int, read func(addr uint64, b 
 }
 
 // analyze finds the syscall sites of the page at page entered at pc, records
-// its branches out as entries of the pages they enter, and returns the sites
-// and the pages that gained an entry. The lock is held.
-func (a *anonCode) analyze(ps, page, pc uint64, read func(addr uint64, b []byte) error, insnEnd func(pc uint64) uint64) ([]int, []uint64, bool) {
-	code := make([]byte, ps)
-	if read(page, code) != nil {
-		return nil, nil, false
-	}
-	p := a.page(page)
-	var entries []int
+// them and its branches out as entries of the pages they enter, and returns
+// the pages that gained an entry. The lock is held.
+func (a *anonCode) analyze(ps, page, pc uint64, read func(addr uint64, b []byte) error, insnEnd func(pc uint64) uint64) ([]uint64, bool) {
+	var ran []int
 	switch {
 	case pc >= page && pc < page+ps:
-		entries = append(entries, int(pc-page))
+		ran = append(ran, int(pc-page))
 	case pc != 0 && pc < page:
 		// An instruction from the page before runs into this one: what
 		// follows it is the first boundary here.
 		if end := insnEnd(pc); end > page && end < page+ps {
-			entries = append(entries, int(end-page))
+			ran = append(ran, int(end-page))
 		}
 	}
+	r, ok := a.plan(ps, page, ran, read, false)
+	if !ok {
+		return nil, false
+	}
+	a.pages[page].stolen = nil
+	return a.commit(ps, page, r), true
+}
+
+// anonPlan is what an analysis of a page found.
+type anonPlan struct {
+	hash   uint64
+	ran    []int
+	sites  []int
+	steal  []uint8
+	exits  []int
+	setsSP bool
+}
+
+// plan analyzes the page at page, entered at ran and where other pages enter
+// it, as it is now. Running, its traps are read as the syscalls they were, and
+// the entries it was last analyzed with stand, as they do for the analysis it
+// runs with: only those since are checked against the pages they came from.
+// The lock is held.
+func (a *anonCode) plan(ps, page uint64, ran []int, read func(addr uint64, b []byte) error, running bool) (anonPlan, bool) {
+	code := make([]byte, ps)
+	if read(page, code) != nil {
+		return anonPlan{}, false
+	}
+	p := a.page(page)
+	if running {
+		a.untrap(code, p)
+	}
+	entries := slices.Clone(ran)
 	kept := p.entries[:0]
 	src := make([]byte, ps)
-	for _, e := range p.entries {
-		if read(e.from, src) != nil {
+	if a.seen == nil {
+		a.seen = map[uint64]uint64{}
+	}
+	for i, e := range p.entries {
+		if running && i < p.checked {
+			kept = append(kept, e)
+			entries = append(entries, e.off)
 			continue
 		}
-		a.untrap(src, a.pages[e.from])
-		if a.hash(src) == e.hash {
+		h, ok := a.seen[e.from]
+		if !ok {
+			if read(e.from, src) == nil {
+				a.untrap(src, a.pages[e.from])
+				h = a.hash(src)
+			}
+			a.seen[e.from] = h
+		}
+		if h == e.hash {
 			kept = append(kept, e)
 			entries = append(entries, e.off)
 		}
 	}
-	p.entries = kept
+	p.entries, p.checked = kept, len(kept)
 	analyze := a64AnonAnalyze
 	if a.x64 {
 		analyze = x64AnonAnalyze
 	}
 	sites, steal, exits, setsSP := analyze(code, entries)
-	p.hash, p.setsSP, p.patched, p.steal, p.stolen = a.hash(code), setsSP, sites, steal, nil
+	return anonPlan{hash: a.hash(code), ran: ran, sites: sites, steal: steal, exits: exits, setsSP: setsSP}, true
+}
+
+// commit records r as what is known of the page at page, and its branches
+// out as entries of the pages they enter, and returns the pages that gained
+// one. The lock is held.
+func (a *anonCode) commit(ps, page uint64, r anonPlan) []uint64 {
+	p := a.pages[page]
+	p.hash, p.ran, p.setsSP, p.patched, p.steal = r.hash, r.ran, r.setsSP, r.sites, r.steal
 	var gained []uint64
-	for _, x := range exits {
+	for _, x := range r.exits {
 		t := page + uint64(int64(x))
 		tp := t &^ (ps - 1)
 		if tp == page {
@@ -209,7 +261,39 @@ func (a *anonCode) analyze(ps, page, pc uint64, read func(addr uint64, b []byte)
 			gained = append(gained, tp)
 		}
 	}
-	return sites, gained, true
+	return gained
+}
+
+// again is the pages of gained, and of those their own new entries reach,
+// that ran and are to be rewritten with their new entries before they run
+// again. One whose analysis with them, done now, places what it has in it
+// already -- its code, its traps read back, as when it was analyzed, and the
+// same sites, runs and stack move -- runs on as it is. The lock is held.
+// The page being rewritten, self, is analyzed again at once with what it
+// gains.
+func (a *anonCode) again(ps, self uint64, gained []uint64, read func(addr uint64, b []byte) error) []uint64 {
+	var again []uint64
+	for len(gained) > 0 {
+		q := gained[0]
+		gained = gained[1:]
+		p := a.pages[q]
+		if q == self {
+			if r, ok := a.plan(ps, q, p.ran, read, false); ok {
+				gained = append(gained, a.commit(ps, q, r)...)
+			}
+			continue
+		}
+		if p.hash == 0 || slices.Contains(again, q) {
+			continue
+		}
+		if r, ok := a.plan(ps, q, p.ran, read, true); ok && r.hash == p.hash && r.setsSP == p.setsSP &&
+			slices.Equal(r.sites, p.patched) && bytes.Equal(r.steal, p.steal) {
+			gained = append(gained, a.commit(ps, q, r)...)
+			continue
+		}
+		again = append(again, q)
+	}
+	return again
 }
 
 // hash is the page's contents as anonCode compares them: keyed, so no guest
@@ -258,6 +342,7 @@ func (a *anonCode) cloneInto(b *anonCode) {
 	b.pages = make(map[uint64]*anonPage, len(a.pages))
 	for k, p := range a.pages {
 		q := *p
+		q.ran = slices.Clone(p.ran)
 		q.patched = slices.Clone(p.patched)
 		q.steal = slices.Clone(p.steal)
 		q.stolen = slices.Clone(p.stolen)
