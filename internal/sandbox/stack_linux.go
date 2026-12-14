@@ -92,7 +92,7 @@ func (g *dguest) stackGrew(lo uint64) {
 		if i := sort.Search(len(m.vm.r), func(i int) bool { return m.vm.r[i].hi > m.stackLo }); i < len(m.vm.r) && m.vm.r[i].lo <= m.stackLo {
 			nr.fl = m.vm.r[i].fl
 		}
-		g.addMem(int64(m.vm.addAs(nr)))
+		g.addMem(int64(m.vm.addAs(nr) + m.uncharged.sub(lo, m.stackLo)))
 		m.noWrite.sub(lo, m.stackLo)
 		m.vmMu.Unlock()
 	}

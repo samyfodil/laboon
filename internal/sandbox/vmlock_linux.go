@@ -285,13 +285,14 @@ func (m *memProc) flagEnts(es []mapEnt) []mapEnt {
 
 // forkedVm is a fork child's record of its parent's mappings m: no lock
 // (dup_mmap clears VM_LOCKED), and no MADV_DONTFORK range, which the host's
-// fork leaves out too. It returns the bytes left out. m.mu held.
+// fork leaves out too. It returns the bytes left out that the memory cap
+// counted. m.mu held.
 func (m *memProc) forkedVm(c *memProc) uint64 {
 	c.vm.setFl(0, math.MaxUint64, vmfLockMask, 0)
 	var gone uint64
 	for _, v := range m.vm.r {
 		if v.fl&vmfDontcopy != 0 {
-			gone += c.vm.sub(v.lo, v.hi)
+			gone += c.vm.sub(v.lo, v.hi) - c.uncharged.sub(v.lo, v.hi)
 			c.noWrite.sub(v.lo, v.hi)
 		}
 	}

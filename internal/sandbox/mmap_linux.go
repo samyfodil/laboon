@@ -169,7 +169,7 @@ func (g *dguest) sysBrk(want uint64, lk lockReq) int64 {
 		if uint64(r) != cur {
 			return int64(m.brk)
 		}
-		g.trackAs(cur, end-cur, true)
+		g.trackAs(cur, end-cur, true, true)
 		g.nameMap(cur, end-cur, mapWhat{kind: mapHeap}, 0)
 		g.lockNew(cur, end-cur, lk.fl)
 	}
@@ -197,7 +197,7 @@ func (g *dguest) mmap(a [6]uint64) (r int64) {
 	if length == 0 || flags&(unix.MAP_FIXED|unix.MAP_FIXED_NOREPLACE) != 0 && g.isReserved(addr, length) {
 		return sErr(lxEINVAL)
 	}
-	if g.wouldExceed(length) {
+	if prot&unix.PROT_WRITE != 0 && g.wouldExceed(length) {
 		return sErr(lxENOMEM)
 	}
 	if flags&unix.MAP_FIXED != 0 {
@@ -235,7 +235,7 @@ func (g *dguest) mmap(a [6]uint64) (r int64) {
 	if flags&unix.MAP_SHARED == 0 {
 		flags |= unix.MAP_PRIVATE
 	}
-	r = g.mapAt(addr, length, flags, flags&unix.MAP_SHARED == 0, func(at, fixed uint64) int64 {
+	r = g.mapAt(addr, length, flags, flags&unix.MAP_SHARED == 0, prot&unix.PROT_WRITE != 0, func(at, fixed uint64) int64 {
 		return g.host(unix.SYS_MMAP, at, length, prot, unplaced(flags)|fixed, ^uint64(0), 0)
 	})
 	return g.notReserved(r, length)
@@ -346,6 +346,9 @@ func (g *dguest) mprotect(addr, length, prot uint64) (r int64) {
 	defer func() {
 		if r == 0 {
 			g.notePerm(addr, length, prot)
+			if prot&unix.PROT_WRITE != 0 {
+				g.charge(addr, length)
+			}
 			g.mp.shmProt(addr, addr+alignUp(length), prot)
 		}
 	}()
@@ -358,6 +361,9 @@ func (g *dguest) mprotect(addr, length, prot uint64) (r int64) {
 	end := addr + alignUp(length)
 	if prot&unix.PROT_EXEC != 0 && g.mp.noExec(addr, end) {
 		return sErr(lxEACCES)
+	}
+	if prot&unix.PROT_WRITE != 0 && g.wouldExceed(g.mp.opening(addr, end)) {
+		return sErr(lxENOMEM) // mprotect_fixup's commit charge
 	}
 	var sh runSet
 	if prot&unix.PROT_EXEC != 0 && prot&unix.PROT_WRITE == 0 {
@@ -580,7 +586,14 @@ func (g *dguest) mremap(a [6]uint64, limit uint64) int64 {
 	if g.isReserved(old, oldLen) || flags&unix.MREMAP_FIXED != 0 && g.isReserved(a[4], newLen) {
 		return sErr(lxEINVAL)
 	}
-	if newLen > oldLen && g.wouldExceed(newLen-oldLen) {
+	charged := g.mp.opening(old, old+alignUp(max(oldLen, 1))) == 0
+	more := uint64(0) // what move_vma charges: the growth, or all of a copy
+	if flags&unix.MREMAP_DONTUNMAP != 0 {
+		more = alignUp(newLen)
+	} else if newLen > oldLen {
+		more = newLen - oldLen
+	}
+	if charged && more > 0 && g.wouldExceed(more) {
 		return sErr(lxENOMEM)
 	}
 	if g.growsIntoMapped(old, oldLen, newLen, flags) {
@@ -619,7 +632,7 @@ func (g *dguest) mremap(a [6]uint64, limit uint64) int64 {
 	if g.movedSpecial(old, oldLen, uint64(r)) {
 		return r
 	}
-	g.trackAs(uint64(r), newLen, v.anon)
+	g.trackAs(uint64(r), newLen, v.anon, charged)
 	if v.what != (mapWhat{}) {
 		g.nameMap(uint64(r), newLen, v.what, v.off+(old-v.lo))
 	}
@@ -935,7 +948,7 @@ func (g *dguest) mmapVFExec(d *dfile, a [6]uint64) int64 {
 	if _, err := src.ReadAt(data, off); err != nil && err != io.EOF {
 		return sErr(lxEIO)
 	}
-	r := g.notReserved(g.mapAt(addr, length, flags, false, func(at, fixed uint64) int64 {
+	r := g.notReserved(g.mapAt(addr, length, flags, false, a[2]&unix.PROT_WRITE != 0, func(at, fixed uint64) int64 {
 		return g.host(unix.SYS_MMAP, at, length, unix.PROT_READ|unix.PROT_WRITE, fixed|unix.MAP_PRIVATE|unix.MAP_ANONYMOUS, ^uint64(0), 0)
 	}), length)
 	if r < 0 {
@@ -1032,7 +1045,7 @@ func (g *dguest) mmapObject(fd int, f io.ReaderAt, a [6]uint64) (r int64) {
 			r = sErr(lxEIO)
 		}
 	}()
-	r = g.notReserved(g.mapAt(addr, length, flags, false, func(at, fixed uint64) int64 {
+	r = g.notReserved(g.mapAt(addr, length, flags, false, a[2]&unix.PROT_WRITE != 0, func(at, fixed uint64) int64 {
 		return g.host(unix.SYS_MMAP, at, length, unix.PROT_READ|unix.PROT_WRITE, fixed|unix.MAP_PRIVATE|unix.MAP_ANONYMOUS, ^uint64(0), 0)
 	}), length)
 	if r < 0 {
@@ -1126,7 +1139,7 @@ func (g *dguest) mmapShared(fd int, a [6]uint64) int64 {
 		return sErr(e)
 	}
 	g.dropFileCode(addr, length)
-	r := g.mapAt(addr, length, a[3], false, func(at, fixed uint64) int64 {
+	r := g.mapAt(addr, length, a[3], false, a[2]&unix.PROT_WRITE != 0, func(at, fixed uint64) int64 {
 		return g.host(unix.SYS_MMAP, at, length, a[2], unplaced(a[3])|fixed, uint64(sfd), a[5])
 	})
 	g.host(unix.SYS_CLOSE, uint64(sfd))
@@ -1160,7 +1173,7 @@ func (g *dguest) mmapPrivate(fd int, src *codeSource, a [6]uint64) (r int64, ok 
 	if exec {
 		mprot = unix.PROT_READ | unix.PROT_WRITE
 	}
-	r = g.mapAt(addr, length, flags, false, func(at, fixed uint64) int64 {
+	r = g.mapAt(addr, length, flags, false, prot&unix.PROT_WRITE != 0, func(at, fixed uint64) int64 {
 		return g.host(unix.SYS_MMAP, at, length, mprot, fixed|unix.MAP_PRIVATE, uint64(sfd), off)
 	})
 	g.host(unix.SYS_CLOSE, uint64(sfd))

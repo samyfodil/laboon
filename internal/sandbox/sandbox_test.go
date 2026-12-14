@@ -809,6 +809,20 @@ func TestMemCap(t *testing.T) {
 	}
 }
 
+// The memory cap counts what the guest can write: address space reserved
+// without access, as V8 reserves around each WebAssembly memory, takes none of
+// it, and memory opened for writing counts until it is unmapped.
+func TestMemCapReservations(t *testing.T) {
+	root, out := guestRoot(t, "memreserve")
+	var o bytes.Buffer
+	code, err := Run(context.Background(), out, Config{RootFS: HostRoot(root),
+		Args: []string{"memreserve"}, Stdout: &o, Stderr: &o, MaxBytes: 1 << 30,
+	})
+	if err != nil || code != 0 || !strings.HasSuffix(o.String(), "ALL OK\n") {
+		t.Fatalf("code=%d err=%v out=%q", code, err, o.String())
+	}
+}
+
 // TestMemCapRunWide checks the cap holds for the run's processes together: a
 // forked child holding its copy of 40 MiB cannot take 40 MiB more under a
 // 64 MiB cap (where the host charges the copy at fork, the fork fails).

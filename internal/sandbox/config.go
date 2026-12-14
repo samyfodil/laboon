@@ -154,9 +154,10 @@ type Config struct {
 	// destination ports; any other port is refused. It applies on its own or
 	// together with the domain/CIDR rules.
 	AllowPorts []int
-	// MaxBytes caps the guest's memory (0 = unlimited): its processes'
-	// mapped address space together on Linux and macOS, its stubs' committed
-	// memory on Windows (the job's limit).
+	// MaxBytes caps the guest's memory (0 = unlimited): what its processes
+	// can write, or could since they mapped it, together on Linux and macOS
+	// (a reservation without access counts for nothing), its stubs'
+	// committed memory on Windows (the job's limit).
 	MaxBytes uint64
 	// MaxDisk caps the run's writable root layer in bytes (0 = unlimited),
 	// as a container runtime's --storage-opt size does: the upper layer over a

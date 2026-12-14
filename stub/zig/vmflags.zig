@@ -2,7 +2,10 @@
 // for the stubs that own the guest's address space (macOS, its VM, Windows):
 // mlock's VM_LOCKED and VM_LOCKONFAULT and the madvise advice's VM_DONTCOPY,
 // VM_WIPEONFORK, VM_DONTDUMP, VM_HUGEPAGE, VM_NOHUGEPAGE, VM_MERGEABLE,
-// VM_SEQ_READ and VM_RAND_READ (mm/mlock.c, mm/madvise.c). They are kept as
+// VM_SEQ_READ and VM_RAND_READ (mm/mlock.c, mm/madvise.c), and NOACCOUNT, the
+// inverse of VM_ACCOUNT: a mapping the guest has not been able to write since
+// it was made, which the memory cap does not count (accountable_mapping,
+// mprotect_fixup). They are kept as
 // sorted runs of the address space with any flag set, beside the stub's own
 // record of the mappings, which /proc/<pid>/maps splits where the flags
 // change, as Linux splits a VMA, and joins where they agree again, as it
@@ -30,6 +33,7 @@ pub const NOHUGE: u64 = 64;
 pub const MERGE: u64 = 128;
 pub const SEQ: u64 = 256;
 pub const RAND: u64 = 512;
+pub const NOACCOUNT: u64 = 1024;
 pub const LOCKS: u64 = LOCKED | ONFAULT;
 pub const SHIFT = 16;
 
@@ -208,10 +212,19 @@ pub fn mapped(lo: u64, hi: u64, f: u64) bool {
 
 // locked is the bytes of [lo, hi) mapped locked.
 pub fn locked(lo: u64, hi: u64) u64 {
+    return bytes(lo, hi, LOCKED);
+}
+
+// unaccounted is the bytes of [lo, hi) the memory cap does not count.
+pub fn unaccounted(lo: u64, hi: u64) u64 {
+    return bytes(lo, hi, NOACCOUNT);
+}
+
+fn bytes(lo: u64, hi: u64, f: u64) u64 {
     var n: u64 = 0;
     var i = first(lo);
     while (i < t.n and t.r[i].lo < hi) : (i += 1) {
-        if (t.r[i].f & LOCKED != 0) n += @min(t.r[i].hi, hi) - @max(t.r[i].lo, lo);
+        if (t.r[i].f & f != 0) n += @min(t.r[i].hi, hi) - @max(t.r[i].lo, lo);
     }
     return n;
 }

@@ -46,6 +46,7 @@ type memProc struct {
 	fileCode   []fileCode
 	vm         vmaSet       // the guest's mappings: execve's teardown, the memory cap and placement
 	noWrite    vmaSet       // the mapped ranges the guest cannot write (mapped or protected without PROT_WRITE)
+	uncharged  vmaSet       // the mapped ranges the guest has never been able to write: the memory cap does not count them
 	shMaps     []shMap      // this address space's mappings of non-host files (shmaps_linux.go, pager_linux.go)
 	fileMaps   []fileMap    // its mappings of host-backed files (shmaps_linux.go)
 	hadLazy    atomic.Bool  // shMaps has held a lazy mapping
@@ -232,17 +233,30 @@ func (g *dguest) isReserved(addr, n uint64) bool {
 	return addr < stubHi && addr+n > stubLo || g.mp.reserved.overlaps(addr, addr+n)
 }
 
-// track records a guest mapping of [addr, addr+n), in place of any there: for
-// execve's teardown, the memory cap and placement. g.mp.mu held.
-func (g *dguest) track(addr, n uint64) { g.trackAs(addr, n, false) }
+// track records a writable guest mapping of [addr, addr+n), in place of any
+// there: for execve's teardown, the memory cap and placement. g.mp.mu held.
+func (g *dguest) track(addr, n uint64) { g.trackAs(addr, n, false, true) }
 
-// trackAs is track, anon marking private anonymous memory. The new mapping
-// is writable until notePerm says otherwise.
-func (g *dguest) trackAs(addr, n uint64, anon bool) {
+// trackAs is track, anon marking private anonymous memory and w whether the
+// guest can write it. The memory cap counts memory from when the guest can
+// write it until it is unmapped, as Linux's commit accounting does
+// (accountable_mapping, mprotect_fixup): a mapping it cannot write, a
+// reservation, counts once mprotect opens it for writing, and still after it
+// closes, its pages kept. The new mapping is writable until notePerm says
+// otherwise.
+func (g *dguest) trackAs(addr, n uint64, anon, w bool) {
+	lo, hi := addr, addr+alignUp(n)
 	g.mp.vmMu.Lock()
 	defer g.mp.vmMu.Unlock()
-	g.addMem(int64(g.mp.vm.add(addr, addr+alignUp(n), anon)))
-	g.mp.noWrite.sub(addr, addr+alignUp(n))
+	added := g.mp.vm.add(lo, hi, anon)
+	g.mp.noWrite.sub(lo, hi)
+	free := g.mp.uncharged.sub(lo, hi)
+	if w {
+		g.addMem(int64(added + free))
+		return
+	}
+	g.addMem(-int64(hi - lo - added - free))
+	g.mp.uncharged.add(lo, hi, false)
 }
 
 // nameMap records what /proc/<pid>/maps shows for the mapped [addr, addr+n):
@@ -259,11 +273,12 @@ func (g *dguest) fileWhat(d *dfile) mapWhat {
 	return mapWhat{kind: mapFile, id: g.fileNameID(d)}
 }
 
-// untrack forgets the guest mappings in [addr, addr+n). g.mp.mu held.
+// untrack forgets the guest mappings in [addr, addr+n) and returns the
+// bytes of them the memory cap counted. g.mp.mu held.
 func (g *dguest) untrack(addr, n uint64) uint64 {
 	g.mp.vmMu.Lock()
 	defer g.mp.vmMu.Unlock()
-	gone := g.mp.vm.sub(addr, addr+alignUp(n))
+	gone := g.mp.vm.sub(addr, addr+alignUp(n)) - g.mp.uncharged.sub(addr, addr+alignUp(n))
 	g.addMem(-int64(gone))
 	g.mp.noWrite.sub(addr, addr+alignUp(n))
 	return gone
@@ -279,6 +294,26 @@ func (g *dguest) notePerm(addr, n, prot uint64) {
 	} else {
 		g.mp.noWrite.add(addr, addr+alignUp(n), false)
 	}
+}
+
+// charge counts the mapped [addr, addr+n), which the guest just made
+// writable, against the memory cap. g.mp.mu held.
+func (g *dguest) charge(addr, n uint64) {
+	g.mp.vmMu.Lock()
+	defer g.mp.vmMu.Unlock()
+	g.addMem(int64(g.mp.uncharged.sub(addr, addr+alignUp(n))))
+}
+
+// opening is how many bytes of the mapped [lo, hi) the memory cap does not
+// count yet: what making them writable adds to its count. g.mp.mu held.
+func (m *memProc) opening(lo, hi uint64) uint64 {
+	m.vmMu.Lock()
+	defer m.vmMu.Unlock()
+	var n uint64
+	for i := sort.Search(len(m.uncharged.r), func(i int) bool { return m.uncharged.r[i].hi > lo }); i < len(m.uncharged.r) && m.uncharged.r[i].lo < hi; i++ {
+		n += min(m.uncharged.r[i].hi, hi) - max(m.uncharged.r[i].lo, lo)
+	}
+	return n
 }
 
 // noExec reports whether a mapping in [lo, hi) is of a file on a noexec

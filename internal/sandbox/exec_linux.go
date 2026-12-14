@@ -130,7 +130,7 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	m.vmMu.Lock()
 	m.vm.r = nil // the foreign ranges are the stub process's and stay
 	m.defLock.Store(0)
-	m.noWrite = vmaSet{}
+	m.noWrite, m.uncharged = vmaSet{}, vmaSet{}
 	m.vmMu.Unlock()
 	clear(m.ownStack)
 	clear(m.ownMem)
@@ -217,10 +217,13 @@ func (dg *dguest) setupImages(exe, interp *image, argv, env []string, execfn str
 			return 0, 0, err
 		}
 		dg.mp.mu.Lock()
-		dg.track(img.lo, img.hi-img.lo)
+		dg.trackAs(img.lo, img.hi-img.lo, false, false)
 		dg.notePerm(img.lo, img.hi-img.lo, unix.PROT_NONE)
 		for _, p := range img.prots {
 			dg.notePerm(p.lo, p.hi-p.lo, uint64(p.prot))
+			if p.prot&unix.PROT_WRITE != 0 {
+				dg.charge(p.lo, p.hi-p.lo)
+			}
 		}
 		w := mapWhat{kind: mapMain}
 		if img == interp {
@@ -267,7 +270,7 @@ func (dg *dguest) setupImages(exe, interp *image, argv, env []string, execfn str
 		r = dg.host(unix.SYS_MMAP, 0, size, prot, stackFlags, ^uint64(0), 0)
 	}
 	if r >= 0 {
-		dg.trackAs(uint64(r), size, true)
+		dg.trackAs(uint64(r), size, true, true)
 		dg.mp.stackLo, dg.mp.stackHi = uint64(r), uint64(r)+size
 	}
 	dg.mp.mu.Unlock()

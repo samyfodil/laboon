@@ -93,7 +93,7 @@ func (g *dguest) restoreSpecial() {
 	if !parked {
 		return
 	}
-	r := g.mapAt(0, n, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS, false, func(at, fixed uint64) int64 {
+	r := g.mapAt(0, n, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS, false, false, func(at, fixed uint64) int64 {
 		return g.host(unix.SYS_MMAP, at, n, unix.PROT_NONE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS|fixed, ^uint64(0), 0)
 	})
 	if r < 0 {

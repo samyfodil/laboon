@@ -59,7 +59,7 @@ func (m *memProc) forkCopy(fs *dfs, g *dguest) *memProc {
 	c.fast, c.strays = m.fast, m.strays
 	c.reserved = slices.Clone(m.reserved)
 	c.fileCode = slices.Clone(m.fileCode)
-	c.vm, c.noWrite = m.vm.clone(), m.noWrite.clone()
+	c.vm, c.noWrite, c.uncharged = m.vm.clone(), m.noWrite.clone(), m.uncharged.clone()
 	c.names, c.nameID = maps.Clone(m.names), maps.Clone(m.nameID)
 	c.special = slices.Clone(m.special)
 	c.lay = m.lay
