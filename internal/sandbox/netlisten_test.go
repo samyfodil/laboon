@@ -79,19 +79,40 @@ func TestNetListenStaysInside(t *testing.T) {
 // freeTCPUDPPort is a port nothing on the host holds, for TCP and UDP both.
 func freeTCPUDPPort(t *testing.T) int {
 	t.Helper()
-	for range 100 {
-		l, err := net.Listen("tcp4", ":0")
+	// Each protocol picks the port in turn: a host may reserve ranges of one
+	// protocol's ports that the other's picks fall in.
+	tcp := func(port string) (io.Closer, int, error) {
+		l, err := net.Listen("tcp4", ":"+port)
+		if err != nil {
+			return nil, 0, err
+		}
+		return l, l.Addr().(*net.TCPAddr).Port, nil
+	}
+	udp := func(port string) (io.Closer, int, error) {
+		u, err := net.ListenPacket("udp4", ":"+port)
+		if err != nil {
+			return nil, 0, err
+		}
+		return u, u.LocalAddr().(*net.UDPAddr).Port, nil
+	}
+	var last error
+	for i := range 100 {
+		pick, other := tcp, udp
+		if i%2 == 1 {
+			pick, other = udp, tcp
+		}
+		a, p, err := pick("0")
 		if err != nil {
 			t.Fatal(err)
 		}
-		p := l.Addr().(*net.TCPAddr).Port
-		u, err := net.ListenPacket("udp4", ":"+strconv.Itoa(p))
-		l.Close()
+		b, _, err := other(strconv.Itoa(p))
+		a.Close()
 		if err == nil {
-			u.Close()
+			b.Close()
 			return p
 		}
+		last = err
 	}
-	t.Fatal("no free port")
+	t.Fatalf("no port free for both TCP and UDP: %v", last)
 	return 0
 }
