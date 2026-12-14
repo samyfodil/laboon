@@ -1598,6 +1598,8 @@ fn placeAt(addr: u64, n: u64, prot: u64, dw: u64, fd: i64, off: u64, noreplace: 
         _ = sys(SYS_munmap, got, n, 0, 0, 0, 0);
         const there = regionFrom(want) orelse return neg(ENOMEM);
         noteTaken(there.lo, there.hi - there.lo, held);
+        // Darwin refused the place with nothing there it shows: keep off it.
+        if (there.lo >= want + n) noteTaken(want, n, held);
     }
     return neg(ENOMEM);
 }
@@ -1680,12 +1682,13 @@ fn clearPast(lo: u64, n: u64) u64 {
 }
 
 // pick is where n bytes the guest leaves unplaced go, as get_unmapped_area
-// puts them: at the hint when it is free, else by the layout's search, a
+// puts them: at the hint when it is free and the guest's (the stub's own
+// memory lies outside its window), else by the layout's search, a
 // private anonymous mapping a whole number of huge pages long on a huge-page
 // boundary (thp_get_unmapped_area). lock held.
 fn pick(hint: u64, n: u64, anon: bool) ?u64 {
     if (n == 0 or n > TASK_SIZE) return null;
-    if (hint != 0 and hint >= PAGE and hint <= guest_top - n and clear(hint, hint + n) and !stackGap(hint, hint + n)) return hint;
+    if (hint != 0 and hint <= guest_top - n and inWindow(hint, hint + n) and clear(hint, hint + n) and !stackGap(hint, hint + n)) return hint;
     if (anon and hint == 0 and n % HUGE == 0) {
         if (search(n + HUGE)) |a| {
             const skip = (HUGE - a % HUGE) % HUGE;
