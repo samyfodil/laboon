@@ -55,8 +55,13 @@ sockets beneath it, so a mount is an explicit grant of access.
 
 Writable-plus-executable guest memory is allowed by default for JITs such as V8;
 `WithRejectRWX()` refuses it. There is no default memory cap. `WithMaxMemory`
-limits mapped address space on Linux and macOS, and stub-process committed
-memory on Windows. The cap covers all of the run's processes together.
+(`laboon -mem`) limits the memory the guest can write, as Linux's commit
+accounting counts it: a mapping counts from when it becomes writable until it is
+unmapped, so address space reserved without access, as V8 reserves it around
+each WebAssembly memory, counts for nothing. Past the cap, `mmap`, `mprotect`,
+`mremap` and `brk` fail with `ENOMEM`. On Windows the job object limits the
+memory the run's stub processes commit, which a reservation does not. The cap
+covers all of the run's processes together.
 
 ## Disk
 

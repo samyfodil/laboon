@@ -361,7 +361,7 @@ pub fn handle(nr: u64, a: [*]const u64) ?u64 {
         switch (nr) {
             NR_MMAP => {
                 if (a[3] & L_FIXED != 0) shmvma.cut(x, x + rdUp(a[1]));
-                _ = vmflags.mapped(x, x + rdUp(a[1]), lk);
+                _ = vmflags.mapped(x, x + rdUp(a[1]), lk | if (a[2] & PROT_WRITE == 0) vmflags.NOACCOUNT else 0);
                 fill_lo = x;
                 fill_hi = x + rdUp(a[1]);
             },
@@ -369,7 +369,10 @@ pub fn handle(nr: u64, a: [*]const u64) ?u64 {
                 shmvma.cut(a[0], a[0] +% rdUp(a[1]));
                 vmflags.cut(a[0], a[0] +% rdUp(a[1]));
             },
-            NR_MPROTECT => shmvma.protect(a[0], a[0] +% rdUp(a[1]), a[2]),
+            NR_MPROTECT => {
+                shmvma.protect(a[0], a[0] +% rdUp(a[1]), a[2]);
+                if (a[2] & PROT_WRITE != 0) _ = vmflags.set(a[0], a[0] +% rdUp(a[1]), vmflags.NOACCOUNT, 0);
+            },
             NR_MREMAP => {
                 shmvma.remap(a[0], a[1], a[2], a[3], x, PAGE);
                 vmflags.remap(a[0], a[1], a[2], a[3], x, PAGE);
@@ -401,7 +404,7 @@ pub fn handle(nr: u64, a: [*]const u64) ?u64 {
         else => {},
     }
     switch (nr) {
-        NR_MMAP, NR_MUNMAP, NR_MREMAP, NR_BRK, NR_SHMAT, NR_SHMDT => publish(),
+        NR_MMAP, NR_MUNMAP, NR_MPROTECT, NR_MREMAP, NR_BRK, NR_SHMAT, NR_SHMDT => publish(),
         else => {},
     }
     return r;
@@ -521,9 +524,11 @@ fn lockCall(nr: u64, a: [*]const u64) u64 {
 // ---- memory cap ---------------------------------------------------------------
 
 // The run's memory cap (Config.MaxBytes) bounds what all its processes have
-// mapped together. Each stub process publishes its total in the signal record
-// of the slot it leads (acct); a request that would take the sum past the cap
-// fails with ENOMEM, as an address-space limit does on Linux.
+// mapped together that they can write or once could, as Linux's commit
+// accounting counts: a mapping made without PROT_WRITE (vmflags.NOACCOUNT)
+// counts once mprotect opens it for writing. Each stub process publishes its
+// total in the signal record of the slot it leads (acct); a request that
+// would take the sum past the cap fails with ENOMEM.
 var acct: usize = 0;
 
 // account makes slot the one this stub process publishes its total in: its
@@ -541,18 +546,30 @@ fn publish() void {
     sig.setProcMem(acct, n);
 }
 
-// growth is how much more a call asks to map, at most.
+// growth is how much more a call asks the cap to count, at most.
 fn growth(nr: u64, a: [*]const u64) u64 {
     if (sig.runMemCap() == 0) return 0;
     switch (nr) {
         NR_MMAP => {
             const n = rdUp(a[1]);
+            if (a[2] & PROT_WRITE == 0) return 0;
             if (a[3] & L_FIXED == 0) return n;
             lock.lock();
             defer lock.unlock();
             return n -| usedIn(a[0], a[0] +| n);
         },
-        NR_MREMAP => return if (a[3] & MREMAP_DONTUNMAP != 0) rdUp(a[2]) else rdUp(a[2]) -| rdUp(a[1]),
+        NR_MPROTECT => {
+            if (a[2] & PROT_WRITE == 0) return 0;
+            lock.lock();
+            defer lock.unlock();
+            return vmflags.unaccounted(a[0], a[0] +| rdUp(a[1]));
+        },
+        NR_MREMAP => {
+            lock.lock();
+            defer lock.unlock();
+            if (vmflags.at(a[0]) & vmflags.NOACCOUNT != 0) return 0;
+            return if (a[3] & MREMAP_DONTUNMAP != 0) rdUp(a[2]) else rdUp(a[2]) -| rdUp(a[1]);
+        },
         NR_BRK => {
             lock.lock();
             defer lock.unlock();
@@ -572,8 +589,9 @@ fn overCap(more: u64) bool {
     return own +| more +| sig.othersMem(acct) > cap;
 }
 
-// usedIn is how much of [lo, hi) the guest has mapped: the union of its
-// mappings there, each counted once. Under lock.
+// usedIn is how much of [lo, hi) the cap counts: the union of the guest's
+// mappings there, each counted once, but for what it has never been able to
+// write. Under lock.
 fn usedIn(lo: u64, hi: u64) u64 {
     const pi = procinfo.info;
     const fixed = [_]Range{
@@ -609,7 +627,7 @@ fn usedIn(lo: u64, hi: u64) u64 {
             done = b;
         }
     }
-    return used;
+    return used -| vmflags.unaccounted(lo, hi);
 }
 
 fn serve(nr: u64, a: [*]const u64) ?u64 {

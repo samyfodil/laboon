@@ -459,17 +459,17 @@ func (m *memProc) search(obs obstacleSet, n uint64) (uint64, bool) {
 	return m.bottomUp(obs, n, m.lay.legacyBase, vmTaskSize)
 }
 
-// mapAt has the host map n bytes for a guest mapping and records it: at addr
-// when the guest fixed it (MAP_FIXED or MAP_FIXED_NOREPLACE in flags), else
-// where place puts it, the hint addr included. do makes the host call at an
-// address with the fixed flag to use; it returns the address mapped or a
-// negated errno. g.mp.mu held.
-func (g *dguest) mapAt(addr, n, flags uint64, anon bool, do func(at, fixed uint64) int64) int64 {
+// mapAt has the host map n bytes for a guest mapping and records it, w
+// whether the guest can write it: at addr when the guest fixed it (MAP_FIXED
+// or MAP_FIXED_NOREPLACE in flags), else where place puts it, the hint addr
+// included. do makes the host call at an address with the fixed flag to use;
+// it returns the address mapped or a negated errno. g.mp.mu held.
+func (g *dguest) mapAt(addr, n, flags uint64, anon, w bool, do func(at, fixed uint64) int64) int64 {
 	m := g.mp
 	if fixed := flags & (unix.MAP_FIXED | unix.MAP_FIXED_NOREPLACE); fixed != 0 {
 		r := do(addr, fixed)
 		if r >= 0 {
-			g.trackAs(uint64(r), n, anon)
+			g.trackAs(uint64(r), n, anon, w)
 		}
 		return r
 	}
@@ -494,7 +494,7 @@ func (g *dguest) mapAt(addr, n, flags uint64, anon bool, do func(at, fixed uint6
 			continue
 		}
 		if r >= 0 {
-			g.trackAs(uint64(r), n, anon)
+			g.trackAs(uint64(r), n, anon, w)
 		}
 		return r
 	}
