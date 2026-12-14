@@ -3602,9 +3602,22 @@ fn freezeRemote(key: u64, soff: u64) void {
 fn stopPage(page: u64, prot: u32) bool {
     const i = find(page);
     if (i != nreg and regs[i].hot) return cool(i); // its copy goes, traps and all
-    if (!setProt(page, PAGE_READWRITE)) return false;
+    const traps = ownIn(page, page + PAGE);
+    if (traps and !setProt(page, PAGE_READWRITE)) return false;
     untrapPage(page);
-    return setProt(page, prot);
+    return (traps and prot == PAGE_READWRITE) or setProt(page, prot);
+}
+
+// ownIn reports whether the stub has traps or trampoline jumps in [lo, hi).
+// The lock is held.
+fn ownIn(lo: u64, hi: u64) bool {
+    for (own[0..nown]) |t| {
+        if (t >= lo and t < hi) return true;
+    }
+    for (stolen[0..nstolen]) |*s| {
+        if (s.at >= lo and s.at < hi) return true;
+    }
+    return false;
 }
 
 // stopPages stops the pages of [lo, hi) that run, before their protection
@@ -3900,6 +3913,13 @@ fn rewritePage(page: u64, pc: u64) bool {
         }
         const r: usize = @intCast(rr & (ANON_STACK - 1));
         const sc: [*]const u32 = @ptrFromInt(@intFromPtr(root.scratch()));
+        if (r == 0 and !stack and rr & ANON_STACK == 0) {
+            // Read-only throughout, it holds what was analyzed.
+            if (!setProt(page, PAGE_EXECUTE_READ)) return false;
+            _ = NtFlushInstructionCache(SELF, page, PAGE);
+            stopMore(sc, r, page);
+            return true;
+        }
         if (!stack and !setProt(page, PAGE_READWRITE)) return false;
         var any = false;
         for (sc[0..r]) |off| any = trapSite(page, off, &snap) or any;
