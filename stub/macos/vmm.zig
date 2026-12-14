@@ -733,11 +733,14 @@ pub const Vmm = struct {
             }
             g_shm_mu.unlock();
             switch (sc.nr) {
-                NR_MMAP, NR_MUNMAP, NR_MREMAP, NR_BRK => {
+                NR_MMAP, NR_MUNMAP, NR_MPROTECT, NR_MREMAP, NR_BRK => {
                     g_maps_lock.lock();
                     defer g_maps_lock.unlock();
                     switch (sc.nr) {
-                        NR_MMAP => _ = vmflags.mapped(x, x + pageUp(a[1]), lk),
+                        NR_MMAP => _ = vmflags.mapped(x, x + pageUp(a[1]), lk | if (a[2] & PROT_WRITE == 0) vmflags.NOACCOUNT else 0),
+                        NR_MPROTECT => if (a[2] & PROT_WRITE != 0) {
+                            _ = vmflags.set(a[0], a[0] +% pageUp(a[1]), vmflags.NOACCOUNT, 0);
+                        },
                         NR_MUNMAP => vmflags.cut(a[0], a[0] +% pageUp(a[1])),
                         NR_MREMAP => vmflags.remap(a[0], a[1], a[2], a[3], x, GP),
                         else => if (pageUp(x) > brk_was) {
@@ -753,7 +756,7 @@ pub const Vmm = struct {
             else => {},
         }
         switch (sc.nr) {
-            NR_MMAP, NR_MUNMAP, NR_MREMAP, NR_BRK, NR_SHMAT, NR_SHMDT => publishMem(),
+            NR_MMAP, NR_MUNMAP, NR_MPROTECT, NR_MREMAP, NR_BRK, NR_SHMAT, NR_SHMDT => publishMem(),
             else => {},
         }
         return r;
@@ -4008,11 +4011,24 @@ fn growth(sc: Syscall) u64 {
     switch (sc.nr) {
         NR_MMAP => {
             const n = pageUp(sc.args[1]);
+            if (sc.args[2] & PROT_WRITE == 0) return 0;
             if (sc.args[3] & MAP_FIXED == 0) return n;
             const lo = sc.args[0] & ~@as(u64, 0xfff);
             return n -| mappedIn(lo, lo +| n);
         },
-        NR_MREMAP => return if (sc.args[3] & MREMAP_DONTUNMAP != 0) pageUp(sc.args[2]) else pageUp(sc.args[2]) -| pageUp(sc.args[1]),
+        NR_MPROTECT => {
+            if (sc.args[2] & PROT_WRITE == 0) return 0;
+            g_maps_lock.lock();
+            defer g_maps_lock.unlock();
+            return vmflags.unaccounted(sc.args[0], sc.args[0] +| pageUp(sc.args[1]));
+        },
+        NR_MREMAP => {
+            g_maps_lock.lock();
+            const na = vmflags.at(sc.args[0]) & vmflags.NOACCOUNT != 0;
+            g_maps_lock.unlock();
+            if (na) return 0;
+            return if (sc.args[3] & MREMAP_DONTUNMAP != 0) pageUp(sc.args[2]) else pageUp(sc.args[2]) -| pageUp(sc.args[1]);
+        },
         NR_BRK => {
             heapLock();
             defer heapUnlock();
@@ -4029,8 +4045,9 @@ fn overCap(more: u64) bool {
     return mappedIn(0, std.math.maxInt(u64)) +| more +| othersMem() > cap;
 }
 
-// mappedIn is how much of [lo, hi) the guest has mapped: the union of its
-// mappings and its heap there, each byte counted once.
+// mappedIn is how much of [lo, hi) the memory cap counts: the union of the
+// guest's mappings and its heap there, each byte counted once, but for what
+// it has never been able to write (vmflags.NOACCOUNT, mem.zig's cap).
 fn mappedIn(lo: u64, hi: u64) u64 {
     heapLock();
     const hlo = g_brk_start & ~@as(u64, 0xfff);
@@ -4057,7 +4074,7 @@ fn mappedIn(lo: u64, hi: u64) u64 {
             cur = b;
         }
     }
-    return total;
+    return total -| vmflags.unaccounted(lo, hi);
 }
 
 // ---- membarrier (ported from proc.zig): reading each other vcpu thread's
