@@ -13,6 +13,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -42,13 +43,14 @@ static void *waiter(void *arg)
 int main(int argc, char **argv)
 {
 	int n = argc > 1 ? atoi(argv[1]) : 20000;
-	reads = argc > 2 && (argv[2][0] == 'r' || argv[2][0] == 'f');
+	int first = argc > 2 && !strcmp(argv[2], "firstread");
+	reads = first || (argc > 2 && !strcmp(argv[2], "read"));
 	struct sigaction sa = {.sa_handler = on_usr1};
 	sigaction(SIGUSR1, &sa, NULL);
 	sem_init(&taken, 0, 0);
 	pthread_t t;
 	pthread_create(&t, NULL, waiter, NULL);
-	while (argc > 2 && argv[2][0] == 'f' && !__atomic_load_n(&started, __ATOMIC_ACQUIRE))
+	while (first && !__atomic_load_n(&started, __ATOMIC_ACQUIRE))
 		sched_yield();
 	for (int i = 0; i < n; i++) {
 		pthread_kill(t, SIGUSR1);

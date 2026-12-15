@@ -2,7 +2,12 @@
 // state, so it is the one that builds the arm64 rt_sigframe, redirects a thread
 // into its handler and restores it on rt_sigreturn. The supervisor (Go) owns
 // routing and policy: it posts signals into the shared signal area and kicks
-// the stub process with a Darwin SIGUSR1.
+// the stub process with a Darwin SIGUSR1. One thread, the router, takes that
+// SIGUSR1 with sigwait; every other thread keeps it blocked. The router kicks
+// each thread a signal is deliverable to with a SIGUSR2 of its own. A kick
+// left to whichever thread Darwin picks can stay pending on it, undelivered,
+// while the thread sleeps (Darwin may spend the wakeup on an EINTR with no
+// handler run); sigwait takes the signal from any thread it is pending on.
 //
 // Signal state lives in the signal area, a shared region after the channel
 // slots, one record per slot: the thread's mask and sigaltstack, and a copy of
@@ -235,9 +240,11 @@ var g_sigtramp: u64 = 0;
 extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
 extern "c" fn sigaltstack(ss: *const DwStack, old: ?*DwStack) c_int;
 extern "c" fn pthread_sigmask(how: c_int, set: ?*const u32, old: ?*u32) c_int;
+extern "c" fn sigwait(set: *const u32, sig: *c_int) c_int;
+extern "c" fn pthread_create(t: *usize, attr: ?*anyopaque, start: *const fn (?*anyopaque) callconv(.C) ?*anyopaque, arg: ?*anyopaque) c_int;
 const SIG_BLOCK: c_int = 1;
 const SIG_UNBLOCK: c_int = 2;
-const KICK_MASK: u32 = (1 << (DW_SIGUSR1 - 1)) | (1 << (DW_SIGUSR2 - 1));
+const KICK_MASK: u32 = 1 << (DW_SIGUSR2 - 1);
 extern "c" fn mmap(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) ?*anyopaque;
 extern "c" fn pthread_self() usize;
 extern "c" fn pthread_threadid_np(thread: usize, id: *u64) c_int;
@@ -606,9 +613,20 @@ pub fn install(chan_base: [*]u8) void {
     }
     // EPIPE comes back to the guest, which then gets its own (Linux) SIGPIPE.
     _ = signal(DW_SIGPIPE, DW_SIG_IGN);
-    // A stub starts with the kick blocked (the supervisor's stubCmd): one sent
-    // before these handlers were in place has waited for them.
+    // A stub starts with SIGUSR1 blocked (the supervisor's stubCmd), and every
+    // thread keeps it so; one sent before the router waits is taken by its
+    // first sigwait.
+    var r: usize = 0;
+    if (pthread_create(&r, null, router, null) != 0) _exit(126);
     openKicks();
+}
+
+fn router(_: ?*anyopaque) callconv(.C) ?*anyopaque {
+    const set: u32 = 1 << (DW_SIGUSR1 - 1);
+    while (true) {
+        var s: c_int = 0;
+        if (sigwait(&set, &s) == 0) route(null);
+    }
 }
 
 // startThread binds the calling OS thread to its slot and gives it the Darwin
@@ -772,7 +790,7 @@ fn cpCancel(mc: *std.c.mcontext_t) void {
 // setBusy orders busy against this thread's own signal handlers only, which
 // needs a compiler barrier, not a hardware one.
 // unmasked orders this thread's mask stores before its look at what is
-// pending: the router (onRoute) kicks a thread only for a signal its mask
+// pending: the router (route) kicks a thread only for a signal its mask
 // lets in, so the two must not each see the other's old value.
 inline fn unmasked() void {
     @fence(.seq_cst);
@@ -1711,6 +1729,12 @@ fn pthreadKill(port: u32, sig: c_int) void {
 }
 
 fn onRoute(_: c_int, _: *std.c.siginfo_t, ctx: ?*anyopaque) callconv(.C) void {
+    route(ctx);
+}
+
+// route kicks every thread with a signal it would take. It runs on the router,
+// or in a handler if a SIGUSR1 is ever delivered rather than waited for.
+fn route(ctx: ?*anyopaque) void {
     for (0..@atomicLoad(usize, &g_ports_hi, .seq_cst)) |i| {
         const port = @atomicLoad(u32, &g_ports[i], .seq_cst);
         if (port == 0) continue;

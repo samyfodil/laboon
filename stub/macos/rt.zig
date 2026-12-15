@@ -128,6 +128,7 @@ const SYS_ftruncate = 201;
 const SYS_sysctlbyname = 274;
 const SYS___pthread_kill = 328;
 const SYS___pthread_sigmask = 329;
+const SYS___sigwait = 330;
 const SYS_bsdthread_terminate = 361;
 const SYS_thread_selfid = 372;
 const SYS_fileport_makeport = 430;
@@ -416,6 +417,11 @@ export fn pthread_setspecific(key: c_ulong, v: ?*const anyopaque) c_int {
 
 export fn pthread_sigmask(how: c_int, set: ?*const u32, old: ?*u32) c_int {
     const r = sys(SYS___pthread_sigmask, u(how), u(set), u(old), 0, 0, 0);
+    return if (r < 0) @intCast(-r) else 0;
+}
+
+export fn sigwait(set: *const u32, sig: *c_int) c_int {
+    const r = sys(SYS___sigwait, u(set), u(sig), 0, 0, 0, 0);
     return if (r < 0) @intCast(-r) else 0;
 }
 

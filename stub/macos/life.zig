@@ -3,9 +3,7 @@
 // it); a thread blocks reading it and sees EOF once the supervisor is gone,
 // SIGKILLed or not. It SIGKILLs its process group on the way out, which holds
 // the run's stubs only: among them any a guest made with a raw Darwin fork,
-// which the supervisor never saw and which have no watcher of their own. A
-// process-directed SIGUSR1 landing on this thread is routed to the guest
-// threads by sig.onRoute, so no signal mask is needed.
+// which the supervisor never saw and which have no watcher of their own.
 
 const fdlink = @import("fdlink.zig");
 

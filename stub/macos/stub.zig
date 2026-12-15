@@ -185,9 +185,10 @@ extern "c" fn pthread_getspecific(key: c_ulong) ?*anyopaque;
 extern "c" fn pthread_setspecific(key: c_ulong, value: ?*const anyopaque) c_int;
 extern "c" fn pthread_sigmask(how: c_int, set: ?*const u32, old: ?*u32) c_int;
 const SIG_UNBLOCK: c_int = 2;
-// The Darwin signals the stub handles (install): SIGILL(4) SIGTRAP(5) SIGFPE(8)
-// SIGBUS(10) SIGSEGV(11) SIGUSR1(30) SIGUSR2(31), as a sigset bitmask (bit n-1).
-const stubSignals: u32 = (1 << 3) | (1 << 4) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 29) | (1 << 30);
+// The Darwin signals a guest thread takes (install): SIGILL(4) SIGTRAP(5)
+// SIGFPE(8) SIGBUS(10) SIGSEGV(11) SIGUSR2(31), as a sigset bitmask (bit n-1).
+// SIGUSR1 stays blocked: the router thread waits for it (sig.zig).
+const stubSignals: u32 = (1 << 3) | (1 << 4) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 30);
 
 const SIGCHLD: c_int = 20;
 const SIG_IGN: usize = 1; // auto-reap exited children (no zombies) on BSD/macOS
@@ -267,7 +268,7 @@ const seatbelt_profile: [*:0]const u8 =
     \\  (syscall-number SYS_kill SYS_gettimeofday SYS_readv SYS_writev SYS_pread)
     \\  (syscall-number SYS_sigreturn SYS_getrlimit SYS_mmap SYS_lseek)
     \\  (syscall-number SYS_minherit SYS_issetugid SYS___pthread_kill)
-    \\  (syscall-number SYS___pthread_sigmask SYS___disable_threadsignal)
+    \\  (syscall-number SYS___pthread_sigmask SYS___disable_threadsignal SYS___sigwait)
     \\  (syscall-number SYS___pthread_markcancel SYS___pthread_canceled)
     \\  (syscall-number SYS___semwait_signal SYS_fstat64 SYS_fstatat64)
     \\  (syscall-number SYS_bsdthread_create SYS_bsdthread_terminate SYS_bsdthread_register)
