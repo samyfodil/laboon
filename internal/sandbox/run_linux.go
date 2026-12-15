@@ -235,6 +235,9 @@ func runSandbox(prog string, cfg Config, ck *ctxKill) (int, error) {
 	fs.mu.Unlock()
 	fs.addProc(1, &dproc{ospid: cmd.Process.Pid, ch: ch, ps: dg.ps, g: dg})
 	defer dg.release()
+	// pid 1 skips processExit (finishGroup), so release its exec-hold here; a
+	// subprocess's is released by its own processExit. Idempotent.
+	defer dg.pi.dropExe()
 	fs.attachConsole(dg, fs.con)
 	if fs.tcon != nil {
 		fs.tcon.attach(dg, dg.ft, 1)
@@ -326,6 +329,9 @@ func initProgram(dg *dguest, exe string, argv []string) (execSrc, []string, lxEr
 			dg.pi.mu.Lock()
 			dg.pi.exe, dg.pi.argv = gp, argv
 			dg.pi.mu.Unlock()
+			if loc, err := dg.vns().Resolve(gp, false); err == nil {
+				dg.holdExeImage(loc)
+			}
 			return s, argv, 0
 		}
 		s.release()

@@ -164,6 +164,8 @@ func runSandbox(prog string, cfg Config, ck *ctxKill) (int, error) {
 	fs.mu.Unlock()
 	fs.addProc(1, &dproc{ch: ch, ps: dg.ps, g: dg})
 	defer dg.release()
+	// pid 1 skips processExit, so release its exec-hold (ETXTBSY) at teardown.
+	defer dg.pi.dropExe()
 	fs.attachConsole(dg)
 	if cfg.Terminal != nil {
 		fs.tcon = newTermConsole(cfg.Terminal)
@@ -544,6 +546,9 @@ func initProgram(dg *dguest, exe string, argv []string) (imageSrc, []string, lxE
 	dg.pi.mu.Lock()
 	dg.pi.exe, dg.pi.argv = exe, argv
 	dg.pi.mu.Unlock()
+	if loc, err := dg.vns().Resolve(exe, false); err == nil {
+		dg.holdExeImage(loc)
+	}
 	return src, argv, 0
 }
 

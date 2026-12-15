@@ -124,6 +124,9 @@ func (g *dguest) useVn(d *dfile) lxErrno {
 	if g.writerMount(d, w) {
 		return lxEROFS
 	}
+	if busy.execBusyLocked(w.loc) {
+		return lxETXTBSY
+	}
 	busy.addLocked(w)
 	d.vuse.busy, d.vuse.w = busy, w
 	return 0
@@ -212,7 +215,8 @@ func (d *dfile) writer() func() {
 // superblock (EBUSY).
 type writeHold struct {
 	loc     namespace.Loc
-	mnt, sb int // the mount it was opened through and its superblock; 0 for none
+	mnt, sb int    // the mount it was opened through and its superblock; 0 for none
+	rel     func() // releases a hold on loc.Node, for an exec hold whose node no open description pins; nil for a writer
 }
 
 // textBusy holds the writers of the run, which execve and a remount
@@ -226,6 +230,12 @@ type textBusy struct {
 	mu sync.Mutex
 	n  map[core.NodeID]int
 	w  map[*writeHold]struct{}
+	// en/ew mirror n/w for running executables: a program image a process has
+	// loaded, which a write open is refused against (ETXTBSY), as Linux's
+	// deny_write_access. Under the same mu, so a write open and an execve of
+	// the same object cannot both pass.
+	en map[core.NodeID]int
+	ew map[*writeHold]struct{}
 }
 
 func (t *textBusy) addLocked(w *writeHold) {
@@ -250,15 +260,51 @@ func (t *textBusy) done(w *writeHold) {
 func (t *textBusy) busy(l namespace.Loc) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.n[l.Node.ID()] > 0 {
+	return held(t.n, t.w, l)
+}
+
+// held is whether the object l names is counted in n/w (busy or execBusy).
+func held(n map[core.NodeID]int, w map[*writeHold]struct{}, l namespace.Loc) bool {
+	if n[l.Node.ID()] > 0 {
 		return true
 	}
-	for w := range t.w {
-		if _, ok := w.loc.FS.(core.Samer); ok && namespace.SameObject(l, w.loc) {
+	for h := range w {
+		if _, ok := h.loc.FS.(core.Samer); ok && namespace.SameObject(l, h.loc) {
 			return true
 		}
 	}
 	return false
+}
+
+// addExec registers a running executable's image. The caller gives a fresh
+// writeHold whose loc names the image; doneExec releases it.
+func (t *textBusy) addExec(w *writeHold) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.en == nil {
+		t.en, t.ew = map[core.NodeID]int{}, map[*writeHold]struct{}{}
+	}
+	t.en[w.loc.Node.ID()]++
+	t.ew[w] = struct{}{}
+}
+
+func (t *textBusy) doneExec(w *writeHold) {
+	t.mu.Lock()
+	id := w.loc.Node.ID()
+	if t.en[id]--; t.en[id] <= 0 {
+		delete(t.en, id)
+	}
+	delete(t.ew, w)
+	t.mu.Unlock()
+	if w.rel != nil {
+		w.rel()
+	}
+}
+
+// execBusyLocked is whether a running executable has l's object loaded. The
+// caller holds t.mu, so the check orders against a concurrent writer start.
+func (t *textBusy) execBusyLocked(l namespace.Loc) bool {
+	return held(t.en, t.ew, l)
 }
 
 // writingLocked is whether a writer is open through the mount mnt, or with
