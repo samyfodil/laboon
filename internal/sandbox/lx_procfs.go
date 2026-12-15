@@ -259,6 +259,11 @@ type procInfo struct {
 	vmas   []vma
 	img    *imgInfo // the stub's record of the loaded images, fetched lazily
 	interp string   // guest path of the program's PT_INTERP, "" if static
+	// exeHold is the deny-write hold on the running image (ETXTBSY against a
+	// write open), one per process so a fork of the same image keeps the hold
+	// until every sharer has exited or re-exec'd; exeBusy is its registry.
+	exeHold *writeHold
+	exeBusy *textBusy
 }
 
 type vma struct {
@@ -315,8 +320,16 @@ func (pi *procInfo) forked() *procInfo {
 	if pi.exePin != nil {
 		pi.exePin.refs.Add(1)
 	}
-	return &procInfo{exe: pi.exe, exePin: pi.exePin, comm: pi.comm, argv: pi.argv, env: pi.env, start: time.Now(),
+	np := &procInfo{exe: pi.exe, exePin: pi.exePin, comm: pi.comm, argv: pi.argv, env: pi.env, start: time.Now(),
 		vmas: append([]vma(nil), pi.vmas...), img: pi.img, interp: pi.interp}
+	// The child is a new address space running the same image, so it holds the
+	// deny-write against it in its own right until it too exits or re-execs.
+	if pi.exeHold != nil {
+		np.exeHold = &writeHold{loc: pi.exeHold.loc, rel: core.Hold(pi.exeHold.loc.Node)}
+		np.exeBusy = pi.exeBusy
+		pi.exeBusy.addExec(np.exeHold)
+	}
+	return np
 }
 
 // noteExec records the new program. The env is not replaced: the stub enters
@@ -325,21 +338,67 @@ func (pi *procInfo) forked() *procInfo {
 func (g *dguest) noteExec(gp, prog string, argv []string, pin *dfile) {
 	pi := g.pi
 	pi.mu.Lock()
-	if pi.exePin != nil {
-		pi.exePin.unref()
-	}
+	old := pi.exePin
 	pi.exe, pi.exePin, pi.comm, pi.argv, pi.vmas, pi.img, pi.interp = gp, pin, path.Base(prog), argv, nil, nil, ""
 	pi.mu.Unlock()
+	if old != nil {
+		old.unref()
+	}
+	var loc namespace.Loc
+	if pin != nil {
+		loc, _ = pin.imageLoc()
+	}
+	g.holdExeImage(loc)
+}
+
+// imageLoc is where an exe pin's running image lives: its O_PATH loc, or the
+// node a non-path image (a memfd) was opened through; false for neither.
+func (d *dfile) imageLoc() (namespace.Loc, bool) {
+	if d.path.Node != nil {
+		return d.path, true
+	}
+	if d.vn != nil {
+		return namespace.Loc{FS: d.nfs, Node: d.vn}, true
+	}
+	return namespace.Loc{}, false
+}
+
+// holdExeImage makes loc the process's deny-write image, refusing a later
+// write open of it (ETXTBSY), as Linux's deny_write_access. A nil-node loc
+// clears the hold (a process with no file-backed image). The new hold is
+// registered before the old is released, so a re-exec of the same file never
+// opens a window where a write could pass.
+func (g *dguest) holdExeImage(loc namespace.Loc) {
+	var w *writeHold
+	if loc.Node != nil {
+		w = &writeHold{loc: loc, rel: core.Hold(loc.Node)}
+	}
+	pi := g.pi
+	pi.mu.Lock()
+	old := pi.exeHold
+	pi.exeHold, pi.exeBusy = w, &g.dfs.busy
+	pi.mu.Unlock()
+	if w != nil {
+		g.dfs.busy.addExec(w)
+	}
+	if old != nil {
+		g.dfs.busy.doneExec(old)
+	}
 }
 
 // dropExe lets go of the exec'd file at the process's end.
 func (pi *procInfo) dropExe() {
 	pi.mu.Lock()
-	if pi.exePin != nil {
-		pi.exePin.unref()
-		pi.exePin = nil
-	}
+	pin := pi.exePin
+	hold, busy := pi.exeHold, pi.exeBusy
+	pi.exePin, pi.exeHold, pi.exeBusy = nil, nil, nil
 	pi.mu.Unlock()
+	if pin != nil {
+		pin.unref()
+	}
+	if hold != nil {
+		busy.doneExec(hold)
+	}
 }
 
 // noteMmap records a mapping the supervisor made (ret is mmap's result).

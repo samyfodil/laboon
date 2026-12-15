@@ -545,7 +545,7 @@ func runSandbox(path string, cfg Config, ck *ctxKill) (int, error) {
 		})
 	}
 
-	code, own, runErr := serve(ch, fs, mp, cfg)
+	code, own, runErr := serve(ch, fs, mp, cfg, exe)
 	if outcomeHook != nil {
 		outcomeHook()
 	}
@@ -606,7 +606,7 @@ var sigDieHook func(g *dguest)
 // serve loop in miniature: wait for a request, translate Linux->Darwin,
 // perform memory/IO ops in the guest via REP_HOST, answer the rest directly.
 // serve runs the main (pid 1) guest process.
-func serve(ch *channel, fs *dfs, mp *memProc, cfg Config) (code int, own bool, err error) {
+func serve(ch *channel, fs *dfs, mp *memProc, cfg Config, exe string) (code int, own bool, err error) {
 	g := newDguest(fs, ch, fs.mem, 0, cfg)
 	g.mp = mp
 	g.pid = 1
@@ -620,6 +620,12 @@ func serve(ch *channel, fs *dfs, mp *memProc, cfg Config) (code int, own bool, e
 	fs.addProc(1, &dproc{ospid: g.ps.ospid, ch: ch, ps: g.ps, g: g})
 	fs.bindStub(g.ps.ospid)
 	defer g.release()
+	// Refuse writes to the running image (ETXTBSY). pid 1 skips processExit,
+	// so release the hold at teardown here; subprocesses release in theirs.
+	if loc, e := g.vns().Resolve(exe, false); e == nil {
+		g.holdExeImage(loc)
+	}
+	defer g.pi.dropExe()
 	fs.attachConsole(g, fs.con)
 	if fs.tcon != nil {
 		fs.tcon.attach(g, g.ft, 1)
