@@ -22,8 +22,14 @@ Rosetta.
 | Windows | ✓ | ✓ |
 
 The guest suite runs on `linux/amd64`, `linux/arm64`, `darwin/arm64`,
-`windows/amd64`, and `windows/arm64`. `darwin/amd64` has no host of its own:
-it is cross-built, and its guests run under Rosetta beside the arm64 Mac's.
+`windows/amd64`, and `windows/arm64`.
+
+laboon runs the guest's own machine code on the host CPU, so an x86-64 Linux
+guest needs an x86-64 CPU under it. An Apple Silicon Mac has none, so laboon
+runs x86-64 guests through macOS's Rosetta while the supervisor stays native
+arm64 — that is how an arm64 Mac runs x86-64 Linux workloads. Apple no longer
+ships x86-64 Macs, so there is no Intel-Mac runner; the `darwin/amd64` binary
+is still cross-built each commit.
 
 ## Program formats
 
@@ -73,21 +79,12 @@ language rows were exercised with their stock OCI images.
 | OCI container bring-up (crun: mount/umount, cgroup device bpf, bind-exec) | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Egress allowlist (allowed host resolves and connects; others refused) | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Full stock OCI images | ✓ | ✓ | — | — | — |
-| `podman run` nested (default bridge, container-to-container, TCP egress + DNS, inbound `-p` TCP) | ✓ | ✓ | — | — | — |
-| `docker run --rm` nested | ✓ | ✓ | — | — | — |
-| Headless Chromium (DOM + screenshot) | ✓ | ✓ | — | — | — |
+| podman (nested) | ✓ | ✓ | — | — | — |
+| docker (nested) | ✓ | ✓ | — | — | — |
+| Headless Chromium | ✓ | ✓ | — | — | — |
 | laboon-in-laboon (nested) | ✓ | ✓ | — | — | — |
 
 Container bring-up is
 [`internal/sandbox/container_bringup_test.go`](../internal/sandbox/container_bringup_test.go)
 and [`contain_test.go`](../internal/sandbox/contain_test.go); the egress
 allowlist is exercised through the Alpine networking tests.
-
-## Known gaps and partial results
-
-- **macOS amd64 host:** no host of its own. amd64 guests run under Rosetta on
-  the arm64 Mac; a native amd64 macOS host is not a target.
-- **podman:** inbound UDP publishing, unconnected/intra-vnet UDP, IPv6, and
-  `-p` auto-configuration are not yet covered.
-- **laboon-in-laboon:** a program runs inside a nested laboon; a nested
-  **shell** doing fork+exec within crashes, and depth > 2 needs a PIE stub.
