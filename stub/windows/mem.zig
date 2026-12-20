@@ -205,6 +205,25 @@ var brk_limit: u64 = 0;
 var brk_cur: u64 = 0;
 var legacy = false;
 
+// Near-pools keep the stub an executable page within branch range of every
+// place the guest runs code, so it can always resume the guest or land a
+// run-time island there (stubPage) even where the guest's own mappings (a
+// JVM's code cache and libraries) have taken every other page in a branch's
+// reach. A region becomes executable only after it is placed, while there is
+// still free space beside it; a pool is staked then (ensurePool) and pinned,
+// so later mappings cannot crowd it out. Its pages commit as they are handed
+// out. arm64 only: x86-64's branch reaches the whole guest, so it never
+// starves. The surface a pool squats is the same a stubPage page squats, just
+// reserved ahead of need; a guest MAP_FIXED onto one fails as it does onto a
+// stubPage page, which no real layout does (pools sit in the gaps beside
+// mappings, not in a range the guest reserved).
+const POOL_PAGES: u64 = 4;
+const POOL_BYTES = POOL_PAGES * PAGE;
+const MAXPOOL = 1024;
+const Pool = struct { base: u64 = 0, used: u64 = 0 };
+var pools: [MAXPOOL]Pool = undefined;
+var npool: usize = 0;
+
 fn neg(e: u64) u64 {
     return @bitCast(-@as(i64, @intCast(e)));
 }
@@ -904,6 +923,7 @@ fn mapCode(lo: u64, len: u64, prot: u64, fd: u64, off: u64, sized: ?u64) u64 {
     for (areas[0..n]) |c| _ = protect(c, c + tlen, PROT_READ | PROT_EXEC);
     mark(lo, lo + len, areas[0], areas[1]); // rewritten already: executable as it is
     _ = protect(lo, lo + len, prot);
+    if (prot & PROT_EXEC != 0) ensurePool(lo, lo + len);
     return lo;
 }
 
@@ -1179,6 +1199,7 @@ fn mmap(hint: u64, len0: u64, prot: u64, flags: u64, fd: u64, off: u64) u64 {
         if (!allocAnon(i, p)) return neg(ENOMEM);
         if (code) return mapCode(lo, len, prot, fd, off, sized);
         if (!anon) return mapData(lo, len, prot, fd, off);
+        if (prot & PROT_EXEC != 0) ensurePool(lo, lo + len);
         return lo;
     }
     const r = root.request(LC_MAP_SECTION, .{ if (anon) ~@as(u64, 0) else fd, if (anon) 0 else off, len, prot, 0, 0 });
@@ -1356,7 +1377,9 @@ fn mprotect(addr: u64, len0: u64, prot: u64) u64 {
         var old: u32 = 0;
         return if (NtProtectVirtualMemory(SELF, &b, &s, winProt(prot), &old) < 0) neg(ENOMEM) else 0;
     }
-    return if (protect(addr, hi, prot)) 0 else neg(ENOMEM);
+    if (!protect(addr, hi, prot)) return neg(ENOMEM);
+    if (prot & PROT_EXEC != 0) ensurePool(addr, hi);
+    return 0;
 }
 
 // viewsWritable reports whether every shared mapping in [lo, hi) may be made
@@ -1747,15 +1770,68 @@ pub fn stubPageAny(prot: u32) ?u64 {
 fn stubPageWithin(addr: u64, prot: u32, reach: u64) ?u64 {
     acquire();
     defer releaseLock();
-    const c = spanWithin(addr, addr + 4, PAGE, reach) orelse return null;
-    const k = carve(c, c + PAGE) orelse return null;
-    var b: usize = c;
-    var s: usize = PAGE;
-    if (NtAllocateVirtualMemoryEx(SELF, &b, &s, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, prot, null, 0) < 0) return null;
-    regs[k].kind = .anon;
-    regs[k].prot = PROT_READ | PROT_WRITE | PROT_EXEC;
+    if (spanWithin(addr, addr + 4, PAGE, reach)) |c| {
+        if (carve(c, c + PAGE)) |k| {
+            var b: usize = c;
+            var s: usize = PAGE;
+            if (NtAllocateVirtualMemoryEx(SELF, &b, &s, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, prot, null, 0) >= 0) {
+                regs[k].kind = .anon;
+                regs[k].prot = PROT_READ | PROT_WRITE | PROT_EXEC;
+                regs[k].pinned = true;
+                return c;
+            }
+        }
+    }
+    // Nothing free in range: hand out a page of a pool staked earlier, beside
+    // the executable region holding addr (ensurePool).
+    return poolPage(addr, prot, reach);
+}
+
+// poolPage commits and returns a page of a pool within reach of addr.
+fn poolPage(addr: u64, prot: u32, reach: u64) ?u64 {
+    const r: i64 = if (reach > std.math.maxInt(i64)) std.math.maxInt(i64) else @intCast(reach);
+    for (pools[0..npool]) |*p| {
+        if (p.used + PAGE > POOL_BYTES) continue;
+        const page = p.base + p.used;
+        const d: i64 = @bitCast(page -% addr);
+        if (d < -r or d > r) continue;
+        var b: usize = page;
+        var s: usize = PAGE;
+        if (NtAllocateVirtualMemory(SELF, &b, 0, &s, MEM_COMMIT, prot) < 0) continue;
+        p.used += PAGE;
+        return page;
+    }
+    return null;
+}
+
+// ensurePool makes sure a pool with a free page is within branch range of all
+// of [lo, hi), staking one in the free space beside it if there is none. The
+// caller holds the memory lock; arm64 only.
+fn ensurePool(lo: u64, hi: u64) void {
+    if (@import("builtin").cpu.arch != .aarch64) return;
+    var a = lo;
+    while (a < hi) : (a += REACH / 2) ensurePoolAt(a);
+    ensurePoolAt(hi - 1);
+}
+
+fn poolReaches(base: u64, addr: u64) bool {
+    const d0: i64 = @bitCast(base -% addr);
+    const d1: i64 = @bitCast((base + POOL_BYTES) -% addr);
+    const r: i64 = @intCast(REACH);
+    return d0 >= -r and d0 <= r and d1 >= -r and d1 <= r;
+}
+
+fn ensurePoolAt(addr: u64) void {
+    for (pools[0..npool]) |p| {
+        if (p.used + PAGE <= POOL_BYTES and poolReaches(p.base, addr)) return;
+    }
+    if (npool == MAXPOOL) return;
+    const c = spanWithin(addr, addr + 1, POOL_BYTES, REACH) orelse return;
+    const k = carve(c, c + POOL_BYTES) orelse return;
+    if (!allocAnon(k, 0)) return; // reserved, uncommitted; poolPage commits as needed
     regs[k].pinned = true;
-    return c;
+    pools[npool] = .{ .base = c, .used = 0 };
+    npool += 1;
 }
 
 // pastEof reports whether a faulting access at addr (of Windows' kind: 0

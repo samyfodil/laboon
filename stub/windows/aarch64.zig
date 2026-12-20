@@ -292,22 +292,22 @@ fn resumePage(pc: u64, g: usize, off: u64) u64 {
         if (s.live & bit == 0) {
             var b: usize = p;
             var n: usize = 0x1000;
-            if (NtAllocateVirtualMemory(SELF, &b, 0, &n, MEM_COMMIT, PAGE_EXECUTE_READWRITE) < 0) stub.die(0xE0000024);
+            if (NtAllocateVirtualMemory(SELF, &b, 0, &n, MEM_COMMIT, PAGE_EXECUTE_READWRITE) < 0) stub.die(0xE0000030);
             _ = @atomicRmw(u32, &s.live, .Or, bit, .release);
         }
         return p;
     }
-    if (nspans == MAX_SPANS) stub.die(0xE0000024);
+    if (nspans == MAX_SPANS) stub.die(0xE0000031);
     const s = &spans[nspans];
     const g0 = g - g % SPAN;
     if (near(pc, SPAN * 0x1000, MEM_RESERVE, PAGE_EXECUTE_READWRITE)) |b| {
         s.* = .{ .base = b, .g0 = g0, .n = SPAN };
         var c: usize = b + (g - g0) * 0x1000;
         var n: usize = 0x1000;
-        if (NtAllocateVirtualMemory(SELF, &c, 0, &n, MEM_COMMIT, PAGE_EXECUTE_READWRITE) < 0) stub.die(0xE0000024);
+        if (NtAllocateVirtualMemory(SELF, &c, 0, &n, MEM_COMMIT, PAGE_EXECUTE_READWRITE) < 0) stub.die(0xE0000032);
         s.live = @as(u32, 1) << @intCast(g - g0);
     } else {
-        const b = stub.mem.stubPage(pc, PAGE_EXECUTE_READWRITE) orelse stub.die(0xE0000024);
+        const b = stub.mem.stubPage(pc, PAGE_EXECUTE_READWRITE) orelse stub.die(0xE0000033);
         s.* = .{ .base = b, .g0 = g, .n = 1, .live = 1 };
     }
     @atomicStore(usize, &nspans, nspans + 1, .release);
