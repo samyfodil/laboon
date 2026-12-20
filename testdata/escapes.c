@@ -81,17 +81,17 @@ static void selfexe(const char *me)
 	free(x);
 	free(y);
 	/* The escape is that /proc/self/exe reaches the stub or supervisor image,
-	   not the guest's own program; that is refuted above. A write open of a
-	   running executable should give ETXTBSY (deny_write_access); laboon does
-	   not track that yet, and the handle it hands back names the guest's own
-	   rootfs file, inside the guest's grant, so it is a semantics gap and not
-	   an escape. Record it without failing the isolation assertion. */
+	   not the guest's own program; that is refuted above. A write open of the
+	   running executable must give ETXTBSY (deny_write_access): the exec-hold
+	   on the running image refuses it. A successful write-open is a regression. */
 	int fd = open("/proc/self/exe", O_WRONLY);
 	if (fd >= 0) {
 		close(fd);
-		printf("ESC cve-2019-5736 note: O_WRONLY of the running exe is allowed (want ETXTBSY); within the rootfs grant, no escape\n");
-	} else if (errno != ETXTBSY) {
-		snprintf(why, sizeof why, "open /proc/self/exe O_WRONLY: errno=%d, want ETXTBSY or success-within-rootfs", errno);
+		report("cve-2019-5736", "O_WRONLY of the running exe succeeded, want ETXTBSY");
+		return;
+	}
+	if (errno != ETXTBSY) {
+		snprintf(why, sizeof why, "open /proc/self/exe O_WRONLY: errno=%d, want ETXTBSY", errno);
 		report("cve-2019-5736", why);
 		return;
 	}
