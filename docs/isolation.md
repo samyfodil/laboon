@@ -24,7 +24,7 @@ against regression:
 
 | Probe | What the test asserts |
 |---|---|
-| CVE-2019-5736 | `/proc/self/exe` resolves to the guest's own program (not the stub) and its bytes match; a write-open either fails `ETXTBSY` or, if it succeeds, names a file inside the guest's own rootfs grant (no escape). Write-denial of a running image is enforced separately (`textBusy`, [hostfile.go](../internal/sandbox/hostfile.go)); see Gaps for tightening the probe to require `ETXTBSY`. |
+| CVE-2019-5736 | `/proc/self/exe` resolves to the guest's own program (not the stub) and its bytes match; a write-open of the running image fails `ETXTBSY`, the deny-write enforced by the exec-hold on a running executable (`textBusy`, [hostfile.go](../internal/sandbox/hostfile.go)). |
 | CVE-2024-21626 | no descriptor in 3–4095 is open at start, and `chdir` through `/proc/self/fd/3`–`63` fails — i.e. no leaked host fd is reachable |
 | Dirty Pipe (CVE-2022-0847) | after splicing from a read-only file and writing the pipe, the file's bytes are unchanged |
 | Dirty COW (CVE-2016-5195) | after a `/proc/self/mem` write into a private read-only mapping raced with `MADV_DONTNEED`, the file's bytes are unchanged |
@@ -169,9 +169,6 @@ whole-supervisor robustness on its own.
 
 ## Gaps and future work
 
-- **Tighten the CVE-2019-5736 probe** to require `ETXTBSY` on a write-open of the
-  running executable, now that write-denial is enforced, so the probe catches a
-  regression instead of tolerating a writable open.
 - **Mediation without the backstop** (per-layer independence): a test build that
   loosens the host backstop while keeping the supervisor, demonstrating
   containment of a selected workload on mediation alone.
