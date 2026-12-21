@@ -205,6 +205,25 @@ var brk_limit: u64 = 0;
 var brk_cur: u64 = 0;
 var legacy = false;
 
+// Near-pools keep the stub an executable page within branch range of every
+// place the guest runs code, so it can always resume the guest or land a
+// run-time island there (stubPage) even where the guest's own mappings (a
+// JVM's code cache and libraries) have taken every other page in a branch's
+// reach. A region becomes executable only after it is placed, while there is
+// still free space beside it; a pool is staked then (ensurePool) and pinned,
+// so later mappings cannot crowd it out. Its pages commit as they are handed
+// out. arm64 only: x86-64's branch reaches the whole guest, so it never
+// starves. The surface a pool squats is the same a stubPage page squats, just
+// reserved ahead of need; a guest MAP_FIXED onto one fails as it does onto a
+// stubPage page, which no real layout does (pools sit in the gaps beside
+// mappings, not in a range the guest reserved).
+const POOL_PAGES: u64 = 4;
+const POOL_BYTES = POOL_PAGES * PAGE;
+const MAXPOOL = 1024;
+const Pool = struct { base: u64 = 0, used: u64 = 0 };
+var pools: [MAXPOOL]Pool = undefined;
+var npool: usize = 0;
+
 fn neg(e: u64) u64 {
     return @bitCast(-@as(i64, @intCast(e)));
 }
@@ -904,6 +923,7 @@ fn mapCode(lo: u64, len: u64, prot: u64, fd: u64, off: u64, sized: ?u64) u64 {
     for (areas[0..n]) |c| _ = protect(c, c + tlen, PROT_READ | PROT_EXEC);
     mark(lo, lo + len, areas[0], areas[1]); // rewritten already: executable as it is
     _ = protect(lo, lo + len, prot);
+    if (prot & PROT_EXEC != 0) ensurePool(lo, lo + len);
     return lo;
 }
 
@@ -1179,6 +1199,7 @@ fn mmap(hint: u64, len0: u64, prot: u64, flags: u64, fd: u64, off: u64) u64 {
         if (!allocAnon(i, p)) return neg(ENOMEM);
         if (code) return mapCode(lo, len, prot, fd, off, sized);
         if (!anon) return mapData(lo, len, prot, fd, off);
+        if (prot & PROT_EXEC != 0) ensurePool(lo, lo + len);
         return lo;
     }
     const r = root.request(LC_MAP_SECTION, .{ if (anon) ~@as(u64, 0) else fd, if (anon) 0 else off, len, prot, 0, 0 });
@@ -1356,7 +1377,9 @@ fn mprotect(addr: u64, len0: u64, prot: u64) u64 {
         var old: u32 = 0;
         return if (NtProtectVirtualMemory(SELF, &b, &s, winProt(prot), &old) < 0) neg(ENOMEM) else 0;
     }
-    return if (protect(addr, hi, prot)) 0 else neg(ENOMEM);
+    if (!protect(addr, hi, prot)) return neg(ENOMEM);
+    if (prot & PROT_EXEC != 0) ensurePool(addr, hi);
+    return 0;
 }
 
 // viewsWritable reports whether every shared mapping in [lo, hi) may be made
@@ -1747,15 +1770,68 @@ pub fn stubPageAny(prot: u32) ?u64 {
 fn stubPageWithin(addr: u64, prot: u32, reach: u64) ?u64 {
     acquire();
     defer releaseLock();
-    const c = spanWithin(addr, addr + 4, PAGE, reach) orelse return null;
-    const k = carve(c, c + PAGE) orelse return null;
-    var b: usize = c;
-    var s: usize = PAGE;
-    if (NtAllocateVirtualMemoryEx(SELF, &b, &s, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, prot, null, 0) < 0) return null;
-    regs[k].kind = .anon;
-    regs[k].prot = PROT_READ | PROT_WRITE | PROT_EXEC;
+    if (spanWithin(addr, addr + 4, PAGE, reach)) |c| {
+        if (carve(c, c + PAGE)) |k| {
+            var b: usize = c;
+            var s: usize = PAGE;
+            if (NtAllocateVirtualMemoryEx(SELF, &b, &s, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, prot, null, 0) >= 0) {
+                regs[k].kind = .anon;
+                regs[k].prot = PROT_READ | PROT_WRITE | PROT_EXEC;
+                regs[k].pinned = true;
+                return c;
+            }
+        }
+    }
+    // Nothing free in range: hand out a page of a pool staked earlier, beside
+    // the executable region holding addr (ensurePool).
+    return poolPage(addr, prot, reach);
+}
+
+// poolPage commits and returns a page of a pool within reach of addr.
+fn poolPage(addr: u64, prot: u32, reach: u64) ?u64 {
+    const r: i64 = if (reach > std.math.maxInt(i64)) std.math.maxInt(i64) else @intCast(reach);
+    for (pools[0..npool]) |*p| {
+        if (p.used + PAGE > POOL_BYTES) continue;
+        const page = p.base + p.used;
+        const d: i64 = @bitCast(page -% addr);
+        if (d < -r or d > r) continue;
+        var b: usize = page;
+        var s: usize = PAGE;
+        if (NtAllocateVirtualMemory(SELF, &b, 0, &s, MEM_COMMIT, prot) < 0) continue;
+        p.used += PAGE;
+        return page;
+    }
+    return null;
+}
+
+// ensurePool makes sure a pool with a free page is within branch range of all
+// of [lo, hi), staking one in the free space beside it if there is none. The
+// caller holds the memory lock; arm64 only.
+fn ensurePool(lo: u64, hi: u64) void {
+    if (@import("builtin").cpu.arch != .aarch64) return;
+    var a = lo;
+    while (a < hi) : (a += REACH / 2) ensurePoolAt(a);
+    ensurePoolAt(hi - 1);
+}
+
+fn poolReaches(base: u64, addr: u64) bool {
+    const d0: i64 = @bitCast(base -% addr);
+    const d1: i64 = @bitCast((base + POOL_BYTES) -% addr);
+    const r: i64 = @intCast(REACH);
+    return d0 >= -r and d0 <= r and d1 >= -r and d1 <= r;
+}
+
+fn ensurePoolAt(addr: u64) void {
+    for (pools[0..npool]) |p| {
+        if (p.used + PAGE <= POOL_BYTES and poolReaches(p.base, addr)) return;
+    }
+    if (npool == MAXPOOL) return;
+    const c = spanWithin(addr, addr + 1, POOL_BYTES, REACH) orelse return;
+    const k = carve(c, c + POOL_BYTES) orelse return;
+    if (!allocAnon(k, 0)) return; // reserved, uncommitted; poolPage commits as needed
     regs[k].pinned = true;
-    return c;
+    pools[npool] = .{ .base = c, .used = 0 };
+    npool += 1;
 }
 
 // pastEof reports whether a faulting access at addr (of Windows' kind: 0
@@ -1916,11 +1992,23 @@ pub const LC_STACK_LIMIT: u64 = 0x4c430042; // () -> RLIMIT_STACK's soft limit i
 const STACK_AREA: u64 = 128 << 20; // sandbox's stackArea
 const STACK_EAGER: u64 = 1 << 30;
 const GUARD_GAP: u64 = 256 * PAGE;
+// The dispatch margin: committed, writable host scratch kept just below the
+// stack's lowest growable page. Windows on arm64 builds an exception frame
+// below the faulting sp and fast-fails if sp is off the TEB stack or nothing is
+// mapped below it, so a guest that drops sp to its stack's limit in one step
+// (CRuby reserve_stack's VLA) and faults there has no backing for the frame and
+// dies raw. Kept small: it is below RLIMIT_STACK (host scratch, not guest
+// stack), and a guest access further below still lands in the unmapped area, a
+// SIGSEGV as Linux requires. Four pages hold the kernel's exception frame plus
+// this handler's own frames.
+const STACK_MARGIN: u64 = 4 * PAGE;
 var stk_lo: u64 = 0;
 var stk_top: u64 = 0;
 var stk_prot: u64 = PROT_READ | PROT_WRITE;
 var stk_rlim: u64 = 8 << 20;
 var stk_teb: u64 = 0; // the main thread's TEB, whose DeallocationStack bounds the host's growing
+var stk_marg_lo: u64 = 0; // the dispatch margin below the stack, when set
+var stk_marg_hi: u64 = 0;
 
 // adoptStack takes the stack's area, which ends at top, into the table, the
 // stack executable when x, and gives the main thread's TEB at teb the
@@ -2023,8 +2111,12 @@ fn nearStack(lo: u64, hi: u64) bool {
 // held.
 fn restack() void {
     if (stk_top == 0) return;
+    dropMargin();
     const v = stackFrom();
-    if (stk_rlim <= STACK_EAGER and limitFloor() < stk_lo) extendStack(limitFloor());
+    // arm64 keeps room below the limit for the dispatch margin (see addMargin);
+    // x86-64 has no margin, so it extends to the limit exactly.
+    const marg: u64 = if (@import("builtin").cpu.arch == .aarch64) STACK_MARGIN else 0;
+    if (stk_rlim <= STACK_EAGER and limitFloor() -| marg < stk_lo) extendStack(limitFloor() -| marg);
     var floor = @max(stk_lo, limitFloor());
     for (regs[0..nreg]) |r| {
         if (r.kind == .free or r.stk or r.hi > v) continue;
@@ -2057,7 +2149,54 @@ fn restack() void {
         }
         a = e;
     }
-    tebSet(0x1478, floor);
+    tebSet(0x1478, addMargin(floor));
+}
+
+// dropMargin gives the dispatch margin below the stack back to the area. It is
+// not a stk region, so restack's own release loop leaves it. The lock is held.
+fn dropMargin() void {
+    if (stk_marg_hi == 0) return;
+    var a = stk_marg_lo;
+    while (a < stk_marg_hi) {
+        const i = find(a);
+        if (i == nreg) break;
+        const e = @min(regs[i].hi, stk_marg_hi);
+        if (regs[i].kind != .free) _ = release(i, a, e);
+        a = e;
+    }
+    stk_marg_lo = 0;
+    stk_marg_hi = 0;
+}
+
+// addMargin commits a small writable margin just below floor, within the area
+// where it is free, and returns the stack's DeallocationStack: the margin's
+// base when it took, else floor. Windows on arm64 builds an exception frame
+// below the faulting sp and fast-fails if that sp is off the TEB stack or has
+// nothing mapped below it; a guest that drops sp to its stack's limit in one
+// step (CRuby reserve_stack) and faults there needs this backing for the fault
+// to reach the handler at all. It is below RLIMIT_STACK, so it is host scratch
+// for fault delivery, not guest stack: kept small so a guest access below the
+// limit still lands in the unmapped area (SIGSEGV), as Linux requires.
+fn addMargin(floor: u64) u64 {
+    // arm64 only: x86-64 builds the exception frame fine with sp at the stack's
+    // limit, so it needs no margin and keeps the limit exact.
+    if (@import("builtin").cpu.arch != .aarch64) return floor;
+    // Only when the stack can still grow down to its limit (floor is the limit,
+    // not raised by a mapping below nor clamped to an over-limit stack): there
+    // the guest's sp can sit at the limit and fault (reserve_stack). Otherwise
+    // a fault near the bottom comes with sp high up, which dispatches anyway, and
+    // a margin would wrongly open memory the limit forbids.
+    if (floor != limitFloor() or floor <= stk_lo) return floor;
+    const want = @max(stk_lo, floor -| STACK_MARGIN);
+    if (want >= floor) return floor;
+    const i = find(want);
+    if (i >= nreg or regs[i].kind != .free or regs[i].hi < floor) return floor;
+    const k = carve(want, floor) orelse return floor;
+    if (!allocAnon(k, PROT_READ | PROT_WRITE)) return floor;
+    regs[k].stk = false;
+    stk_marg_lo = want;
+    stk_marg_hi = floor;
+    return want;
 }
 
 // setStackLimit keeps the guard pages to RLIMIT_STACK, now v: the
