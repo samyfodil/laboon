@@ -50,19 +50,21 @@ is still cross-built each commit.
 | Node.js 22 (V8 JIT, readline, pty) | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Go | ✓ | ✓ | ✓ | ✓ | ✓ |
 | C / C++ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Java (OpenJDK) | ✓ | ✓ | — | — | — |
+| Java (OpenJDK) | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Rust | ✓ | ✓ | — | — | — |
-| Python | ✓ | ✓ | — | — | — |
-| PHP 8.3 | ✓ | ✓ | — | — | — |
-| Ruby | ✓ | ✓ | — | — | — |
+| Python | ✓ | ✓ | ✓ | ✓ | ✓ |
+| PHP 8.3 | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Ruby | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Perl | ✓ | ✓ | — | — | — |
 | .NET | ✓ | ✓ | — | — | — |
 
 Alpine is a pinned minirootfs plus busybox
 ([`internal/sandbox/alpine_test.go`](../internal/sandbox/alpine_test.go)); Node
 is a pinned `node:22-alpine`
-([`internal/sandbox/node_test.go`](../internal/sandbox/node_test.go)). The
-language rows were exercised with their stock OCI images.
+([`internal/sandbox/node_test.go`](../internal/sandbox/node_test.go)). Java,
+Python, PHP, and Ruby run a one-liner in the runtime's stock OCI image on every
+host ([`internal/sandbox/lang_test.go`](../internal/sandbox/lang_test.go)); Rust,
+Perl, and .NET were exercised on Linux with their stock images.
 
 ## Services
 

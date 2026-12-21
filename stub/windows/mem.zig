@@ -1992,11 +1992,23 @@ pub const LC_STACK_LIMIT: u64 = 0x4c430042; // () -> RLIMIT_STACK's soft limit i
 const STACK_AREA: u64 = 128 << 20; // sandbox's stackArea
 const STACK_EAGER: u64 = 1 << 30;
 const GUARD_GAP: u64 = 256 * PAGE;
+// The dispatch margin: committed, writable host scratch kept just below the
+// stack's lowest growable page. Windows on arm64 builds an exception frame
+// below the faulting sp and fast-fails if sp is off the TEB stack or nothing is
+// mapped below it, so a guest that drops sp to its stack's limit in one step
+// (CRuby reserve_stack's VLA) and faults there has no backing for the frame and
+// dies raw. Kept small: it is below RLIMIT_STACK (host scratch, not guest
+// stack), and a guest access further below still lands in the unmapped area, a
+// SIGSEGV as Linux requires. Four pages hold the kernel's exception frame plus
+// this handler's own frames.
+const STACK_MARGIN: u64 = 4 * PAGE;
 var stk_lo: u64 = 0;
 var stk_top: u64 = 0;
 var stk_prot: u64 = PROT_READ | PROT_WRITE;
 var stk_rlim: u64 = 8 << 20;
 var stk_teb: u64 = 0; // the main thread's TEB, whose DeallocationStack bounds the host's growing
+var stk_marg_lo: u64 = 0; // the dispatch margin below the stack, when set
+var stk_marg_hi: u64 = 0;
 
 // adoptStack takes the stack's area, which ends at top, into the table, the
 // stack executable when x, and gives the main thread's TEB at teb the
@@ -2099,8 +2111,12 @@ fn nearStack(lo: u64, hi: u64) bool {
 // held.
 fn restack() void {
     if (stk_top == 0) return;
+    dropMargin();
     const v = stackFrom();
-    if (stk_rlim <= STACK_EAGER and limitFloor() < stk_lo) extendStack(limitFloor());
+    // arm64 keeps room below the limit for the dispatch margin (see addMargin);
+    // x86-64 has no margin, so it extends to the limit exactly.
+    const marg: u64 = if (@import("builtin").cpu.arch == .aarch64) STACK_MARGIN else 0;
+    if (stk_rlim <= STACK_EAGER and limitFloor() -| marg < stk_lo) extendStack(limitFloor() -| marg);
     var floor = @max(stk_lo, limitFloor());
     for (regs[0..nreg]) |r| {
         if (r.kind == .free or r.stk or r.hi > v) continue;
@@ -2133,7 +2149,54 @@ fn restack() void {
         }
         a = e;
     }
-    tebSet(0x1478, floor);
+    tebSet(0x1478, addMargin(floor));
+}
+
+// dropMargin gives the dispatch margin below the stack back to the area. It is
+// not a stk region, so restack's own release loop leaves it. The lock is held.
+fn dropMargin() void {
+    if (stk_marg_hi == 0) return;
+    var a = stk_marg_lo;
+    while (a < stk_marg_hi) {
+        const i = find(a);
+        if (i == nreg) break;
+        const e = @min(regs[i].hi, stk_marg_hi);
+        if (regs[i].kind != .free) _ = release(i, a, e);
+        a = e;
+    }
+    stk_marg_lo = 0;
+    stk_marg_hi = 0;
+}
+
+// addMargin commits a small writable margin just below floor, within the area
+// where it is free, and returns the stack's DeallocationStack: the margin's
+// base when it took, else floor. Windows on arm64 builds an exception frame
+// below the faulting sp and fast-fails if that sp is off the TEB stack or has
+// nothing mapped below it; a guest that drops sp to its stack's limit in one
+// step (CRuby reserve_stack) and faults there needs this backing for the fault
+// to reach the handler at all. It is below RLIMIT_STACK, so it is host scratch
+// for fault delivery, not guest stack: kept small so a guest access below the
+// limit still lands in the unmapped area (SIGSEGV), as Linux requires.
+fn addMargin(floor: u64) u64 {
+    // arm64 only: x86-64 builds the exception frame fine with sp at the stack's
+    // limit, so it needs no margin and keeps the limit exact.
+    if (@import("builtin").cpu.arch != .aarch64) return floor;
+    // Only when the stack can still grow down to its limit (floor is the limit,
+    // not raised by a mapping below nor clamped to an over-limit stack): there
+    // the guest's sp can sit at the limit and fault (reserve_stack). Otherwise
+    // a fault near the bottom comes with sp high up, which dispatches anyway, and
+    // a margin would wrongly open memory the limit forbids.
+    if (floor != limitFloor() or floor <= stk_lo) return floor;
+    const want = @max(stk_lo, floor -| STACK_MARGIN);
+    if (want >= floor) return floor;
+    const i = find(want);
+    if (i >= nreg or regs[i].kind != .free or regs[i].hi < floor) return floor;
+    const k = carve(want, floor) orelse return floor;
+    if (!allocAnon(k, PROT_READ | PROT_WRITE)) return floor;
+    regs[k].stk = false;
+    stk_marg_lo = want;
+    stk_marg_hi = floor;
+    return want;
 }
 
 // setStackLimit keeps the guard pages to RLIMIT_STACK, now v: the
