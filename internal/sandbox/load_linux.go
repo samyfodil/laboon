@@ -766,6 +766,51 @@ func (s *runInfo) keepPrepared(k preparedKey, img *image) {
 	s.images[k] = &c
 }
 
+// siteKey names the file-pure part of analyzing a runtime executable segment:
+// the segment's file and its offset in it.
+type siteKey struct {
+	id  rewrite.FileID
+	off uint64
+}
+
+// siteCache is what analyzing a segment derives from the file alone: the
+// whole-file sites and the matched segment's virtual address and file size.
+// matched is false when the file had no executable segment at the offset, so a
+// later load neither reparses the file nor retries the match.
+type siteCache struct {
+	sites         imageSites
+	vaddr, filesz uint64
+	matched       bool
+}
+
+// maxSiteMemo bounds the runtime segments a run keeps analyzed; a long-lived
+// run that execs without end drops them all rather than grow unbounded.
+const maxSiteMemo = 1024
+
+// cachedSites returns the analysis kept for k before, if any.
+func (s *runInfo) cachedSites(k siteKey) (siteCache, bool) {
+	if s == nil {
+		return siteCache{}, false
+	}
+	s.siteMu.Lock()
+	defer s.siteMu.Unlock()
+	v, ok := s.siteMemo[k]
+	return v, ok
+}
+
+// keepSites remembers k's analysis for later loads of the same segment.
+func (s *runInfo) keepSites(k siteKey, v siteCache) {
+	if s == nil {
+		return
+	}
+	s.siteMu.Lock()
+	defer s.siteMu.Unlock()
+	if s.siteMemo == nil || len(s.siteMemo) >= maxSiteMemo {
+		s.siteMemo = map[siteKey]siteCache{}
+	}
+	s.siteMemo[k] = v
+}
+
 // dropImagesLocked releases the table's references to its patched files; a
 // load still mapping one keeps it until its image is released.
 func (s *runInfo) dropImagesLocked() {
