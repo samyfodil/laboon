@@ -553,6 +553,71 @@ func (ns *Namespace) ResolveOp(op, p string, followLast bool) (Loc, error) {
 	return loc, nil
 }
 
+// isCleanAbs is whether p is a clean absolute path: it begins with "/" and has
+// no empty, "." or ".." component and no trailing slash. Only such a path has a
+// prefix that is itself a path, so only such a path is resumed from a cached
+// ancestor; a raw path with dots is left to the full walk, whose ".." follows
+// the symlink target as POSIX requires.
+func isCleanAbs(p string) bool {
+	if len(p) == 0 || p[0] != '/' {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] != '/' {
+			continue
+		}
+		switch {
+		case i+1 == len(p): // trailing "/"
+			return false
+		case p[i+1] == '/': // "//"
+			return false
+		case p[i+1] == '.':
+			if i+2 == len(p) || p[i+2] == '/' { // "/." component
+				return false
+			}
+			if p[i+2] == '.' && (i+3 == len(p) || p[i+3] == '/') { // ".." component
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// longestCachedPrefix is the deepest proper ancestor directory of p that is a
+// fresh cached resolution at generation g: the directory to resume the walk of
+// p from, the rest of p relative to it, and the versions that directory's
+// resolution depended on. Seeding those versions into the walk keeps the
+// whole-path result it produces dependent on the same ancestors, so a later
+// change to one of them invalidates it exactly as a full walk's result. It
+// validates each candidate with the same generation and stamp checks the
+// whole-path cache uses, caches nothing, and follows no symlink. Most of p's
+// components are the shared prefix of many of a workload's paths; resuming from
+// it skips re-looking them up a backend directory at a time.
+func (ns *Namespace) longestCachedPrefix(p string, g uint64) (Loc, string, []dirStamp, bool) {
+	if !isCleanAbs(p) {
+		return Loc{}, "", nil, false
+	}
+	for i := strings.LastIndexByte(p, '/'); i > 0; i = strings.LastIndexByte(p[:i], '/') {
+		prefix := p[:i]
+		ns.cacheMu.Lock()
+		e := ns.cache.get(resolveKey{p: prefix}, g)
+		var loc Loc
+		var stamps []dirStamp
+		ok := e != nil && e.err == nil && e.loc.Node != nil && e.loc.Node.Kind() == Dir
+		if ok {
+			loc = e.loc
+			loc.Node = cloneNode(e.loc.Node)
+			ok = loc.Node != nil
+			stamps = append([]dirStamp(nil), e.stamps...)
+		}
+		ns.cacheMu.Unlock()
+		if ok {
+			return loc, p[i+1:], stamps, true
+		}
+	}
+	return Loc{}, "", nil, false
+}
+
 // resolve is walk with a result cache, consulted only for a top-level call
 // (hops == 0) so the cache key need not carry the symlink-hop budget. A cached
 // entry is reused only while the root's mutation generation is unchanged; a
@@ -569,7 +634,15 @@ func (ns *Namespace) resolve(p string, followLast bool, hops int) (Loc, error) {
 	}
 	st := walkState{track: true}
 	st.stamps = st.buf[:0]
-	loc, err := ns.walk(p, followLast, 0, &st, "", nil)
+	// Resume the walk from the deepest cached ancestor of p, if any, instead of
+	// the namespace root: its resolution and the versions it depended on are
+	// seeded so the result stays correct and is invalidated the same way.
+	start, suffix := ns.top(), p
+	if pl, rest, pstamps, ok := ns.longestCachedPrefix(p, g); ok {
+		start, suffix = pl, rest
+		st.stamps = append(st.stamps, pstamps...)
+	}
+	loc, err := ns.walkIn(start, suffix, followLast, 0, &st, "", nil)
 	// Cache only a result that stayed within versioned filesystems. Skip it if
 	// the walk crossed into any other mount (a dynamic fs like /proc is covered
 	// by no generation, and a /proc/self/fd link can resolve back into the
