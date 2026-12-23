@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	goruntime "runtime"
 	"runtime/pprof"
 	"strconv"
 	"strings"
@@ -303,6 +304,15 @@ func main() {
 	}
 	if os.Getenv("LABOON_CPUPROFILE") != "" {
 		pprof.StopCPUProfile() // flush before any error exit, so a signal-stopped run still profiles
+	}
+	if pf := os.Getenv("LABOON_MEMPROFILE"); pf != "" {
+		if f, err := os.Create(pf); err != nil {
+			fmt.Fprintln(os.Stderr, "laboon: memprofile:", err)
+		} else {
+			goruntime.GC()
+			pprof.WriteHeapProfile(f)
+			f.Close()
+		}
 	}
 	plans.Sync()
 	// A run the stop requests cancelled exits as a killed guest does.
