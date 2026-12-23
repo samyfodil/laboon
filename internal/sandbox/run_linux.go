@@ -38,6 +38,9 @@ type runInfo struct {
 
 	mu     sync.Mutex
 	images map[preparedKey]*image // prepared images by file, see loadELF
+
+	siteMu   sync.Mutex
+	siteMemo map[siteKey]siteCache // runtime executable segments' file-pure analysis, see rewriteCode
 }
 
 func runSandbox(prog string, cfg Config, ck *ctxKill) (int, error) {

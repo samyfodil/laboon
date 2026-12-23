@@ -93,7 +93,7 @@ func (g *dguest) imagePlan(pf *progFile, f *elf.File) imagePlan {
 				a := analyzeImage(f)
 				s = &a
 			}
-			for _, site := range g.segmentPlan(*s, p, pf.data[p.Off:p.Off+p.Filesz]).Sites {
+			for _, site := range g.segmentPlan(*s, p.Vaddr, p.Filesz, pf.data[p.Off:p.Off+p.Filesz]).Sites {
 				site.Off += uint32(p.Off)
 				out.Sites = append(out.Sites, site)
 			}
@@ -124,18 +124,18 @@ func (g *dguest) imagePlan(pf *progFile, f *elf.File) imagePlan {
 //     0f 05, near already-decoded code). A syscall neither descent nor scavenge
 //     proves is code is left as a raw 0f 05 and caught loudly by seccomp -- never
 //     patched into data.
-func (g *dguest) segmentPlan(s imageSites, p *elf.Prog, seg []byte) rewrite.Plan {
+func (g *dguest) segmentPlan(s imageSites, vaddr, filesz uint64, seg []byte) rewrite.Plan {
 	var ents []int
 	add := func(addrs []uint64) {
 		for _, e := range addrs {
-			if e >= p.Vaddr && e < p.Vaddr+p.Filesz {
-				ents = append(ents, int(e-p.Vaddr))
+			if e >= vaddr && e < vaddr+filesz {
+				ents = append(ents, int(e-vaddr))
 			}
 		}
 	}
 	add(s.eh)
 	add(s.sym)
-	return g.cfg.Cache.Entries(seg, ents, rewrite.SegmentRanges(s.text, p.Vaddr, p.Filesz))
+	return g.cfg.Cache.Entries(seg, ents, rewrite.SegmentRanges(s.text, vaddr, filesz))
 }
 
 // rewriteSegment rewrites one executable segment, seg, loaded at vaddr,
@@ -165,15 +165,9 @@ const codeSalt = "linux-amd64-code-3"
 // code with no file behind it.
 func (g *dguest) rewriteCode(cw codeRewriter, code []byte, addr uint64, src *codeSource) {
 	id, ok := src.identity()
-	if src != nil && src.r != nil {
-		if ef, err := elf.NewFile(src.r); err == nil {
-			for _, p := range ef.Progs {
-				if p.Type == elf.PT_LOAD && p.Flags&elf.PF_X != 0 && p.Off == src.off && uint64(len(code)) >= p.Filesz {
-					cw.(*rewrite.Rewriter).Apply(g.segmentPlan(analyzeImage(ef), p, code), code, addr)
-					return
-				}
-			}
-		}
+	if p, done := g.fileSegmentPlan(code, src, id, ok); done {
+		cw.(*rewrite.Rewriter).Apply(p, code, addr)
+		return
 	}
 	plan := func() (rewrite.Plan, error) {
 		return g.cfg.Cache.AnonEntries(code, []int{0}, [][2]int{{0, len(code)}}), nil
@@ -185,6 +179,45 @@ func (g *dguest) rewriteCode(cw codeRewriter, code []byte, addr uint64, src *cod
 		p, _ = plan()
 	}
 	cw.(*rewrite.Rewriter).Apply(p, code, addr)
+}
+
+// fileSegmentPlan returns the plan for code when it is an executable segment of
+// src's ELF file, descending the segment over code itself from the file's
+// sites. The file-pure part of the analysis -- parsing the ELF and extracting
+// the sites -- is memoized by the file's identity, so a library or tool mapped
+// executable more than once in a run is parsed once; the descent still runs
+// over code, so a mapping that differs from the file is analyzed as it is.
+// done is false when src is not a readable ELF with an executable segment at
+// its offset, leaving the caller to analyze code by its content.
+func (g *dguest) fileSegmentPlan(code []byte, src *codeSource, id rewrite.FileID, hasID bool) (rewrite.Plan, bool) {
+	if src == nil || src.r == nil {
+		return rewrite.Plan{}, false
+	}
+	if hasID {
+		if sc, hit := g.run.cachedSites(siteKey{id, src.off}); hit {
+			if sc.matched && uint64(len(code)) >= sc.filesz {
+				return g.segmentPlan(sc.sites, sc.vaddr, sc.filesz, code), true
+			}
+			return rewrite.Plan{}, false
+		}
+	}
+	ef, err := elf.NewFile(src.r)
+	if err != nil {
+		return rewrite.Plan{}, false
+	}
+	for _, p := range ef.Progs {
+		if p.Type == elf.PT_LOAD && p.Flags&elf.PF_X != 0 && p.Off == src.off && uint64(len(code)) >= p.Filesz {
+			s := analyzeImage(ef)
+			if hasID {
+				g.run.keepSites(siteKey{id, src.off}, siteCache{s, p.Vaddr, p.Filesz, true})
+			}
+			return g.segmentPlan(s, p.Vaddr, p.Filesz, code), true
+		}
+	}
+	if hasID {
+		g.run.keepSites(siteKey{id, src.off}, siteCache{matched: false})
+	}
+	return rewrite.Plan{}, false
 }
 
 // windowSites analyzes ext, the window of an executable range at addr and
