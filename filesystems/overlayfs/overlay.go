@@ -44,6 +44,9 @@ type overlay struct {
 	heldMu sync.Mutex
 	held   map[NodeID][]*heldNode
 	heldAt heldTree // the same nodes by where they are now, for a rename
+	// probes memoizes the whiteout/opaque marker lookups, validated by the
+	// directory's generation and the epoch so a hit matches a fresh probe.
+	probes probeCache
 }
 
 // OverlayFS unions layers (lowest first, writable top last) into a copy-on-write
@@ -326,7 +329,7 @@ func (f *overlay) Lookup(dir Node, name string) (Node, error) {
 		var whited, opaque bool
 		var err error
 		if lower {
-			if whited, err = probe(L, dn, WhiteoutPrefix+name); err != nil {
+			if whited, err = f.cachedProbe(d.path(), dn.ID(), L, dn, WhiteoutPrefix+name); err != nil {
 				doubt = err
 			}
 		}
@@ -339,7 +342,7 @@ func (f *overlay) Lookup(dir Node, name string) (Node, error) {
 			doubt = err
 		}
 		if !whited && lower {
-			if opaque, err = probe(L, dn, OpaqueMarker); err != nil {
+			if opaque, err = f.cachedProbe(d.path(), dn.ID(), L, dn, OpaqueMarker); err != nil {
 				doubt = err
 			}
 		}
